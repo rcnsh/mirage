@@ -208,7 +208,7 @@ mod tests {
         let (listed, hits) = results(&ENGINES[0], YAHOO).unwrap();
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls.len(), 4);
-        assert!(listed >= urls.len());
+        assert_eq!(listed, 4, "every result the fixture lists is usable");
         assert!(yahoo_next("q", listed).ends_with(&format!("&b={}", listed + 1)));
         assert!(urls[0].starts_with("https://www.amazon.com/The-Lantern-Keeper/dp/"), "{urls:?}");
         assert_eq!(urls[1], "https://www.novelflow.app/novel/the-lantern-keeper_74826168");

@@ -47,15 +47,13 @@ test("the gateway's blocks are known by their commands", () => {
 
 test("a block added before, between or after the gateway's blocks moves none of them", () => {
   const before = readGateway(gatewayDoc);
-  const codex = "mirage codex research --arm environments/hp-public-domain";
   const heading = "## Connect a client\n\n";
-  const first = edit(gatewayDoc, heading, heading + block("mirage serve --offline") + block(codex));
-  const between = edit(gatewayDoc, block('eval "$(mirage use research)"'), block('eval "$(mirage use research)"') + block(codex) + block("export OPENAI_BASE_URL=http://127.0.0.1:8790/c/research/v1"));
-  const last = edit(gatewayDoc, "\n## What a client gets\n", "\n" + block(codex) + "## What a client gets\n");
+  const first = edit(gatewayDoc, heading, heading + block("mirage serve --offline"));
+  const between = edit(gatewayDoc, block('eval "$(mirage use research)"'), block('eval "$(mirage use research)"') + block("export OPENAI_BASE_URL=http://127.0.0.1:8790/c/research/v1"));
+  const last = edit(gatewayDoc, "\n## What a client gets\n", "\n" + block("mirage gateway status") + "## What a client gets\n");
   for (const doc of [first, between, last]) {
     const g = readGateway(doc);
-    assert.deepEqual([g.claude, g.use, g.arm, g.mcp], [before.claude, before.use, before.arm, before.mcp]);
-    assert.equal(g.codex, codex);
+    assert.deepEqual([g.claude, g.codex, g.use, g.arm, g.mcp], [before.claude, before.codex, before.use, before.arm, before.mcp]);
   }
 });
 
@@ -64,6 +62,7 @@ test("a gateway block that goes fails the build, naming it", () => {
   assert.throws(() => readGateway(without("mirage claude ")), /can't find the mirage claude block in docs\/gateway\.md/);
   assert.throws(() => readGateway(without('eval "\\$\\(mirage use ')), /can't find the mirage use block/);
   assert.throws(() => readGateway(without("mirage gateway arm ")), /can't find the arm block/);
+  assert.throws(() => readGateway(without("mirage codex ")), /can't find the mirage codex block/);
   // The PowerShell block holds `mirage use` too, and is never the shell block.
   assert.doesNotMatch(readGateway(gatewayDoc).use, /Invoke-Expression/);
 });

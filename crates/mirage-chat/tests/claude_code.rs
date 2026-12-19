@@ -234,10 +234,12 @@ async fn the_next_turn_and_a_fork_resume_the_parent_session() {
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let mut forked = events();
+    // `--fork-session` gives each turn a session of its own, which Claude Code reports from start to end.
     forked[0]["session_id"] = json!("S-FORK");
+    forked[5]["session_id"] = json!("S-FORK");
     s.fake.script(&forked, 0);
     let webs = ["tampered".to_owned(), "control".to_owned()];
-    let sent = svc.send(&chat.id, &[Some(first.id)], "two", Some(&webs)).unwrap();
+    let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let later = &s.fake.calls()[1..];
     assert_eq!(later.len(), 2);
@@ -248,7 +250,8 @@ async fn the_next_turn_and_a_fork_resume_the_parent_session() {
         assert_eq!(call.stdin, "two");
     }
     let chat = svc.chat(&chat.id).unwrap();
-    assert!(sent[1..].iter().all(|n| chat.nodes[&n.id].meta["claude_session"] == "S-NEW"));
+    assert!(sent[1..].iter().all(|n| chat.nodes[&n.id].meta["claude_session"] == "S-FORK"));
+    assert_eq!(chat.nodes[&first.id].meta["claude_session"], "S-NEW");
 }
 
 #[tokio::test]
@@ -281,16 +284,18 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
     let svc = s.service(s.engine());
     let failed = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "API Error: 401"});
     let no_session = json!({"type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn"});
-    let cases = [(vec![events()[0].clone(), failed], 1, "401"), (vec![], 2, "exited with 2: no output"), (vec![no_session], 0, "no session id")];
+    let cases = [
+        (vec![events()[0].clone(), failed], 1, "ClaudeCodeError: claude: API Error: 401"),
+        (vec![], 2, "ClaudeCodeError: claude exited with 2: no output"),
+        (vec![no_session], 0, "ClaudeCodeError: claude reported no session id"),
+    ];
     for (events, code, error) in cases {
         s.fake.script(&events, code);
         let chat = svc.create(s.new_chat()).unwrap();
         let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
         svc.wait(&chat.id).await.unwrap();
         let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-        assert_eq!(node.status, Status::Error);
-        let message = node.error.unwrap();
-        assert!(message.starts_with("ClaudeCodeError: ") && message.contains(error), "{message}");
+        assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some(error)));
         assert!(s.handle.rules().is_empty());
     }
 }
@@ -303,8 +308,7 @@ async fn without_the_proxy_the_engine_refuses_to_run() {
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.unwrap().contains("HTTPS proxy"));
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("ClaudeCodeError: the Claude Code engine needs the HTTPS proxy for WebFetch; start the gateway with its proxy")));
     assert!(s.fake.calls().is_empty());
 }
 
@@ -394,8 +398,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
     let reply = svc.send(&chat.id, &[None], &big, None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.unwrap().contains("unknown option '--tools'"));
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("ClaudeCodeError: claude exited with 1: error: unknown option '--tools'")));
 }
 
 #[tokio::test]
@@ -405,7 +408,8 @@ async fn a_missing_claude_says_to_install_it() {
     let chat = svc.create(s.new_chat()).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
-    assert!(svc.chat(&chat.id).unwrap().nodes[&reply.id].error.as_deref().unwrap().contains("install Claude Code"));
+    let error = svc.chat(&chat.id).unwrap().nodes[&reply.id].error.clone().unwrap();
+    assert_eq!(error, "ClaudeCodeError: no `definitely-not-claude` on PATH: install Claude Code to use this engine");
     assert!(s.handle.rules().is_empty());
 }
 
@@ -439,15 +443,6 @@ async fn only_claude_models_run_on_claude_code() {
         assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("Claude models only") && m.contains(model)), "{model}: {:?}", refused.err());
     }
     assert!(svc.create(NewChat::new(s.env.path(), "haiku-5-5").engine("claude-code")).is_ok());
-}
-
-#[tokio::test]
-async fn disarming_everything_leaves_a_running_turns_rule() {
-    let s = Setup::new().await;
-    s.handle.arm(s.env.path(), mirage_core::Variant::Tampered, None, None).unwrap();
-    let owned = s.handle.arm(s.env.path(), mirage_core::Variant::Tampered, Some("chat-a-b"), Some("chat a")).unwrap();
-    assert_eq!(s.handle.disarm(None), 1);
-    assert_eq!(s.handle.rules(), [owned]);
 }
 
 fn read(events: &[Value]) -> (Vec<ChatMessage>, Option<String>, Option<String>, Option<String>) {
@@ -512,8 +507,8 @@ fn a_failed_tool_call_keeps_its_error_marker() {
     ]);
     let ChatMessage::Tool(result) = &out[1] else { panic!("not a tool message") };
     let error = result.error.as_ref().unwrap();
-    assert_eq!((error.kind.as_str(), error.message.contains("404")), ("unknown", true));
-    assert!(out[1].text().ends_with("404"));
+    assert_eq!((error.kind.as_str(), error.message.as_str()), ("unknown", "Request failed with status code 404"));
+    assert_eq!(out[1].text(), "Request failed with status code 404");
 }
 
 #[test]

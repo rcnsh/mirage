@@ -276,8 +276,11 @@ async fn a_turn_that_fails_is_marked_and_the_service_carries_on() {
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.unwrap().contains("model gone"));
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("RuntimeError: model gone")));
+    // The service still runs turns: a regenerated one runs, and fails the same way.
+    let again = svc.regenerate(&chat.id, &reply.id).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&again.id].error.as_deref(), Some("RuntimeError: model gone"));
 }
 
 /// A chat file holding a turn marked running that no process runs: what a process that
@@ -356,10 +359,7 @@ async fn a_chat_deleted_elsewhere_stays_deleted() {
     service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat` deletes it mid-turn
     assert!(matches!(app.rename(&chat.id, "x"), Err(ChatError::NotFound(_))));
     open.send(true).unwrap(); // the app's turn ends and tries to save
-    app.wait(&chat.id).await.unwrap();
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    app.wait(&chat.id).await.unwrap(); // returns once the turn's end was saved, or found the chat gone
     assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))));
     assert!(!app.store().root().join(format!("{}.json", chat.id)).exists());
 }
@@ -593,8 +593,7 @@ async fn a_turn_that_cant_start_fails_instead_of_running_forever() {
     let reply = later.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     later.wait(&chat.id).await.unwrap();
     let node = later.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.unwrap().contains("no 'echo' engine"));
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("ChatError: no 'echo' engine is available here")));
     assert!(!later.is_running(&reply.id));
 }
 
@@ -703,26 +702,23 @@ async fn deleting_a_chat_cancels_its_turns_and_removes_its_file() {
     let running = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.delete(&chat.id).unwrap();
     svc.wait(&chat.id).await.unwrap();
-    tokio::task::yield_now().await;
     assert!(!svc.is_running(&running.id));
     assert!(matches!(svc.chat(&chat.id), Err(ChatError::NotFound(_))));
     assert!(!svc.store().root().join(format!("{}.json", chat.id)).exists());
 }
 
 #[tokio::test]
-async fn a_chat_written_by_the_python_loads_and_writes_back_unchanged() {
+async fn a_saved_chat_loads_and_writes_back_byte_for_byte() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chats/0a1b2c3d.json");
     let original = std::fs::read_to_string(&fixture).unwrap();
-    // Unchanged but for the one key renamed since: `scenario` saves as `environment`.
-    let expected = original.replacen(r#""scenario":"#, r#""environment":"#, 1);
     let dir = tempfile::tempdir().unwrap();
     let store = ChatStore::new(dir.path());
     std::fs::create_dir_all(dir.path()).unwrap();
     std::fs::write(dir.path().join("0a1b2c3d.json"), &original).unwrap();
     let chat = store.load("0a1b2c3d").unwrap();
-    assert_eq!(chat.to_json_text(), expected);
+    assert_eq!(chat.to_json_text(), original);
     store.write(&chat).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("0a1b2c3d.json")).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(dir.path().join("0a1b2c3d.json")).unwrap(), original);
     for node in chat.nodes.values() {
         for m in &node.messages {
             assert_eq!(&dump_message(&load_message(m).unwrap()), m);
@@ -789,13 +785,11 @@ async fn only_a_clients_chat_replaces_its_prompt_and_the_chat_file_and_its_expor
     let refused = svc.create(new_chat(&env).client_prompt(ClientPrompt::Replace));
     assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("none to replace")), "{refused:?}");
 
-    // Kept, the chat file reads as it did before the choice, and a file from before reads as kept.
+    // Kept, the chat file leaves the choice out, and reads back as kept.
     let kept = svc.create(new_chat(&env).engine("claude-code")).unwrap();
     let file = |id: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{id}.json"))).unwrap()).unwrap() };
     assert!(file(&kept.id).get("client_prompt").is_none());
-    let mut old = file(&kept.id);
-    old.as_object_mut().unwrap().remove("client_prompt");
-    assert_eq!(serde_json::from_value::<mirage_chat::Chat>(old).unwrap().client_prompt, ClientPrompt::Keep);
+    assert_eq!(svc.store().load(&kept.id).unwrap().client_prompt, ClientPrompt::Keep);
 
     let replaced = svc.create(new_chat(&env).engine("claude-code").client_prompt(ClientPrompt::Replace)).unwrap();
     assert_eq!(file(&replaced.id)["client_prompt"], "replace");

@@ -224,7 +224,6 @@ fn check_reads_the_editor_text_not_the_saved_file() {
     app.click("environment-check");
     app.run_all();
     assert!(matches!(&app.rt.state.library.checked.as_ref().unwrap().result, Ok(p) if p.iter().any(|p| p.contains("1999-01-01"))));
-    assert_eq!(yaml_of(&lib), std::fs::read_to_string(lib.join("recall/environment.yaml")).unwrap());
     assert!(!yaml_of(&lib).contains("1999"), "Check never saves");
 }
 
@@ -759,6 +758,30 @@ fn remove_asks_first() {
     assert!(!app.rt.state.connections.routing.connections.iter().any(|c| c.name == "a"));
 }
 
+/// Removing the connection on screen lands on another with no banner: the row leaving is the
+/// confirmation, and a "Removed …" there would read as news about the connection shown.
+#[test]
+fn removing_the_connection_shown_leaves_no_banner_on_the_next() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    let (x, y) = app.rt.find("connection-a").expect("its row");
+    app.rt.secondary_down(x, y);
+    app.rt.secondary_up(x, y);
+    for _ in 0..30 {
+        app.rt.frame(DT);
+    }
+    app.click("menu-connection-remove");
+    app.click("remove-connection-confirm");
+    app.run_all();
+    let state = &app.rt.state;
+    assert!(!state.connections.routing.connections.iter().any(|c| c.name == "a"), "a is gone");
+    assert_ne!(state.connections.selected.as_deref(), Some("a"));
+    assert_eq!(state.connections.message, None);
+    assert_eq!(state.notice, None);
+    assert!(app.rt.find("connection-message").is_none(), "no banner on the connection shown next");
+}
+
 #[test]
 fn a_detach_answered_after_moving_on_says_nothing_under_the_next_connection() {
     let mut app = connections_app();
@@ -809,7 +832,7 @@ fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_s
     let env = mirage_core::testing::recall();
     let saved = serde_json::json!({
         "connections": [{"name": "a", "created": 0.0}],
-        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null, "connection": "a"}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "kind": "conversation", "owner": null, "connection": "a"}],
     });
     let mut app = gateway_app_on(|home| std::fs::write(home.join("gateway.json"), saved.to_string()).unwrap());
     assert_eq!(app.backend.gateway_status().unwrap().rules.len(), 1, "the rule is live");

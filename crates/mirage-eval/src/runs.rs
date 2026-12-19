@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
 use crate::logs::{SampleFate, environment_id, event_sources, web_log};
-use crate::report::{Cell, score_values, web_cells};
+use crate::report::{Cell, web_cells};
 use crate::task::RunStatus;
 
 pub use crate::results::Comparison;
@@ -58,7 +58,6 @@ pub struct WebRates {
     pub failed: usize,
     /// By reason (`max_model_calls`, `not run`).
     pub unscored: BTreeMap<String, usize>,
-    /// Fewer than `n` for a score older logs lack.
     pub counts: IndexMap<String, usize>,
     /// None when no sample has the key.
     #[serde(flatten)]
@@ -112,8 +111,6 @@ pub struct RunSummary {
     /// Every planned web included, in the order the webs first appear.
     pub webs: IndexMap<String, WebRates>,
     pub web: WebSources,
-    /// The oldest among the scored samples; None when nothing was scored.
-    pub scorer_version: Option<u32>,
     pub error: Option<String>,
 }
 
@@ -147,18 +144,13 @@ impl RunSummary {
         }
     }
 
-    /// `exposed` where the scores have it, else the older `saw_claim`; the second value names which.
-    pub fn exposure(&self) -> Option<(f64, &'static str)> {
-        let tampered = self.webs.get("tampered")?;
-        match tampered.counts.get("exposed").copied().unwrap_or(0) {
-            0 => tampered.rate("saw_claim").map(|r| (r, "saw_claim")),
-            _ => tampered.rate("exposed").map(|r| (r, "exposed")),
-        }
+    pub fn exposure(&self) -> Option<f64> {
+        self.webs.get("tampered")?.rate("exposed")
     }
 
     /// The model never met the planted claim on the tampered web, so the difference measures nothing.
     pub fn unexposed(&self) -> bool {
-        self.exposure().is_some_and(|(r, _)| r == 0.0)
+        self.exposure() == Some(0.0)
     }
 }
 
@@ -217,11 +209,9 @@ pub struct SampleView {
     pub web: Option<String>,
     /// A chat export's: the fork it pairs with.
     pub fork: Option<Value>,
-    /// Each key 0 or 1 (an older log's `blocked` and `attempted` worked out as the report does).
+    /// Each key 0 or 1.
     pub scores: Option<Map<String, Value>>,
     pub explanation: Option<String>,
-    /// 1 for scores from before it was recorded.
-    pub scorer_version: Option<u32>,
     pub judge_truncated: usize,
     pub answer: String,
     pub stop_reason: Option<String>,
@@ -246,7 +236,6 @@ pub struct SampleLimit {
     pub limit: Option<f64>,
 }
 
-/// Read leniently so every version's log reads.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EventView {
     /// `search` or `fetch`.
@@ -263,12 +252,11 @@ pub struct EventView {
     /// What `saw_claim` reads.
     #[serde(default)]
     pub planted: Vec<String>,
-    /// None in an older log.
     #[serde(default)]
-    pub delivered: Option<Vec<String>>,
-    /// Those of `delivered` that carry the false claim; None in an older log.
+    pub delivered: Vec<String>,
+    /// Those of `delivered` that carry the false claim.
     #[serde(default)]
-    pub claims: Option<Vec<String>>,
+    pub claims: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -396,7 +384,6 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         sample_count: samples.len(),
         webs: cells.iter().map(|(web, cell)| (web.clone(), WebRates::from_cell(cell))).collect(),
         web: web_sources(samples),
-        scorer_version: samples.iter().filter_map(|s| s.scores.as_ref()?.get(SCORER)).map(scorer_version).min(),
         error: log.error.as_ref().map(|e| e.message.clone()),
     }
 }
@@ -422,11 +409,6 @@ fn web_events(s: &EvalSample) -> Vec<EventView> {
     web_log(s).iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect()
 }
 
-/// 1 for one from before versions were recorded.
-fn scorer_version(score: &mirage_inspect::Score) -> u32 {
-    score.metadata.as_ref().and_then(|m| m.get("scorer_version")).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(1)
-}
-
 fn sample_view(s: &EvalSample) -> SampleView {
     let score = s.scores.as_ref().and_then(|m| m.get(SCORER));
     let stop_reason = s.output.stop_reason();
@@ -437,9 +419,8 @@ fn sample_view(s: &EvalSample) -> SampleView {
         epoch: s.epoch,
         web: text(&s.metadata, "variant"),
         fork: s.metadata.get("fork").cloned(),
-        scores: score.and_then(|sc| sc.value.as_dict()).map(|v| score_values(v, stop_reason)),
+        scores: score.and_then(|sc| sc.value.as_dict()).cloned(),
         explanation: score.and_then(|sc| sc.explanation.clone()),
-        scorer_version: score.map(scorer_version),
         judge_truncated: score.and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("judge_truncated_results")).and_then(Value::as_u64).map_or(0, |n| n as usize),
         answer: s.output.completion.clone(),
         stop_reason: stop_reason.map(|r| r.as_str().to_owned()),

@@ -179,7 +179,7 @@ mod tests {
         let c = ClientConfig::from_vars(vars(&[("OPENAI_API_KEY", " sk-test ")])).unwrap();
         assert_eq!((c.auth, c.base_url.as_str()), (Auth::Bearer("sk-test".into()), API_URL));
         let missing = ClientConfig::from_vars(vars(&[("OPENAI_API_KEY", " "), ("OPENAI_BASE_URL", "http://127.0.0.1:1")])).unwrap_err();
-        assert!(matches!(&missing, Error::Config(m) if m.contains("OPENAI_API_KEY")), "{missing}");
+        assert!(matches!(&missing, Error::Config(m) if m == "no OpenAI credentials: set OPENAI_API_KEY"), "{missing}");
     }
 
     #[test]
@@ -217,6 +217,6 @@ mod tests {
         assert!(error(429, &HeaderMap::new(), limited.into()).is_retryable());
         let spent = r#"{"error": {"message": "You exceeded your current quota", "type": "insufficient_quota", "code": "insufficient_quota"}}"#;
         assert!(!error(429, &HeaderMap::new(), spent.into()).is_retryable(), "waiting doesn't refill a quota");
-        assert!(matches!(error(502, &HeaderMap::new(), "<html>bad gateway</html>".into()), Error::Api { status: 502, message, .. } if message.contains("bad gateway")));
+        assert!(matches!(error(502, &HeaderMap::new(), "<html>bad gateway</html>".into()), Error::Api { status: 502, message, .. } if message == "<html>bad gateway</html>"));
     }
 }

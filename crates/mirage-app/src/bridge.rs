@@ -383,7 +383,7 @@ mod tests {
         pool.submit(job(tx));
         for _ in 0..2 {
             let why = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            assert!(why.as_deref().is_some_and(|w| w.contains("no threads left")), "{why:?}");
+            assert_eq!(why.as_deref(), Some("couldn't start a worker thread: no threads left"));
         }
         assert_eq!(pool.lock().threads, 0);
         assert!(pool.lock().queue.is_empty(), "nothing is left waiting for a worker that never comes");

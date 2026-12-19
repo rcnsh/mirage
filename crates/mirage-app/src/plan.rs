@@ -341,9 +341,9 @@ mod tests {
         let mut t = tree(&[("u1", None, "user", None), ("a1", Some("u1"), "assistant", Some("tampered"))]);
         t.get_mut("a1").unwrap().status = Status::Running;
         let p = plan(&t, &HashMap::new());
-        assert!(send_parents(&t, &p).unwrap_err().contains("still running"));
+        assert_eq!(send_parents(&t, &p), Err("a branch is still running; wait for it or cancel it".into()));
         t.get_mut("a1").unwrap().status = Status::Error;
-        assert!(send_parents(&t, &p).unwrap_err().contains("failed"));
+        assert_eq!(send_parents(&t, &p), Err("a branch ends in a failed turn; regenerate it, or pick another with ‹ ›".into()));
         assert_eq!(send_parents(&BTreeMap::new(), &Plan::default()), Ok(vec![None]));
     }
 }

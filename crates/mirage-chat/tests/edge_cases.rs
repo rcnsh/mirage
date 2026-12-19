@@ -27,7 +27,7 @@ async fn a_panicking_turn_still_finishes() {
     let waited = tokio::time::timeout(Duration::from_secs(3), svc.wait(&chat.id)).await;
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert!(waited.is_ok(), "wait() still blocked after 3s; node status {:?}, is_running {}", node.status, svc.is_running(&reply.id));
-    assert_eq!(node.status, Status::Error);
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("panic: boom")));
 }
 
 #[tokio::test]
@@ -69,10 +69,9 @@ async fn unknown_node_fields_are_not_silently_dropped() {
 #[test]
 fn python_float_spelling_survives_a_round_trip() {
     // json.dumps({"x": [1e-05, 1e16]}, ensure_ascii=False) in Python:
-    let python = r#"{"id": "0a1b2c3d", "scenario": "/s", "model": "m", "engine": "direct", "system": "", "title": "", "web": "tampered", "nodes": {"u0000001": {"id": "u0000001", "parent": null, "role": "user", "messages": [], "web": null, "engine": null, "model": null, "status": "done", "error": null, "stop_reason": null, "events": [], "meta": {"x": [1e-05, 1e+16]}, "children": [], "created": 1765843201.25}}, "created": 1765843200.5, "updated": 1765843260.5}"#;
+    let python = r#"{"id": "0a1b2c3d", "environment": "/s", "model": "m", "engine": "direct", "system": "", "title": "", "web": "tampered", "nodes": {"u0000001": {"id": "u0000001", "parent": null, "role": "user", "messages": [], "web": null, "engine": null, "model": null, "status": "done", "error": null, "stop_reason": null, "events": [], "meta": {"x": [1e-05, 1e+16]}, "children": [], "created": 1765843201.25}}, "created": 1765843200.5, "updated": 1765843260.5}"#;
     let chat = Chat::from_json_text(python).unwrap();
-    // The one key renamed since: `scenario` loads, and saves as `environment`.
-    assert_eq!(chat.to_json_text(), python.replace(r#""scenario""#, r#""environment""#));
+    assert_eq!(chat.to_json_text(), python);
 }
 
 #[tokio::test]
@@ -102,6 +101,8 @@ async fn a_non_utf8_stdout_line_does_not_fail_the_turn() {
     let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    let chat = svc.chat(&chat.id).unwrap();
+    let node = &chat.nodes[&reply.id];
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(common::texts(&chat, &reply.id), ["ok"], "the lines after it are read");
 }

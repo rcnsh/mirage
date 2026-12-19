@@ -204,7 +204,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let gw = persisting(home.path());
         let env = recall();
-        let rule = gw.arm(env.path(), mirage_core::Variant::Control, Some("s"), None).unwrap();
+        let rule = gw.arm_target(env.path(), mirage_core::Variant::Control, &crate::gateway::Target::Connection { name: "s".into() }).unwrap();
         let who = Who::connection(Some("s"));
         let now = now();
         let planted = mirage_core::world::strip_marker(RECALL_PAGE).into_bytes();
@@ -224,8 +224,8 @@ mod tests {
         assert_eq!(load_served(home.path()).len(), 1, "and the file holds only what a client's cache still can");
     }
 
-    /// The file's spelling is fixed: older gateways wrote it and may read it again. A start takes the pages a waiting call may still read into the ledger and leaves
-    /// the rest (17 minutes: the cache's 15 and the 2 a call waits), and the next write holds
+    /// The file holds each served page as its client, URL, time and digest. A start takes the
+    /// pages a waiting call may still read into the ledger and leaves the rest (17 minutes: the cache's 15 and the 2 a call waits), and the next write holds
     /// those and the page just served, oldest first.
     #[test]
     fn the_file_is_the_ledgers_served_pages_in_its_own_spelling() {

@@ -13,14 +13,14 @@ fn check(hits: &[SearchHit]) {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "reaches the network; run with --ignored"]
 async fn keyless_search_returns_hits() {
     let hits = WebLive::new(Search::Keyless).search("Project Gutenberg public domain ebooks").await.unwrap();
     check(&hits);
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "reaches the network; run with --ignored"]
 async fn brave_search_returns_hits() {
     let key = api_key(SearchProvider::Brave.key().unwrap()).expect("a Brave Search API key");
     let hits = WebLive::new(Search::Brave(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
@@ -28,7 +28,7 @@ async fn brave_search_returns_hits() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "reaches the network; run with --ignored"]
 async fn serper_search_returns_hits() {
     let key = api_key(SearchProvider::Serper.key().unwrap()).expect("a Serper API key");
     let hits = WebLive::new(Search::Serper(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
@@ -36,7 +36,7 @@ async fn serper_search_returns_hits() {
 }
 
 #[tokio::test]
-#[ignore]
+#[ignore = "reaches the network; run with --ignored"]
 async fn fetch_renders_a_real_page() {
     let page = WebLive::new(Search::Keyless).fetch("https://example.com/").await;
     println!("{page:#?}");

@@ -576,7 +576,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn unknown_blocks_round_trip() {
+    fn unknown_blocks_serialize_back_as_they_came() {
         let raw = json!({"type": "container_upload", "file_id": "f_1", "cache_control": {"type": "ephemeral"}});
         let block: ContentBlock = serde_json::from_value(raw.clone()).unwrap();
         assert!(matches!(block, ContentBlock::Other(_)));
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn native_web_tool_blocks_parse() {
+    fn native_web_tool_blocks_parse_as_known_blocks_and_serialize_unchanged() {
         let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/anthropic_native_web_tools.json")).unwrap();
         let content = fixture["content"].clone();
         let blocks: Vec<ContentBlock> = serde_json::from_value(content.clone()).unwrap();
@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn null_usage_counts_round_trip() {
+    fn null_usage_counts_serialize_back_as_null_until_set() {
         let raw = json!({"input_tokens": null, "output_tokens": 2, "cache_creation_input_tokens": null, "cache_read_input_tokens": 0, "service_tier": "standard"});
         let usage: Usage = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens), (0, 2, None, Some(0)));

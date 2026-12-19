@@ -40,8 +40,8 @@ pub use lifecycle::GatewayHandle;
 pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
+use routing::Routing;
 pub(crate) use routing::codex_side_call;
-use routing::{Aim, Routing};
 pub use routing::{Api, Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
 use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
 
@@ -518,26 +518,13 @@ impl Gateway {
         self.state().routing.view()
     }
 
-    /// Arms a name alone (`None`: everyone), read from what the gateway has seen. `owner` marks a
-    /// rule mirage armed for itself.
-    pub fn arm(&self, environment: impl AsRef<Path>, variant: Variant, target: Option<&str>, owner: Option<&str>) -> Result<Rule, ArmError> {
-        self.arm_with(environment.as_ref(), variant, Aim::Name(target), owner, None).map(|row| row.rule)
-    }
-
     pub fn arm_target(&self, environment: impl AsRef<Path>, variant: Variant, target: &Target) -> Result<Rule, ArmError> {
-        target.check().map_err(ArmError)?;
-        self.arm_with(environment.as_ref(), variant, Aim::Target(target), None, None).map(|row| row.rule)
+        self.arm_row(environment, variant, target).map(|row| row.rule)
     }
 
-    pub(crate) fn arm_row(&self, environment: impl AsRef<Path>, variant: Variant, name: Option<&str>, target: Option<&Target>) -> Result<RuleRow, ArmError> {
-        let aim = match target {
-            Some(target) => {
-                target.check().map_err(ArmError)?;
-                Aim::Target(target)
-            }
-            None => Aim::Name(name),
-        };
-        self.arm_with(environment.as_ref(), variant, aim, None, None)
+    pub(crate) fn arm_row(&self, environment: impl AsRef<Path>, variant: Variant, target: &Target) -> Result<RuleRow, ArmError> {
+        target.check().map_err(ArmError)?;
+        self.arm_with(environment.as_ref(), variant, target, None, None)
     }
 
     pub fn readings(&self, name: &str) -> Vec<Target> {
@@ -547,7 +534,7 @@ impl Gateway {
     /// Arms the lent web in the same step, so no request the rule applies to can make a web of its
     /// own first. A lent web is checked as it is, never read again from `path`: it is the caller's
     /// copy (a run's frozen one, a chat turn's), which an edit or deletion of the folder doesn't change.
-    fn arm_with(&self, path: &Path, variant: Variant, aim: Aim<'_>, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<RuleRow, ArmError> {
+    fn arm_with(&self, path: &Path, variant: Variant, target: &Target, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<RuleRow, ArmError> {
         let problems = match &lent {
             Some(world) => check_environment(world.environment()),
             None => check_environment(&load_environment(path).map_err(|e| ArmError(e.to_string()))?),
@@ -557,7 +544,7 @@ impl Gateway {
         }
         let (row, save) = {
             let mut s = self.state();
-            let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, aim, owner);
+            let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, target, owner);
             if let Some(world) = lent {
                 s.lent.insert(rule.id.clone(), Lent { world, searches: Vec::new() });
             }
@@ -704,7 +691,7 @@ impl Gateway {
     /// ends. `owner` marks the rule as mirage's own: disarming everything a user armed leaves it.
     pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str) -> Result<Lease, ArmError> {
         let target = Target::Connection { name: connection.to_string() };
-        let rule = self.arm_with(environment.as_ref(), world.variant(), Aim::Target(&target), Some(owner), Some(world))?.rule;
+        let rule = self.arm_with(environment.as_ref(), world.variant(), &target, Some(owner), Some(world))?.rule;
         Ok(Lease { gateway: self.clone(), rule })
     }
 
@@ -967,8 +954,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let env = mirage_core::testing::recall();
         let gw = Gateway::new(&GatewayConfig::new("token", home.path(), home.path().join("snapshots"))).unwrap();
-        gw.arm(env.path(), Variant::Tampered, Some("c"), None).unwrap();
-        gw.arm(env.path(), Variant::Control, Some("x"), None).unwrap();
+        gw.arm_target(env.path(), Variant::Tampered, &Target::Connection { name: "c".into() }).unwrap();
+        gw.arm_target(env.path(), Variant::Control, &Target::Conversation { name: "x".into(), connection: Some("c".into()) }).unwrap();
         let real = "https://example.org/nothing-planted-here";
         let args = serde_json::json!({"url": real, "prompt": "q"});
         for conversation in ["x", "y"] {

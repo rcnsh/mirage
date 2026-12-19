@@ -189,12 +189,13 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-/// An older gateway reports its recorded webs' folder relative; resolving it here is the best this process can do.
+/// The command that runs a promoted eval, for this platform's shell, with the gateway's recorded
+/// webs' folder, which it reports absolute.
 pub fn run_command(eval: &Path, snapshot_dir: Option<&str>) -> String {
     let shell = clientenv::Shell::native();
     let mut run = format!("mirage run {}", shell.quote(&eval.display().to_string()));
     if let Some(dir) = snapshot_dir {
-        run.push_str(&format!(" --snapshot-dir {}", shell.quote(&mirage_core::os::resolve(Path::new(dir)).display().to_string())));
+        run.push_str(&format!(" --snapshot-dir {}", shell.quote(dir)));
     }
     run
 }
@@ -335,11 +336,7 @@ impl Server {
                 let aim = aim_arg(a)?;
                 let control = self.control().await?;
                 let target = control.target(aim, spelled).await.map_err(message)?;
-                let mut rule = control.arm(&folder, variant, &target).await.map_err(message)?;
-                if rule.get("target").is_none() && target.name().is_some() {
-                    rule["note"] = json!("this gateway is older than attaching by kind: it attached by the name alone and reads the name itself; list_connections says as what");
-                }
-                Ok(rule)
+                control.arm(&folder, variant, &target).await.map_err(message)
             }
             "detach" => {
                 let to = text_arg(a, "to")?;

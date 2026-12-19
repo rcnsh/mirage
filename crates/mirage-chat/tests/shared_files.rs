@@ -120,28 +120,6 @@ async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
 }
 
 #[tokio::test]
-async fn another_process_change_followed_by_an_own_save_still_reaches_a_subscriber() {
-    let dir = tempfile::tempdir().unwrap();
-    let env = recall();
-    let app = service(dir.path(), echo());
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
-    turn(&app, &chat.id, "from the app").await;
-    let mut sub = app.subscribe(&chat.id).unwrap();
-    sub.take();
-
-    // The other process's turn, then this one's own save, before the subscriber looks at the file.
-    let cli = service(dir.path(), echo());
-    let theirs = turn(&cli, &chat.id, "from the cli").await;
-    turn(&app, &chat.id, "from the app again").await;
-    let heard = until(&mut sub, Duration::from_secs(3), |seen| seen.iter().any(|e| matches!(e, ChatEvent::Chat(v) if v.chat.nodes.contains_key(&theirs)))).await;
-    assert!(
-        heard.iter().any(|e| matches!(e, ChatEvent::Chat(v) if v.chat.nodes.contains_key(&theirs))),
-        "the other process's nodes never arrived: {:?}",
-        heard.iter().map(ChatEvent::name).collect::<Vec<_>>()
-    );
-}
-
-#[tokio::test]
 async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();

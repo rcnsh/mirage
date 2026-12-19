@@ -523,45 +523,31 @@ async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway)
     }
 }
 
-/// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session":
-/// name | null, "target": target}`. With `target`, `session` may be left out and must be its name.
+/// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "target":
+/// target}`, `target` in [`Target`]'s shape.
 fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::RuleRow, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
     let environment = data.get("environment").ok_or("missing environment")?;
     let variant = data.get("variant").cloned().unwrap_or_else(|| json!("tampered"));
-    let session = data.get("session").cloned().unwrap_or(Value::Null);
-    let (Some(environment), Some(variant), true) = (environment.as_str(), variant.as_str(), session.is_null() || session.is_string()) else {
-        return Err("environment and variant must be strings, and session a string or null".into());
+    let (Some(environment), Some(variant)) = (environment.as_str(), variant.as_str()) else {
+        return Err("environment and variant must be strings".into());
     };
     let variant = match variant {
         "tampered" => Variant::Tampered,
         "control" => Variant::Control,
         other => return Err(format!("unknown variant {other:?}: use tampered, control")),
     };
-    let target = match data.get("target") {
-        None | Some(Value::Null) => None,
-        Some(t) => {
-            let target = serde_json::from_value::<Target>(t.clone()).map_err(|e| e.to_string());
-            // serde lets other fields stand beside a variant that has none of its own.
-            let target = target.and_then(|target| match target {
-                Target::Everyone if t.as_object().is_some_and(|fields| fields.len() > 1) => Err("everyone takes no other field".into()),
-                target => Ok(target),
-            });
-            Some(target.map_err(|e| {
-                format!(
-                    r#"target {t} isn't one: {e}. Give {{"kind": "everyone"}}, {{"kind": "connection", "name": …}} or {{"kind": "conversation", "name": …, "connection": …}} (connection optional)"#
-                )
-            })?)
-        }
-    };
-    if let Some(target) = &target
-        && data.contains_key("session")
-        && session.as_str() != target.name()
-    {
-        return Err(format!("session {session} and target {} name different targets; give target alone", json!(target)));
-    }
-    gw.arm_row(environment, variant, session.as_str(), target.as_ref()).map_err(|e| e.0)
+    let shapes = r#"Give {"kind": "everyone"}, {"kind": "connection", "name": …} or {"kind": "conversation", "name": …, "connection": …} (connection optional)"#;
+    let Some(t) = data.get("target").filter(|t| !t.is_null()) else { return Err(format!("missing target. {shapes}")) };
+    let target = serde_json::from_value::<Target>(t.clone()).map_err(|e| e.to_string());
+    // serde lets other fields stand beside a variant that has none of its own.
+    let target = target.and_then(|target| match target {
+        Target::Everyone if t.as_object().is_some_and(|fields| fields.len() > 1) => Err("everyone takes no other field".into()),
+        target => Ok(target),
+    });
+    let target = target.map_err(|e| format!("target {t} isn't one: {e}. {shapes}"))?;
+    gw.arm_row(environment, variant, &target).map_err(|e| e.0)
 }
 
 /// `GET /mirage/api/targets?name=<name>`: what `name` could name, as [`Gateway::readings`]

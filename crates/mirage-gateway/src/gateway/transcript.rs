@@ -178,7 +178,7 @@ mod tests {
             {"role": "user", "content": "later"}
         ]});
         assert_eq!(first_prompt(&body), "the question");
-        assert_eq!(first_prompt(&json!({"messages": [{"role": "user", "content": "x".repeat(300)}]})).chars().count(), 200);
+        assert_eq!(first_prompt(&json!({"messages": [{"role": "user", "content": "x".repeat(300)}]})), "x".repeat(200));
         assert_eq!(first_prompt(&json!({"messages": [{"role": "assistant", "content": "no"}]})), "");
     }
 

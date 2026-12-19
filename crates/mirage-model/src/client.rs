@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_precedence() {
+    fn an_api_key_wins_over_an_auth_token_and_a_blank_one_is_unset() {
         let c = ClientConfig::from_vars(vars(&[("ANTHROPIC_API_KEY", "key"), ("ANTHROPIC_AUTH_TOKEN", "tok")])).unwrap();
         assert_eq!((c.auth, c.base_url.as_str()), (Auth::ApiKey("key".into()), API_URL));
         assert!(c.betas.is_empty());

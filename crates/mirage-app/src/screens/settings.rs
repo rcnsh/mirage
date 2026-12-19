@@ -1121,7 +1121,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_form_round_trips_and_catches_bad_input() {
+    fn the_form_gives_back_its_settings_and_names_each_bad_field() {
         let mut s = Settings::default();
         s.gateway.port = 9100;
         s.general.on_close = OnClose::Quit;
@@ -1132,16 +1132,16 @@ mod tests {
         assert!(f.dirty());
         assert_eq!(f.form().unwrap().gateway.port, 9101);
         f.proxy_port = TextEdit::new("9101");
-        assert!(f.form().unwrap_err().contains("different ports"));
+        assert_eq!(f.form().unwrap_err(), "the gateway and the proxy need different ports");
         f.proxy_port = TextEdit::new("0");
         assert_eq!(f.form().unwrap().gateway.proxy_port, 0);
         f.port = TextEdit::new("0");
-        assert!(f.form().is_err());
+        assert_eq!(f.form().unwrap_err(), "the gateway port must be a number from 1 to 65535", "only the proxy's port may be 0");
         f.port = TextEdit::new("9101");
         f.upstream_custom = true;
-        assert!(f.form().unwrap_err().contains("custom upstream"));
+        assert_eq!(f.form().unwrap_err(), "give the custom upstream's URL, or pick Default");
         f.upstream = TextEdit::new("localhost:1");
-        assert!(f.form().is_err());
+        assert_eq!(f.form().unwrap_err(), "the upstream must be an http(s) URL, not \"localhost:1\"");
         f.upstream = TextEdit::new("http://127.0.0.1:1/");
         assert_eq!(f.form().unwrap().gateway.upstream, "http://127.0.0.1:1");
         f.openai_upstream = TextEdit::new("http://127.0.0.1:2/v1");
@@ -1149,10 +1149,10 @@ mod tests {
         f.openai_upstream_custom = true;
         assert_eq!(f.form().unwrap().gateway.openai_upstream, "http://127.0.0.1:2/v1");
         f.openai_upstream = TextEdit::new(" ");
-        assert!(f.form().unwrap_err().contains("custom OpenAI upstream"));
+        assert_eq!(f.form().unwrap_err(), "give the custom OpenAI upstream's URL, or pick Default");
         f.openai_upstream_custom = false;
         f.epochs = TextEdit::new("0");
-        assert!(f.form().is_err());
+        assert_eq!(f.form().unwrap_err(), "default epochs must be from 1 to 100");
     }
 
     #[test]

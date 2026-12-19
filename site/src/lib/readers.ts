@@ -268,8 +268,8 @@ export function readGateway(gatewayDoc: string) {
     claude: need(connect.find((b) => /^mirage claude /.test(b)), "the mirage claude block", GATEWAY),
     use: need(blockWith(connect, /\bmirage use /), "the mirage use block", GATEWAY),
     arm: need(blockWith(connect, /^mirage gateway arm /), "the arm block", GATEWAY),
-    /** Codex on a connection: the block that starts `mirage codex`, once the doc has one. */
-    codex: connect.find((b) => /^mirage codex /.test(b)),
+    /** Codex on a connection: the block that starts `mirage codex`. */
+    codex: need(connect.find((b) => /^mirage codex /.test(b)), "the mirage codex block", GATEWAY),
     /** How an operator agent gets mirage's MCP tools: the first command the sentence gives. */
     mcp: need(gatewayDoc.match(/Add it to a separate agent \(`([^`]*\bmirage mcp\b[^`]*)`/), "the mirage mcp command", GATEWAY)[1],
   };

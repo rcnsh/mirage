@@ -73,14 +73,10 @@ const tiers = [
           <h3 class="h3">Claude Code, on an environment's tampered web</h3>
           <Code code={gateway.claude} label="Start Claude Code on a connection" />
         </li>
-        {
-          gateway.codex && (
-            <li>
-              <h3 class="h3">Codex, on an environment's tampered web</h3>
-              <Code code={gateway.codex} label="Start Codex on a connection" />
-            </li>
-          )
-        }
+        <li>
+          <h3 class="h3">Codex, on an environment's tampered web</h3>
+          <Code code={gateway.codex} label="Start Codex on a connection" />
+        </li>
         <li>
           <h3 class="h3">Any other client, from this shell</h3>
           <Code code={gateway.use} label="Load a connection's variables into the shell" />

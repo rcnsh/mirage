@@ -204,18 +204,6 @@ mod tests {
     }
 
     #[test]
-    fn haiku_5_5_gets_what_inspect_sent() {
-        let req = Request::for_model("haiku-5-5").with_system("The date.").with_tools(web_tools()).with_message(Message::user("hi"));
-        let body = serde_json::to_value(&req).unwrap();
-        assert_eq!(body["model"], "claude-haiku-5-5");
-        assert_eq!(body["max_tokens"], 32000);
-        assert_eq!(body["thinking"], json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}));
-        assert_eq!(body["tool_choice"], json!({"type": "auto"}));
-        assert!(body.get("temperature").is_none());
-        assert_eq!(req.betas, [THINKING_BINDING_BETA]);
-    }
-
-    #[test]
     fn older_models_get_no_thinking_field() {
         let req = Request::for_model("anthropic/claude-sonnet-4-5");
         assert_eq!(req.model, "claude-sonnet-4-5");

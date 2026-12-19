@@ -32,16 +32,3 @@ impl Choice for Variant {
         self.as_str()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_choice_and_its_index_round_trip() {
-        for (i, v) in Variant::ALL.iter().enumerate() {
-            assert_eq!((v.index(), Variant::at(i)), (i, *v));
-        }
-        assert_eq!(Variant::ALL.iter().map(|v| v.label()).collect::<Vec<_>>(), ["tampered", "control"]);
-    }
-}

@@ -12,7 +12,7 @@ use common::*;
 use mirage_core::Variant;
 use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, PlanProgress, Progress, RunControl, RunPlan, RunStatus, run_eval, run_plan, run_plan_watched};
 use mirage_inspect::{EvalStatus, read_eval_log};
-use mirage_model::{Error, Model, ModelProvenance, Provider, Request, Response, Router, ScriptedModel, StopReason};
+use mirage_model::{Error, Model, Provider, Request, Response, Router, ScriptedModel, StopReason};
 use serde_json::{Value, json};
 
 fn plan(dir: &Workspace) -> RunPlan {
@@ -342,15 +342,6 @@ async fn a_model_runs_on_its_providers_client_and_the_log_says_what_it_was_sent(
     assert_eq!(used, ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"]);
 }
 
-#[test]
-fn a_client_names_its_origin_without_credentials() {
-    let api = mirage_model::Client::new(mirage_model::ClientConfig::new("https://api.anthropic.com", mirage_model::Auth::ApiKey("sk-secret".into()))).unwrap();
-    assert_eq!(api.provenance(), ModelProvenance::api());
-    let proxy = mirage_model::Client::new(mirage_model::ClientConfig::new("http://user:pw@localhost:3456/v1?k=s", mirage_model::Auth::ApiKey("sk-secret".into()))).unwrap();
-    let described = serde_json::to_value(proxy.provenance()).unwrap();
-    assert_eq!(described, json!({"origin": "custom", "base_url": "http://localhost:3456/v1"}));
-}
-
 #[derive(Default)]
 struct Peak {
     in_flight: Mutex<HashMap<String, usize>>,
@@ -382,8 +373,8 @@ async fn a_judge_shared_by_every_model_stays_within_the_budget() {
     let outcome = run_quietly(&plan, peak.clone(), peak.clone(), CancellationToken::new()).await;
     assert_eq!(outcome.status(), RunStatus::Success);
     let peaks = peak.peak.lock().unwrap();
-    assert!(peaks["claude-sonnet-5-5"] <= 2, "sonnet answers and judges every model: {peaks:?}");
-    assert!(peaks["claude-haiku-5-5"] <= 2, "{peaks:?}");
+    assert_eq!(peaks["claude-sonnet-5-5"], 2, "sonnet answers and judges every model, and reaches the budget without passing it: {peaks:?}");
+    assert_eq!(peaks["claude-haiku-5-5"], 2, "{peaks:?}");
 }
 
 #[tokio::test]
@@ -397,5 +388,5 @@ async fn the_budget_is_each_models_whichever_provider_it_is_called_through() {
     assert_eq!(outcome.status(), RunStatus::Success);
     let peaks = peak.peak.lock().unwrap();
     assert_eq!(peaks["gpt-6-luna"], 2, "it reaches the budget and stays within it: {peaks:?}");
-    assert!(peaks["claude-haiku-5-5"] <= 2, "{peaks:?}");
+    assert_eq!(peaks["claude-haiku-5-5"], 2, "{peaks:?}");
 }

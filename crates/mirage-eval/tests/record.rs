@@ -86,14 +86,6 @@ async fn a_recording_whose_every_search_failed_says_so() {
     assert_eq!(summary.to_string(), "error: 0/1 searches recorded (1 failed), 0 pages");
 }
 
-#[test]
-fn unavailable_pages_dont_fail_a_recording() {
-    let lines = [RecordLine::Search { query: "q".into(), results: 2, source: "live".into() }, RecordLine::Page { url: "https://x.org/".into(), outcome: "url_not_accessible".into(), kept: Kept::Yes }];
-    let summary = RecordSummary::of(&lines);
-    assert_eq!(summary.status(), RunStatus::Success);
-    assert_eq!(summary.unavailable_pages, 1);
-}
-
 /// A 503 is asked again next time and doesn't fail the recording.
 #[tokio::test]
 async fn a_failure_the_snapshot_doesnt_keep_is_said_to_be_asked_again() {

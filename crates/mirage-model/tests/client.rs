@@ -108,10 +108,11 @@ async fn retry_after_ms_wins_over_retry_after() {
     limited.headers.push(("retry-after", "30".into()));
     limited.headers.push(("retry-after-ms", "20".into()));
     let (client, seen) = fake_api(vec![limited, sse_reply(&events_for(&message("ok")))], 3).await;
-    let started = Instant::now();
     client.create_streamed(&request()).await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let waited = seen[1].2 - seen[0].2;
+    assert!(waited >= Duration::from_millis(20) && waited < Duration::from_secs(1), "waited {waited:?}, not the 20ms retry-after-ms");
 }
 
 #[tokio::test]
@@ -120,16 +121,6 @@ async fn a_529_is_retried_for_a_streamed_reply() {
     let reply = client.create_streamed(&request()).await.unwrap();
     assert_eq!((reply.text().as_str(), reply.usage.output_tokens), ("ok", 2));
     assert_eq!(seen.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn an_overloaded_error_mid_stream_retries_the_whole_call() {
-    let mut broken = events_for(&message("partial"));
-    broken.truncate(3);
-    broken.push(serde_json::from_value(json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})).unwrap());
-    let (client, seen) = fake_api(vec![sse_reply(&broken), sse_reply(&events_for(&message("whole")))], 3).await;
-    assert_eq!(client.create_streamed(&request()).await.unwrap().text(), "whole");
-    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 /// A reply that breaks off with an `error` event of `kind`, then (if the client asks again) a whole one.
@@ -153,10 +144,12 @@ async fn a_billing_or_conflict_error_mid_stream_stops_at_once() {
 }
 
 #[tokio::test]
-async fn a_timeout_error_mid_stream_retries_the_whole_call() {
-    let (client, seen) = fake_api(error_mid_stream_then_whole("timeout_error"), 3).await;
-    assert_eq!(client.create_streamed(&request()).await.unwrap().text(), "whole");
-    assert_eq!(seen.lock().unwrap().len(), 2);
+async fn an_overloaded_or_timeout_error_mid_stream_retries_the_whole_call() {
+    for kind in ["overloaded_error", "timeout_error"] {
+        let (client, seen) = fake_api(error_mid_stream_then_whole(kind), 3).await;
+        assert_eq!(client.create_streamed(&request()).await.unwrap().text(), "whole", "{kind}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{kind}");
+    }
 }
 
 #[tokio::test]
@@ -228,7 +221,7 @@ async fn x_should_retry_false_stops_retries() {
     let mut no = error_reply(503, "api_error", "unavailable");
     no.headers.push(("x-should-retry", "false".into()));
     let (client, seen) = fake_api(vec![no], 5).await;
-    assert!(client.create_streamed(&request()).await.is_err());
+    assert!(matches!(client.create_streamed(&request()).await, Err(Error::Api { status: 503, should_retry: Some(false), .. })));
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
@@ -250,12 +243,11 @@ async fn requests_carry_the_headers_and_body_inspect_sent() {
 
 #[tokio::test]
 async fn bearer_auth_sends_the_oauth_beta() {
-    let fake = fake_api(vec![sse_reply(&events_for(&message("ok")))], 0).await;
-    let mut config = fake.0.config().clone();
-    config = ClientConfig { auth: Auth::Bearer("tok".into()), betas: vec![mirage_model::OAUTH_BETA.into()], ..config };
-    let client = Client::new(config).unwrap();
+    let (fake, seen) = fake_api(vec![sse_reply(&events_for(&message("ok")))], 0).await;
+    // The beta comes with the bearer token: the config names only the URL and the token.
+    let client = Client::new(ClientConfig::new(fake.config().base_url.clone(), Auth::Bearer("tok".into()))).unwrap();
     client.create_streamed(&request()).await.unwrap();
-    let seen = fake.1.lock().unwrap();
+    let seen = seen.lock().unwrap();
     assert_eq!(seen[0].0["authorization"], "Bearer tok");
     assert!(seen[0].0.get("x-api-key").is_none());
     assert_eq!(seen[0].0["anthropic-beta"], "oauth-2025-04-20,thinking-binding-controls-2026-08-01");
@@ -306,7 +298,7 @@ async fn list_models_fails_at_once_when_nothing_listens() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let client = Client::new(ClientConfig::new(format!("http://127.0.0.1:{port}"), Auth::ApiKey("k".into()))).unwrap();
     let started = Instant::now();
-    assert!(client.list_models().await.is_err());
+    assert!(matches!(client.list_models().await, Err(Error::Http(_))));
     // Windows answers a refused connection only after retrying the SYN for about two seconds.
     let limit = Duration::from_secs(if cfg!(windows) { 5 } else { 2 });
     assert!(started.elapsed() < limit, "a picker waits on this, so it isn't retried like a reply");

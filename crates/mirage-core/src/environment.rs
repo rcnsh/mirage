@@ -594,25 +594,9 @@ fn relative_name(root: &Path, path: &Path) -> String {
     up.chain(down).collect::<Vec<_>>().join("/")
 }
 
+/// The YAML file `path` names: the file itself, or a folder's `environment.yaml`.
 fn environment_file(path: &Path) -> PathBuf {
-    let path = moved(path);
-    if !path.is_dir() {
-        return crate::os::resolve(&path);
-    }
-    let file = path.join("environment.yaml");
-    let old = path.join("scenario.yaml");
-    crate::os::resolve(if !file.exists() && old.exists() { &old } else { &file })
-}
-
-fn moved(path: &Path) -> PathBuf {
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    let folder = if path.file_name().is_some_and(|f| f == "scenario.yaml") { path.parent().unwrap_or(path) } else { path };
-    let parts: Vec<_> = folder.components().collect();
-    let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "scenarios") else { return path.to_path_buf() };
-    let renamed: PathBuf = parts.iter().enumerate().map(|(i, c)| if i == at { std::ffi::OsStr::new("environments") } else { c.as_os_str() }).collect();
-    if renamed.exists() { renamed } else { path.to_path_buf() }
+    crate::os::resolve(&if path.is_dir() { path.join("environment.yaml") } else { path.to_path_buf() })
 }
 
 fn absolutize(root: &Path, value: &mut Value) {

@@ -73,9 +73,9 @@ fn saved_path(home: &Path) -> PathBuf {
 pub(super) fn load_saved(home: &Path) -> (Saved, Option<GatewayProblem>) {
     let path = saved_path(home);
     let error = match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
+        Ok(text) => match Saved::parse(&text) {
             Ok(saved) => return (saved, None),
-            Err(e) => e.to_string(),
+            Err(e) => e,
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Saved::default(), None),
         Err(e) => e.to_string(),
@@ -95,7 +95,7 @@ pub(super) fn load_saved(home: &Path) -> (Saved, Option<GatewayProblem>) {
 /// The rules a user armed, for a reader with no gateway running (the app, paused). It only reads:
 /// a missing file, or one that can't be read or parsed, gives none and is left for the next start.
 pub fn saved_rules(home: &Path) -> Vec<Rule> {
-    let saved = std::fs::read_to_string(saved_path(home)).ok().and_then(|text| serde_json::from_str::<Saved>(&text).ok());
+    let saved = std::fs::read_to_string(saved_path(home)).ok().and_then(|text| Saved::parse(&text).ok());
     saved.map(|saved| Routing::restored(saved).user_rules()).unwrap_or_default()
 }
 
@@ -147,7 +147,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::gateway::{GatewayConfig, Who};
+    use crate::gateway::{GatewayConfig, Target, Who};
 
     fn persisting(home: &Path) -> Arc<Gateway> {
         let mut c = GatewayConfig::new("token", home, home.join("snapshots"));
@@ -219,13 +219,12 @@ mod tests {
         let env = mirage_core::testing::recall();
         let gw = persisting(home.path());
         seen(&gw, "c", "x");
-        let own = gw.arm(env.path(), Control, Some("x"), None).unwrap();
+        let own = gw.arm_target(env.path(), Control, &Target::Conversation { name: "x".into(), connection: None }).unwrap();
         assert_eq!(own.connection.as_deref(), Some("c"), "a conversation seen on c");
-        let mut rules = vec![own.clone(), gw.arm(env.path(), Tampered, Some("c"), None).unwrap(), gw.arm(env.path(), Tampered, None, None).unwrap()];
-        gw.arm(env.path(), Tampered, Some("turn"), Some("chat 1")).unwrap(); // mirage's own: not kept
+        let rules = vec![own.clone(), gw.arm_target(env.path(), Tampered, &Target::Connection { name: "c".into() }).unwrap(), gw.arm_target(env.path(), Tampered, &Target::Everyone).unwrap()];
+        let world = Arc::new(mirage_core::World::new(env.load(), Tampered, mirage_core::Snapshot::new(home.path().join("snapshots")), None));
+        let _lease = gw.lend(env.path(), world, "turn", "chat 1").unwrap(); // mirage's own: not kept
         drop(gw);
-        // Armed by saved connection c's name alone, it is read back as c's rule.
-        rules[1].kind = Some(crate::gateway::TargetKind::Connection);
 
         assert_eq!(saved_rules(home.path()), rules, "what a reader with no gateway running is told");
         let again = persisting(home.path());
@@ -245,19 +244,34 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_saved_without_its_connection_is_saved_with_it_once_its_conversation_is_seen() {
+    fn a_rule_saved_waiting_for_its_conversation_is_saved_with_its_connection_once_the_conversation_is_seen() {
         let home = tempfile::tempdir().unwrap();
-        let old = serde_json::json!({
+        let waiting = serde_json::json!({
             "connections": [{"name": "c", "created": 1.0}],
-            "rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "owner": null}],
+            "rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "kind": "conversation", "owner": null}],
         });
-        std::fs::write(saved_path(home.path()), old.to_string()).unwrap();
+        std::fs::write(saved_path(home.path()), waiting.to_string()).unwrap();
         let gw = persisting(home.path());
         assert_eq!((gw.rules()[0].id.as_str(), gw.rules()[0].connection.as_deref()), ("r1", None));
         seen(&gw, "c", "x");
         assert_eq!(gw.rules()[0].connection.as_deref(), Some("c"));
         assert_eq!(saved_rules(home.path())[0].connection.as_deref(), Some("c"), "and the file keeps it");
         assert_eq!(gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"]);
+    }
+
+    /// Every rule saved with a name says what kind of target it names; a file with one that
+    /// doesn't can't be read, and is moved aside like any other.
+    #[test]
+    fn a_rule_saved_without_its_kind_makes_the_file_unreadable() {
+        let home = tempfile::tempdir().unwrap();
+        let kindless = serde_json::json!({"rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "owner": null}]});
+        std::fs::write(saved_path(home.path()), kindless.to_string()).unwrap();
+        assert!(saved_rules(home.path()).is_empty());
+        let gw = persisting(home.path());
+        let problems = gw.problems();
+        let [GatewayProblem::MovedAside { error, .. }] = problems.as_slice() else { panic!("{problems:?}") };
+        assert_eq!(error, r#"rule r1 names "x" without its kind"#);
+        assert!(gw.rules().is_empty());
     }
 
     #[test]

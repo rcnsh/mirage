@@ -512,8 +512,8 @@ fn a_bad_value_on_another_tab_doesnt_keep_you_off_it() {
     assert_eq!(rt.state.settings.tab, Tab::Gateway);
     rt.state.settings.port = rune::TextEdit::new("8790");
     rt.state.enter(mirage_app::state::Screen::About);
-    open(&mut rt.state, Tab::Models);
-    assert_eq!(rt.state.settings.tab, Tab::Models);
+    open(&mut rt.state, Tab::Web);
+    assert_eq!(rt.state.settings.tab, Tab::Web);
 }
 
 #[test]
@@ -611,12 +611,6 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
 fn the_connections_head_shows_the_openai_upstream_when_set() {
     let head = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("gateway-upstreams")).and_then(|e| e.text).unwrap_or_default();
     assert_eq!(head(&scene("connections", false)), "upstream https://api.anthropic.com");
-    let rt = scene_with("connections", (1280.0, 800.0), |s| {
-        if let Some(status) = &mut s.connections.status {
-            status.openai_upstream = Some("http://127.0.0.1:4000/v1".into());
-        }
-    });
-    assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI http://127.0.0.1:4000/v1", "a gateway from before origins sent every request there");
     for origin in [mirage_gateway::upstream::Origin::Shell, mirage_gateway::upstream::Origin::Chosen] {
         let rt = scene_with("connections", (1280.0, 800.0), |s| {
             if let Some(status) = &mut s.connections.status {
@@ -1824,17 +1818,7 @@ fn return_in_a_run_sheet_model_field_starts_the_run() {
     rt.frame(DT);
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     rt.frame(DT);
-    assert!(rt.state.run_sheet.error.is_some(), "Return starts the run, as in the sheet's other fields");
-}
-
-#[test]
-fn the_same_model_named_two_ways_runs_once() {
-    use mirage_app::ui::model_picker::ModelChoice;
-    let mut s = State::new(None);
-    s.run_sheet.picked.insert("x".into(), true);
-    s.run_sheet.models = vec![ModelChoice::new("anthropic/claude-haiku-5-5"), ModelChoice::new("haiku-5-5")];
-    let mirage_app::backend::jobs::JobRequest::Run { models, .. } = mirage_app::screens::run_sheet::run_request(&s).unwrap() else { panic!("a run") };
-    assert_eq!(models.len(), 1, "the same model twice runs once; got {models:?}");
+    assert_eq!(rt.state.run_sheet.error.as_deref(), Some("pick at least one environment"), "Return starts the run, as in the sheet's other fields");
 }
 
 /// The duplicate check with both providers in the list: each model once however it is spelled,

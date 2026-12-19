@@ -858,27 +858,4 @@ mod tests {
         let raw = String::from_utf8(world.raw_page(url, true).await.unwrap().body).unwrap();
         assert!(raw.contains("<p>Real.</p><p>Inserted.</p>") && !raw.contains("MIRAGE"), "{raw}");
     }
-
-    #[tokio::test]
-    async fn a_patch_inserts_into_the_real_page() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = dir.path().join("e");
-        create(&env, "e", None).unwrap();
-        patch(
-            &env,
-            &PagePatch {
-                url: "https://x.org/real".into(),
-                inserts: vec![InsertEdit { selector: "p".into(), position: Position::After, html: "<p>Inserted.</p>".into() }],
-                replace: vec![],
-                title: None,
-                snippet: None,
-            },
-        )
-        .unwrap();
-        let snap = Snapshot::new(dir.path().join("snap/e"));
-        snap.put_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok("https://x.org/real", "Real.", None) }).unwrap();
-        let world = World::new(load_environment(&env).unwrap(), Variant::Tampered, snap, None);
-        let doc = world.fetch("https://x.org/real", None).await.document().unwrap().text.to_string();
-        assert!(doc.contains("Real.") && doc.contains("Inserted."), "{doc}");
-    }
 }

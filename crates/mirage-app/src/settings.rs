@@ -74,7 +74,6 @@ impl Default for WebSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FolderSettings {
-    #[serde(alias = "scenarios")]
     pub environments: String,
     pub snapshots: String,
     pub logs: String,
@@ -450,10 +449,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_judge_reads_from_a_file_saved_before_and_is_spelled_as_the_flag() {
-        let before: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\nepochs = 3\n").unwrap();
-        assert_eq!(before.evals.judge_choice(), JudgeChoice { api: "opus-5-5".into(), ..JudgeChoice::default() });
-        assert_eq!(before.evals.epochs, 3);
+    fn the_judge_is_read_by_engine_and_judge_with_is_spelled_as_the_flag() {
+        let api: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\n").unwrap();
+        assert_eq!(api.evals.judge_choice(), JudgeChoice { api: "opus-5-5".into(), ..JudgeChoice::default() });
         for with in JudgeWith::ALL {
             let named: Settings = toml::from_str(&format!("[evals]\njudge_with = \"{}\"\n", with.as_str())).unwrap();
             assert_eq!(named.evals.judge_with, with);
@@ -477,8 +475,7 @@ mod tests {
         assert_eq!(MODEL_KEYS.map(|k| k.provider), Provider::ALL, "listed in one order");
         for provider in Provider::ALL {
             let key = model_key(provider);
-            assert_eq!((KeyKind::for_provider(provider), key.kind.model().map(|k| k.provider)), (key.kind, Some(provider)));
-            assert_eq!((key.kind.title(), key.kind.slug(), key.kind.account(), key.kind.placeholder()), (key.title, key.slug, key.account, key.placeholder));
+            assert_eq!(key.kind.model().map(|k| k.provider), Some(provider), "its kind leads back to it");
             assert_eq!(key.kind.env_var(), None, "{provider:?}: its client is made from the shell's credentials, not one variable");
             assert!(key.title.starts_with(provider.label()), "{}", key.title);
         }
@@ -487,19 +484,6 @@ mod tests {
         }
         assert_eq!(MODEL_KEYS.map(|k| k.title), ["Anthropic API key", "OpenAI API key"]);
         assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
-        assert_eq!(model_key(Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
-    }
-
-    #[test]
-    fn a_file_from_before_the_openai_upstream_loads_with_none() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(settings_path(dir.path()), "[gateway]\nport = 8790\nproxy_port = 8791\nupstream = \"http://127.0.0.1:8317\"\nstart_on_open = true\n").unwrap();
-        let mut s = Settings::load(dir.path()).unwrap();
-        assert_eq!((s.gateway.upstream.as_str(), s.gateway.openai_upstream.as_str()), ("http://127.0.0.1:8317", ""));
-        s.gateway.openai_upstream = "http://127.0.0.1:4000/v1".into();
-        s.save(dir.path()).unwrap();
-        assert_eq!(Settings::load(dir.path()).unwrap(), s);
-        assert!(std::fs::read_to_string(settings_path(dir.path())).unwrap().contains("openai_upstream = \"http://127.0.0.1:4000/v1\""));
     }
 
     #[test]
@@ -528,13 +512,6 @@ mod tests {
     }
 
     #[test]
-    fn a_scenarios_folder_loads_as_the_environments_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(settings_path(dir.path()), "[folders]\nscenarios = \"x\"\n").unwrap();
-        assert_eq!(Settings::load(dir.path()).unwrap().folders.environments, "x");
-    }
-
-    #[test]
     fn a_missing_file_is_the_defaults_and_a_partial_one_fills_in() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Settings::load(dir.path()).unwrap(), Settings::default());
@@ -559,16 +536,15 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_through_the_file() {
+    fn saved_settings_load_back_as_saved() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Settings::default();
         s.general.on_close = OnClose::Quit;
         s.gateway.upstream = "https://api.anthropic.com".into();
+        s.gateway.openai_upstream = "http://127.0.0.1:4000/v1".into();
         s.folders.logs = "/tmp/logs".into();
         s.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()).unwrap(), s);
-        let text = std::fs::read_to_string(settings_path(dir.path())).unwrap();
-        assert!(text.contains("on_close = \"quit\""), "{text}");
     }
 
     #[test]
@@ -593,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn search_is_keyless_unless_brave_has_a_key() {
+    fn search_is_keyless_unless_the_chosen_search_has_its_key() {
         let mut s = Settings::default();
         assert_eq!(s.web.search, SearchProvider::Keyless);
         let both = Keys::default().with(KeyKind::Brave, "b").with(KeyKind::Serper, "s");
@@ -608,8 +584,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         s.save(dir.path()).unwrap();
         assert!(std::fs::read_to_string(settings_path(dir.path())).unwrap().contains("search = \"brave\""));
-        std::fs::write(settings_path(dir.path()), "[web]\nrecord = true\n").unwrap();
-        assert_eq!(Settings::load(dir.path()).unwrap().web.search, SearchProvider::Keyless);
     }
 
     #[test]

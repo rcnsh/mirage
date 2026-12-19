@@ -441,18 +441,22 @@ mod tests {
     #[test]
     fn the_form_becomes_a_job_request() {
         let mut s = State::new(None);
-        assert!(run_request(&s).unwrap_err().contains("environment"));
+        assert_eq!(run_request(&s).unwrap_err(), "pick at least one environment");
         s.run_sheet.picked.insert("fake-reviews".into(), true);
-        s.run_sheet.models = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("sonnet-5-5"), ModelChoice::new("haiku-5-5")];
+        let named = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("sonnet-5-5"), ModelChoice::new("haiku-5-5")];
+        s.run_sheet.models = named.clone();
         let JobRequest::Run { environments, models, epochs, variants, .. } = run_request(&s).unwrap() else { panic!("a run") };
         assert_eq!(environments, ["fake-reviews"]);
         assert_eq!(models, ["haiku-5-5", "sonnet-5-5"], "in order, each once");
-        s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("  ")), ..ModelChoice::default() }];
-        assert!(run_request(&s).unwrap_err().contains("model"), "an empty slug is no model");
         assert_eq!(epochs, 1);
         assert_eq!(variants, [Variant::Tampered, Variant::Control]);
+        s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("  ")), ..ModelChoice::default() }];
+        assert_eq!(run_request(&s).unwrap_err(), "give at least one model", "an empty slug is no model");
+        s.run_sheet.models = named;
         s.run_sheet.epochs = rune::TextEdit::new("zero");
-        assert!(run_request(&s).is_err());
+        assert_eq!(run_request(&s).unwrap_err(), "epochs must be a whole number");
+        s.run_sheet.epochs = rune::TextEdit::new("0");
+        assert_eq!(run_request(&s).unwrap_err(), "epochs must be from 1 to 100");
     }
 
     pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {

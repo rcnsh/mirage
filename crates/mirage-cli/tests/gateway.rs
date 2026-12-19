@@ -102,13 +102,13 @@ fn env_can_arm_a_new_session() {
     assert!(session.starts_with("mirage-") && printed["env"]["ANTHROPIC_BASE_URL"].as_str().unwrap().ends_with(&format!("/c/{session}")));
     assert_eq!(printed["claude_settings"], json!({"skipWebFetchPreflight": true}));
     let environment = mirage_core::os::canonical(&ws.path().join("sc")).unwrap().display().to_string();
-    let body = json!({"environment": environment, "variant": "control", "session": session, "target": {"kind": "connection", "name": session}});
+    let body = json!({"environment": environment, "variant": "control", "target": {"kind": "connection", "name": session}});
     assert_eq!(control.calls().last().unwrap(), &("POST".to_owned(), "/mirage/api/rules".to_owned(), body));
     assert!(out.stderr.contains(&format!("armed r1: control web of sc for connection {session} (mirage gateway disarm r1 when done)")), "{}", out.stderr);
 }
 
 #[test]
-fn env_in_fish() {
+fn env_prints_fish_and_how_to_load_it() {
     let (ws, control) = setup();
     let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--format", "fish"])).ok();
     assert!(out.stdout.contains(&format!("set -gx ANTHROPIC_BASE_URL '{}/c/t1'\n", control.url())), "{}", out.stdout);
@@ -194,7 +194,7 @@ fn env_without_a_proxy_points_only_the_api_at_the_gateway() {
 }
 
 #[test]
-fn variant_needs_arm() {
+fn env_refuses_a_variant_without_arm() {
     let (ws, control) = setup();
     let out = run(gateway(&ws, &control.url()).args(["env", "--variant", "control"]));
     assert_eq!(out.code, 2);

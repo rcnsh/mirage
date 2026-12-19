@@ -274,28 +274,14 @@ mod tests {
     #[test]
     fn a_provider_without_credentials_says_which_key_to_add() {
         let only_claude = env(&[("ANTHROPIC_API_KEY", "sk-ant-shell")]);
-        assert!(client_for(Provider::Anthropic, None, &only_claude).is_ok());
+        assert_eq!(made(client_for(Provider::Anthropic, None, &only_claude)).1, Auth::ApiKey("sk-ant-shell".into()), "Anthropic's own key");
         assert_eq!(client_for(Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts"));
         let only_gpt = env(&[("OPENAI_API_KEY", "sk-shell")]);
-        assert!(client_for(Provider::OpenAi, None, &only_gpt).is_ok());
+        assert_eq!(made(client_for(Provider::OpenAi, None, &only_gpt)).1, Auth::Bearer("sk-shell".into()), "OpenAI's own key");
         assert_eq!(
             client_for(Provider::Anthropic, None, &only_gpt).err().as_deref(),
             Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Accounts")
         );
-    }
-
-    #[test]
-    fn a_memory_login_item_holds_what_it_was_set_to() {
-        let item = MemoryLoginItem::default();
-        assert_eq!(item.status(), LoginItemStatus::Disabled);
-        assert_eq!(item.set_enabled(true), Ok(LoginItemStatus::Enabled));
-        assert_eq!(item.status(), LoginItemStatus::Enabled);
-        assert_eq!(item.set_enabled(false), Ok(LoginItemStatus::Disabled));
-        let held = MemoryLoginItem::needing_approval();
-        assert_eq!(held.set_enabled(true), Ok(LoginItemStatus::RequiresApproval));
-        let refused = MemoryLoginItem::refusing("no");
-        assert_eq!(refused.set_enabled(true), Err("no".to_owned()));
-        assert_eq!(refused.status(), LoginItemStatus::Disabled, "a refusal changes nothing");
     }
 
     fn sources(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {

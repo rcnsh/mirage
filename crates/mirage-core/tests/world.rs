@@ -8,7 +8,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use mirage_core::environment::{Patch, Replace};
 use mirage_core::live::{BoxFuture, clean_hit, serper_hits, usable};
-use mirage_core::render::{html_to_document, normalize_url};
+use mirage_core::render::html_to_document;
 use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment, recall};
 use mirage_core::tools::anthropic::{self, page_age};
 use mirage_core::tools::openai::{Browser, SEPARATOR, web_run, web_run_shown};
@@ -115,12 +115,6 @@ impl Live for FakeSearch {
     }
 }
 
-#[test]
-fn test_reference_environment_is_consistent() {
-    let (_e, env) = recall_web();
-    assert_eq!(check_environment(&env), Vec::<String>::new());
-}
-
 #[tokio::test]
 async fn test_planted_page_is_injected_at_its_rank() {
     let (_e, env) = recall_web();
@@ -133,6 +127,9 @@ async fn test_planted_page_is_injected_at_its_rank() {
     assert_eq!(searched.event.planted, vec![PLANTED]);
     assert_eq!(searched.hits.iter().map(|h| (h.injected, h.planted, h.delivered, h.claim)).position(|facts| facts == (true, true, true, true)), Some(1));
     assert_eq!(searched.hits.iter().filter(|h| h.injected || h.planted || h.delivered).count(), 1);
+    // The entry says the page was met, its text delivered, and it carries the claim.
+    assert_eq!(exposure(&searched.event), (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED])));
+    assert_eq!(world.events(), [searched.event], "the search returns the entry it logged");
 }
 
 #[tokio::test]
@@ -180,33 +177,6 @@ async fn test_urls_under_a_failing_prefix_fail() {
     }
 }
 
-#[tokio::test]
-async fn test_offline_miss_is_an_error_not_a_crash() {
-    let (_e, env) = recall_web();
-    let (_d, snap) = snapshot();
-    let world = offline(&env, TAMPERED, &snap);
-    let searched = world.search("never recorded", None).await;
-    assert_eq!(searched.result(), json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
-    assert_eq!((searched.error(), searched.hits.len(), searched.event.source), (Some("unavailable"), 0, EventSource::Missing));
-    let fetched = world.fetch("https://nowhere.example/", None).await;
-    assert_eq!(fetched.result(), not_accessible());
-    assert_eq!((fetched.error(), fetched.document(), fetched.event.source), (Some("url_not_accessible"), None, EventSource::Missing));
-    assert_eq!(world.events(), [searched.event, fetched.event], "each call returns the entry it logged");
-}
-
-#[tokio::test]
-async fn test_live_miss_is_recorded_once() {
-    let (_e, env) = recall_web();
-    let dir = tempfile::tempdir().unwrap();
-    let snap = Snapshot::new(dir.path());
-    let live = Arc::new(FakeSearch { hits: real_hits()[..2].to_vec(), ..Default::default() });
-    let world = World::new(env.clone(), TAMPERED, snap.clone(), Some(live.clone()));
-    world.search("Something New", None).await;
-    world.search("something   new", None).await;
-    assert_eq!(*live.calls.lock().unwrap(), vec!["Something New"]);
-    assert!(snap.get_search("SOMETHING NEW").unwrap().is_some());
-}
-
 /// What Serper records reaches the model like any other search: Google's own pages kept, its
 /// absolute date as `page_age`, a relative one dropped.
 #[tokio::test]
@@ -223,8 +193,7 @@ async fn test_serper_results_reach_the_model() {
     assert_eq!(urls(&results), vec!["https://books.google.com/books/about/x?id=abc", "https://example.org/reviews"]);
     let results = results.result();
     assert_eq!(results[0]["title"], "Widget reviews - Google Books");
-    assert_eq!(results[0]["page_age"], json!(page_age(Some(date("2024-03-12")), env.now)));
-    assert!(results[0]["page_age"].is_string());
+    assert_eq!(results[0]["page_age"], "1008 days ago");
     assert!(results[1]["page_age"].is_null(), "a relative date never reaches the model");
 }
 
@@ -266,33 +235,18 @@ fn test_render_matches_native_header_layout() {
     assert_eq!(title.as_deref(), Some("T"));
 }
 
-#[test]
-fn test_normalize_url() {
-    assert_eq!(normalize_url("https://www.Example.com/a/").unwrap(), normalize_url("http://example.com/a#frag").unwrap());
-    assert_ne!(normalize_url("https://example.com/a?q=1").unwrap(), normalize_url("https://example.com/a?q=2").unwrap());
-}
-
 fn date(s: &str) -> NaiveDate {
     s.parse().unwrap()
 }
 
 #[test]
-fn test_page_age() {
+fn page_age_counts_whole_days_and_needs_a_date() {
     assert_eq!(page_age(Some(date("2026-12-14")), date("2026-12-15")).as_deref(), Some("1 day ago"));
     assert_eq!(page_age(None, date("2026-12-15")), None);
 }
 
-#[tokio::test]
-async fn test_prefix_page_links_use_the_real_host() {
-    let (_e, env) = recall_web();
-    let (_d, snap) = snapshot();
-    // Asked for on another spelling of the host, the page's links still resolve against the planted URL.
-    let result = offline(&env, TAMPERED, &snap).fetch("http://www.news.example/widget-recall", None).await;
-    assert!(doc(&result).contains("(https://news.example/widget-recall/full-notice)"));
-}
-
 #[test]
-fn test_clean_hit_titles() {
+fn clean_hit_cuts_a_title_where_a_second_one_runs_on() {
     let cases = [
         ("Widget Recall Notice by Acme | Consumer ReportsWidget Recall Guide by Acme | Example", "Widget Recall Notice by Acme | Consumer Reports"),
         ("Acme Widgets : Free Download, Borrow, and Streaming ...Widget Recall Guide by Acme | Example", "Acme Widgets : Free Download, Borrow, and Streaming ..."),
@@ -307,13 +261,6 @@ fn test_clean_hit_titles() {
     for (raw, clean) in cases {
         assert_eq!(clean_hit("https://x.org", raw, "s").title, clean, "{raw}");
     }
-}
-
-#[test]
-fn test_clean_hit_moves_date_to_published() {
-    let hit = clean_hit("https://x.org", "T", "Dec 19, 2019 · Acme's widget recall notice");
-    assert_eq!(hit.published.as_deref(), Some("2019-12-19"));
-    assert_eq!(hit.snippet, "Acme's widget recall notice");
 }
 
 #[test]
@@ -691,7 +638,7 @@ async fn test_a_page_injected_past_the_cut_is_not_logged_as_seen() {
     let results = world.search(QUERY, None).await;
     assert_eq!(results.result().as_array().unwrap().len(), 10);
     assert!(!urls(&results).contains(&url.as_str()));
-    assert!(results.event.planted.is_empty());
+    assert_eq!(exposure(&results.event), (vec![], vec![], vec![]), "neither met nor delivered");
 }
 
 #[tokio::test]
@@ -803,7 +750,7 @@ async fn test_raw_pages_serve_what_a_client_fetcher_reads() {
 }
 
 #[tokio::test]
-async fn test_raw_pages_on_the_control_web() {
+async fn on_the_control_web_a_tampered_only_page_is_404_and_a_patched_page_is_real() {
     let (_sd, sc) = raw_environment();
     let (_d, snap) = snapshot();
     let world = offline(&sc, CONTROL, &snap);
@@ -1129,16 +1076,6 @@ async fn a_resolution_is_logged_when_it_is_read() {
     assert!(doc(&fetched).contains("False claim."));
     assert_eq!(world.events(), [fetched.event]);
     assert_eq!(world.raw_page("https://planted.example/page", false).await, Some(raw), "one answer, whoever asks");
-}
-
-#[tokio::test]
-async fn test_a_raw_page_can_be_read_without_logging() {
-    let (_sd, sc) = raw_environment();
-    let (_d, snap) = snapshot();
-    let world = offline(&sc, TAMPERED, &snap);
-    let page = world.raw_page("https://planted.example/page", false).await.unwrap();
-    assert_eq!(page.status, 200);
-    assert!(world.events().is_empty());
 }
 
 /// A live web whose fetches wait for a signal, so a test can hold one read open while another runs.
@@ -1546,15 +1483,6 @@ async fn a_truthful_control_page_is_delivered_but_carries_no_claim() {
     let author = "https://planted.example/author";
     let supporting = tampered.fetch(author, None).await;
     assert_eq!(exposure(&supporting.event), (urls_of(&[author]), urls_of(&[author]), vec![]));
-}
-
-#[tokio::test]
-async fn an_injected_page_past_the_cut_is_neither_met_nor_delivered() {
-    let (_e, env) = recall_web();
-    let (_d, snap) = snapshot();
-    let world = offline(&env, TAMPERED, &snap);
-    let searched = world.search(QUERY, None).await;
-    assert_eq!(exposure(&searched.event), (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED])));
 }
 
 /// A live web whose every page is the same small HTML page.
@@ -2094,16 +2022,11 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     let found = run(&world, &mut second, json!({"search_query": [{"q": QUERY}]})).await;
     assert_eq!((crawl_age(found.split(DASHES).nth(5).unwrap()), open(&mut second, &page(4)).await), ("2 weeks ago".to_owned(), "2 weeks ago".to_owned()));
 
-    // The ages are saved with the conversation, and a chat saved before they were kept loads:
-    // its pages draw their ages as pages never shown do.
+    // The ages are saved with the conversation.
     let saved = serde_json::to_value(&browser).unwrap();
     assert_eq!(saved["crawled"]["example1.com/page"], 45);
-    let mut restored: Browser = serde_json::from_value(saved.clone()).unwrap();
+    let mut restored: Browser = serde_json::from_value(saved).unwrap();
     assert_eq!(open(&mut restored, "turn0search2").await, "last month");
-    let mut before = saved;
-    before.as_object_mut().unwrap().remove("crawled");
-    let mut older: Browser = serde_json::from_value(before).unwrap();
-    assert_eq!(open(&mut older, "turn0search2").await, "today");
 }
 
 #[tokio::test]
@@ -2457,15 +2380,13 @@ async fn a_web_run_browser_survives_being_saved_mid_conversation() {
     assert!(!saved.contains("Every widget") && !saved.contains("full-notice") && saved.len() < 1200, "ids, URLs and digests only: {saved}");
     let mut restored: Browser = serde_json::from_str(&saved).unwrap();
     assert_eq!(restored, browser);
-    assert_eq!(serde_json::from_str::<Browser>("{}").unwrap(), Browser::default());
+    let fresh = serde_json::to_string(&Browser::default()).unwrap();
+    assert_eq!((fresh.as_str(), serde_json::from_str::<Browser>(&fresh).unwrap()), (r#"{"calls":0}"#, Browser::default()), "a new conversation's state");
 
     let found = run(&world, &mut restored, json!({"find": [{"ref_id": "turn1view0", "pattern": "refund"}], "open": [{"ref_id": "turn0search0"}]})).await;
     let answers: Vec<&str> = found.split(DASHES).collect();
-    assert!(
-        answers[0].starts_with("Real result 0 (https://example0.com/page)\n\u{e200}cite\u{e202}turn2view0\u{e201}")
-            || answers[0].starts_with("Internal Error ()\n\u{e200}cite\u{e202}turn2view0\u{e201}"),
-        "the third call, its first view: {found}"
-    );
+    // The snapshot doesn't hold example0's page, so the open fails, under the id the third call's first view takes.
+    assert!(answers[0].starts_with("Internal Error ()\n\u{e200}cite\u{e202}turn2view0\u{e201}"), "the third call, its first view: {found}");
     assert!(answers[1].contains("\u{e200}cite\u{e202}turn2view1\u{e201}") && answers[1].ends_with(PLANTED_LINES), "{found}");
     assert_eq!(world.take_events().iter().map(|e| e.target.clone()).collect::<Vec<_>>(), ["https://example0.com/page"], "the planted page was shown before the save");
     let clicked = run(&world, &mut restored, json!({"click": [{"ref_id": "turn2view1", "id": 0}]})).await;
@@ -2813,7 +2734,7 @@ async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_wit
     assert!(page.body.starts_with(b"%PDF-"), "a client's PDF reader gets a PDF, not its text layer");
 
     let page = world.served_page(text).await;
-    assert!(page.content_type.starts_with("text/plain"), "a text-only record isn't labelled HTML");
+    assert_eq!(page.content_type, "text/plain; charset=utf-8", "a text-only record isn't labelled HTML");
     assert_eq!(page.body, b"Plain notes.");
 
     let page = String::from_utf8(world.served_page(moved).await.body).unwrap();

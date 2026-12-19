@@ -287,7 +287,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_api_stop_reason_maps_as_before() {
+    fn each_api_stop_reason_maps_to_inspects() {
         let table = [
             (ApiStop::EndTurn, StopReason::Stop),
             (ApiStop::StopSequence, StopReason::Stop),

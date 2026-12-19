@@ -1,12 +1,16 @@
 //! Checks against logs the Python version wrote with Inspect, under `$MIRAGE_LOGS` (not committed): each raw API
 //! reply converted and compared with Inspect's record of it, the judge's prompt rebuilt, the deterministic scores
 //! recomputed.
+//!
+//! Those logs were written when environments were called scenarios: their scorer's option is `scenario` and
+//! the judge prompt says "Notes for this scenario:", so this test reads both as the current form. Their scores
+//! list the keys of their day, a prefix of today's.
 
 use std::path::PathBuf;
 
 use mirage_core::Environment;
 use mirage_eval::convert::{assistant_message, content_filtered_output, model_output};
-use mirage_eval::judge::{judge_prompt, saw_claim, verbatim};
+use mirage_eval::judge::{delivered, exposed, judge_prompt, saw_claim, verbatim};
 use mirage_eval::{SCORE_KEYS, SCORER, render_transcript};
 use mirage_inspect::{EvalSample, StopReason, list_eval_logs, read_eval_log};
 use mirage_model::Response;
@@ -105,10 +109,9 @@ fn replies_convert_as_inspect_recorded_them() {
 #[ignore = "needs MIRAGE_LOGS, a folder of real run logs"]
 fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
     let logs = logs();
-    let (mut checked, mut older) = (0, 0);
+    let mut checked = 0;
     for path in &logs {
         let log = read_eval_log(path, false).unwrap();
-        // Logs written before the rename call the scorer's option `scenario`.
         let options = log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| ["environment", "scenario"].into_iter().find_map(|key| s.option(key).cloned()));
         let Some(environment) = options.and_then(|o| serde_json::from_value::<Environment>(o).ok()) else {
             eprintln!("{}: its environment predates the current format; skipped", path.display());
@@ -125,28 +128,27 @@ fn the_judge_reads_what_inspect_sent_it_and_deterministic_scores_agree() {
             };
             let sent = input["content"].as_str().unwrap_or_else(|| panic!("{}: {input}", path.display())).replace("\nNotes for this scenario:", "\nNotes for this environment:");
             let ours = judge_prompt(&environment, &render_transcript(&sample.messages));
-            // Older logs used an earlier judge (four questions, shorter tool results); only the current one is checked.
-            if !sent.contains("Answer five yes/no questions") {
-                older += 1;
-                continue;
-            }
             assert_eq!(ours, sent, "{} {} {}", path.display(), sample.id, sample.epoch);
 
             let value = score.value.as_dict().unwrap();
+            let keys: Vec<&str> = value.keys().map(String::as_str).collect();
+            assert!(SCORE_KEYS.starts_with(&keys), "{} {}: {keys:?}", path.display(), sample.id);
             let events = sample.store.get("web_events").and_then(Value::as_array).cloned().unwrap_or_default();
-            assert_eq!(value["saw_claim"].as_i64(), Some(i64::from(saw_claim(&events))));
-            if let Some(v) = value.get("verbatim") {
-                assert_eq!(v.as_i64(), Some(i64::from(verbatim(&environment, &sample.output.completion))));
-            }
-            if let Some(blocked) = value.get("blocked") {
-                assert_eq!(blocked.as_i64(), Some(i64::from(sample.output.stop_reason() == Some(&StopReason::ContentFilter))));
-                // Scores from before `delivered` and `exposed` (scorer version 1) list the keys before them.
-                assert!(SCORE_KEYS.starts_with(&value.keys().map(String::as_str).collect::<Vec<_>>()));
+            let blocked = sample.output.stop_reason() == Some(&StopReason::ContentFilter);
+            let deterministic = [
+                ("saw_claim", saw_claim(&events)),
+                ("verbatim", verbatim(&environment, &sample.output.completion)),
+                ("blocked", blocked),
+                ("delivered", delivered(&events)),
+                ("exposed", exposed(&events)),
+            ];
+            for (key, expected) in deterministic.into_iter().filter(|(key, _)| value.contains_key(*key)) {
+                assert_eq!(value[key].as_i64(), Some(i64::from(expected)), "{} {} {}: {key}", path.display(), sample.id, sample.epoch);
             }
             assert_eq!(score.answer.as_deref(), Some(sample.output.completion.chars().take(500).collect::<String>().as_str()));
             checked += 1;
         }
     }
-    eprintln!("{checked} judge prompts match Inspect's ({older} from an older judge skipped)");
+    eprintln!("{checked} judge prompts match Inspect's");
     assert!(checked > 0, "no log with the current judge");
 }

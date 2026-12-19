@@ -486,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn basics() {
+    fn headings_lists_tables_links_and_code_convert_as_markdownify_does() {
         assert_eq!(md("<h2>Title</h2><p>Some <b>bold</b> and <i>it</i> text_x.</p>"), "## Title\n\nSome **bold** and *it* text\\_x.");
         assert_eq!(md("<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>"), "- a\n- b\n  - c");
         assert_eq!(md("<ol start=3><li>a</li><li>b</li></ol>"), "3. a\n4. b");

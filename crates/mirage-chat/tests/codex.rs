@@ -557,6 +557,8 @@ async fn a_codex_that_doesnt_know_the_setup_fails_the_turn_in_its_own_words() {
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("CodexError: codex exited with 1: Error: Unknown feature flag: sleep_tool")));
 }
 
+const NO_SESSION: &str = "CodexError: Codex's home holds no session for the turn above this one (the chat's turns ran on another machine, or in another Codex home), so Codex can't continue it: regenerate the chat from its first turn, or start a new one";
+
 #[tokio::test]
 async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
     let s = Setup::new().await;
@@ -566,13 +568,13 @@ async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
     let svc = s.service(s.engine().with_codex(gone.display().to_string()));
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
-    assert!(error.starts_with("CodexError: Codex's home holds no session for the turn above this one") && error.ends_with("start a new one"), "{error}");
+    assert_eq!(error, NO_SESSION);
 
     let said = json!({"type": "error", "message": "thread/fork failed: no rollout found for thread id 01a2 (code -32600)"});
     std::fs::write(&gone, format!("#!/bin/sh\ncat <<'EOF'\n{said}\nEOF\nexit 1\n")).unwrap();
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
-    assert!(error.starts_with("CodexError: Codex's home holds no session for the turn above this one"), "{error}");
+    assert_eq!(error, NO_SESSION);
 }
 
 #[tokio::test]
@@ -846,8 +848,7 @@ async fn a_launchers_turn_ends_as_the_programs_does() {
     let again = svc.regenerate(&chat_id, &reply).unwrap();
     svc.wait(&chat_id).await.unwrap();
     let node = svc.chat(&chat_id).unwrap().nodes[&again.id].clone();
-    assert_eq!(node.status, Status::Error);
-    assert!(node.error.as_deref().is_some_and(|e| e.contains("codex exited with 3")), "{:?}", node.error);
+    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("CodexError: codex exited with 3: no output")));
 }
 
 #[tokio::test]

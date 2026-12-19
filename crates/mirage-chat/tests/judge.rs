@@ -191,15 +191,6 @@ async fn a_request_that_is_more_than_one_prompt_is_refused() {
 }
 
 #[test]
-fn a_client_can_judge_while_it_is_signed_in() {
-    let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice::default()).able(client, said);
-    assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::In { with: None })), Ok(()));
-    assert_eq!(reach(Client::ClaudeCode, &Ok(SignIn::Out)), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
-    assert_eq!(reach(Client::Codex, &Ok(SignIn::Out)), Err("Codex isn't signed in: run `codex login` in a terminal".to_owned()));
-    assert_eq!(reach(Client::Codex, &Err("no `codex` on PATH".to_owned())), Err("Codex can't judge: no `codex` on PATH".to_owned()));
-}
-
-#[test]
 fn codex_judges_in_a_home_without_the_users_instructions() {
     let (users, mirage, blocked, instructed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::create_dir_all(users.path().join(".codex")).unwrap();

@@ -556,7 +556,7 @@ mod tests {
         jobs.end(&id, partial.status(), plan_summary(&partial));
         let info = jobs.info(&id).unwrap();
         assert_eq!((info.status, info.exit_code), (JobStatus::Partial, Some(1)));
-        assert!(info.summary.unwrap().starts_with("3 of 6"));
+        assert_eq!(info.summary.as_deref(), Some("3 of 6 samples scored: 2 failed, 1 stopped at the model-call limit"));
 
         let failed = outcome(vec![(RunStatus::Error, counts(2, 0, 2, 0))], false);
         let (id, _) = jobs.create(record("/x"), String::new());

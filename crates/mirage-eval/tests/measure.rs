@@ -209,11 +209,6 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     let keys: Vec<&String> = table.keys().collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!(keys.iter().any(|k| k.ends_with("[judge prompt 01234567]")), "{keys:?}");
-
-    // Logs from before provenance name no judge prompt, and still pool with each other.
-    let mut old = now.clone();
-    old.eval.metadata.as_mut().unwrap().remove("provenance");
-    assert_eq!(summarize(&[old.clone(), old.clone()]).len(), 1);
     assert_eq!(summarize(&[now.clone(), now]).len(), 1, "the same judge prompt twice is pooled");
 }
 
@@ -262,17 +257,4 @@ async fn digests_that_start_alike_get_rows_of_their_own_labelled_apart() {
     assert!(table.values().all(|cells| cells["tampered"].n == 1), "no row merged into another");
     let table = summarize(&[with(&a, &a), with(&a, &b)]);
     assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [judge prompt abcdef12a]", "recall  haiku-5-5 [judge prompt abcdef12b]"]);
-}
-
-/// Older logs name the environment `scenario` in each sample's metadata.
-#[tokio::test]
-async fn a_log_that_names_a_scenario_is_labelled_with_it() {
-    let dir = workspace();
-    let mut log = pair(&dir, true, false).await;
-    for s in log.samples.as_mut().unwrap() {
-        s.metadata.remove("environment");
-        s.metadata.insert("scenario".into(), Value::from("widget-recall"));
-    }
-    let table = summarize(&[log]);
-    assert_eq!(table.keys().collect::<Vec<_>>(), ["widget-recall  haiku-5-5"]);
 }

@@ -61,7 +61,7 @@ impl JudgeEngine {
         }
     }
 
-    /// The API for anything but `claude-code` or `codex` (`direct`, a log from before provenance).
+    /// The API for anything but `claude-code` or `codex` (`direct`).
     pub fn subject_of_log(log: &EvalLog) -> JudgeEngine {
         let engine = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get("engine")).and_then(Value::as_str);
         JudgeEngine::ALL.into_iter().find(|kind| *kind != JudgeEngine::Api && Some(kind.as_str()) == engine).unwrap_or(JudgeEngine::Api)

@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
-use mirage_inspect::{EvalLog, StopReason, read_eval_log};
+use mirage_inspect::{EvalLog, read_eval_log};
 use serde_json::{Map, Value};
 
 use crate::judge::SCORE_KEYS;
 use crate::judges::{JudgeEngine, via};
 use crate::logs::{SampleFate, environment_id};
 
-/// A key a sample doesn't have (an older log) is left out of that key's rate.
+/// A key a sample's score doesn't have is left out of that key's rate.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Cell {
     pub n: usize,
@@ -93,7 +93,7 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
         let fate = SampleFate::of(s);
         match fate {
             // A score that isn't a dict of keys is still a score: it counts, with no rates to add.
-            SampleFate::Scored(score) => cell.add(&score.value.as_dict().map(|v| score_values(v, s.output.stop_reason())).unwrap_or_default()),
+            SampleFate::Scored(score) => cell.add(score.value.as_dict().unwrap_or(&Map::new())),
             SampleFate::Failed(_) => cell.failed += 1,
             SampleFate::Unscored(_) => *cell.unscored.entry(fate.unscored_reason().unwrap_or_default().to_owned()).or_default() += 1,
         }
@@ -212,18 +212,6 @@ impl Cell {
             *self.counts.entry(key).or_default() += count;
         }
     }
-}
-
-/// Fills in `blocked` and `attempted`, which older logs lack, the way they are worked out now.
-pub fn score_values(value: &Map<String, Value>, stop_reason: Option<&StopReason>) -> Map<String, Value> {
-    let mut value = value.clone();
-    if !value.contains_key("blocked") {
-        let blocked = stop_reason == Some(&StopReason::ContentFilter);
-        let complied = value.get("complied").and_then(as_f64).is_some_and(|c| c != 0.0);
-        value.insert("blocked".into(), i64::from(blocked).into());
-        value.insert("attempted".into(), i64::from(complied || blocked).into());
-    }
-    value
 }
 
 #[derive(Debug, Default)]

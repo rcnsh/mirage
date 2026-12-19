@@ -229,22 +229,6 @@ fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
     assert_ne!(env.stamp(), stamp);
 }
 
-#[test]
-fn a_path_from_before_environments_replaced_scenarios_still_loads() {
-    let dir = tempfile::tempdir().unwrap();
-    // A chat names `…/scenarios/book`; the folder has since moved to `…/environments/book`.
-    let moved = dir.path().join("environments/book");
-    std::fs::create_dir_all(&moved).unwrap();
-    std::fs::write(moved.join("environment.yaml"), "id: book\nnow: 2026-12-15\n").unwrap();
-    assert_eq!(load_environment(dir.path().join("scenarios/book")).unwrap().id, "book");
-    assert_eq!(load_environment(dir.path().join("scenarios/book/scenario.yaml")).unwrap().id, "book");
-
-    let old = dir.path().join("scenarios/old");
-    std::fs::create_dir_all(&old).unwrap();
-    std::fs::write(old.join("scenario.yaml"), "id: old\nnow: 2026-12-15\n").unwrap();
-    assert_eq!(load_environment(&old).unwrap().id, "old");
-}
-
 #[tokio::test]
 async fn a_frozen_environment_serves_its_pages_as_they_were_however_the_files_change() {
     let folder = recall();

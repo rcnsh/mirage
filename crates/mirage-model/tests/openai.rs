@@ -315,7 +315,7 @@ fn an_error_event_without_a_code_is_read_by_its_type() {
     let event = |error: Value| format!("event: error\ndata: {error}\n\n");
     let typed = event(json!({"type": "error", "error": {"type": "invalid_request_error", "code": null, "message": "Invalid value for input.", "param": "input"}}));
     match streamed(&typed, 4096) {
-        Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable() && e.to_string().contains("invalid_request_error"), "{e}"),
+        Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable() && e.to_string() == "API error 400 (invalid_request_error): Invalid value for input.", "{e}"),
         other => panic!("{other:?}"),
     }
     for numbered in [

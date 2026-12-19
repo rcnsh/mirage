@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn model_names() {
+    fn inspect_name_puts_the_provider_in_front_of_a_bare_name() {
         assert_eq!(inspect_name("opus-5-5"), "anthropic/claude-opus-5-5");
         assert_eq!(inspect_name("claude-haiku-5-5"), "anthropic/claude-haiku-5-5");
         assert_eq!(inspect_name(" sonnet-5-5 "), "anthropic/claude-sonnet-5-5");

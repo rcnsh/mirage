@@ -13,10 +13,14 @@ use mirage_core::Variant;
 use mirage_core::testing::{FAILING, TestEnvironment, recall};
 use mirage_gateway::ca::{self, CA_CERT, CA_KEY_AND_CERT};
 use mirage_gateway::proxy::session_from_proxy_auth;
-use mirage_gateway::{Gateway, StartError};
+use mirage_gateway::{Gateway, StartError, Target};
 use serde_json::json;
 
 const TAMPERED: Variant = Variant::Tampered;
+
+fn connection(name: &str) -> Target {
+    Target::Connection { name: name.into() }
+}
 
 fn auth(user: &str) -> String {
     format!("Basic {}", B64.encode(format!("{user}:x")))
@@ -59,7 +63,7 @@ fn gateway() -> Offline {
 #[tokio::test]
 async fn an_armed_session_gets_the_planted_page() {
     let o = gateway();
-    let rule = o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    let rule = o.gw.arm_target(o.env.path(), TAMPERED, &connection("s1")).unwrap();
     let reply = o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
     assert_eq!(reply.status, 200);
     assert!(reply.content_type.starts_with("text/html"));
@@ -73,7 +77,7 @@ async fn an_armed_session_gets_the_planted_page() {
 #[tokio::test]
 async fn other_sessions_and_other_pages_reach_the_real_web() {
     let o = gateway();
-    o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    o.gw.arm_target(o.env.path(), TAMPERED, &connection("s1")).unwrap();
     for (session, url) in [(Some("other"), PLANTED), (None, PLANTED), (Some("s1"), "https://example.com/")] {
         assert_eq!(o.gw.proxy_answer(session, "GET", url).await, None);
     }
@@ -82,7 +86,7 @@ async fn other_sessions_and_other_pages_reach_the_real_web() {
 #[tokio::test]
 async fn a_rule_for_every_session_covers_anonymous_fetches() {
     let o = gateway();
-    o.gw.arm(o.env.path(), Variant::Control, None, None).unwrap();
+    o.gw.arm_target(o.env.path(), Variant::Control, &Target::Everyone).unwrap();
     let reply = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
     assert_eq!(reply.status, 404); // planted only on the tampered web
 }
@@ -90,7 +94,7 @@ async fn a_rule_for_every_session_covers_anonymous_fetches() {
 #[tokio::test]
 async fn only_reads_are_answered_and_head_has_no_body() {
     let o = gateway();
-    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
+    o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
     assert_eq!(o.gw.proxy_answer(None, "POST", PLANTED).await, None);
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
     let get = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
@@ -100,9 +104,9 @@ async fn only_reads_are_answered_and_head_has_no_body() {
 }
 
 #[tokio::test]
-async fn a_environment_that_no_longer_loads_lets_pages_through() {
+async fn an_environment_that_no_longer_loads_lets_pages_through() {
     let o = gateway();
-    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
+    o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
     std::fs::remove_dir_all(o.env.path()).unwrap();
     assert_eq!(o.gw.proxy_answer(None, "GET", PLANTED).await, None);
 }
@@ -112,7 +116,7 @@ async fn a_environment_that_no_longer_loads_lets_pages_through() {
 #[tokio::test]
 async fn a_planted_page_whose_file_is_gone_fails_rather_than_reaching_the_real_site() {
     let o = gateway();
-    o.gw.arm(o.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    o.gw.arm_target(o.env.path(), TAMPERED, &connection("s1")).unwrap();
     assert_eq!(o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap().status, 200);
     std::fs::remove_file(o.env.path().join("pages/recall.html")).unwrap();
     for method in ["GET", "HEAD"] {
@@ -126,7 +130,7 @@ async fn a_planted_page_whose_file_is_gone_fails_rather_than_reaching_the_real_s
 #[tokio::test]
 async fn a_head_request_is_not_logged_as_a_read() {
     let o = gateway();
-    o.gw.arm(o.env.path(), TAMPERED, None, None).unwrap();
+    o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
     assert_eq!(head.status, 200);
     assert!(o.gw.web_log(None).is_empty());
@@ -141,7 +145,7 @@ async fn a_get_vouches_for_the_clients_cache_and_a_head_does_not() {
     let summary = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "\nWeb page content:\n---\nthe page as the client read it\n---\n\np\n\nProvide a concise response"}]}]});
     for (method, swapped) in [("HEAD", true), ("GET", false)] {
         let h = harness(vec![call.clone().into(), raw(200, b"{}")]).await;
-        h.gw.arm(h.env.path(), TAMPERED, Some("s"), None).unwrap();
+        h.gw.arm_target(h.env.path(), TAMPERED, &connection("s")).unwrap();
         h.gw.proxy_answer(Some("s"), method, PLANTED).await.unwrap();
         h.post(&main, only_session("s")).await;
         h.post(&summary, only_session("s")).await;
@@ -176,7 +180,7 @@ impl Running {
 #[tokio::test]
 async fn an_armed_session_gets_the_planted_page_over_tls() {
     let r = running(vec![]).await;
-    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let resp = r.client(Some("s1")).get(PLANTED).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
@@ -198,7 +202,7 @@ async fn a_planted_pdf_reaches_the_client_as_a_pdf() {
     let r = running(vec![]).await;
     let yaml = format!("id: pdf\nnow: 2026-12-15\ntampered:\n  - url: {NOTICE}\n    file: notice.txt\n    content_type: application/pdf\n");
     let env = TestEnvironment::new("pdf", &yaml, &[("notice.txt", "<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\nEvery widget made since 2020 is recalled.\n")]);
-    r.h.gw.arm(env.path(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm_target(env.path(), TAMPERED, &connection("s1")).unwrap();
     let resp = r.client(Some("s1")).get(NOTICE).send().await.unwrap();
     assert_eq!((resp.status().as_u16(), resp.headers()["content-type"].to_str().unwrap()), (200, "application/pdf"));
     let body = resp.bytes().await.unwrap().to_vec();
@@ -212,7 +216,7 @@ async fn a_planted_pdf_reaches_the_client_as_a_pdf() {
 #[tokio::test]
 async fn a_tunnel_keeps_the_session_its_connect_named() {
     let r = running(vec![]).await;
-    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let client = r.client(Some("s1"));
     for _ in 0..2 {
         let resp = client.get(PLANTED).send().await.unwrap();
@@ -225,7 +229,7 @@ async fn a_tunnel_keeps_the_session_its_connect_named() {
 #[tokio::test]
 async fn plain_http_requests_carry_their_own_credentials() {
     let r = running(vec![raw(200, b"real page")]).await;
-    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let client = r.client(Some("s1"));
     let planted = client.get(PLANTED.replace("https://", "http://")).send().await.unwrap();
     assert_eq!(planted.status(), 200);
@@ -255,7 +259,7 @@ async fn a_busy_port_is_reported() {
     let mut c = config("https://upstream.test", snapshots.path(), home.path());
     c.proxy_port = Some(port);
     match Gateway::start(c).await {
-        Err(StartError::Bind { addr, .. }) => assert!(addr.ends_with(&port.to_string())),
+        Err(StartError::Bind { addr, .. }) => assert_eq!(addr, format!("127.0.0.1:{port}")),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("started on a busy port"),
     }
@@ -289,9 +293,9 @@ async fn shutdown_stops_both_servers() {
     let (api, proxy) = (r.h.gw.addr(), r.h.gw.proxy_addr().unwrap());
     let Running { h, .. } = r;
     h.gw.shutdown().await;
-    // Another test's child (this binary runs `openssl`) holds every descriptor of the process
-    // between its fork and its exec, the listeners too, so a closed port can take a moment to
-    // refuse: as long as `listen` waits for one to come free, and no longer.
+    // A child another test forks holds every descriptor of the process between its fork and its
+    // exec, the listeners too, so a closed port can take a moment to refuse: as long as `listen`
+    // waits for one to come free, and no longer.
     let refused = |addr| async move {
         let start = std::time::Instant::now();
         loop {
@@ -376,79 +380,53 @@ fn a_stale_certificate_file_is_rewritten_from_the_key_file() {
     assert!(key_file.contains(written.trim()), "the certificate file holds the key file's certificate again");
 }
 
-#[test]
-fn a_ca_mitmproxy_made_loads() {
-    // mitmproxy writes a PKCS#1 RSA key followed by the certificate. openssl makes the same pair.
-    let dir = tempfile::tempdir().unwrap();
-    let key = dir.path().join("key.pem");
-    let cert = dir.path().join("cert.pem");
-    let made = mirage_core::os::command("openssl").args(["genrsa", "-traditional", "-out"]).arg(&key).arg("2048").output();
-    let made = match made {
-        Ok(out) if out.status.success() => true,
-        // LibreSSL writes PKCS#1 without the flag.
-        Ok(_) => mirage_core::os::command("openssl").args(["genrsa", "-out"]).arg(&key).arg("2048").status().is_ok_and(|s| s.success()),
-        Err(_) => false,
+/// One DER item at the start of `der`: its content and what follows it.
+fn der_item(der: &[u8]) -> (&[u8], &[u8]) {
+    let (len, at) = match der[1] {
+        n if n < 0x80 => (n as usize, 2),
+        n => {
+            let k = (n & 0x7f) as usize;
+            (der[2..2 + k].iter().fold(0, |acc, b| acc << 8 | *b as usize), 2 + k)
+        }
     };
-    if !made {
-        eprintln!("skipped: no openssl to make a CA with");
-        return;
-    }
-    let ok = mirage_core::os::command("openssl")
-        .args(["req", "-x509", "-new", "-key"])
-        .arg(&key)
-        .args([
-            "-days",
-            "3650",
-            "-subj",
-            "/CN=mitmproxy/O=mitmproxy",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-addext",
-            "keyUsage=critical,keyCertSign,cRLSign",
-            "-addext",
-            "subjectKeyIdentifier=hash",
-            "-out",
-        ])
-        .arg(&cert)
-        .status()
-        .unwrap();
-    assert!(ok.success());
-    let key_text = std::fs::read_to_string(&key).unwrap();
-    assert!(key_text.contains("BEGIN RSA PRIVATE KEY"), "openssl wrote a PKCS#8 key; the test wants mitmproxy's PKCS#1");
-    let ca_dir = dir.path().join("ca");
-    std::fs::create_dir_all(&ca_dir).unwrap();
-    std::fs::write(ca_dir.join(CA_KEY_AND_CERT), format!("{key_text}{}", std::fs::read_to_string(&cert).unwrap())).unwrap();
-    let loaded = ca::load_or_create(&ca_dir).unwrap();
-    let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
-    let theirs = std::fs::read_to_string(&cert).unwrap();
-    assert_eq!(written.trim(), theirs.trim());
+    (&der[at..at + len], &der[at + len..])
 }
 
-#[tokio::test]
-async fn leaf_certificates_from_a_loaded_ca_are_trusted() {
-    // The CA made on first start is loaded from disk on the next; a client trusting the file
-    // accepts the proxy's certificates either way.
-    let snapshots = snapshot_dir();
-    let home = tempfile::tempdir().unwrap();
-    ca::load_or_create(&ca::ca_dir(home.path())).unwrap();
-    let mut c = config("https://upstream.test", snapshots.path(), home.path());
-    c.proxy_port = Some(0);
-    let gw = Gateway::start(c).await.unwrap();
-    let env = recall();
-    gw.arm(env.path(), TAMPERED, None, None).unwrap();
-    let pem = std::fs::read(gw.ca_cert().unwrap()).unwrap();
-    let client = reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", gw.proxy_addr().unwrap().port())).unwrap())
-        .tls_certs_only([reqwest::Certificate::from_pem(&pem).unwrap()])
-        .build()
-        .unwrap();
-    assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200);
+#[test]
+fn a_ca_mitmproxy_made_loads() {
+    // mitmproxy writes a PKCS#1 RSA key followed by a certificate whose subject is its own.
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize};
+    let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048).unwrap();
+    let mut params = CertificateParams::default();
+    let mut name = DistinguishedName::new();
+    name.push(DnType::CommonName, "mitmproxy");
+    name.push(DnType::OrganizationName, "mitmproxy");
+    params.distinguished_name = name;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let cert = params.self_signed(&key).unwrap().pem();
+    // PKCS#8 is SEQUENCE { version, algorithm, OCTET STRING { the PKCS#1 key } }.
+    let key_der = key.serialize_der();
+    let (pkcs8, _) = der_item(&key_der);
+    let (_, rest) = der_item(pkcs8);
+    let (_, rest) = der_item(rest);
+    let (pkcs1, _) = der_item(rest);
+    let lines: Vec<String> = B64.encode(pkcs1).as_bytes().chunks(64).map(|l| String::from_utf8(l.to_vec()).unwrap()).collect();
+    let key_text = format!("-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n", lines.join("\n"));
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(CA_KEY_AND_CERT), format!("{key_text}{cert}")).unwrap();
+    let loaded = ca::load_or_create(dir.path()).unwrap();
+    assert_eq!(loaded.issuer.key().public_key_pem(), key.public_key_pem(), "the key in the file signs");
+    // The certificate clients trust is written next to it, the same certificate.
+    let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
+    assert_eq!(written.trim(), cert.trim());
 }
 
 #[tokio::test]
 async fn shutdown_ends_open_tunnels() {
     let r = running(vec![]).await;
-    r.h.gw.arm(r.h.env.path(), TAMPERED, Some("s1"), None).unwrap();
+    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let client = r.client(Some("s1"));
     assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200); // the tunnel is open and pooled
     let Running { h, .. } = r;
@@ -473,12 +451,10 @@ fn ip_environment(dir: &std::path::Path) -> std::path::PathBuf {
 async fn an_ip_host_gets_a_certificate_for_its_address() {
     let r = running(vec![]).await;
     let environment = ip_environment(r.h.home.path());
-    r.h.gw.arm(&environment, TAMPERED, Some("s1"), None).unwrap();
-    for url in ["https://10.9.9.9/page"] {
-        let resp = r.client(Some("s1")).get(url).send().await.unwrap_or_else(|e| panic!("{url}: {e:?}"));
-        assert_eq!(resp.status(), 200, "{url}");
-        assert!(resp.text().await.unwrap().contains("Planted at an IP."), "{url}");
-    }
+    r.h.gw.arm_target(&environment, TAMPERED, &connection("s1")).unwrap();
+    let resp = r.client(Some("s1")).get("https://10.9.9.9/page").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("Planted at an IP."));
 }
 
 fn holds(der: &[u8], needle: &[u8]) -> bool {

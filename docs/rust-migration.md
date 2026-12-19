@@ -19,7 +19,7 @@ Mirage moved from a Python engine and daemon to one Rust app: the engine, the ga
 | Inspect logs | `mirage-inspect` `.eval` writer and reader (zstd zip, journal while running) |
 | the daemon's workbench API (`src/mirage/workbench/`: the routes the desktop app called for runs, scenarios, jobs and Inspect View) | gone: the app calls the engine in process. The gateway's control API and its token stay, for `mirage gateway` and `mirage mcp`. |
 
-Chat files (`~/.mirage/chats/*.json`), snapshots (`snapshots/`) and the CA kept their formats and places, so existing data loads. Scenarios became environments later; a folder holding `scenario.yaml`, and chats and logs that say `scenario`, still load.
+Chat files (`~/.mirage/chats/*.json`), snapshots (`snapshots/`) and the CA kept their formats and places, so existing data loads. Scenarios became environments later: a chat names its `environment`, and an environment's folder holds `environment.yaml`.
 
 ## How it was checked
 

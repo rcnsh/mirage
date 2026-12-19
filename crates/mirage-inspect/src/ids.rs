@@ -49,8 +49,8 @@ mod tests {
     #[test]
     fn file_names_match_inspects() {
         assert_eq!(log_file_name("2026-12-15T11:46:03+00:00", "mirage/fake-reviews", "ffhrK3LFmvCdGa5y8z7PW7"), "2026-12-15T11-46-03-00-00_fake-reviews_ffhrK3LFmvCdGa5y8z7PW7.eval");
-        assert!(log_file_name("2026-12-15T11:46:03+00:00", "pkg/sub/task", "id_1").ends_with("_sub-task_id-1.eval"));
-        assert!(log_file_name("2026-12-15T11:46:03+00:00", "hf/org/task", "x").ends_with("_hf-org-task_x.eval"));
+        assert_eq!(log_file_name("2026-12-15T11:46:03+00:00", "pkg/sub/task", "id_1"), "2026-12-15T11-46-03-00-00_sub-task_id-1.eval");
+        assert_eq!(log_file_name("2026-12-15T11:46:03+00:00", "hf/org/task", "x"), "2026-12-15T11-46-03-00-00_hf-org-task_x.eval");
         assert!(now_utc().ends_with("+00:00") && now_utc().len() == "2026-12-15T11:46:03.959460+00:00".len());
         assert_eq!(now_utc_seconds().len(), "2026-12-15T11:46:03+00:00".len());
     }

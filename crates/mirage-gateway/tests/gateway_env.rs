@@ -76,18 +76,20 @@ fn the_sh_output_evaluates_to_the_same_values() {
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "X-Proxy-Key: it's\\$x|/it's $HOME/b\\undle.pem");
 }
 
+/// No CI runner has fish, so this runs only where asked: `cargo test -p mirage-gateway --test
+/// gateway_env -- --ignored` with fish on `PATH`, and fails without it.
 #[test]
+#[ignore = "needs fish on PATH"]
 fn the_fish_output_evaluates_to_the_same_values() {
     let e = client_env(GW, "s", Some(PROXY), Some("/ca.pem"), Some("/it's $HOME/b\\undle.pem"), Existing::default()).unwrap();
     let script = format!("{}\nprintf \"%s\" \"$SSL_CERT_FILE\"", render(&e, Format::Fish, "s"));
-    let Ok(out) = mirage_core::os::command("fish").args(["--no-config", "-c", &script]).output() else {
-        eprintln!("skipped: fish isn't installed");
-        return;
-    };
+    let out = mirage_core::os::command("fish").args(["--no-config", "-c", &script]).output().expect("fish on PATH");
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "/it's $HOME/b\\undle.pem");
 }
 
+/// Every CI runner (macOS, Linux and Windows) has PowerShell 7, so there a missing `pwsh` fails
+/// the test; on a machine without it, it is skipped.
 #[test]
 fn the_powershell_output_evaluates_to_the_same_values() {
     let existing = Existing { headers: Some("X-Proxy-Key: it's\\$x `n"), no_proxy: None };
@@ -97,6 +99,7 @@ fn the_powershell_output_evaluates_to_the_same_values() {
     // UTF-8 out, so the typographic quote survives Windows' OEM console code page.
     let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n{text}\n[Console]::Write(\"$env:ANTHROPIC_CUSTOM_HEADERS|$env:SSL_CERT_FILE\")");
     let Ok(out) = mirage_core::os::command("pwsh").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output() else {
+        assert!(std::env::var_os("CI").is_none(), "pwsh isn't installed, and every CI runner has it");
         eprintln!("skipped: pwsh isn't installed");
         return;
     };
@@ -233,7 +236,7 @@ fn a_relative_mirage_home_gives_absolute_paths() {
 }
 
 #[test]
-fn loopback_hosts() {
+fn only_loopback_hosts_are_loopback() {
     for (host, loopback) in [(Some("127.0.0.1"), true), (Some("127.0.0.2"), true), (Some("localhost."), true), (Some("::1"), true), (Some("gw.lan"), false), (Some("10.0.0.2"), false), (None, false)] {
         assert_eq!(is_loopback(host), loopback, "{host:?}");
     }

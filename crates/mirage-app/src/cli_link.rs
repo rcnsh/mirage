@@ -278,8 +278,9 @@ mod tests {
         std::fs::write(&link, "#!/bin/sh\n").unwrap();
         let env = path_env(&[&bin]);
         assert_eq!(status(&link, &app, &env), CliStatus::Foreign);
-        assert!(matches!(install(&link, &app, &env), Err(LinkError::Refused(_))));
-        assert!(matches!(uninstall(&link, &app, &env), Err(LinkError::Refused(_))));
+        assert_eq!(install(&link, &app, &env), Err(LinkError::Refused(format!("{} is already set up, or isn't Mirage's to change.", link.display()))));
+        assert_eq!(uninstall(&link, &app, &env), Err(LinkError::Refused(format!("{} isn't a link Mirage made.", link.display()))));
+        assert!(link.exists(), "left in place");
         #[cfg(unix)]
         {
             std::fs::remove_file(&link).unwrap();
@@ -326,13 +327,15 @@ mod tests {
     #[test]
     fn a_translocated_app_is_refused() {
         let exe = Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/Mirage.app/Contents/MacOS/mirage-app");
-        assert!(matches!(install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()), Err(LinkError::Refused(_))));
+        let refused = "Move Mirage to Applications and open it from there first: macOS is running it from a temporary copy.";
+        assert_eq!(install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()), Err(LinkError::Refused(refused.into())));
     }
 
     #[test]
     fn an_appimage_is_refused() {
         let exe = Path::new("/tmp/.mount_MirageAbC123/usr/bin/mirage-app");
-        assert!(matches!(install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()), Err(LinkError::Refused(e)) if e.contains("AppImage")));
+        let Err(LinkError::Refused(why)) = install(Path::new("/tmp/nowhere/mirage"), exe, &HashMap::new()) else { panic!("an AppImage's executable is linked") };
+        assert!(why.starts_with("An AppImage runs from a folder that goes when it quits"), "{why}");
     }
 
     #[test]

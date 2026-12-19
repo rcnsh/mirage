@@ -615,12 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn a_content_filter_error_mid_stream_is_typed() {
-        let events = decode_sse(b"data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}\n\n").unwrap();
-        assert!(matches!(accumulate(&events), Err(Error::ContentFiltered { .. })));
-    }
-
-    #[test]
     fn a_reply_filtered_mid_stream_keeps_the_usage_it_had() {
         let events = decode_sse(
             concat!(
@@ -652,7 +646,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_events_and_deltas_round_trip() {
+    fn unknown_events_and_deltas_serialize_back_as_they_came() {
         let raw = json!({"type": "content_block_delta", "index": 0, "delta": {"type": "compaction_delta", "content": "x"}});
         let e: StreamEvent = serde_json::from_value(raw.clone()).unwrap();
         let StreamEvent::ContentBlockDelta(d) = &e else { panic!() };

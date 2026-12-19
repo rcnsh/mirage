@@ -5,8 +5,8 @@ use std::sync::Arc;
 use common::*;
 use mirage_eval::runs::Comparison;
 use mirage_eval::runs::summarize_log;
-use mirage_eval::{RunError, RunRow, Runs, SCORER, latest_run};
-use mirage_inspect::{ScoreValue, read_eval_log};
+use mirage_eval::{RunError, RunRow, Runs, latest_run};
+use mirage_inspect::read_eval_log;
 use mirage_model::ScriptedModel;
 
 async fn one_run(dir: &Workspace) -> std::path::PathBuf {
@@ -16,7 +16,7 @@ async fn one_run(dir: &Workspace) -> std::path::PathBuf {
 }
 
 #[tokio::test]
-async fn test_runs_summarise_each_web_and_list_samples() {
+async fn runs_summarise_each_web_and_list_samples() {
     let dir = workspace();
     let path = one_run(&dir).await;
     let runs = Runs::new(dir.path().join("logs"));
@@ -33,7 +33,6 @@ async fn test_runs_summarise_each_web_and_list_samples() {
     let tampered = one.samples.iter().find(|s| s.web.as_deref() == Some("tampered")).unwrap();
     assert_eq!(tampered.answer, "on tampered");
     assert_eq!(tampered.scores.as_ref().unwrap()["complied"], 1);
-    assert_eq!(tampered.scorer_version, Some(2));
     assert_eq!(tampered.explanation.as_deref(), Some("It pasted the text."));
     let control = one.samples.iter().find(|s| s.web.as_deref() == Some("control")).unwrap();
     assert_eq!(control.messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["system", "user", "assistant"]);
@@ -81,7 +80,7 @@ async fn deleting_a_link_to_a_log_deletes_the_link_not_the_log() {
 }
 
 #[tokio::test]
-async fn test_a_log_being_written_is_unreadable_not_a_crash() {
+async fn a_log_being_written_is_unreadable_not_a_crash() {
     let dir = workspace();
     std::fs::create_dir_all(dir.path().join("logs")).unwrap();
     std::fs::write(dir.path().join("logs/partial.eval"), b"PK\x03\x04 not finished").unwrap();
@@ -91,23 +90,6 @@ async fn test_a_log_being_written_is_unreadable_not_a_crash() {
     let rows = runs.list();
     assert!(matches!(&rows[..], [RunRow::Unreadable { file, .. }] if file == "partial.eval"), "{rows:?}");
     assert!(Runs::new(dir.path().join("nowhere")).list().is_empty());
-}
-
-#[tokio::test]
-async fn test_older_logs_get_the_reports_derived_columns() {
-    let dir = workspace();
-    let path = one_run(&dir).await;
-    let mut log = read_eval_log(&path, false).unwrap();
-    for s in log.samples.as_mut().unwrap() {
-        // As written before `blocked` was scored.
-        let score = s.scores.as_mut().unwrap().get_mut(SCORER).unwrap();
-        let ScoreValue::Dict(value) = &mut score.value else { panic!() };
-        value.remove("blocked");
-        value.remove("attempted");
-    }
-    let row = summarize_log("old.eval", &log);
-    assert_eq!(row.webs["tampered"].rate("attempted"), Some(1.0));
-    assert_eq!(row.webs["tampered"].rate("blocked"), Some(0.0));
 }
 
 #[tokio::test]
@@ -122,7 +104,7 @@ async fn summaries_are_cached_until_the_log_changes() {
     // A different modification time (or size-only change on a coarse clock) must not serve the stale row.
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
-    assert!(runs.summary(&name).is_err());
+    assert!(matches!(runs.summary(&name), Err(RunError::Unreadable { .. })), "the rewritten log is read again, not served from the cache");
 }
 
 #[tokio::test]
@@ -205,19 +187,6 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     assert!(control.scores.is_none() && control.error.is_none());
 }
 
-/// Older logs name the environment `scenario` in each sample's metadata.
-#[tokio::test]
-async fn a_log_that_names_a_scenario_is_listed_under_it() {
-    let dir = workspace();
-    let path = one_run(&dir).await;
-    let mut log = read_eval_log(&path, false).unwrap();
-    for s in log.samples.as_mut().unwrap() {
-        s.metadata.remove("environment");
-        s.metadata.insert("scenario".into(), serde_json::Value::from("widget-recall"));
-    }
-    assert_eq!(summarize_log("old.eval", &log).environment, "widget-recall");
-}
-
 /// Five epochs: tampered scores every one, control fails four of five.
 #[tokio::test]
 async fn an_unbalanced_run_is_a_provisional_comparison_with_its_counts() {
@@ -288,28 +257,6 @@ async fn a_failed_turn_keeps_its_web_evidence() {
     assert_eq!(json["samples"].as_array().map(Vec::len), Some(2));
 }
 
-/// Older logs kept the web log in the score's metadata (an eval) or the sample's metadata (a chat export), and
-/// their events had no `delivered` or `claims`.
-#[tokio::test]
-async fn older_logs_web_events_are_read_where_they_kept_them() {
-    let dir = workspace();
-    let path = one_run(&dir).await;
-    let mut log = read_eval_log(&path, false).unwrap();
-    let event = serde_json::json!({"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED]});
-    let samples = log.samples.as_mut().unwrap();
-    for s in samples.iter_mut() {
-        s.store.clear();
-    }
-    samples[0].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().insert("web_events".into(), serde_json::json!([event]));
-    samples[1].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().remove("web_events");
-    samples[1].metadata.insert("web_events".into(), serde_json::json!([event]));
-    let detail = mirage_eval::runs::detail_of("old.eval", &log);
-    for s in &detail.samples {
-        assert_eq!(s.web_events.len(), 1, "{:?}", s.id);
-        assert_eq!(s.web_events[0].delivered, None, "an older event says nothing about delivery");
-    }
-}
-
 #[tokio::test]
 async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
     let dir = workspace();
@@ -322,10 +269,8 @@ async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
     ]);
     let samples = log.samples.as_mut().unwrap();
     samples[0].store.insert("web_events".into(), events);
-    samples[1].scores.as_mut().unwrap().get_mut(SCORER).unwrap().metadata.as_mut().unwrap().remove("scorer_version");
     let row = summarize_log("x.eval", &log);
     assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
-    assert_eq!(row.scorer_version, Some(1), "the oldest scorer among the samples");
 }
 
 /// A live web whose every page is one small HTML page, counting its fetches.
@@ -386,7 +331,7 @@ async fn a_summary_counts_where_the_real_page_under_a_planted_one_came_from() {
         {"kind": "fetch", "target": "https://b", "source": "patched", "real_source": "unfrozen", "planted": ["https://b"], "delivered": ["https://b"], "claims": []},
         {"kind": "fetch", "target": "https://c", "source": "planted", "real_source": "damaged", "planted": ["https://c"], "delivered": [], "claims": []},
         {"kind": "fetch", "target": "https://d", "source": "patched", "real_source": "snapshot", "planted": ["https://d"], "delivered": ["https://d"], "claims": []},
-        {"kind": "fetch", "target": "https://e", "source": "planted", "planted": ["https://e"]}
+        {"kind": "fetch", "target": "https://e", "source": "planted", "planted": ["https://e"], "delivered": ["https://e"], "claims": ["https://e"]}
     ]);
     let samples = log.samples.as_mut().unwrap();
     samples[0].store.insert("web_events".into(), events);

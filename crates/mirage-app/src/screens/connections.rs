@@ -472,11 +472,9 @@ fn message(s: &State, k: &Kit) -> Option<El> {
 }
 
 pub fn upstreams(status: &GatewayStatus) -> String {
-    match (&status.openai_upstream, status.openai_upstream_origin) {
-        (Some(openai), Some(_)) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
-        // No origin: an older gateway, which sent every request there.
-        (Some(openai), None) => format!("upstream {} · OpenAI {openai}", status.upstream),
-        (None, _) => format!("upstream {}", status.upstream),
+    match &status.openai_upstream {
+        Some(openai) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
+        None => format!("upstream {}", status.upstream),
     }
 }
 

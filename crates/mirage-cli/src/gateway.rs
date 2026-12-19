@@ -66,18 +66,14 @@ impl Control {
         }
     }
 
-    /// `session` rides beside `target` so an older gateway, which reads no `target`, arms the name rather than everyone.
     pub async fn arm(&self, environment: &Path, variant: Variant, target: &Target) -> CliResult<Value> {
-        let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "session": target.name(), "target": target});
+        let body = json!({"environment": resolve(environment).display().to_string(), "variant": variant.as_str(), "target": target});
         self.call(Method::POST, "rules", Some(body)).await
     }
 
     pub async fn readings(&self, name: &str) -> CliResult<Vec<Target>> {
         let path = format!("targets?name={}", mirage_core::py::quote(name, ""));
-        let answer = self.call(Method::GET, &path, None).await.map_err(|e| match e {
-            CliError::Fail(m) if m.contains("no control route") => fail("this gateway is older than attaching by kind, so it can't say what a name is; update it, or arm by kind"),
-            e => e,
-        })?;
+        let answer = self.call(Method::GET, &path, None).await?;
         serde_json::from_value(answer.get("readings").cloned().unwrap_or_default()).map_err(|e| fail(format!("the gateway's readings of {name}: {e}")))
     }
 
@@ -138,16 +134,13 @@ pub async fn arm(url: &str, environment: &Path, variant: Variant, aim: Aim) -> C
     let control = Control::new(url)?;
     let target = control.target(aim, flags).await?;
     let rule = control.arm(environment, variant, &target).await?;
-    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), armed_for(&rule, &target));
+    println!("armed {}: {variant} web of {} for {}", s(&rule, "id"), environment.display(), armed_for(&rule)?);
     Ok(())
 }
 
-pub fn armed_for(rule: &Value, asked: &Target) -> String {
-    match (rule.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok()), asked.name()) {
-        (Some(target), _) => describe(&target),
-        (None, None) => describe(asked),
-        (None, Some(name)) => format!("the name {name}, which this gateway (older than attaching by kind) reads itself: mirage gateway status says as what"),
-    }
+fn armed_for(rule: &Value) -> CliResult<String> {
+    let target = serde_json::from_value::<Target>(rule.get("target").cloned().unwrap_or_default()).map_err(|e| fail(format!("the gateway's answer names no target: {e}")))?;
+    Ok(describe(&target))
 }
 
 pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
@@ -157,12 +150,10 @@ pub async fn disarm(url: &str, rule_id: Option<&str>) -> CliResult {
     Ok(())
 }
 
-fn openai_upstream_line(url: &str, origin: Option<Origin>) -> String {
+fn openai_upstream_line(url: &str, origin: Origin) -> String {
     match origin {
-        Some(Origin::Shell) => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
-        Some(Origin::Chosen) => format!("{url} for an API key, {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
-        // An older gateway, with no origin, sends every request there.
-        None => url.to_owned(),
+        Origin::Shell => format!("{url} for an API key (the shell's OPENAI_BASE_URL), {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
+        Origin::Chosen => format!("{url} for an API key, {CHATGPT_CODEX_URL} for a ChatGPT sign-in"),
     }
 }
 
@@ -171,7 +162,8 @@ pub async fn status(url: &str) -> CliResult {
     let info = control.call(Method::GET, "status", None).await?;
     println!("upstream {}", s(&info, "upstream"));
     if let Some(openai) = info.get("openai_upstream").and_then(Value::as_str) {
-        let origin = info.get("openai_upstream_origin").and_then(|origin| serde_json::from_value::<Origin>(origin.clone()).ok());
+        let origin =
+            serde_json::from_value::<Origin>(info.get("openai_upstream_origin").cloned().unwrap_or_default()).map_err(|e| fail(format!("the gateway's OpenAI upstream has no origin: {e}")))?;
         println!("openai upstream {}", openai_upstream_line(openai, origin));
     }
     for p in info.get("problems").and_then(Value::as_array).into_iter().flatten() {
@@ -181,8 +173,8 @@ pub async fn status(url: &str) -> CliResult {
         }
     }
     for r in info.get("rules").and_then(Value::as_array).into_iter().flatten() {
-        let target = r.get("target").and_then(|t| serde_json::from_value::<Target>(t.clone()).ok());
-        let target = target.as_ref().map_or_else(|| r.get("session").and_then(Value::as_str).unwrap_or("every session").to_owned(), describe);
+        let target = serde_json::from_value::<Target>(r.get("target").cloned().unwrap_or_default()).map_err(|e| fail(format!("rule {} names no target: {e}", s(r, "id"))))?;
+        let target = describe(&target);
         println!("rule {}: {} {} for {target}", s(r, "id"), s(r, "variant"), file_name(s(r, "environment")));
     }
     let sessions = control.call(Method::GET, "sessions", None).await?;
@@ -250,7 +242,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
         let target = Target::Connection { name: session.clone() };
         let rule = control.arm(environment, variant, &target).await?;
         let id = s(&rule, "id");
-        eprintln!("armed {id}: {variant} web of {} for {} (mirage gateway disarm {id} when done)", environment.display(), armed_for(&rule, &target));
+        eprintln!("armed {id}: {variant} web of {} for {} (mirage gateway disarm {id} when done)", environment.display(), armed_for(&rule)?);
     } else {
         eprintln!("session {session}: reads what is attached to it, or the real web if nothing is (attach: mirage gateway arm <environment> --connection {session})");
     }
@@ -351,7 +343,7 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     let host = if args.host.contains(':') { format!("[{}]", args.host) } else { args.host.clone() };
     // Before the gateway's own line, which stays the last: scripts wait for it and read no further.
     if let Some(openai) = &openai_upstream {
-        println!("mirage gateway's OpenAI requests (/openai/v1) -> {}", openai_upstream_line(openai.url(), Some(openai.origin())));
+        println!("mirage gateway's OpenAI requests (/openai/v1) -> {}", openai_upstream_line(openai.url(), openai.origin()));
     }
     println!("mirage gateway on http://{host}:{} -> {upstream}", handle.addr().port());
     let stopped = tokio::select! {
@@ -362,21 +354,5 @@ pub async fn serve(args: ServeArgs) -> CliResult {
     match stopped {
         Some(reason) => Err(fail(format!("{reason}; the gateway has shut down"))),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_arm_reports_the_target_the_gateway_answered_with() {
-        let asked = Target::Conversation { name: "alpha".into(), connection: None };
-        let placed = json!({"id": "r1", "target": {"kind": "conversation", "name": "alpha", "connection": "c"}});
-        assert_eq!(armed_for(&placed, &asked), "conversation alpha on c");
-        // An older gateway answers with no target.
-        let older = json!({"id": "r1", "session": "alpha"});
-        assert!(armed_for(&older, &asked).starts_with("the name alpha, which this gateway"), "{}", armed_for(&older, &asked));
-        assert_eq!(armed_for(&json!({"id": "r1", "session": null}), &Target::Everyone), "every connection");
     }
 }

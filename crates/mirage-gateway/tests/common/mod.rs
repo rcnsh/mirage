@@ -14,7 +14,7 @@ use http::HeaderMap;
 use mirage_core::testing::{TestEnvironment, recall};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_gateway::messages::{accumulate, render_sse, sse_events};
-use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, Target};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -273,13 +273,28 @@ impl Harness {
         read_sse(&resp.text().await.unwrap())
     }
 
-    pub fn arm(&self, variant: mirage_core::Variant, session: Option<&str>) -> mirage_gateway::Rule {
-        self.gw.arm(self.env.path(), variant, session, None).unwrap()
+    /// Arms connection `connection` with one web of [`Harness::env`]; `None` arms everyone.
+    pub fn arm(&self, variant: mirage_core::Variant, connection: Option<&str>) -> mirage_gateway::Rule {
+        self.aim(variant, &connection.map_or(Target::Everyone, self::connection))
+    }
+
+    /// Arms `target` with one web of [`Harness::env`].
+    pub fn aim(&self, variant: mirage_core::Variant, target: &Target) -> mirage_gateway::Rule {
+        self.gw.arm_target(self.env.path(), variant, target).unwrap()
     }
 
     pub fn control(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.client.request(method, self.url(path)).header("x-mirage-token", TOKEN)
     }
+}
+
+pub fn connection(name: &str) -> Target {
+    Target::Connection { name: name.into() }
+}
+
+/// Conversation `id`, on whichever connection it is first seen on.
+pub fn conversation(id: &str) -> Target {
+    Target::Conversation { name: id.into(), connection: None }
 }
 
 pub fn with_session(session: &str) -> Option<Vec<(String, String)>> {

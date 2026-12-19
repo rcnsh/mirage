@@ -114,7 +114,6 @@ impl Node {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Chat {
     pub id: String,
-    #[serde(alias = "scenario")]
     pub environment: String,
     pub model: String,
     pub engine: String,

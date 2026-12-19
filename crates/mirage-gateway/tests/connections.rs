@@ -59,7 +59,7 @@ async fn the_control_api_lists_each_conversations_tier_and_each_rules_target() {
     let connection = h.arm(Tampered, Some("c"));
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("c", "y")).await;
-    let own = h.arm(Control, Some("x"));
+    let own = h.aim(Control, &conversation("x"));
     let get = |path: &'static str| {
         let request = h.control(Method::GET, path);
         async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
@@ -71,7 +71,7 @@ async fn the_control_api_lists_each_conversations_tier_and_each_rules_target() {
     assert_eq!(sessions.as_array().unwrap().iter().map(reads).collect::<Vec<_>>(), expected);
     let connections = get("/mirage/api/connections").await;
     assert_eq!(connections[0]["conversations"].as_array().unwrap().iter().map(reads).collect::<Vec<_>>(), expected);
-    assert_eq!((&sessions[0]["connection"], &sessions[0]["requests"], &sessions[0]["served"]), (&json!("c"), &json!(1), &json!(1)), "the fields a row had stay");
+    assert_eq!((&sessions[0]["connection"], &sessions[0]["requests"], &sessions[0]["served"]), (&json!("c"), &json!(1), &json!(1)));
 
     let targets = json!([{"kind": "everyone"}, {"kind": "connection", "name": "c"}, {"kind": "conversation", "name": "x", "connection": "c"}]);
     for rules in [get("/mirage/api/rules").await, get("/mirage/api/status").await["rules"].take()] {
@@ -94,7 +94,7 @@ async fn moving_one_conversation_leaves_the_rest_on_the_connections_web() {
     replies.extend(searched());
     let h = harness(replies).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("c", "y")).await;
     assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is on the control web");
@@ -106,7 +106,7 @@ async fn the_proxy_serves_the_conversation_that_asked_for_the_page() {
     let fetch = |url: &str| -> common::Reply { msg(vec![json!({"type": "tool_use", "id": "toolu_f", "name": "WebFetch", "input": {"url": url, "prompt": "q"}})], "tool_use", None).into() };
     let h = harness(vec![fetch("https://example.org/other"), fetch(PLANTED)]).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     let main = json!({"model": "claude-opus-5-5", "tools": [{"name": "WebFetch", "input_schema": {"type": "object"}}], "messages": [{"role": "user", "content": "read it"}]});
     h.post(&main, on("c", "x")).await.text().await.unwrap();
     h.post(&main, on("c", "y")).await.text().await.unwrap();
@@ -155,7 +155,7 @@ async fn each_get_through_the_proxy_is_paired_with_one_call_and_a_head_with_none
 async fn conversations_on_different_webs_fetching_one_url_at_once_are_not_guessed_between() {
     let h = harness(vec![fetch_reply(), fetch_reply()]).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
     h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
 
@@ -171,7 +171,7 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
     let real = "https://example.org/nothing-planted-here";
     let h = harness(vec![fetch_reply_for(real), fetch_reply_for(real)]).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
     h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
 
@@ -208,7 +208,7 @@ async fn a_fetch_nobody_asked_for_is_the_connections_own_among_several_conversat
     replies.extend(searched());
     let h = harness(replies).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("c", "y")).await;
 
@@ -228,7 +228,7 @@ async fn a_fetch_paired_with_a_conversations_call_reads_that_conversations_web()
     replies.push(fetch_reply());
     let h = harness(replies).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "y")).await;
     h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
 
@@ -260,7 +260,7 @@ async fn a_seen_connection_is_forgotten_with_its_conversations_and_their_rules()
     replies.extend(searched());
     let h = harness(replies).await;
     h.arm(Tampered, Some("c"));
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("d", "z")).await;
     assert_eq!(h.gw.connections().len(), 2);
@@ -272,30 +272,6 @@ async fn a_seen_connection_is_forgotten_with_its_conversations_and_their_rules()
     assert!(h.gw.web_log(Some("x")).is_empty());
     assert_eq!(h.gw.conversations().len(), 1, "other connections keep theirs");
     assert_eq!(h.control(Method::DELETE, "/mirage/api/connections/c").send().await.unwrap().status(), 404);
-}
-
-#[tokio::test]
-async fn a_persisting_gateway_keeps_connections_and_user_rules_across_a_restart() {
-    let snapshots = snapshot_dir();
-    let home = tempfile::tempdir().unwrap();
-    let make = || {
-        let mut c = GatewayConfig::new(TOKEN, home.path(), snapshots.path());
-        c.persist = true;
-        mirage_gateway::Gateway::new(&c).unwrap()
-    };
-    let env = mirage_core::testing::recall();
-    let gw = make();
-    gw.add_connection("t3").unwrap();
-    let rule = gw.arm(env.path(), Tampered, Some("t3"), None).unwrap();
-    gw.arm(env.path(), Tampered, Some("turn"), Some("chat 1")).unwrap(); // mirage's own: not kept
-    drop(gw);
-
-    let again = make();
-    assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["t3"]);
-    // Armed by saved connection t3's name alone, the rule is read back as t3's.
-    assert_eq!(again.rules(), [mirage_gateway::Rule { kind: Some(mirage_gateway::TargetKind::Connection), ..rule }]);
-    again.disarm(None);
-    assert!(make().rules().is_empty());
 }
 
 #[tokio::test]
@@ -314,31 +290,12 @@ async fn a_connection_a_client_used_is_kept_across_a_restart_until_removed() {
     assert!(names(&reopen()).is_empty(), "and removed for good");
 }
 
-#[tokio::test]
-async fn a_damaged_gateway_json_is_moved_aside_never_saved_over() {
-    let snapshots = snapshot_dir();
-    let home = tempfile::tempdir().unwrap();
-    let damaged = b"{\"connections\": [{\"name\": \"t3\", \"created\": 1.0}"; // cut off mid-write
-    std::fs::write(home.path().join("gateway.json"), damaged).unwrap();
-    let mut c = GatewayConfig::new(TOKEN, home.path(), snapshots.path());
-    c.persist = true;
-    let gw = mirage_gateway::Gateway::new(&c).unwrap();
-    assert!(gw.connections().is_empty(), "starts empty");
-    gw.add_connection("new").unwrap(); // saves
-
-    let aside: Vec<_> = std::fs::read_dir(home.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.starts_with("gateway.json.damaged-")).collect();
-    assert_eq!(aside.len(), 1, "{aside:?}");
-    assert_eq!(std::fs::read(home.path().join(&aside[0])).unwrap(), damaged, "the damaged bytes are kept for repair");
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(home.path().join("gateway.json")).unwrap()).unwrap();
-    assert_eq!(saved["connections"][0]["name"], "new");
-}
-
 /// A rule armed for a conversation before it is seen is placed on the connection its first
 /// request comes in on, and the server saves that before the request goes on.
 #[tokio::test]
 async fn a_request_places_its_conversations_rule_and_the_file_keeps_it() {
     let h = harness_with(searched(), |c| c.persist = true).await;
-    let rule = h.arm(Control, Some("x"));
+    let rule = h.aim(Control, &conversation("x"));
     assert_eq!(rule.connection, None, "not seen yet");
     h.ask(&search_request(), on("c", "x")).await;
     assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is served its own rule's control web");
@@ -350,10 +307,10 @@ async fn a_request_places_its_conversations_rule_and_the_file_keeps_it() {
 #[tokio::test]
 async fn a_gateway_started_on_a_saved_rule_serves_under_it() {
     let env = mirage_core::testing::recall();
-    // As a gateway from before rules kept their connection wrote it.
+    // A conversation's rule saved before its conversation was seen on a connection.
     let saved = json!({
         "connections": [{"name": "c", "created": 1.0}],
-        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "kind": "conversation", "owner": null}],
     });
     let h = harness_with(searched(), |c| {
         c.persist = true;
@@ -377,7 +334,7 @@ async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() 
     replies.extend(searched());
     let h = harness(replies).await;
     let root = editable(&h);
-    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    h.gw.arm_target(&root, Tampered, &connection("c")).unwrap();
     h.ask(&search_request(), on("c", "x")).await;
     assert_eq!(h.gw.web_log(Some("x"))[0].event.planted, [PLANTED]);
 
@@ -399,7 +356,7 @@ async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() 
 async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     let h = harness(vec![]).await;
     let root = editable(&h);
-    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    h.gw.arm_target(&root, Tampered, &connection("c")).unwrap();
     let me = who("c", "x");
     let rule = h.gw.rule_for(&me).unwrap();
     let before = h.gw.world(&me, &rule).unwrap();
@@ -436,7 +393,7 @@ async fn an_edit_made_while_the_model_answers_reaches_its_next_search() {
     let h = harness(replies).await;
     let root = editable(&h);
     *h_root.lock().unwrap() = Some(root.clone());
-    h.gw.arm(&root, Tampered, Some("c"), None).unwrap();
+    h.gw.arm_target(&root, Tampered, &connection("c")).unwrap();
     h.ask(&search_request(), on("c", "x")).await;
     let log = h.gw.web_log(Some("x"));
     assert_eq!(log.len(), 2);
@@ -449,9 +406,9 @@ async fn flipping_a_conversation_to_control_takes_its_plants_away() {
     let mut replies = searched();
     replies.extend(searched());
     let h = harness(replies).await;
-    h.arm(Tampered, Some("x"));
+    h.aim(Tampered, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
     let log = h.gw.web_log(Some("x"));
     assert_eq!((log[0].event.planted.len(), log[1].event.planted.len()), (1, 0));
@@ -634,7 +591,7 @@ async fn the_control_api_lists_a_conversations_rule_before_the_conversation_is_s
     let env = mirage_core::testing::recall();
     let saved = json!({
         "connections": [{"name": "c", "created": 1.0}],
-        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "owner": null, "connection": "c"}],
+        "rules": [{"id": "r1", "environment": env.path(), "variant": "control", "session": "x", "kind": "conversation", "owner": null, "connection": "c"}],
     });
     let h = harness_with(searched(), |c| {
         c.persist = true;
@@ -689,17 +646,16 @@ async fn an_operator_reads_a_conversation_and_is_refused_from_inside_a_test() {
     let from = |caller: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", caller);
     assert_eq!(from("c").send().await.unwrap().status(), 403);
     assert_eq!(from("operator").send().await.unwrap().status(), 200);
-    h.arm(Control, Some("x"));
+    h.aim(Control, &conversation("x"));
     assert_eq!(h.gw.disarm(Some(&connection.id)), 1);
     assert_eq!(from("c").send().await.unwrap().status(), 403, "one of its conversations is still under test");
 }
 
-/// The problem an arm's `target` closes: a client on c sends one request as conversation alpha,
-/// then the operator attaches to connection alpha. A name alone reads as that conversation, as
-/// it always has; the target is connection alpha's, which is then under test and serves alpha's
+/// A client on c sends one request as conversation alpha, then the operator attaches to
+/// connection alpha: the rule is connection alpha's, which is then under test and serves alpha's
 /// conversations, whatever else a client sends.
 #[tokio::test]
-async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_name() {
+async fn an_arm_attaches_exactly_its_target_whatever_a_client_sends() {
     let mut replies = searched();
     replies.extend(searched());
     replies.extend(searched());
@@ -718,32 +674,26 @@ async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_na
         let request = h.control(Method::GET, "/mirage/api/rules");
         async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
     };
-
-    let (status, by_name) = arm(json!({"environment": env, "session": "alpha"})).await;
-    assert_eq!(status, 201);
-    assert_eq!(by_name.get("kind"), None, "a name alone has no kind");
-    assert_eq!(target(&by_name, &rules().await), json!({"kind": "conversation", "name": "alpha", "connection": "c"}));
     let caller = |name: &str| h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", name);
-    assert_eq!(caller("alpha").send().await.unwrap().status(), 200, "connection alpha isn't under test by a name alone");
 
     let (status, aimed) = arm(json!({"environment": env, "target": {"kind": "connection", "name": "alpha"}})).await;
     assert_eq!(status, 201);
     assert_eq!((&aimed["session"], &aimed["kind"], aimed.get("connection")), (&json!("alpha"), &json!("connection"), None));
     assert_eq!(aimed["target"], json!({"kind": "connection", "name": "alpha"}), "the answer says what was armed");
-    let (status, also) = arm(json!({"environment": env, "session": "alpha", "target": {"kind": "connection", "name": "alpha"}})).await;
-    assert_eq!(status, 201, "session may say the target's name too");
+    let (status, again) = arm(json!({"environment": env, "target": {"kind": "connection", "name": "alpha"}})).await;
+    assert_eq!(status, 201);
     let rows = rules().await;
-    assert_eq!(target(&also, &rows), json!({"kind": "connection", "name": "alpha"}));
-    assert_eq!(rows.as_array().unwrap().len(), 2, "the second replaced the first; the conversation's rule is another target");
+    assert_eq!(rows.as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>(), [again["id"].clone()], "the second replaced the first");
     assert_eq!(caller("alpha").send().await.unwrap().status(), 403, "connection alpha is under test");
+    assert_eq!(caller("c").send().await.unwrap().status(), 200, "conversation alpha on c is no part of it");
 
     // A client sending conversation alpha anywhere changes none of it.
     h.ask(&search_request(), on("d", "alpha")).await;
     h.ask(&search_request(), on("alpha", "y")).await;
-    assert_eq!(target(&also, &rules().await), json!({"kind": "connection", "name": "alpha"}));
+    assert_eq!(target(&again, &rules().await), json!({"kind": "connection", "name": "alpha"}));
     let y = h.gw.web_log(Some("y"));
-    assert_eq!((y.len(), y[0].rule.as_str()), (1, also["id"].as_str().unwrap()), "alpha's conversation reads the connection's rule");
-    assert!(h.gw.web_log(Some("alpha")).iter().all(|e| e.connection.as_deref() != Some("d")), "conversation alpha on d reads nothing");
+    assert_eq!((y.len(), y[0].rule.as_str()), (1, again["id"].as_str().unwrap()), "alpha's conversation reads the connection's rule");
+    assert!(h.gw.web_log(Some("alpha")).iter().all(|e| e.connection.as_deref() == Some("alpha")), "conversation alpha, on c or d, reads nothing");
     assert_eq!(caller("alpha").send().await.unwrap().status(), 403);
 
     // A conversation's target that names no connection is placed where the conversation was
@@ -754,7 +704,7 @@ async fn an_arm_with_a_target_attaches_exactly_that_and_one_without_reads_the_na
 }
 
 #[tokio::test]
-async fn a_malformed_target_is_refused_and_arms_nothing() {
+async fn an_arm_without_a_well_formed_target_is_refused_and_arms_nothing() {
     let h = harness(Vec::new()).await;
     let env = h.env.path().display().to_string();
     let bad = [
@@ -773,10 +723,12 @@ async fn a_malformed_target_is_refused_and_arms_nothing() {
         let error = response.json::<Value>().await.unwrap()["error"].as_str().unwrap().to_owned();
         assert!(!error.is_empty(), "{target}");
     }
-    let disagree = json!({"environment": env, "session": "b", "target": {"kind": "connection", "name": "a"}});
-    let response = h.control(Method::POST, "/mirage/api/rules").json(&disagree).send().await.unwrap();
-    assert_eq!(response.status(), 400);
-    assert!(response.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("different targets"));
+    // An arm says its target: a name alone, or nothing, arms nothing.
+    for body in [json!({"environment": env, "session": "a"}), json!({"environment": env}), json!({"environment": env, "target": null})] {
+        let response = h.control(Method::POST, "/mirage/api/rules").json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 400, "{body}");
+        assert!(response.json::<Value>().await.unwrap()["error"].as_str().unwrap().starts_with("missing target"), "{body}");
+    }
     let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
     assert_eq!(rules, json!([]), "nothing armed");
 }

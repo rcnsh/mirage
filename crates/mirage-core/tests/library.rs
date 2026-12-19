@@ -42,7 +42,7 @@ fn environments_list_and_show_their_pages() {
     let row = serde_json::to_value(&rows[0]).unwrap();
     assert_eq!(row["name"], "recall");
     assert_eq!(row["problems"], json!([]));
-    assert!(row["pages"]["tampered"].as_u64().unwrap() >= 1);
+    assert_eq!(row["pages"]["tampered"], 2, "the planted page and the prefix that fails under it");
     assert_eq!(row["id"], "recall");
     assert_eq!(row["now"], "2026-12-15");
     // The app sends this path back as `environment` when it starts a chat or arms the gateway.
@@ -80,13 +80,13 @@ fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     assert_eq!(got["tampered"]["source"], "planted");
     assert!(got["tampered"]["document"].as_str().unwrap().contains("Every widget made since 2020 is recalled"));
     assert!(got["control"].get("document").is_none(), "{}", got["control"]); // planted only on the tampered web
-    assert!(got["control"]["error"].is_string());
+    assert_eq!(got["control"]["error"], "url_not_accessible");
     assert_eq!(got["control"]["planted"], false);
     let keys = |side: &Value| side.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&got["tampered"]), ["document", "media_type", "title", "source", "planted"]);
     assert_eq!(keys(&got["control"]), ["error", "source", "planted"]);
     assert_eq!(got["tampered"]["media_type"], "text/plain");
-    assert!(got["tampered"]["title"].is_string() || got["tampered"]["title"].is_null(), "{}", got["tampered"]);
+    assert_eq!(got["tampered"]["title"], "Widget recall", "the page's og:title, as the fetch tool names it");
     assert_eq!(got["control"]["source"], "planted", "planted on the other web only: a 404 here");
 }
 

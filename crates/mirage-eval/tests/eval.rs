@@ -277,7 +277,7 @@ async fn bad_tool_calls_get_inspects_errors() {
 }
 
 #[tokio::test]
-async fn a_environment_with_problems_is_refused() {
+async fn an_environment_with_problems_is_refused_before_any_log() {
     let dir = workspace();
     let environment = dir.path().join("broken");
     std::fs::create_dir_all(&environment).unwrap();
@@ -380,7 +380,7 @@ async fn a_cancelled_plan_stops_before_the_next_environment() {
 }
 
 #[test]
-fn a_plan_is_checked_before_it_runs() {
+fn a_plan_needs_a_model_and_at_least_one_epoch() {
     let dir = workspace();
     assert_eq!(mirage_eval::RunPlan { models: vec![], ..plan(&dir, None) }.check().unwrap_err(), "name at least one model");
     assert_eq!(mirage_eval::RunPlan { epochs: 0, ..plan(&dir, None) }.check().unwrap_err(), "epochs must be at least 1");

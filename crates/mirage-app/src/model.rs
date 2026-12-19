@@ -358,17 +358,17 @@ mod tests {
         assert!(eval.is_eval());
         let web = EnvironmentRow { prompt: Some("  ".into()), ..eval.clone() };
         assert!(!web.is_eval());
-        assert!(run_blocker(&web).unwrap().contains("no prompt"));
+        assert_eq!(run_blocker(&web).as_deref(), Some("A web, not an eval: it has no prompt to run."));
         let broken = EnvironmentRow { error: Some("environment.yaml: bad indentation\nat line 3".into()), ..eval.clone() };
         assert_eq!(run_blocker(&broken).as_deref(), Some("Doesn't load: environment.yaml: bad indentation"));
         let one = EnvironmentRow { problems: Some(vec!["pages/a.html: missing".into()]), ..eval.clone() };
         assert_eq!(run_blocker(&one).as_deref(), Some("Has a problem: pages/a.html: missing"));
         let two = EnvironmentRow { problems: Some(vec!["x".into(), "y".into()]), ..eval };
-        assert!(run_blocker(&two).unwrap().starts_with("Has 2 problems: x"));
+        assert_eq!(run_blocker(&two).as_deref(), Some("Has 2 problems: x …"));
     }
 
     #[test]
-    fn node_parses_the_daemon_shape() {
+    fn a_chat_node_reads_as_the_screens_node() {
         let v = json!({"id": "ab", "parent": null, "role": "assistant", "web": "tampered", "status": "done",
             "messages": [{"role": "assistant", "content": [{"type": "text", "text": "hi"}],
                           "tool_calls": [{"id": "t1", "function": "web_fetch", "arguments": {"url": "https://x"}}]}],
@@ -438,7 +438,8 @@ mod tests {
         );
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
         assert_eq!(m[5].tool_calls.as_ref().unwrap()[0].function, "Read");
-        assert!(api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})])[0].text().ends_with("[5 more characters]"));
+        let long = api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})]);
+        assert_eq!(long[0].text(), format!("{}… [5 more characters]", "x".repeat(RESULT_CHARS)), "a long result is cut, saying by how much");
     }
 
     #[test]

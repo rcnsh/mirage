@@ -1,12 +1,11 @@
 //! The tool loop over a scripted model.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_model::types::{Content, ToolResultBlock};
 use mirage_model::{
-    CONTENT_FILTER_REFUSAL, ContentBlock, DEFAULT_REPLY, Error, LoopConfig, LoopEnd, Message, Model, Request, Response, Role, ScriptedModel, StopReason, Tool, ToolError, ToolExecutor, ToolUseBlock,
+    CONTENT_FILTER_REFUSAL, ContentBlock, DEFAULT_REPLY, Error, LoopConfig, LoopEnd, Message, Request, Response, Role, ScriptedModel, StopReason, Tool, ToolError, ToolExecutor, ToolUseBlock,
     run_tool_loop,
 };
 use serde_json::json;
@@ -157,7 +156,7 @@ async fn a_filtered_reply_becomes_inspects_refusal() {
     ]);
     let (outcome, heard) = run(&model, &LoopConfig::default()).await;
     let outcome = outcome.unwrap();
-    assert!(matches!(&outcome.end, LoopEnd::ContentFiltered { message } if message.contains("content filtering")));
+    assert!(matches!(&outcome.end, LoopEnd::ContentFiltered { message } if message == "Output blocked by content filtering policy"));
     assert_eq!(outcome.end.stop_reason(), "content_filter");
     assert_eq!(heard.last().unwrap().text(), CONTENT_FILTER_REFUSAL);
     assert_eq!(heard.last().unwrap().role, Role::Assistant);
@@ -185,9 +184,9 @@ async fn pause_turn_is_sent_back_to_continue() {
 }
 
 #[tokio::test]
-async fn the_scripted_model_defaults_once_its_script_runs_out_and_works_as_a_trait_object() {
-    let model: Arc<dyn Model> = Arc::new(ScriptedModel::new([]));
-    let outcome = run_tool_loop(model.as_ref(), request(), &Tools::new(), &LoopConfig::default(), |_| {}).await.unwrap();
+async fn the_scripted_model_answers_its_default_on_the_requests_model_once_its_script_runs_out() {
+    let model = ScriptedModel::new([]);
+    let outcome = run_tool_loop(&model, request(), &Tools::new(), &LoopConfig::default(), |_| {}).await.unwrap();
     assert_eq!(outcome.last_reply().unwrap().text(), DEFAULT_REPLY);
     assert_eq!(outcome.responses[0].model, "claude-haiku-5-5");
 }

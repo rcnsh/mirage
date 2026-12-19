@@ -124,12 +124,11 @@ pub fn web_run_tool(model: &str) -> Value {
 }
 
 /// One conversation's `web.run` state. It is saved with a chat between turns, so it holds no
-/// page text, and every field may be missing from saved state. A command that goes back to a
-/// page reads it from the web again, and the digest in `opened` tells the web whether that is
-/// the page the model was already shown ([`World::fetch_as`]).
+/// page text. A command that goes back to a page reads it from the web again, and the digest in
+/// `opened` tells the web whether that is the page the model was already shown
+/// ([`World::fetch_as`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Browser {
-    #[serde(default)]
     calls: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refs: BTreeMap<String, String>,

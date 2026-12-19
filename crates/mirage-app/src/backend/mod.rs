@@ -900,20 +900,24 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &recall, offline());
         let chat = b.chat_create(recall.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::DIRECT, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         let (mut updates, _) = b.chat_subscribe(&chat).unwrap();
-        let (asking, asked) = std::sync::mpsc::channel();
+        let (answered, answers) = std::sync::mpsc::channel();
         let call = std::thread::spawn({
             let b = b.clone();
             // The first answer is the chat itself; nothing follows it, so the next call waits.
             move || loop {
-                asking.send(()).unwrap();
-                if let Err(e) = b.chat_events(&mut updates, Duration::from_secs(600)) {
-                    return e;
+                match b.chat_events(&mut updates, Duration::from_secs(600)) {
+                    Ok(_) => answered.send(()).unwrap(),
+                    Err(e) => return e,
                 }
             }
         });
-        asked.recv().unwrap();
-        asked.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(200)); // the second call is now waiting on the runtime
+        answers.recv().unwrap();
+        // Until the second call is counted as in flight, which it is from before it can see Mirage quitting.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while b.0.in_flight.count() == 0 {
+            assert!(std::time::Instant::now() < deadline, "the second call never started");
+            std::thread::yield_now();
+        }
         let quitting = std::time::Instant::now();
         b.shutdown();
         assert_eq!(call.join().unwrap(), "Mirage is quitting");
@@ -1102,7 +1106,7 @@ mod tests {
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, ..offline() });
         let saved = json!({
             "connections": [{"name": "alpha", "created": 1.0}],
-            "rules": [{"id": "old", "environment": environment.path(), "variant": "tampered", "connection": "alpha", "session": "conv", "owner": null}],
+            "rules": [{"id": "old", "environment": environment.path(), "variant": "tampered", "connection": "alpha", "session": "conv", "kind": "conversation", "owner": null}],
         });
         std::fs::write(home.path().join("gateway.json"), saved.to_string()).unwrap();
         serve(&b);
@@ -1786,7 +1790,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
-        assert!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err().contains("no environment"));
+        assert_eq!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err(), format!("no environment 'nope' in {}", b.library().root().display()));
         let none = JobRequest::Run {
             environments: vec![],
             models: vec!["haiku-5-5".into()],
@@ -1796,7 +1800,7 @@ mod tests {
             judge: JudgeChoice::default(),
             offline: true,
         };
-        assert!(b.start_job(none).unwrap_err().contains("environment"));
+        assert_eq!(b.start_job(none).unwrap_err(), "name at least one environment");
         b.shutdown();
     }
 

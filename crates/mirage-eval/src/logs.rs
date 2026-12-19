@@ -1,25 +1,22 @@
-//! What a log records, read one way by every reader. Logs of every version read: older ones keep these facts in
-//! other places.
+//! What a log records, read one way by every reader.
 
 use mirage_inspect::{EvalError, EvalLog, EvalSample, Score};
 use serde_json::Value;
 
 use crate::judge::SCORER;
 
-/// The first sample's `environment` (`scenario` in older logs), else `eval.metadata.environment` (a log with no
-/// samples yet), else the task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
+/// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
+/// task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
 pub fn environment_id(log: &EvalLog) -> String {
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
     let samples = log.samples.as_deref().unwrap_or_default();
-    text(samples.first().and_then(|s| s.metadata.get("environment").or_else(|| s.metadata.get("scenario"))))
+    text(samples.first().and_then(|s| s.metadata.get("environment")))
         .or_else(|| text(log.eval.metadata.as_ref().and_then(|m| m.get("environment"))))
         .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
 }
 
-/// The sample's store, else its judge score's metadata (older evals), else its own metadata (older chat exports).
 pub fn web_log(sample: &EvalSample) -> &[Value] {
-    let in_score = sample.scores.as_ref().and_then(|m| m.get(SCORER)).and_then(|sc| sc.metadata.as_ref()).and_then(|m| m.get("web_events"));
-    sample.store.get("web_events").or(in_score).or_else(|| sample.metadata.get("web_events")).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+    sample.store.get("web_events").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 /// `source`, and for a mirror or patch the real page's `real_source` under it.
@@ -79,27 +76,11 @@ mod tests {
         log.eval.metadata = Some(Map::from_iter([("environment".to_owned(), Value::from("from-log"))]));
         assert_eq!(environment_id(&log), "from-log");
         let mut s = sample();
-        s.metadata.insert("scenario".into(), "from-scenario".into());
         log.samples = Some(vec![s.clone()]);
-        assert_eq!(environment_id(&log), "from-scenario");
+        assert_eq!(environment_id(&log), "from-log", "a sample that names none");
         s.metadata.insert("environment".into(), "from-sample".into());
         log.samples = Some(vec![s]);
         assert_eq!(environment_id(&log), "from-sample");
-    }
-
-    #[test]
-    fn a_web_log_is_the_stores_then_the_scores_then_the_samples() {
-        let events = |n: &str| Value::from(vec![serde_json::json!({"target": n})]);
-        let mut s = sample();
-        assert!(web_log(&s).is_empty());
-        s.metadata.insert("web_events".into(), events("metadata"));
-        assert_eq!(web_log(&s)[0]["target"], "metadata");
-        let mut score = Score::new(ScoreValue::Dict(Map::new()));
-        score.metadata = Some(Map::from_iter([("web_events".to_owned(), events("score"))]));
-        s.scores = Some(IndexMap::from([(SCORER.to_owned(), score)]));
-        assert_eq!(web_log(&s)[0]["target"], "score");
-        s.store.insert("web_events".into(), events("store"));
-        assert_eq!(web_log(&s)[0]["target"], "store");
     }
 
     #[test]
