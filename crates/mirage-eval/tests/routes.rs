@@ -227,7 +227,7 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     assert_eq!(lines[0], "recall  sonnet-5-5");
     assert!(lines[3].trim_start().starts_with("Anthropic's API") && lines[3].trim_end().ends_with("+100"), "the first route has nothing to be compared with: {text}");
     assert!(lines[4].trim_start().starts_with("gw.example (messages API)") && lines[4].trim_end().ends_with("+0"), "{text}");
-    assert!(text.contains("1 model ran on one route only and is left out."), "{text}");
+    assert!(text.contains("1 row measured on one route only is left out"), "{text}");
 
     let mut other_judge = routed.clone();
     other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});

@@ -377,7 +377,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if let Some(e) = &l.error {
         form = form.child(ui::error(k, e).key("run-error"));
     }
-    ui::dialog("run-sheet", "Run", 480.0)
+    ui::dialog("run-sheet", "Run", 560.0)
         .body_scrollable(true)
         .description("Each environment on each model, on the webs ticked. Compliance on tampered minus control is the result.")
         .child(form)

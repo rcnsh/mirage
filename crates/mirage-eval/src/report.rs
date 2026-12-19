@@ -378,7 +378,8 @@ pub fn format_routes(groups: &[RouteGroup], alone: usize) -> String {
             .to_owned(),
     );
     if alone > 0 {
-        lines.push(format!("{alone} model{} ran on one route only and {} left out.", if alone == 1 { "" } else { "s" }, if alone == 1 { "is" } else { "are" }));
+        let (rows, verb) = if alone == 1 { ("row", "is") } else { ("rows", "are") };
+        lines.push(format!("{alone} {rows} measured on one route only {verb} left out (a model at another profile, level, environment or judge is another row)."));
     }
     lines.join("\n")
 }
