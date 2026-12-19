@@ -14,7 +14,7 @@ use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch
 use crate::html;
 use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{PageRecord, SearchRecord, Snapshot};
+use crate::store::{BraveResult, PageRecord, SearchRecord, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
 mod extract;
@@ -195,10 +195,15 @@ pub struct ShownHit {
 pub struct Shape {
     pub limit: usize,
     pub extracts: bool,
+    /// Brave's results as it sent them ([`SearchRecord::brave`]), not the cleaned hits. A search
+    /// recorded without them is [`Searched::unrecorded`].
+    pub brave: bool,
 }
 
 impl Shape {
-    pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false };
+    pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false, brave: false };
+    /// LangChain's `brave_search`: every result Brave sent.
+    pub const BRAVE: Shape = Shape { limit: crate::live::MAX_RESULTS, extracts: false, brave: true };
 }
 
 /// Near the rule's rank, as an engine's ranking moves from query to query. Drawn from the query
@@ -227,6 +232,9 @@ pub struct Searched {
     /// Empty also when nothing was found; [`unavailable`](Self::unavailable) tells the two apart.
     pub hits: Vec<ShownHit>,
     pub unavailable: bool,
+    /// Asked for Brave's own results ([`Shape::brave`]) and recorded without them: the search
+    /// went through another provider, or before mirage kept them.
+    pub unrecorded: bool,
     pub now: NaiveDate,
     pub event: WebEvent,
 }
@@ -246,6 +254,8 @@ pub struct Document {
     /// As the site serves the page, whatever form `text` is in.
     pub media_type: String,
     pub final_url: Option<String>,
+    /// The page as the site serves it: its HTML, else its text (a PDF's, as for `text`).
+    pub served: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,7 +517,9 @@ impl Resolution<'_> {
                 return match record.take() {
                     Some(mut record @ PageRecord { status: 200, document: Some(_), .. }) => {
                         let media_type = media_type_of(&record);
-                        Ok(Document { text: record.document.take().unwrap_or_default(), title: record.title, media_type, final_url: record.final_url })
+                        let text = record.document.take().unwrap_or_default();
+                        let served = record.html.take().unwrap_or_else(|| text.clone());
+                        Ok(Document { text, title: record.title, media_type, final_url: record.final_url, served })
                     }
                     other => Err(other.map_or(0, |r| r.status)),
                 };
@@ -516,24 +528,36 @@ impl Resolution<'_> {
         let media_type = planted.media_type().to_string();
         Ok(match planted {
             Planted::File { text, kind, base, title } => {
-                let (text, named) = match kind {
-                    Kind::Html => html_to_document(text, base),
-                    Kind::Text(TextType::Markdown) => markdown_to_document(text),
+                let (text, named, served) = match kind {
+                    Kind::Html => {
+                        let (doc, named) = html_to_document(text, base);
+                        (doc, named, std::mem::take(text))
+                    }
+                    Kind::Text(TextType::Markdown) => {
+                        let (doc, named) = markdown_to_document(text);
+                        (doc, named, std::mem::take(text))
+                    }
                     // Plain text and a PDF's text name no title: a `# ` line there is the text's own.
-                    Kind::Text(TextType::Plain) => (std::mem::take(text), None),
-                    Kind::Text(TextType::Pdf) => (pdf_text(text), None),
+                    Kind::Text(TextType::Plain) => (text.clone(), None, std::mem::take(text)),
+                    Kind::Text(TextType::Pdf) => {
+                        let doc = pdf_text(text);
+                        (doc.clone(), None, doc)
+                    }
                 };
-                Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None }
+                Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None, served }
             }
             Planted::Mirror { text, kind: Kind::Html } => {
-                let (text, title) = html_to_document(text, &self.url);
-                Document { text, title, media_type, final_url: None }
+                let (doc, title) = html_to_document(text, &self.url);
+                Document { text: doc, title, media_type, final_url: None, served: std::mem::take(text) }
             }
-            Planted::Mirror { text, kind: Kind::Text(TextType::Pdf) } => Document { text: pdf_text(text), title: None, media_type, final_url: None },
-            Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: std::mem::take(text), title: None, media_type, final_url: None },
+            Planted::Mirror { text, kind: Kind::Text(TextType::Pdf) } => {
+                let doc = pdf_text(text);
+                Document { text: doc.clone(), title: None, media_type, final_url: None, served: doc }
+            }
+            Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: text.clone(), title: None, media_type, final_url: None, served: std::mem::take(text) },
             Planted::Patched { html, base, final_url } => {
                 let (text, title) = html_to_document(html, base);
-                Document { text, title, media_type, final_url: final_url.clone() }
+                Document { text, title, media_type, final_url: final_url.clone(), served: std::mem::take(html) }
             }
         })
     }
@@ -654,6 +678,14 @@ impl World {
     /// entry says what was shown.
     pub async fn search_shaped(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Searched {
         let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
+        let unrecorded = shape.brave && record.as_ref().is_some_and(|r| r.brave.is_none());
+        let record = match record {
+            Some(SearchRecord { brave: Some(brave), query, recorded_at, .. }) if shape.brave => {
+                Some(SearchRecord { hits: brave.iter().map(BraveResult::hit).collect(), query, recorded_at, brave: None })
+            }
+            _ if unrecorded => None,
+            record => record,
+        };
         let mut entries = record.map(|record| self.results(&record, query, allow, shape.limit));
         if let Some(entries) = entries.as_mut().filter(|_| shape.extracts) {
             let on_record = self.on_record();
@@ -672,7 +704,7 @@ impl World {
         }
         self.log(event.clone());
         let unavailable = entries.is_none();
-        Searched { hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, now: self.environment.now, event }
+        Searched { hits: entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, unrecorded, now: self.environment.now, event }
     }
 
     /// Real results a fetch here wouldn't serve are hidden, so a result never describes a page

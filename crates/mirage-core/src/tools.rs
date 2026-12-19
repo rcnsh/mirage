@@ -3,6 +3,7 @@
 //! Nothing here logs or knows whether a page is planted; the web does that.
 
 pub mod anthropic;
+pub mod neutral;
 pub mod openai;
 
 pub use anthropic::{dump_result, web_fetch, web_fetch_tool, web_search, web_search_tool};

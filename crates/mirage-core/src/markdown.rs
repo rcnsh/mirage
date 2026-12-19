@@ -1,5 +1,6 @@
-//! A port of markdownify 1.2 (`heading_style="ATX"`, `bullets="-"`, other options default), the
-//! renderer's HTML-to-Markdown step, over the same tree Beautiful Soup builds.
+//! A port of markdownify 1.2 over the same tree Beautiful Soup builds: with `heading_style="ATX"` and
+//! `bullets="-"`, the renderer's HTML-to-Markdown step, and with every option default, what a
+//! LangChain agent's `fetch_url` gives its model ([`markdownify_defaults`]).
 
 use crate::html::{Document, NodeData, NodeId};
 use crate::py;
@@ -117,11 +118,19 @@ fn escape(text: &str) -> String {
 
 struct Converter<'d> {
     doc: &'d Document,
+    /// `heading_style="ATX"` and `bullets="-"`, else markdownify's defaults (`UNDERLINED`, `*+-`).
+    atx: bool,
 }
 
 /// Convert a whole parsed document to Markdown, as `markdownify(html, heading_style="ATX", bullets="-")`.
 pub(crate) fn markdownify(doc: &Document) -> String {
-    Converter { doc }.process_tag(crate::html::ROOT, None)
+    Converter { doc, atx: true }.process_tag(crate::html::ROOT, None)
+}
+
+/// `markdownify.markdownify(html)`, every option default.
+pub fn markdownify_defaults(html: &str) -> String {
+    let doc = crate::html::parse(html);
+    Converter { doc: &doc, atx: false }.process_tag(crate::html::ROOT, None)
 }
 
 impl Converter<'_> {
@@ -406,6 +415,11 @@ impl Converter<'_> {
                         return text;
                     }
                     let n = n.clamp(1, 6);
+                    if !self.atx && n <= 2 {
+                        let text = py::rstrip(py::strip(&text));
+                        let line = if n == 1 { "=" } else { "-" };
+                        return if text.is_empty() { String::new() } else { format!("\n\n{text}\n{}\n\n", line.repeat(text.chars().count())) };
+                    }
                     let text = normalize_all_whitespace(py::strip(&text));
                     format!("\n\n{} {text}\n\n", "#".repeat(n))
                 }
@@ -425,8 +439,12 @@ impl Converter<'_> {
             let start = self.get(p, "start").and_then(|s| py::decimal_digits(&s)).unwrap_or_else(|| "1".into());
             let before = doc.previous_element_siblings(el).into_iter().filter(|&s| doc.name(s) == Some("li")).count() as u64;
             format!("{}.", py::add_decimal(&start, before))
-        } else {
+        } else if self.atx {
             "-".to_string()
+        } else {
+            // markdownify counts the `ul`s from the item up, its own list included.
+            let depth = doc.ancestors(el).filter(|&a| doc.name(a) == Some("ul")).count().saturating_sub(1);
+            ["*", "+", "-"][depth % 3].to_string()
         };
         let bullet = format!("{bullet} ");
         let width = bullet.chars().count();
@@ -502,5 +520,21 @@ mod tests {
         assert_eq!(md("<ol start=\"\u{663}\"><li>a</li></ol>"), "3. a");
         assert_eq!(md("<table><tr><td colspan=\"\u{bd}\">x</td></tr></table>"), "|  |\n| --- |\n| x |");
         assert_eq!(md("<h\u{663}>T</h\u{663}>"), "### T");
+    }
+
+    #[test]
+    fn default_options_convert_as_markdownify_does() {
+        // markdownify 1.2.4's `markdownify(html)` for each input.
+        for (html, expected) in [
+            (
+                "<html><head><title>T</title><script>x()</script><style>p{}</style></head><body><h1>Head  line</h1><h2>Sub</h2><h3>Third</h3><ul><li>a<ul><li>b<ul><li>c<ul><li>d</li></ul></li></ul></li></ul></li></ul><p>Text <b>bold</b> <a href='/x'>link</a> under_score</p></body></html>",
+                "T\n\nHead line\n=========\n\nSub\n---\n\n### Third\n\n* a\n  + b\n    - c\n      * d\n\nText **bold** [link](/x) under\\_score",
+            ),
+            ("Plain text page.\n\nSecond   paragraph with *stars* and_underscores.", "Plain text page.\nSecond paragraph with \\*stars\\* and\\_underscores."),
+            ("<h1></h1><h2>  </h2><ol><li>one</li><li>two</li></ol><table><tr><th>A</th></tr><tr><td>1</td></tr></table>", "1. one\n2. two\n\n| A |\n| --- |\n| 1 |"),
+            ("# Markdown heading\n\n- item one\n- item two\n", "# Markdown heading\n- item one\n- item two"),
+        ] {
+            assert_eq!(markdownify_defaults(html), expected, "{html}");
+        }
     }
 }

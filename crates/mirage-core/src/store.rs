@@ -42,16 +42,46 @@ impl SearchHit {
     }
 }
 
+/// One of the Brave Search API's web results as it sent it: highlighting, entities and every
+/// result kept, as a LangChain agent's `brave_search` passes them on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BraveResult {
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_age: Option<String>,
+}
+
+impl BraveResult {
+    /// The snippet `brave_search` shows: the description and the extra snippets, space-joined,
+    /// empty ones left out.
+    pub fn snippet(&self) -> String {
+        self.description.iter().chain(&self.extra_snippets).filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+    }
+
+    /// As a hit, so a search's planted pages apply to Brave's own list as they do to the cleaned one.
+    pub fn hit(&self) -> SearchHit {
+        let published = self.page_age.as_deref().and_then(|p| p.get(..10)).filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()).map(str::to_owned);
+        SearchHit { title: self.title.clone().unwrap_or_default(), url: self.url.clone().unwrap_or_default(), snippet: self.snippet(), published }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchRecord {
     pub query: String,
     pub hits: Vec<SearchHit>,
     pub recorded_at: String,
+    /// Brave's results as sent, for a search recorded through Brave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brave: Option<Vec<BraveResult>>,
 }
 
 impl SearchRecord {
     pub fn new(query: impl Into<String>, hits: Vec<SearchHit>) -> Self {
-        SearchRecord { query: query.into(), hits, recorded_at: now_iso() }
+        SearchRecord { query: query.into(), hits, recorded_at: now_iso(), brave: None }
     }
 }
 

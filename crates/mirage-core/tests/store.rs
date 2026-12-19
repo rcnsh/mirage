@@ -12,6 +12,7 @@ fn records() -> (SearchRecord, PageRecord) {
         query: "The  Lantern Keeper".into(),
         hits: vec![SearchHit { published: Some("2026-01-02".into()), ..SearchHit::new("T “q”", "https://x.org/a", "sé\n\t") }, SearchHit::new("U", "https://y.org", "z")],
         recorded_at: "2026-12-15T11:42:05+00:00".into(),
+        brave: None,
     };
     let page = PageRecord {
         content_type: Some("text/html".into()),
@@ -77,4 +78,21 @@ fn publishing_never_replaces_what_another_writer_put_first() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
     let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("search")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(leftovers.len(), 2, "no temporary files left behind: {leftovers:?}");
+}
+
+#[test]
+fn a_brave_search_keeps_braves_results_as_sent() {
+    let body = serde_json::json!({"web": {"results": [
+        {"title": "A &amp; B", "url": "https://a.org", "description": "x <strong>y</strong>", "extra_snippets": ["e1", "e2"], "page_age": "2026-01-02T00:00:00", "age": "January 2, 2026"},
+        {"title": "Ad", "url": "https://search.brave.com/x", "description": ""}
+    ]}});
+    let brave = mirage_core::live::brave_results(&body);
+    assert_eq!(brave.len(), 2, "unfiltered, where the cleaned hits drop the search engine's own page");
+    assert_eq!((brave[0].snippet(), brave[1].snippet()), ("x <strong>y</strong> e1 e2".to_owned(), String::new()));
+    assert_eq!(mirage_core::live::brave_hits(&body).len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let record = SearchRecord { brave: Some(brave), ..SearchRecord::new("q", mirage_core::live::brave_hits(&body)) };
+    snap.put_search(&record).unwrap();
+    assert_eq!(snap.get_search("q").unwrap(), Some(record));
 }

@@ -552,7 +552,7 @@ fn newest_stated(text: &str, now: NaiveDate) -> Option<NaiveDate> {
     crate::dates::stated(text, now).into_iter().max()
 }
 
-const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true };
+const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true, brave: false };
 
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
