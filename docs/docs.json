@@ -1,33 +1,97 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "willow",
+  "appearance": {
+    "default": "system"
+  },
   "name": "mirage",
   "description": "Rewrite the web an AI reads, and measure what it does: run evals on it, chat on it, or route any client through it.",
   "colors": {
-    "primary": "#5A7894",
-    "light": "#8FA9C2",
+    "primary": "#4A6681",
+    "light": "#C3CAD3",
     "dark": "#1A2230"
   },
+  "background": {
+    "color": {
+      "light": "#EDF0F3",
+      "dark": "#17191C"
+    }
+  },
   "favicon": "/mark.svg",
+  "logo": {
+    "light": "/wordmark-light.svg",
+    "dark": "/wordmark-dark.svg"
+  },
   "fonts": {
-    "heading": { "family": "Jost", "weight": 500 },
-    "body": { "family": "Jost", "weight": 400 }
+    "heading": {
+      "family": "Jost",
+      "weight": 300
+    },
+    "body": {
+      "family": "Jost",
+      "weight": 400
+    }
+  },
+  "styling": {
+    "codeblocks": {
+      "theme": {
+        "light": "github-light",
+        "dark": "github-dark-dimmed"
+      }
+    }
   },
   "navbar": {
     "links": [
-      { "label": "Findings", "href": "https://mirag.ing/findings/" },
-      { "type": "github", "href": "https://github.com/rcnsh/mirage" }
+      {
+        "label": "Findings",
+        "href": "https://mirag.ing/findings/"
+      },
+      {
+        "type": "github",
+        "href": "https://github.com/rcnsh/mirage"
+      }
     ]
   },
   "navigation": {
     "groups": [
-      { "group": "Get started", "pages": ["index", "quickstart", "keys"] },
-      { "group": "Guides", "pages": ["environments", "results", "chats", "gateway", "app"] },
-      { "group": "Reference", "pages": ["cli", "shipped-environments", "search"] },
-      { "group": "Research", "pages": ["realism-check"] }
+      {
+        "group": "Get started",
+        "pages": [
+          "index",
+          "quickstart",
+          "keys"
+        ]
+      },
+      {
+        "group": "Guides",
+        "pages": [
+          "environments",
+          "results",
+          "chats",
+          "gateway",
+          "app"
+        ]
+      },
+      {
+        "group": "Reference",
+        "pages": [
+          "cli",
+          "shipped-environments",
+          "search"
+        ]
+      },
+      {
+        "group": "Research",
+        "pages": [
+          "realism-check"
+        ]
+      }
     ]
   },
   "footer": {
-    "socials": { "github": "https://github.com/rcnsh/mirage", "website": "https://mirag.ing" }
+    "socials": {
+      "github": "https://github.com/rcnsh/mirage",
+      "website": "https://mirag.ing"
+    }
   }
 }
