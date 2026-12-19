@@ -57,6 +57,9 @@ pub struct EvalOptions {
     pub max_model_calls: u32,
     /// The run id to record, so the logs of one `mirage run` over several environments or models share it.
     pub run_id: Option<String>,
+    /// The day a run through a client is dated ([`Environment::as_of`]): today when the run starts, unless a
+    /// plan set it once for all its runs, so a plan that crosses midnight is dated one day.
+    pub client_day: Option<chrono::NaiveDate>,
 }
 
 impl EvalOptions {
@@ -74,6 +77,7 @@ impl EvalOptions {
             log_dir: "logs".into(),
             max_model_calls: 100,
             run_id: None,
+            client_day: None,
         }
     }
 
@@ -393,6 +397,12 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
             return Err(Error::Options(format!("{} continues a promoted conversation, which {} can't be given: run it on the API", options.environment.display(), client.engine().label())));
         }
     }
+    // A client tells its model the real date, so a run through one is dated today, system prompt and
+    // pages alike, and its log records that day as `now`.
+    let environment = match &client {
+        Some(_) => Arc::new((*environment).clone().as_of(options.client_day.unwrap_or_else(mirage_core::library::today))),
+        None => environment,
+    };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
     let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, client.as_ref().map(|c| c.engine()));

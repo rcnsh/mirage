@@ -178,12 +178,14 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         }
     };
     let run_id = mirage_inspect::short_uuid();
+    // One day for every run of the plan that goes through a client.
+    let client_day = mirage_core::library::today();
     let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let runs = plan.models.iter().map(|model| {
-            let options = plan.options(path, model, &run_id);
+            let options = EvalOptions { client_day: Some(client_day), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
             let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
             let progress: ProgressFn = Arc::new(move |event| {

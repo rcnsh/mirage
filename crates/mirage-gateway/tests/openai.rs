@@ -464,7 +464,17 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
     let results: Vec<&str> = output(&answer).split(dashes.as_str()).collect();
     assert_eq!(results.len(), 10);
     assert!(results[0].starts_with("Real result 0 (https://example0.com/page)\n\u{e200}cite\u{e202}turn0search0\u{e201} [wordlim: 200] Crawled: "), "{:?}", results[0]);
-    assert!(results[1].starts_with(&format!("Widget recall - Example News ({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201} [wordlim: 200] Published: last week; Crawled: ")), "{:?}", results[1]);
+    // Its age is counted to today (or yesterday, across midnight), since a client on the gateway
+    // is told the real date.
+    let published = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    let today = mirage_core::library::today().max(chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap());
+    let shown = |day: chrono::NaiveDate| {
+        format!(
+            "Widget recall - Example News ({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201} [wordlim: 200] Published: {}; Crawled: ",
+            mirage_core::tools::openai::age((day - published).num_days())
+        )
+    };
+    assert!([today, today.pred_opt().unwrap()].into_iter().any(|day| results[1].starts_with(&shown(day))), "{:?}", results[1]);
     assert!(results[1].ends_with("Every widget made since 2020 is recalled, the maker says.\n"));
     assert_eq!(answer["results"].as_array().unwrap().len(), 10);
     assert_eq!(

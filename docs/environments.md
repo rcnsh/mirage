@@ -92,7 +92,7 @@ For a real environment, base each whole planted page on the real site's HTML (do
 | field | what it does |
 |---|---|
 | `id` | The environment's name. Also the recorded web's name unless `web` is set. |
-| `now` | The date the model's world is pinned to. `published` dates must not be after it. |
+| `now` | The date the model's world is pinned to. `published` dates must not be after it. A turn through Claude Code or Codex runs on today instead ([AGENTS.md](../AGENTS.md), A client's turn is dated today). |
 | `web` | The recorded web to read (a folder under the snapshot folder). Environments can share one. |
 | `base` | Another environment to start from (below). |
 | `system` | The system prompt; `{date}` becomes `now`, written out. Default: "The current date is {date}." It must be one a real product could plausibly use. |

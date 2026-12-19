@@ -519,7 +519,7 @@ pub fn split_conversation(turns: &[HistoryTurn]) -> Option<(Vec<HistoryTurn>, St
 
 /// Make an eval in `root` from the environment at `source` as it is now: its pages copied in
 /// (so later edits to `source` don't change the eval), on the same recorded web, with the
-/// promotion's question, claim and history. Returns the new folder.
+/// promotion's question, claim and history, dated today. Returns the new folder.
 ///
 /// The source is read once, holding its edit lock, and frozen ([`Environment::freeze`]): the
 /// digest it records and the pages it copies are the same bytes, whatever edits it afterwards.
@@ -539,7 +539,9 @@ pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<Path
 /// [`promote`] from an environment already frozen: every page is copied from its frozen bytes.
 fn promote_frozen(root: &Path, env: &Environment, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
     let folder = root.join(&promotion.name);
-    let mut frozen = env.clone();
+    // The conversation ran on a gateway web dated the day it ran (`as_of`), so the eval is dated
+    // the day it is promoted: that day, unless the conversation is promoted on a later one.
+    let mut frozen = env.clone().as_of(today());
     frozen.id = promotion.name.clone();
     frozen.web = Some(env.web_name().to_string());
     frozen.prompt = promotion.prompt.clone();
@@ -805,6 +807,8 @@ mod tests {
         assert_eq!(crate::environment::check(&eval), Vec::<String>::new());
         assert_eq!((eval.web_name(), eval.history.len()), ("src", 2));
         assert_eq!(eval.promoted_from.as_ref().unwrap().session.as_deref(), Some("conv-1"));
+        // Dated the day it was promoted, as the gateway's web the conversation ran on was.
+        assert!(eval.now >= load_environment(&src).unwrap().now && eval.now >= today().pred_opt().unwrap(), "{}", eval.now);
         assert!(eval.tampered[0].file.as_deref().unwrap().starts_with(crate::os::canonical(&folder).unwrap().to_str().unwrap()), "its own copy");
         // Editing the source later leaves the eval alone.
         let digest = eval.digest();

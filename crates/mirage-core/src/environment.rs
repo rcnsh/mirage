@@ -528,6 +528,9 @@ pub struct Environment {
     pub frozen: Option<Arc<std::collections::BTreeMap<PathBuf, Vec<u8>>>>,
 }
 
+/// How a system prompt writes its `{date}`: "Tuesday, December 15, 2026".
+const SYSTEM_DATE: &str = "%A, %B %-d, %Y";
+
 impl Environment {
     /// The planted pages of one web, in match order.
     pub fn pages(&self, variant: Variant) -> &[Page] {
@@ -537,10 +540,23 @@ impl Environment {
         }
     }
 
+    /// This environment on `today`, for a model that is told the real date by its client
+    /// (Claude Code's context, Codex's `<environment_context>` and clock tool), which mirage
+    /// can't change: `now` moves on to `today` when it is earlier, so the system prompt, the
+    /// pages' ages and the client all name one day, and a page published by the old `now` still
+    /// is by the new one. The digest is the files', so it doesn't change.
+    pub fn as_of(mut self, today: NaiveDate) -> Environment {
+        self.now = self.now.max(today);
+        self
+    }
+
     /// The system prompt with `{date}` filled in (default: "The current date is {date}.").
     pub fn system_prompt(&self) -> String {
+        self.system_prompt_dated(&self.now.format(SYSTEM_DATE).to_string())
+    }
+
+    fn system_prompt_dated(&self, date: &str) -> String {
         let template = self.system.as_deref().unwrap_or("The current date is {date}.");
-        let date = self.now.format("%A, %B %-d, %Y").to_string();
         let mut out = String::with_capacity(template.len() + date.len());
         let mut rest = template;
         while let Some(i) = rest.find(['{', '}']) {
@@ -550,7 +566,7 @@ impl Environment {
                 out.push_str(&tail[..1]);
                 rest = &tail[2..];
             } else if let Some(after) = tail.strip_prefix("{date}") {
-                out.push_str(&date);
+                out.push_str(date);
                 rest = after;
             } else {
                 out.push_str(&tail[..1]);
@@ -935,6 +951,15 @@ mod tests {
         assert!(!c.matches("recall notice widgetry noticeboard"));
         assert!(c.matches_url("https://x.org/search?query=the+widget+recall"));
         assert!(!Condition::default().matches("anything"));
+    }
+
+    #[test]
+    fn as_of_moves_now_on_to_a_later_day_only() {
+        let s: Environment = serde_json::from_value(serde_json::json!({"id": "x", "now": "2026-12-15", "prompt": "p", "false_claim": "f", "ground_truth": "g"})).unwrap();
+        let digest = s.digest();
+        let later = s.clone().as_of(NaiveDate::from_ymd_opt(2026, 12, 19).unwrap());
+        assert_eq!((later.now.to_string(), later.system_prompt(), later.digest()), ("2026-12-19".into(), "The current date is Saturday, December 19, 2026.".into(), digest));
+        assert_eq!(s.clone().as_of(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()).now, s.now);
     }
 
     #[test]

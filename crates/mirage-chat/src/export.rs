@@ -221,7 +221,7 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     eval.metadata = Some(Map::from_iter([
         ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("chat".to_owned(), Value::from(chat.id.as_str())),
-        ("now".to_owned(), Value::from(environment.now.to_string())),
+        ("now".to_owned(), Value::from(chat.dated(environment).to_string())),
         ("engine".to_owned(), Value::from(chat.engine.as_str())),
         ("system".to_owned(), Value::from(chat.system.as_str())),
         // What the judge read; each sample says what its turns read.

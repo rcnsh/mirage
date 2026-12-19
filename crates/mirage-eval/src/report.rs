@@ -131,6 +131,9 @@ struct Measure {
     /// The judge prompt's digest ([`crate::scorer_digest`]); logs from before provenance have none.
     judge_prompt: Option<String>,
     digest: Option<String>,
+    /// The day the model's web was dated: the environment's `now`, or the day a run through a client ran
+    /// ([`mirage_core::Environment::as_of`]), when its pages' ages and system prompt were another day's.
+    now: Option<String>,
     chat: Option<String>,
 }
 
@@ -144,6 +147,7 @@ impl Measure {
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
+            now: text(metadata.and_then(|m| m.get("now"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
         }
     }
@@ -177,6 +181,11 @@ impl Measure {
         if others.iter().any(|o| o.digest != self.digest) {
             parts.push(format!("env {}", shown(|m| m.digest.as_deref())));
         }
+        // An API run keeps the environment's day and a client's run is dated the day it ran, so
+        // the day only tells apart rows the engine doesn't.
+        if others.iter().any(|o| o.now != self.now && o.engine == self.engine) {
+            parts.push(format!("dated {}", self.now.as_deref().unwrap_or("?")));
+        }
         if others.iter().any(|o| o.chat != self.chat) {
             parts.push(format!("chat {}", self.chat.as_deref().unwrap_or("-")));
         }
@@ -186,7 +195,7 @@ impl Measure {
 
 /// The table for a set of logs: one row per environment and model (the model without `anthropic/claude-`), one
 /// cell per web, the logs of one measurement pooled. Logs that measured differently (another judge, judge prompt,
-/// environment digest or chat) get rows of their own, labelled with what differs.
+/// environment digest, day or chat) get rows of their own, labelled with what differs.
 pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut rows: BTreeMap<(String, Measure), BTreeMap<String, Cell>> = BTreeMap::new();
     for log in logs {

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 indexmap.workspace = true
@@ -23,8 +24,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
-# The realism example dates its report.
-chrono.workspace = true
 mirage-core = { workspace = true, features = ["testing"] }
 # The realism example asks OpenAI's search service what `web.run` answers.
 reqwest.workspace = true

@@ -687,7 +687,12 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
 
     let calls = s.fake.calls();
     assert_eq!(calls.len(), 2, "one run of claude per sample");
-    let environment = mirage_core::load_environment(s.env.path()).unwrap();
+    // Claude Code tells its model the real date, so the run's system prompt names the day it ran
+    // (today, or yesterday when the test crossed midnight).
+    let today = mirage_core::library::today();
+    let loaded = mirage_core::load_environment(s.env.path()).unwrap();
+    let ran = calls[0].arg_after("--append-system-prompt").unwrap_or_default();
+    let environment = [today, today.pred_opt().unwrap()].into_iter().map(|day| loaded.clone().as_of(day)).find(|e| e.system_prompt() == ran).expect("the system prompt names the day it ran");
     let mut sessions = Vec::new();
     for call in &calls {
         assert_eq!(call.stdin, environment.prompt, "the environment's prompt is the turn's");

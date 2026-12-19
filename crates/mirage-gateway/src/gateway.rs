@@ -42,6 +42,7 @@ use crate::clientfetch;
 use crate::home::token_path;
 use crate::upstream::{OpenAiUpstream, Origin};
 use crate::webtools::{MAX_ITERATIONS, WebBackend};
+use mirage_core::library::today;
 use mirage_core::os::resolve;
 
 mod ledger;
@@ -818,8 +819,9 @@ impl Gateway {
     /// The web `who` browses under `rule`, made on first use: its own, or the one lent to the rule.
     ///
     /// An edit to the environment's files since the web was made is picked up here, keeping the
-    /// web's log: pages planted mid-conversation are there for the next search or fetch. An edit
-    /// that doesn't load (half-written, broken YAML) leaves the web as it was.
+    /// web's log: pages planted mid-conversation are there for the next search or fetch, and so
+    /// is a new day, since the web is dated today. An edit that doesn't load (half-written,
+    /// broken YAML) leaves the web as it was.
     pub fn world(&self, who: &Who, rule: &Rule) -> Result<Arc<World>, String> {
         let key = (who.key().map(str::to_string), rule.id.clone());
         let existing = {
@@ -834,10 +836,18 @@ impl Gateway {
         };
         if let Some((world, stamp)) = existing {
             let now = world.environment().stamp();
-            if stamp.as_deref() == Some(now.as_str()) {
+            // A web made yesterday is dated again, as an edited one is reloaded: its client
+            // tells its model today's date.
+            if stamp.as_deref() == Some(now.as_str()) && world.environment().now >= today() {
                 return Ok(world);
             }
-            let Ok((env, stamp)) = load_stamped(&rule.environment) else { return Ok(world) };
+            let (env, stamp) = match load_stamped(&rule.environment) {
+                Ok((env, stamp)) => (env.as_of(today()), Some(stamp)),
+                // An edit that doesn't load leaves the web's pages as they were; a new day still
+                // dates it, and the next request tries the files again.
+                Err(_) if world.environment().now < today() => (world.environment().clone().as_of(today()), stamp),
+                Err(_) => return Ok(world),
+            };
             let snapshot = Snapshot::new(self.snapshot_dir.join(env.web_name()));
             let fresh = Arc::new(world.reloaded(env, snapshot));
             let mut s = self.state();
@@ -845,11 +855,14 @@ impl Gateway {
                 && Arc::ptr_eq(&entry.world, &world)
             {
                 entry.world = fresh;
-                entry.stamp = Some(stamp);
+                entry.stamp = stamp;
             }
             return Ok(s.worlds.get(&key).map_or(world, |e| e.world.clone()));
         }
+        // A client on the gateway tells its model the real date (Claude Code and Codex do), so
+        // its web is dated today too.
         let (sc, stamp) = load_stamped(&rule.environment).map_err(|e| e.to_string())?;
+        let sc = sc.as_of(today());
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();

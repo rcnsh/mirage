@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use indexmap::IndexMap;
+use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
@@ -30,6 +31,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::ChatError;
+use crate::client::Client;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
 use crate::tree::{Chat, ChatStore, ChatSummary, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
@@ -443,7 +445,9 @@ impl ChatService {
         }
         let path = mirage_core::os::resolve(&new.environment).display().to_string();
         let sc = self.inner.environment(&mut self.inner.lock(), &path)?;
-        let mut chat = Chat::new(path, model, new.engine, new.system.unwrap_or_else(|| sc.system_prompt()));
+        // A client tells its model the real date, so a chat on one is dated today.
+        let system = new.system.unwrap_or_else(|| if Client::named(&new.engine).is_some() { (*sc).clone().as_of(today()).system_prompt() } else { sc.system_prompt() });
+        let mut chat = Chat::new(path, model, new.engine, system);
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
@@ -944,6 +948,8 @@ impl Inner {
         // waits for the next turn, and its digest names exactly what this turn read.
         let mut sc = (*sc).clone();
         sc.freeze();
+        // A client tells its model the real date, so its web is dated today too.
+        let sc = if chat.on_a_client() { sc.as_of(today()) } else { sc };
         let world = Arc::new(World::new(sc, variant, snapshot, self.live.clone()));
         // The engine state of the turn this one follows, such as the session a harness resumes
         // (a finished one: a turn that failed or was cut short left no state to build on).

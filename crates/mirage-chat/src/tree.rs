@@ -182,6 +182,24 @@ pub struct ChatSummary {
 }
 
 impl Chat {
+    /// The local day the chat was made: a chat on a client that tells its model the real date
+    /// was dated it ([`mirage_core::Environment::as_of`]), and its system prompt names it.
+    pub fn made_on(&self) -> chrono::NaiveDate {
+        chrono::DateTime::from_timestamp(self.created as i64, 0).map_or_else(mirage_core::library::today, |t| t.with_timezone(&chrono::Local).date_naive())
+    }
+
+    /// Whether the chat's engine is a client ([`Client::named`](crate::client::Client::named)),
+    /// so the chat was dated the day it was made rather than its environment's day.
+    pub fn on_a_client(&self) -> bool {
+        crate::client::Client::named(&self.engine).is_some()
+    }
+
+    /// The day the chat's web was dated: its environment's `now`, or for a chat on a client the
+    /// day it was made, when that is later.
+    pub fn dated(&self, environment: &mirage_core::Environment) -> chrono::NaiveDate {
+        if self.on_a_client() { environment.now.max(self.made_on()) } else { environment.now }
+    }
+
     pub fn new(environment: impl Into<String>, model: impl Into<String>, engine: impl Into<String>, system: impl Into<String>) -> Chat {
         let created = now();
         Chat {

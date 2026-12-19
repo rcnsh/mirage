@@ -538,7 +538,7 @@ fn digest(document: &Document) -> String {
 
 /// How long ago `days` was, as the service words a result's `Published:` and `Crawled:`
 /// ("today", "3 days ago", "last week", "2 months ago", "1.8 years ago").
-fn age(days: i64) -> String {
+pub fn age(days: i64) -> String {
     match days {
         ..=0 => "today".into(),
         1 => "yesterday".into(),

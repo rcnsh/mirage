@@ -112,9 +112,13 @@ impl Backend {
     }
 
     /// A new empty chat with another's environment, model, engine, starting web and system prompt.
+    /// A client chat's prompt as its environment dated it is dated again, for today, as a new
+    /// chat's is; a prompt the user wrote is copied as it is.
     pub fn chat_duplicate(&self, id: &str) -> Result<ChatView, String> {
         let old = self.chats().chat(id).map_err(err)?;
-        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, Some(old.system))
+        let dated =
+            old.on_a_client() && mirage_core::load_environment(&old.environment).is_ok_and(|env| [env.clone().as_of(old.dated(&env)).system_prompt(), env.system_prompt()].contains(&old.system));
+        self.chat_create(&old.environment, &old.model, &old.engine, &old.web, (!dated).then_some(old.system))
     }
 
     pub fn chat_rename(&self, id: &str, title: &str) -> Result<mirage_chat::Chat, String> {

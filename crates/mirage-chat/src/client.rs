@@ -54,6 +54,13 @@ impl Client {
         }
     }
 
+    /// The client whose chat engine is named `engine` (`claude-code`, `codex`), or none for
+    /// another engine. Both tell their model the real date, which no flag changes, so a chat on
+    /// either is dated the day it runs ([`mirage_core::Environment::as_of`]).
+    pub fn named(engine: &str) -> Option<Client> {
+        Client::ALL.into_iter().find(|client| client.name() == engine)
+    }
+
     /// The client as a judge's or a run's engine.
     pub const fn engine(self) -> JudgeEngine {
         match self {

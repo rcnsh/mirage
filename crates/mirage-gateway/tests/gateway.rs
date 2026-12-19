@@ -58,8 +58,9 @@ async fn armed_search_is_served_from_the_fake_web() {
     // Upstream sees mirage's client clone, never the server tool.
     assert_eq!(first["tools"], json!([web_search_tool()]));
     assert_eq!(first["system"], recorded()["request"]["system"]);
-    // The model reads exactly what `mirage run` would give it.
-    let world = World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None);
+    // The model reads exactly what `mirage run` would give it, on the day it runs: a client on the
+    // gateway tells its model the real date, so its web is dated today.
+    let world = World::new(h.env.load().as_of(mirage_core::library::today()), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None);
     let expected = dump_result(&anthropic::search_result(&world.search(QUERY, None).await));
     assert_eq!(second["messages"].as_array().unwrap().last().unwrap(), &json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": expected}]}));
 

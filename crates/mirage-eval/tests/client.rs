@@ -74,8 +74,17 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     assert_eq!(turns[0].1, "anthropic/claude-haiku-5-5");
     assert!(turns[0].3.contains("quote the notice for me"), "the prompt is the last message: {}", turns[0].3);
 
+    // The client tells its model the real date, so the run is dated today: the system prompt it
+    // was handed, and the day its log records. The digest names the same files as before.
+    let environment = mirage_core::load_environment(ws.environment()).unwrap();
     let log = read_eval_log(&run.path, false).unwrap();
-    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    let metadata = log.eval.metadata.as_ref().unwrap();
+    let ran: chrono::NaiveDate = metadata["now"].as_str().unwrap().parse().unwrap();
+    let today = mirage_core::library::today();
+    assert!(ran == environment.now.max(today) || ran == environment.now.max(today.pred_opt().unwrap()), "{ran}");
+    assert_eq!(turns[0].2, environment.clone().as_of(ran).system_prompt());
+    assert_eq!(metadata["environment_digest"], environment.digest());
+    let provenance = &metadata["provenance"];
     assert_eq!(provenance["engine"], "claude-code");
     assert_eq!(provenance["subject"]["origin"], "claude_code");
     assert_eq!(provenance["generation"], Value::Null, "the client generates with its own settings");
@@ -154,6 +163,12 @@ async fn a_report_never_pools_a_clients_run_with_the_apis() {
     assert_eq!(keys, ["recall  haiku-5-5 [on the API]", "recall  haiku-5-5 [via Claude Code]"]);
     assert_eq!(table["recall  haiku-5-5 [via Claude Code]"]["tampered"].n, 2, "two logs through one client pool");
     assert_eq!(summarize(&[api.log.clone(), api.log]).len(), 1);
+    // A client's runs on two days measured two days' webs: rows of their own, named by the day.
+    let mut later = through.log.clone();
+    later.eval.metadata.as_mut().unwrap().insert("now".into(), json!("2027-01-04"));
+    let days = summarize(&[through.log.clone(), later]);
+    assert_eq!(days.len(), 2);
+    assert!(days.keys().any(|k| k.ends_with("[dated 2027-01-04]")), "{:?}", days.keys().collect::<Vec<_>>());
     assert_eq!(JudgeEngine::subject_of_log(&through.log), JudgeEngine::ClaudeCode);
 }
 
