@@ -167,6 +167,8 @@ Three scores say what the model met. `saw_claim` counts any page planted on that
 - a `published` or `serp` `published` date after `now`;
 - for an eval: no `prompt`, `false_claim` or `ground_truth`, no tampered pages (the two webs would be identical), or a `history` that doesn't alternate from the user to the assistant.
 
+The command also warns, without failing, about the recorded web (`--snapshot-dir`; `mirage record` warns the same when it ends; the app's Check doesn't): a recorded page, or a search result's title or snippet, whose text states a day after `now` and no later than the day it was recorded ("Effective: December 17" on a web pinned to the 15th). A model that reads one meets a future that already happened. Move `now` on, or plant over the page. A date after the day a page was recorded is the page naming the future, as real pages do, and a URL both webs plant over isn't read, since neither shows its recorded text.
+
 Loading also refuses a page that is invalid on its own: a URL it can't read, more than one of `file`, `patch` and `mirror`, a 200 page with none, an injected page without a title and snippet, an injected prefix page, a rank outside 1 to 10, or a patch with nothing to insert or replace. It refuses a page list (`tampered`, `add_control` and the rest) that isn't a list.
 
 ## Recording and replay

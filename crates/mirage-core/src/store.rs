@@ -166,6 +166,21 @@ impl Snapshot {
         }
     }
 
+    /// Every recorded search, in no order. A record that can't be read is left out.
+    pub fn searches(&self) -> impl Iterator<Item = SearchRecord> + '_ {
+        self.records("search")
+    }
+
+    /// Every recorded page, in no order. A record that can't be read is left out.
+    pub fn pages(&self) -> impl Iterator<Item = PageRecord> + '_ {
+        self.records("pages")
+    }
+
+    fn records<T: for<'de> Deserialize<'de>>(&self, kind: &str) -> impl Iterator<Item = T> + '_ {
+        let files = std::fs::read_dir(self.root.join(kind)).into_iter().flatten().flatten();
+        files.filter(|f| f.path().extension().is_some_and(|e| e == "json")).filter_map(move |f| self.read(&f.path()).ok().flatten())
+    }
+
     /// The recorded results for `query` (matched after [`normalize_query`]). An error means a
     /// record is there but can't be read.
     pub fn get_search(&self, query: &str) -> Result<Option<SearchRecord>, StoreError> {

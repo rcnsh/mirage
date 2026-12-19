@@ -108,10 +108,13 @@ enum Command {
         #[arg(long = "dir", default_value = "environments")]
         base: PathBuf,
     },
-    /// Check an environment: its files exist, selectors parse, dates fit, and an eval has what a run needs.
+    /// Check an environment: its files exist, selectors parse, dates fit, and an eval has what a run needs. Also
+    /// warns about recorded results and pages dated after its `now`.
     Check {
         #[arg(value_parser = existing_path)]
         environment: PathBuf,
+        #[arg(long, default_value = "snapshots")]
+        snapshot_dir: PathBuf,
     },
     /// Capture the real web for the environment's seed queries, once.
     Record {
@@ -487,7 +490,7 @@ fn web_name(web: Web) -> String {
 async fn dispatch(command: Command) -> CliResult {
     match command {
         Command::New { name, base } => eval::new(&name, &base),
-        Command::Check { environment } => eval::check(&environment),
+        Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
         Command::Run { environments, models, engine, epochs, variants, judge, judge_engine, offline, max_connections, log_dir, snapshot_dir } => {

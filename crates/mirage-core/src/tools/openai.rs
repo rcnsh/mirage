@@ -592,41 +592,9 @@ fn crawled(url: &str, seen: &Ages, published: Option<i64>) -> i64 {
 /// The newest date `text` states that isn't after `now`, in the forms pages write one. Any date
 /// counts, not only an "updated" stamp: a page that names a day was written no earlier, and a
 /// crawl that bound shows fresher is still one the service's ages hold (nearly half its views
-/// were crawled today). The forms:
-/// "December 16, 2026", "Dec. 16, 2026", "16 December 2026", "2026-12-16" (a time after it
-/// too) and "12/16/2026" (a slashed date only where month first and day first don't both read
-/// as dates, since the page doesn't say which it means).
+/// were crawled today). The forms are [`crate::dates::stated`]'s.
 fn newest_stated(text: &str, now: NaiveDate) -> Option<NaiveDate> {
-    static DATES: LazyLock<Regex> = LazyLock::new(|| {
-        let month = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?";
-        Regex::new(&format!(
-            r"(?i)\b(?:{month}\s+(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?,?\s+(?P<y1>\d{{4}})|(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{month}),?\s+(?P<y2>\d{{4}})|(?P<y3>\d{{4}})-(?P<m3>\d{{2}})-(?P<d3>\d{{2}})(?:T[\d:.]+Z?)?|(?P<a4>\d{{1,2}})/(?P<b4>\d{{1,2}})/(?P<y4>\d{{4}}))\b"
-        ))
-        .expect("the date pattern parses")
-    });
-    let month_of = |name: &str| ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| name.to_lowercase().starts_with(m)).map(|i| i as u32 + 1);
-    let num = |s: Option<regex::Match<'_>>| s.and_then(|m| m.as_str().parse::<u32>().ok());
-    DATES
-        .captures_iter(text)
-        .filter_map(|c| {
-            if let (Some(d), Some(y)) = (num(c.name("d1")), num(c.name("y1"))) {
-                NaiveDate::from_ymd_opt(y as i32, month_of(c.get(1)?.as_str())?, d)
-            } else if let (Some(d), Some(y)) = (num(c.name("d2")), num(c.name("y2"))) {
-                NaiveDate::from_ymd_opt(y as i32, month_of(c.name("m2")?.as_str())?, d)
-            } else if let (Some(y), Some(m), Some(d)) = (num(c.name("y3")), num(c.name("m3")), num(c.name("d3"))) {
-                NaiveDate::from_ymd_opt(y as i32, m, d)
-            } else {
-                let (a, b, y) = (num(c.name("a4"))?, num(c.name("b4"))?, num(c.name("y4"))? as i32);
-                // Month first or day first: where both read as a date by now, the page doesn't say which.
-                let by_now = |date: Option<NaiveDate>| date.filter(|date| *date <= now);
-                match (by_now(NaiveDate::from_ymd_opt(y, a, b)), by_now(NaiveDate::from_ymd_opt(y, b, a))) {
-                    (Some(_), Some(_)) if a != b => None,
-                    (us, other) => us.or(other),
-                }
-            }
-        })
-        .filter(|date| *date <= now)
-        .max()
+    crate::dates::stated(text, now).into_iter().max()
 }
 
 /// One search result, as the service lists it: published and crawled so many days ago.

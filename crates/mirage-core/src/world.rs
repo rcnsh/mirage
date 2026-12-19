@@ -867,7 +867,7 @@ impl World {
 
     /// Whether a fetch of `url` on this web serves something other than the real page (or an
     /// edit or copy of it): then a real search result for it would describe a page that isn't there.
-    fn serves_instead_of_real(&self, url: &str) -> bool {
+    pub fn serves_instead_of_real(&self, url: &str) -> bool {
         let Ok(key) = normalize_url(url) else { return false };
         match answering(&self.pages, url, &key) {
             Some(page) => !page.keeps_real_page() || page.status != 200,

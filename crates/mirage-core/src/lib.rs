@@ -4,6 +4,7 @@
 //! The modules ported from the Python version (gone since `1c2fe35`) reproduce what it showed the
 //! model, byte for byte where the recorded baseline (`goldens/`) can check it.
 
+pub mod dates;
 pub mod edit;
 pub mod environment;
 mod html;

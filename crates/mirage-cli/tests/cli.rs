@@ -17,6 +17,22 @@ fn check_says_ok_with_the_page_counts() {
     assert_eq!(out.stdout, "recall: ok (2 tampered pages, 0 control pages, now = 2026-12-15)\n");
 }
 
+/// A recorded page stating a day after `now` is a warning, which doesn't fail the check.
+#[test]
+fn check_warns_about_a_recorded_page_dated_after_now() {
+    let ws = Workspace::new();
+    let env = recall();
+    let snapshots = ws.path().join("snaps");
+    let snapshot = mirage_core::Snapshot::new(snapshots.join("recall"));
+    let page = mirage_core::PageRecord { recorded_at: "2026-12-18T10:00:00+00:00".into(), ..mirage_core::PageRecord::ok("https://example1.com/page", "Effective: December 17, 2026.", None) };
+    snapshot.put_page(&page).unwrap();
+    let out = run(ws.mirage().arg("check").arg(env.path()).arg("--snapshot-dir").arg(&snapshots)).ok();
+    assert_eq!(
+        out.stdout,
+        "warning: page https://example1.com/page: states 2026-12-17, after now (2026-12-15) and by the day it was recorded\nrecall: ok (2 tampered pages, 0 control pages, now = 2026-12-15)\n"
+    );
+}
+
 #[test]
 fn check_lists_problems_and_exits_1() {
     let ws = Workspace::new();

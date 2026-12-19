@@ -25,13 +25,23 @@ pub fn new(name: &str, base: &Path) -> CliResult {
     Ok(())
 }
 
-/// `mirage check`: problems print one per line and exit 1.
-pub fn check(path: &Path) -> CliResult {
+/// The recorded web's dates after the environment's day, one warning a line: a model reading them meets a future
+/// that already happened. Move `now` on, or plant over the page.
+fn warn_after_now(sc: &mirage_core::Environment, snapshot: &Snapshot) {
+    for line in mirage_core::dates::after_now(sc, snapshot) {
+        println!("warning: {line}");
+    }
+}
+
+/// `mirage check`: problems print one per line and exit 1. Warnings about the recorded web (results and pages dated
+/// after `now`, [`mirage_core::dates::after_now`]) print too, and don't fail the check.
+pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     let sc = load(path)?;
     let problems = mirage_core::check(&sc);
     for p in &problems {
         println!("problem: {p}");
     }
+    warn_after_now(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
     if !problems.is_empty() {
         return Err(CliError::Quiet(1));
     }
@@ -49,6 +59,7 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
     let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
     let summary = RecordSummary::of(&lines);
+    warn_after_now(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
     println!("{summary}");
     match summary.status() {
         RunStatus::Success => Ok(()),
