@@ -890,7 +890,7 @@ fn run_spec(models: &[&str], epochs: u32) -> RunSpec {
 }
 
 fn made_job(id: &str, spec: JobSpec, status: JobStatus, summary: Option<&str>) -> JobInfo {
-    let mut job = JobInfo::new(id, spec.clone(), spec.command("mirage", Shell::native(), Some(mirage_core::SearchProvider::Keyless)));
+    let mut job = JobInfo::new(id, spec.clone(), spec.command("mirage", Shell::native(), Some(mirage_core::SearchProvider::Keyless), &[]));
     job.status = status;
     job.exit_code = status.exit_code();
     job.summary = summary.map(str::to_owned);
@@ -1021,7 +1021,7 @@ fn settings(s: &mut State) {
     base(s, Screen::Settings);
     let f = &mut s.settings;
     f.fill(&Settings::default());
-    f.keys = KeyState::default().with(crate::settings::KeyKind::OpenAi, crate::settings::KeySource::Store);
+    f.keys = KeyState::default().with_saved(crate::settings::KeyKind::OpenAi, &["personal", "work"], Some("work"));
     f.shell_upstream = "https://api.anthropic.com".into();
     f.default_folders = Some(Folders { environments: "/Users/me/mirage/environments".into(), snapshots: "/Users/me/mirage/snapshots".into(), logs: "/Users/me/mirage/logs".into() });
     f.cli = Some(Ok(crate::cli_link::CliStatus::Missing { other: None }));

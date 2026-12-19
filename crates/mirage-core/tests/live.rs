@@ -1,7 +1,8 @@
 //! Real searches and a real fetch: ignored, since they reach the network, and the Brave and
 //! Serper ones spend API credit.
 
-use mirage_core::live::api_key;
+use mirage_core::keys::Selection;
+use mirage_core::live::search_with;
 use mirage_core::{Live, Search, SearchHit, SearchProvider, WebLive};
 
 fn check(hits: &[SearchHit]) {
@@ -10,6 +11,12 @@ fn check(hits: &[SearchHit]) {
     }
     assert!(hits.len() >= 3);
     assert!(hits.iter().all(|h| h.url.starts_with("http") && !h.title.is_empty() && !h.title.contains("<strong>") && !h.snippet.contains("<strong>")));
+}
+
+fn keyed(provider: SearchProvider) -> Search {
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let keys = Selection::defaults(&mirage_core::home::mirage_home(&env));
+    search_with(provider, &keys, |name| env.get(name).cloned()).expect("its key, in its variable or the keys file").0
 }
 
 #[tokio::test]
@@ -22,16 +29,14 @@ async fn keyless_search_returns_hits() {
 #[tokio::test]
 #[ignore = "reaches the network; run with --ignored"]
 async fn brave_search_returns_hits() {
-    let key = api_key(SearchProvider::Brave.key().unwrap()).expect("a Brave Search API key");
-    let hits = WebLive::new(Search::Brave(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
+    let hits = WebLive::new(keyed(SearchProvider::Brave)).search("Project Gutenberg public domain ebooks").await.unwrap();
     check(&hits);
 }
 
 #[tokio::test]
 #[ignore = "reaches the network; run with --ignored"]
 async fn serper_search_returns_hits() {
-    let key = api_key(SearchProvider::Serper.key().unwrap()).expect("a Serper API key");
-    let hits = WebLive::new(Search::Serper(Some(key))).search("Project Gutenberg public domain ebooks").await.unwrap();
+    let hits = WebLive::new(keyed(SearchProvider::Serper)).search("Project Gutenberg public domain ebooks").await.unwrap();
     check(&hits);
 }
 

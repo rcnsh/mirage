@@ -1,5 +1,4 @@
-//! Where mirage keeps its state (`MIRAGE_HOME`, else `~/.mirage`), the control token, and the
-//! upstream a gateway calls by default.
+//! The control token in mirage's home, and the upstream a gateway calls by default.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,19 +13,7 @@ pub fn process_env() -> HashMap<String, String> {
     std::env::vars().collect()
 }
 
-/// Absolute, because paths under it (the CA) are handed to clients running in other directories.
-pub fn mirage_home(env: &HashMap<String, String>) -> PathBuf {
-    let home = || env.get("HOME").map(PathBuf::from).or_else(std::env::home_dir).unwrap_or_default();
-    let path = match env.get("MIRAGE_HOME").filter(|v| !v.is_empty()) {
-        Some(v) if v == "~" => home(),
-        Some(v) => match v.strip_prefix("~/") {
-            Some(rest) => home().join(rest),
-            None => PathBuf::from(v),
-        },
-        None => home().join(".mirage"),
-    };
-    mirage_core::os::resolve(&path)
-}
+pub use mirage_core::home::mirage_home;
 
 pub fn token_path(home: &Path) -> PathBuf {
     home.join("token")

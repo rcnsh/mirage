@@ -643,17 +643,17 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
 /// `None` when the provider's key isn't set; the counts are the queries it gave no usable answer for, and those
 /// left out because the pinned day had passed when they were, or would have been, recorded.
 async fn provider_pairs(o: &Options, provider: SearchProvider, pairs: &[Pair]) -> Res<Option<(Vec<Pair>, usize, usize)>> {
-    let key = match provider.key() {
-        Some(k) => match mirage_core::live::api_key(k) {
-            Some(key) => Some(key),
-            None => return Ok(None),
-        },
-        None => None,
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let keys = mirage_core::keys::Selection::defaults(&mirage_core::home::mirage_home(&env));
+    let search = match mirage_core::live::search_with(provider, &keys, |name| env.get(name).cloned()) {
+        Ok((search, _)) => search,
+        Err(mirage_core::SearchConfigError::NoKey { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     let name = provider_name(provider);
     let dir = o.cache.join("search").join(name);
     let now = recorded_on(&dir)?;
-    let live: Arc<dyn Live> = Arc::new(WebLive::new(provider.with_key(key)));
+    let live: Arc<dyn Live> = Arc::new(WebLive::new(search));
     let world = World::new(bare_environment("realism", &now), Variant::Control, Snapshot::new(dir), Some(live));
     let mut out = Vec::new();
     let (mut failed, mut late) = (0, 0);

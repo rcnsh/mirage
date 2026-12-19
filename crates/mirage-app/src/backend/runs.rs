@@ -8,19 +8,23 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mirage_chat::{Client, EngineSubject};
+use mirage_core::keys::Source;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
+use mirage_model::Provider;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
-use crate::settings;
+use crate::settings::{self, KeyKind};
 
 type RunClients = Vec<(String, Arc<dyn ClientSubject>)>;
+
+type KeysUsed = Vec<(KeyKind, Source)>;
 
 impl Backend {
     fn runs(&self) -> Arc<Runs> {
@@ -122,9 +126,36 @@ impl Backend {
         self.job(&id)
     }
 
-    fn create_job(&self, spec: JobSpec, search: Option<&Search>) -> (String, CancellationToken) {
-        let command = spec.command(&read(&self.0.program), Shell::native(), search.map(Search::provider));
+    fn create_job(&self, spec: JobSpec, search: Option<&Search>, keys: &KeysUsed) -> (String, CancellationToken) {
+        let saved: Vec<(KeyKind, String)> = keys.iter().filter_map(|(kind, source)| if let Source::File(name) = source { Some((*kind, name.clone())) } else { None }).collect();
+        let command = spec.command(&read(&self.0.program), Shell::native(), search.map(Search::provider), &saved);
         self.0.jobs.create(spec, command)
+    }
+
+    /// Never a key. `providers` are the ones whose models mirage calls itself for the job.
+    fn keys_used(&self, providers: impl IntoIterator<Item = Provider>, search: Option<&Search>) -> KeysUsed {
+        let keys = self.keys();
+        let mut used = KeysUsed::new();
+        for provider in providers {
+            let kind = settings::model_key(provider).kind;
+            let source = match keys.in_use(kind) {
+                Some(name) => Source::File(name.to_owned()),
+                None if self.0.model.unavailable(provider).is_none() => Source::Environment,
+                // No credentials at all: its calls fail, and there is nothing to record.
+                None => continue,
+            };
+            if !used.iter().any(|(k, _)| *k == kind) {
+                used.push((kind, source));
+            }
+        }
+        if let Some(kind) = search.filter(|search| search.key().is_some()).and_then(|search| search.provider().key()) {
+            match (keys.source(kind), keys.in_use(kind)) {
+                (Some(settings::KeySource::File), Some(name)) => used.push((kind, Source::File(name.to_owned()))),
+                (Some(settings::KeySource::Env), _) => used.push((kind, Source::Environment)),
+                _ => {}
+            }
+        }
+        used
     }
 
     fn run_clients(&self, models: &[String], engines: &[JudgeEngine]) -> Result<RunClients, String> {
@@ -148,17 +179,21 @@ impl Backend {
         // Pinned for the whole run: a key, the shell's credentials or the search changing in
         // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
         let pinned = self.0.live.pinned();
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, engines, judge.judging.engine)), run.live.then_some(&pinned.0));
+        let on_api = run.models.iter().zip(&engines).filter(|(_, engine)| **engine == JudgeEngine::Api).map(|(model, _)| model.as_str());
+        let judged_on_api = (judge.judging.engine == JudgeEngine::Api).then_some(judge.judging.model.as_str());
+        let providers: Vec<Provider> = on_api.chain(judged_on_api).filter_map(|model| mirage_model::names::resolve(model).ok()).map(|(provider, _)| provider).collect();
+        let keys = self.keys_used(providers, run.live.then_some(&pinned.0));
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, engines, judge.judging.engine)), run.live.then_some(&pinned.0), &keys);
         let b = self.clone();
         let job = id.clone();
         let writing = Writers::start(&self.0.writers, &run.log_dir);
-        self.0.rt.spawn(async move { b.run_job(&job, run, clients, judge, pinned, cancel, writing).await });
+        self.0.rt.spawn(async move { b.run_job(&job, run, clients, judge, pinned, keys, cancel, writing).await });
         id
     }
 
     /// `writing` lists it as writing logs until just before the job ends.
     #[allow(clippy::too_many_arguments)]
-    async fn run_job(&self, id: &str, run: RunPlan, clients: RunClients, judge: Judged, (search, web): (Search, Arc<dyn Live>), cancel: CancellationToken, writing: Writing) {
+    async fn run_job(&self, id: &str, run: RunPlan, clients: RunClients, judge: Judged, (search, web): (Search, Arc<dyn Live>), keys: KeysUsed, cancel: CancellationToken, writing: Writing) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
@@ -176,6 +211,10 @@ impl Backend {
         if run.live {
             // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
             deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));
+        }
+        if !keys.is_empty() {
+            // As `mirage run` records it.
+            deps.provenance.insert("keys".into(), Value::Object(keys.iter().map(|(kind, source)| (kind.as_str().to_owned(), source.to_json())).collect()));
         }
         let (lines, job) = (jobs.clone(), id.to_owned());
         // Each run's events as they are, beside the lines: its row on Runs follows them.
@@ -205,7 +244,8 @@ impl Backend {
         let snapshots = self.folders().snapshots;
         let chosen = self.settings().web.search;
         let (search, web) = self.0.live.pinned();
-        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: snapshots.clone() }, Some(&search));
+        let keys = self.keys_used([], Some(&search));
+        let (id, cancel) = self.create_job(JobSpec::Record { environment: folder.clone(), snapshot_dir: snapshots.clone() }, Some(&search), &keys);
         let jobs = self.0.jobs.clone();
         let job = id.clone();
         self.0.rt.spawn(async move {
@@ -243,7 +283,7 @@ impl Backend {
         let url = server.url();
         let spec = JobSpec::Preview { environment: folder, web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
         let search = s.web.record.then(|| self.search());
-        let (id, cancel) = self.create_job(spec, search.as_ref());
+        let (id, cancel) = self.create_job(spec, search.as_ref(), &KeysUsed::new());
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
         let (jobs, job) = (self.0.jobs.clone(), id.clone());

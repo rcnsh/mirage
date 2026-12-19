@@ -170,7 +170,6 @@ fn run_calls_each_model_on_its_providers_api() {
     assert!(judged.iter().all(|r| r["model"] == "claude-haiku-5-5"));
 }
 
-#[cfg(unix)] // only the tests with fake clients read a log back
 fn log_in(dir: &std::path::Path) -> mirage_inspect::EvalLog {
     let logs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert_eq!(logs.len(), 1, "{logs:?}");
@@ -262,6 +261,40 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
     for dir in ["codex", "api", "none"] {
         assert!(!ws.path().join(dir).exists(), "no log was started");
     }
+
+    // A keys file that can't say whether the API has a key stops Automatic; an engine named needs nothing of it.
+    std::fs::create_dir_all(ws.home()).unwrap();
+    let keys = ws.home().join("keys.toml");
+    // Written private, as mirage writes it, so reading it has nothing to say about its permissions.
+    let save = |text: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&keys, text).unwrap();
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let automatic = |dir: &str| run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", dir]).args(common));
+    save("[anthropic.a]\nkey = \"1\"\n[anthropic.b]\nkey = \"2\"\n");
+    let unclear = automatic("unclear");
+    assert_eq!(unclear.code, 1, "{}", unclear.stderr);
+    assert!(unclear.stderr.starts_with("Error: haiku-5-5: 2 Anthropic API keys are saved (a, b) and none is the default in "), "{}", unclear.stderr);
+    assert!(unclear.stderr.trim_end().ends_with("keys.toml: name one with --key anthropic=NAME, or mark one default = true"), "{}", unclear.stderr);
+    save("[anthropic.a\nkey = \"sk-ant-secret\"\n");
+    let broken = automatic("broken");
+    assert_eq!(broken.code, 1, "{}", broken.stderr);
+    assert!(
+        broken.stderr.starts_with("Error: haiku-5-5: can't read the keys file ") && broken.stderr.contains("keys.toml: line 1 isn't TOML (") && !broken.stderr.contains("secret"),
+        "{}",
+        broken.stderr
+    );
+    assert!(!ws.path().join("unclear").exists() && !ws.path().join("broken").exists(), "no log was started");
+    let named = run(ws
+        .mirage()
+        .env("PATH", common::path_with(&bin))
+        .arg("run")
+        .arg(env.path())
+        .args(["-m", "haiku-5-5", "--engine", "claude-code", "--judge-engine", "claude-code", "--log-dir", "named"])
+        .args(common))
+    .ok();
+    assert!(named.stderr.contains("[recall haiku-5-5] success: 2/2 samples"), "{}", named.stderr);
 }
 
 #[test]
@@ -379,6 +412,47 @@ fn run_refuses_an_unknown_variant_and_missing_credentials() {
     let no_key = run(ws.mirage().arg("run").arg(env.path()).arg("--offline"));
     assert_eq!(no_key.code, 1);
     assert!(no_key.stderr.contains("no Anthropic credentials"), "{}", no_key.stderr);
+}
+
+#[test]
+fn run_takes_a_saved_key_by_name_and_records_where_each_key_came_from() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let env = recall();
+    let run_with = |extra: &[&str]| {
+        run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", "logs", "--judge", "haiku-5-5"]).args(extra))
+    };
+    let malformed = run_with(&["--key", "work"]);
+    assert_eq!(malformed.code, 2, "{}", malformed.stderr);
+    assert!(malformed.stderr.contains("write it as PROVIDER=NAME"), "{}", malformed.stderr);
+    let twice = run_with(&["--key", "anthropic=a", "--key", "anthropic=b"]);
+    assert_eq!(twice.code, 2, "{}", twice.stderr);
+    assert!(twice.stderr.contains("Invalid value for '--key': anthropic is given two keys (a, b); a command uses one"), "{}", twice.stderr);
+    let no_file = run_with(&["--key", "anthropic=lab"]);
+    assert_eq!(no_file.code, 1, "{}", no_file.stderr);
+    assert!(
+        no_file.stderr.starts_with("Error: --key anthropic=lab: ") && no_file.stderr.trim_end().ends_with("keys.toml has no Anthropic API key called lab (it has no Anthropic API key)"),
+        "{}",
+        no_file.stderr
+    );
+    std::fs::create_dir_all(ws.home()).unwrap();
+    std::fs::write(ws.home().join("keys.toml"), "[anthropic.work]\nkey = \"sk-ant-saved\"\n").unwrap();
+    let unknown = run_with(&["--key", "anthropic=lab"]);
+    assert!(unknown.stderr.trim_end().ends_with("has no Anthropic API key called lab (its Anthropic API keys are work)"), "{}", unknown.stderr);
+    // The same flag on `mirage chat`, before its subcommand only, and on `mirage record`.
+    let chat = run(ws.mirage().args(["chat", "--key", "openai=lab", "list"]));
+    assert!(chat.code == 1 && chat.stderr.contains("has no OpenAI API key called lab"), "{}", chat.stderr);
+    let after = run(ws.mirage().args(["chat", "--key", "openai=lab", "list", "--key", "anthropic=work"]));
+    assert!(after.code == 2 && after.stderr.contains("unexpected argument '--key'"), "{}", after.stderr);
+    let record = run(ws.mirage().arg("record").arg(env.path()).args(["--key", "brave=lab"]));
+    assert!(record.code == 1 && record.stderr.contains("has no Brave Search API key called lab"), "{}", record.stderr);
+    assert!(api.requests.lock().unwrap().is_empty(), "nothing was called");
+    assert!(!format!("{}{}", unknown.stderr, unknown.stdout).contains("sk-ant-saved"));
+
+    run_with(&[]).ok();
+    assert_eq!(api.requests.lock().unwrap().len(), 6, "the environment's key, at the environment's base URL");
+    let log = log_in(&ws.path().join("logs"));
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["keys"], serde_json::json!({"anthropic": {"source": "environment"}}));
 }
 
 #[test]

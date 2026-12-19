@@ -57,7 +57,6 @@ fn offline() -> Outside {
         client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
         client_judge: Arc::new(|_, _, _| Arc::new(mirage_model::ScriptedModel::default())),
         listen: Listen::InProcess,
-        credentials: rune::credentials::Credentials::memory(),
         login_item: Arc::new(MemoryLoginItem::default()),
         env: HashMap::new(),
         shell_env: Arc::new(|| None),
@@ -1237,6 +1236,75 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     assert_eq!(asked(&clients), [3, 3]);
 }
 
+#[test]
+fn accounts_saves_lists_and_picks_a_providers_keys() {
+    use mirage_app::screens::settings::{self, Tab};
+    use mirage_app::settings::KeyKind;
+    let mut app = App::new(Settings::default(), (1280.0, 1400.0), Screen::Settings);
+    app.act(|s| settings::open(s, Tab::Accounts));
+    app.run_all();
+    let at = KeyKind::Anthropic.index();
+    let saved = |app: &App, kind: KeyKind| mirage_core::keys::Keys::load(&app.backend.keys_path()).unwrap().of(kind).iter().map(|k| (k.name.clone(), k.key.clone())).collect::<Vec<_>>();
+    let in_use = |app: &App| app.backend.keys().in_use(KeyKind::Anthropic).map(str::to_owned);
+    let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text).unwrap_or_default();
+    let shows = |app: &App, text: &str| app.texts().iter().any(|t| t == text);
+    let pair = |name: &str, key: &str| (name.to_owned(), key.to_owned());
+    assert!(said(&app, "settings-anthropic-file").ends_with("keys.toml, readable by you alone."), "{}", said(&app, "settings-anthropic-file"));
+    assert!(app.rt.find("settings-anthropic-saved").is_none(), "nothing saved yet");
+
+    app.click("settings-anthropic-save");
+    assert!(shows(&app, "Paste the Anthropic API key first"), "{:?}", app.texts());
+    app.act(|s| s.settings.key_edits[at] = rune::TextEdit::new(" sk-ant-one "));
+    app.click("settings-anthropic-save");
+    app.run_all();
+    assert_eq!(saved(&app, KeyKind::Anthropic), [pair("main", "sk-ant-one")], "a first key is called main unless it is named");
+    assert_eq!((said(&app, "settings-anthropic-status"), shows(&app, "Anthropic API key main saved.")), ("saved".to_owned(), true), "{:?}", app.texts());
+    assert!(app.rt.find("settings-anthropic-saved-main").is_some() && app.rt.find("settings-anthropic-default-main").is_none());
+    assert_eq!(app.rt.state.settings.key_edits[at].text, "", "the field clears once the key is saved");
+
+    app.act(|s| s.settings.key_edits[at] = rune::TextEdit::new("sk-ant-two"));
+    app.click("settings-anthropic-save");
+    assert!(shows(&app, "Give the key a name"), "{:?}", app.texts());
+    app.act(|s| s.settings.key_names[at] = rune::TextEdit::new("My Work"));
+    app.click("settings-anthropic-save");
+    assert!(app.texts().iter().any(|t| t.starts_with("A key's name is lowercase letters, digits and hyphens")), "{:?}", app.texts());
+    assert_eq!((app.rt.state.settings.key_edits[at].text.as_str(), saved(&app, KeyKind::Anthropic).len()), ("sk-ant-two", 1));
+    app.act(|s| s.settings.key_names[at] = rune::TextEdit::new("work"));
+    app.click("settings-anthropic-save");
+    app.run_all();
+    assert_eq!(saved(&app, KeyKind::Anthropic), [pair("main", "sk-ant-one"), pair("work", "sk-ant-two")]);
+    assert_eq!((in_use(&app).as_deref(), said(&app, "settings-anthropic-status").as_str()), (Some("main"), "main in use"), "the key in use stays in use");
+    assert!(app.rt.find("settings-anthropic-default-work").is_some() && app.rt.find("settings-anthropic-default-main").is_none(), "only the other one can be made the default");
+
+    app.click("settings-anthropic-default-work");
+    app.run_all();
+    assert_eq!((in_use(&app).as_deref(), said(&app, "settings-anthropic-status").as_str()), (Some("work"), "work in use"));
+    assert!(shows(&app, "Anthropic API key work is the default now."), "{:?}", app.texts());
+    app.click("settings-anthropic-remove-work");
+    app.run_all();
+    assert_eq!((saved(&app, KeyKind::Anthropic), in_use(&app).as_deref()), (vec![pair("main", "sk-ant-one")], Some("main")), "the one left is in use");
+    assert_eq!(saved(&app, KeyKind::OpenAi), [], "the other provider's keys are its own");
+    assert!(!app.texts().iter().any(|t| t.contains("sk-ant-")), "no key is ever shown");
+
+    // Edited by hand while another tab shows: Accounts reads it again as it comes into view.
+    std::fs::write(app.backend.keys_path(), "[openai.lab]\nkey = \"sk-lab\"\n").unwrap();
+    app.click("settings-tabs/segments/segment0");
+    app.click("settings-tabs/segments/segment4");
+    app.run_all();
+    assert!(app.rt.find("settings-openai-saved-lab").is_some() && app.rt.find("settings-anthropic-saved").is_none(), "{:?}", app.texts());
+    std::fs::write(app.backend.keys_path(), "[openai.lab]\nkey = sk-unquoted\n").unwrap();
+    app.click("settings-tabs/segments/segment0");
+    app.click("settings-tabs/segments/segment4");
+    app.run_all();
+    assert!(app.rt.find("settings-keys-error").is_some(), "{:?}", app.texts());
+    app.act(|s| s.settings.key_edits[at] = rune::TextEdit::new("sk-ant-three"));
+    app.click("settings-anthropic-save");
+    app.run_all();
+    assert_eq!(std::fs::read_to_string(app.backend.keys_path()).unwrap(), "[openai.lab]\nkey = sk-unquoted\n");
+    assert_eq!(app.rt.state.settings.key_edits[at].text, "sk-ant-three", "what was pasted stays for another try");
+    assert!(!app.texts().iter().any(|t| t.contains("sk-unquoted")), "the file's text is never quoted: {:?}", app.texts());
+}
+
 /// Accounts asks each client whether it is signed in when the tab comes into view and on Check
 /// again, one asking at a time, and says what the client said; a new chat on a client that said
 /// it isn't signed in says so under its picker.
@@ -1524,38 +1592,33 @@ fn a_stream_whose_thread_cant_start_says_why() {
     }
 }
 
-/// A provider whose only credentials are a key in the credential store (saved in Settings on an
-/// earlier launch), read after the model list was first fetched: the window is up while startup
-/// still waits on the login shell, so the first list says the provider has no credentials. Once
-/// the engine has the key the list is fetched again, whatever screen shows, so the Run sheet's
-/// check (`Models::callable`) stops refusing the provider's models.
+/// The window is up while startup still waits on the login shell, which holds the provider's only
+/// credentials, so the first model list says it has none. Once the engine has them the list is
+/// fetched again, whatever screen shows, so the Run sheet's check (`Models::callable`) stops
+/// refusing the provider's models.
 #[test]
-fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
+fn credentials_the_shell_brings_after_the_first_model_list_make_the_provider_callable() {
     use mirage_app::backend::NoList;
-    use mirage_app::settings::KeyKind;
     use mirage_model::Provider;
     const WHY: &str = "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Accounts";
     let home = tempfile::tempdir().unwrap();
     let mut settings = Settings::default();
     settings.gateway.start_on_open = false;
     settings.web.record = false;
-    let credentials = rune::credentials::Credentials::memory();
-    credentials.write_account(mirage_core::os::KEY_SERVICE, KeyKind::Anthropic.account(), b"sk-ant-test").unwrap();
     // As the real `client_for`: Anthropic's calls need its key or the environment's credentials.
     let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
-    let models: mirage_app::backend::outside::Models = Arc::new(move |provider, key, _| match (provider, key) {
-        (Provider::Anthropic, None) => Err(WHY.to_owned()),
+    let models: mirage_app::backend::outside::Models = Arc::new(move |provider, key, env| match (provider, key) {
+        (Provider::Anthropic, None) if !env.contains_key("ANTHROPIC_API_KEY") => Err(WHY.to_owned()),
         _ => Ok(ModelCalls::to(scripted.clone())),
     });
-    // The login shell is slow to answer, which holds startup before the keys are read.
     let (answer, shell) = std::sync::mpsc::channel::<()>();
     let shell = Mutex::new(shell);
     let shell_env: mirage_app::backend::outside::ShellEnv = Arc::new(move || {
         let _ = shell.lock().unwrap().recv();
-        None
+        Some(HashMap::from([("ANTHROPIC_API_KEY".to_owned(), "sk-ant-shell".to_owned())]))
     });
     let options = Options { home: home.path().to_path_buf(), repo: None, settings: Some(settings) };
-    let backend = Backend::start(options, Outside { models, credentials, shell_env, ..offline() }).unwrap();
+    let backend = Backend::start(options, Outside { models, shell_env, ..offline() }).unwrap();
     assert!(!backend.started());
     let inbox: Arc<Mutex<Vec<Update>>> = Arc::default();
     let sink = inbox.clone();
@@ -1577,7 +1640,7 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
     });
     app.run_all();
     let anthropic = |app: &App| app.rt.state.models.providers().iter().find(|p| p.provider == Provider::Anthropic).map(|p| p.list.clone());
-    assert_eq!(anthropic(&app), Some(Err(NoList::NoCredentials(WHY.into()))), "no key is read yet");
+    assert_eq!(anthropic(&app), Some(Err(NoList::NoCredentials(WHY.into()))), "the shell hasn't answered yet");
     assert!(app.rt.state.models.callable("haiku-5-5").is_err());
     app.act(|s| {
         s.on_tick();
@@ -1586,7 +1649,7 @@ fn a_key_read_after_the_first_model_list_makes_the_provider_callable() {
 
     answer.send(()).unwrap();
     assert!(backend.wait_started(std::time::Duration::from_secs(10)));
-    assert_eq!(backend.uncredentialed(), [], "the engine has the key");
+    assert_eq!(backend.uncredentialed(), [], "the engine has the credentials");
     // What the ticker posts once the first start is done (`app.rs`): the reload, then its tick.
     let b = backend.clone();
     app.act(move |s| {

@@ -17,7 +17,7 @@ use mirage_gateway::GatewayHandle;
 use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
 use super::outside::{ClientEngine, ModelCalls, Models, Web};
-use crate::settings::{KeyKind, Keys};
+use crate::settings::{Keys, model_key};
 
 /// A router over one client per provider. A provider with no credentials has no client: a call to
 /// one of its models fails saying which key to add, and the others' are called all the same.
@@ -34,7 +34,7 @@ struct Current {
 
 impl Current {
     fn of(models: &Models, keys: &Keys, env: &HashMap<String, String>) -> Current {
-        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, models(provider, keys.get(KeyKind::for_provider(provider)), env))).collect();
+        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, models(provider, keys.get(model_key(provider).kind), env))).collect();
         let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
             Ok(calls) => router.with(*provider, calls.model.clone()),
             // No client: every call for the provider fails this way, a pinned copy's too.

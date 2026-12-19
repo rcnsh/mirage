@@ -2,8 +2,8 @@
 //! [`Backend::start`](super::Backend::start) as one [`Outside`].
 //!
 //! [`Outside`] has no `Default`, and [`Outside::system`] is the only way this crate hands out the
-//! real ones, so an engine started without it cannot reach the network, the credential store or
-//! the login item. Only the app's `main` and `tests/live.rs` call it, which a test here checks.
+//! real ones, so an engine started without it cannot reach the network or the login item. Only
+//! the app's `main` and `tests/live.rs` call it, which a test here checks.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,6 @@ use mirage_gateway::home::process_env;
 use mirage_model::names::API_URL;
 use mirage_model::{Auth, ClientConfig, Model, ModelList, Provider, openai};
 use rune::LoginItemStatus;
-use rune::credentials::Credentials;
 
 use crate::settings::model_key;
 use crate::shellenv;
@@ -174,7 +173,6 @@ pub struct Outside {
     pub client_sign_in: ClientSignIn,
     pub client_judge: ClientJudges,
     pub listen: Listen,
-    pub credentials: Credentials,
     pub login_item: Arc<dyn LoginItem>,
     /// Less other tools' variables where a login shell is read ([`shellenv::launch_env`]): those
     /// are the shell's alone. Mirage's own (`MIRAGE_*`) and the rest win over the shell's.
@@ -201,7 +199,6 @@ impl Outside {
             }),
             client_judge: Arc::new(|client, home, env| Arc::new(ClientJudge::new(client, home, env.clone()))),
             listen: Listen::Ports,
-            credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
             env: shellenv::launch_env(process_env()),
             shell_env: Arc::new(|| shellenv::login_shell_env(Duration::from_secs(10))),
@@ -213,7 +210,7 @@ impl Outside {
 fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
     let key = key.map(str::trim).filter(|k| !k.is_empty());
     let var = |name: &str| env.get(name).cloned();
-    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Accounts", model_key(provider).title);
+    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Accounts", model_key(provider).kind.title());
     match provider {
         Provider::Anthropic => {
             let config = match key {
@@ -230,13 +227,6 @@ fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, Strin
             openai::Client::new(config).map(ApiClient::OpenAi).map_err(|e| e.to_string())
         }
     }
-}
-
-/// For the `mirage` command this executable doubles as (`mirage_core::live::set_key_reader`), so
-/// it reads search keys where the app saved them on every platform.
-pub fn stored_key(account: &str) -> Option<String> {
-    let found = Credentials::system().read_account(mirage_core::os::KEY_SERVICE, account).ok()??;
-    String::from_utf8(found.secret().to_vec()).ok()
 }
 
 #[cfg(test)]
@@ -302,7 +292,7 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 17] = [
+        let real: [(&str, &[&str]); 16] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
@@ -318,7 +308,6 @@ mod tests {
             (".ask_models(", &[HERE]),
             (".ask_sign_in(", &[HERE]),
             ("ClientJudge::new(", &[HERE]),
-            ("Credentials::system(", &[HERE]),
             ("login_item::", &[HERE]),
             ("login_shell_env(", &[HERE, "src/shellenv.rs"]),
             ("process_env(", &[HERE]),

@@ -125,8 +125,8 @@ impl Models {
         }
     }
 
-    /// The keys are read after the window opens (the login shell, a Keychain prompt), so the first
-    /// list may say a provider has no credentials when the engine goes on to read its key.
+    /// The login shell's environment is read after the window opens, so the first list may say a
+    /// provider has no credentials when the engine goes on to get them from the shell.
     pub fn outdated(&self, uncredentialed: &[Provider]) -> bool {
         self.providers().iter().any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
     }

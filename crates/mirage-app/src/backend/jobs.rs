@@ -15,6 +15,8 @@ use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
 use mirage_eval::{PlanOutcome, Progress, RecordSummary, RunPlan, RunStatus, Totals};
 use mirage_gateway::clientenv::Shell;
 use tokio::sync::watch;
+
+use crate::settings::KeyKind;
 use tokio_util::sync::CancellationToken;
 
 /// Output lines kept per job: a long run's oldest go first. Line numbers stay as they were, so a
@@ -146,11 +148,13 @@ impl JobSpec {
     }
 
     /// `program` is as the shell already reads it. `search` goes in as `MIRAGE_SEARCH`, since a
-    /// shell's own default could search elsewhere; never a key: the command reads the saved one,
-    /// or the shell's.
-    pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>) -> String {
+    /// shell's own default could search elsewhere. `keys` are the saved keys the job called with,
+    /// by name, never a key.
+    pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>, keys: &[(KeyKind, String)]) -> String {
         let search = search.map(|p| shell.prefix("MIRAGE_SEARCH", p.as_str())).unwrap_or_default();
-        let line = std::iter::once(program.to_owned()).chain(self.args().iter().map(|a| quote(shell, a))).collect::<Vec<_>>().join(" ");
+        // A preview takes no `--key`: `mirage preview` reads the file's default.
+        let keys = keys.iter().filter(|_| !matches!(self, JobSpec::Preview { .. })).flat_map(|(kind, name)| ["--key".to_owned(), format!("{}={name}", kind.as_str())]);
+        let line = std::iter::once(program.to_owned()).chain(self.args().into_iter().chain(keys).map(|a| quote(shell, &a))).collect::<Vec<_>>().join(" ");
         format!("{search}{line}")
     }
 }
@@ -675,15 +679,15 @@ mod tests {
     fn a_run_copies_as_the_whole_plan_in_the_platforms_shell() {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
-            spec.command("mirage", Shell::Posix, None),
+            spec.command("mirage", Shell::Posix, None, &[]),
             "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --engine api --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
         let mixed = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::Api], ..run_spec() };
-        assert!(JobSpec::Run(mixed).command("mirage", Shell::Posix, None).contains(" --engine auto "), "one flag can't name two engines");
+        assert!(JobSpec::Run(mixed).command("mirage", Shell::Posix, None, &[]).contains(" --engine auto "), "one flag can't name two engines");
         let through = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::ClaudeCode], ..run_spec() };
-        assert!(JobSpec::Run(through).command("mirage", Shell::Posix, None).contains(" --engine claude-code "));
-        let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None);
+        assert!(JobSpec::Run(through).command("mirage", Shell::Posix, None, &[]).contains(" --engine claude-code "));
+        let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None, &[]);
         assert!(ps.starts_with("& 'C:\\Program Files\\Mirage\\mirage-app.exe' run '/Users/me/My Envs/it''s here' /lib/b"), "{ps}");
         assert!(ps.contains("--log-dir '/data/my logs'"), "{ps}");
     }
@@ -693,10 +697,15 @@ mod tests {
         let mut r = run_spec();
         r.live = true;
         let run = JobSpec::Run(r);
-        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave)).starts_with("MIRAGE_SEARCH=brave mirage run "));
-        assert!(run.command("mirage", Shell::PowerShell, Some(SearchProvider::Serper)).starts_with("$env:MIRAGE_SEARCH = 'serper'; mirage run "));
-        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Keyless)).starts_with("MIRAGE_SEARCH=keyless mirage record "), "a shell's other default doesn't apply");
-        assert!(!JobSpec::Run(run_spec()).command("mirage", Shell::Posix, None).contains("MIRAGE_SEARCH"), "offline: nothing searched");
+        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &[]).starts_with("MIRAGE_SEARCH=brave mirage run "));
+        assert!(run.command("mirage", Shell::PowerShell, Some(SearchProvider::Serper), &[]).starts_with("$env:MIRAGE_SEARCH = 'serper'; mirage run "));
+        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Keyless), &[]).starts_with("MIRAGE_SEARCH=keyless mirage record "), "a shell's other default doesn't apply");
+        assert!(!JobSpec::Run(run_spec()).command("mirage", Shell::Posix, None, &[]).contains("MIRAGE_SEARCH"), "offline: nothing searched");
+        let keys = [(KeyKind::Anthropic, "work".to_owned()), (KeyKind::Brave, "main".to_owned())];
+        assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).ends_with(" --log-dir '/data/my logs' --key anthropic=work --key brave=main"));
+        assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys[1..]).ends_with(" --key brave=main"));
+        let preview = JobSpec::Preview { environment: "/e/a".into(), web: Variant::Tampered, snapshot_dir: "/s".into(), live: true };
+        assert!(!preview.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).contains("--key"), "mirage preview takes none");
     }
 
     #[test]
@@ -704,7 +713,7 @@ mod tests {
         let mut r = run_spec();
         r.environments = vec![r"C:\Users\me\envs\hp".into()];
         r.log_dir = r"D:\logs".into();
-        let ps = JobSpec::Run(r).command("mirage", Shell::PowerShell, None);
+        let ps = JobSpec::Run(r).command("mirage", Shell::PowerShell, None, &[]);
         assert!(ps.starts_with(r"mirage run 'C:\Users\me\envs\hp' -m"), "{ps}");
         assert!(ps.contains(r"--log-dir 'D:\logs'"), "{ps}");
     }

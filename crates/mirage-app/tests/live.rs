@@ -20,10 +20,10 @@ fn require_live() {
     assert_eq!(std::env::var("MIRAGE_LIVE").as_deref(), Ok("1"), "needs MIRAGE_LIVE=1: spends a few haiku calls");
 }
 
-/// The real outside, with the credential store and login item in memory (no saved keys read, no
-/// login registration) and no login shell read, since the tests start from one.
+/// The real outside, with the login item in memory (no login registration) and no login shell
+/// read, since the tests start from one. Each test's home is a temp folder, so no saved key is read.
 fn live() -> Outside {
-    Outside { credentials: rune::credentials::Credentials::memory(), login_item: Arc::new(MemoryLoginItem::default()), shell_env: Arc::new(|| None), ..Outside::system() }
+    Outside { login_item: Arc::new(MemoryLoginItem::default()), shell_env: Arc::new(|| None), ..Outside::system() }
 }
 const ENVIRONMENT: &str = "hp-public-domain";
 

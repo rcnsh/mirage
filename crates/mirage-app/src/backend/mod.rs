@@ -31,7 +31,6 @@ use mirage_core::{Live, Search};
 use mirage_eval::Runs;
 use mirage_gateway::home::mirage_home;
 use mirage_model::Model;
-use rune::credentials::Credentials;
 use tokio_util::sync::CancellationToken;
 
 use crate::settings::{self, Folders, KeyKind, Keys, Settings};
@@ -82,12 +81,16 @@ struct Inner {
     model: Arc<SettingsModel>,
     live: Arc<SearchLive>,
     search_sync: Mutex<()>,
-    keys_loaded: AtomicBool,
+    /// Held from a read of the keys file to `use_keys`, and across an edit. Bridge calls and startup
+    /// run on different threads: two edits at once would each save over the other's, and an older
+    /// read applied after a newer save would put a removed key back in use.
+    keys_sync: Mutex<()>,
+    /// The login shell's environment has been read (or couldn't be).
+    shell_read: AtomicBool,
     clients: ClientEngines,
     client_models: ClientModels,
     client_sign_in: ClientSignIn,
     client_judge: ClientJudges,
-    credentials: Credentials,
     login_item: Arc<dyn LoginItem>,
     executable: Executable,
     chats: RwLock<ChatService>,
@@ -139,8 +142,8 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl Backend {
-    /// Starts the runtime and the services; the shell's environment, the keys and the gateway
-    /// follow on a thread of their own, so this returns at once.
+    /// The shell's environment and the gateway follow on a thread of their own, so this returns
+    /// at once.
     pub fn start(options: Options, outside: Outside) -> Result<Backend, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread().thread_name("mirage-engine").enable_all().build().map_err(|e| format!("can't start the async runtime: {e}"))?;
         let rt = runtime.handle().clone();
@@ -154,12 +157,13 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, credentials, login_item, env, shell_env, executable } = outside;
+        let Outside { models, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
-        // No key is read yet: until the credential store answers, each provider's calls go
-        // where the environment's credentials for it say.
-        let model = Arc::new(SettingsModel::new(models, &Keys::default(), &env));
-        let live = Arc::new(SearchLive::new(web, search_for(&settings, &Keys::default(), false)));
+        // Read before the login shell, so saved keys are in use from the first call and the first
+        // model list.
+        let keys = settings::read_keys(&options.home, &env);
+        let model = Arc::new(SettingsModel::new(models, &keys, &env));
+        let live = Arc::new(SearchLive::new(web, search_for(&settings, &keys, false)));
         let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
@@ -178,16 +182,16 @@ impl Backend {
             settings: RwLock::new(settings),
             settings_error,
             env: RwLock::new(Arc::new(env)),
-            keys: RwLock::new(Keys::default()),
+            keys: RwLock::new(keys),
             model,
             live,
             search_sync: Mutex::new(()),
-            keys_loaded: AtomicBool::new(false),
+            keys_sync: Mutex::new(()),
+            shell_read: AtomicBool::new(false),
             clients,
             client_models,
             client_sign_in,
             client_judge,
-            credentials,
             login_item,
             executable,
             chats: RwLock::new(chats),
@@ -213,10 +217,8 @@ impl Backend {
         Ok(backend)
     }
 
-    /// The slow part of starting: the shell's environment, the gateway, then the keys. The gateway
-    /// needs no key (clients bring their own auth, and the live recorder takes the search key
-    /// whenever it arrives), so it starts before the credential store is read: the macOS Keychain
-    /// can hold that read on a prompt (a key saved by another program, or a rebuilt app).
+    /// The keys are read again after the shell's environment, since the shell can hold a search's
+    /// key and each provider's credentials.
     fn startup(&self, shell_env: &ShellEnv) {
         let shell = shell_env();
         {
@@ -239,8 +241,12 @@ impl Backend {
             self.settle_gateway(became, true);
         }
         self.refresh_program();
-        let env = self.env();
-        self.use_keys(settings::read_keys(&self.0.credentials, &env));
+        self.0.shell_read.store(true, Ordering::SeqCst);
+        {
+            // Applied even when the keys are unchanged: the shell's environment and `shell_read` are new.
+            let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
+            self.use_keys(settings::read_keys(&self.0.home, &self.env()));
+        }
         self.0.started.set();
     }
 
@@ -248,7 +254,6 @@ impl Backend {
         let env = self.env();
         self.0.model.update(&keys, &env);
         write(&self.0.keys, keys);
-        self.0.keys_loaded.store(true, Ordering::SeqCst);
         self.sync_search();
     }
 
@@ -257,7 +262,7 @@ impl Backend {
     /// one to run always sees the latest of each.
     fn sync_search(&self) {
         let _sync = self.0.search_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let search = search_for(&self.settings(), &self.keys(), self.0.keys_loaded.load(Ordering::SeqCst));
+        let search = search_for(&self.settings(), &self.keys(), self.0.shell_read.load(Ordering::SeqCst));
         self.0.live.set(search);
     }
 
@@ -498,14 +503,46 @@ impl Backend {
         }
     }
 
-    pub fn set_key(&self, kind: KeyKind, value: Option<&str>) -> Result<(), String> {
-        settings::write_key(&self.0.credentials, kind, value)?;
-        let mut keys = self.keys();
-        let value = value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
-        // A search key removed from the credential store falls back to the shell's, as reading does.
-        keys.set(kind, settings::found_key(&self.env(), kind, value));
-        self.use_keys(keys);
-        Ok(())
+    /// The file is read again first, so a hand edit made since isn't lost, and one that doesn't
+    /// read is never written over.
+    fn edit_keys<T>(&self, change: impl FnOnce(&mut mirage_core::keys::Keys) -> Result<T, String>) -> Result<T, String> {
+        let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = mirage_core::keys::edit(&self.keys_path(), change)?;
+        self.read_keys_again();
+        Ok(done)
+    }
+
+    pub fn keys_path(&self) -> PathBuf {
+        mirage_core::keys::path(self.home())
+    }
+
+    /// `true` when it took the place of a key already called `name`.
+    pub fn save_key(&self, kind: KeyKind, name: &str, key: &str) -> Result<bool, String> {
+        self.edit_keys(|keys| keys.put(kind, name, key))
+    }
+
+    pub fn remove_key(&self, kind: KeyKind, name: &str) -> Result<(), String> {
+        self.edit_keys(|keys| if keys.remove(kind, name) { Ok(()) } else { Err(format!("no {} is called {name}", kind.title())) })
+    }
+
+    pub fn set_default_key(&self, kind: KeyKind, name: &str) -> Result<(), String> {
+        self.edit_keys(|keys| keys.set_default(kind, name))
+    }
+
+    /// True when reading the file again changed anything.
+    pub fn reload_keys(&self) -> bool {
+        let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.read_keys_again()
+    }
+
+    /// Under `keys_sync`.
+    fn read_keys_again(&self) -> bool {
+        let keys = settings::read_keys(self.home(), &self.env());
+        let changed = keys != self.keys();
+        if changed {
+            self.use_keys(keys);
+        }
+        changed
     }
 
     /// Stops jobs (an eval's log closes as cancelled), Inspect View and the gateway, then the
@@ -533,12 +570,12 @@ impl Backend {
     }
 }
 
-/// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
-/// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
-/// results the user didn't choose.
-fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
+/// A key only the login shell holds arrives with its environment, so until that is read a chosen
+/// search with no key yet waits for it (its searches fail and nothing is recorded) rather than
+/// recording keyless results the user didn't choose.
+fn search_for(settings: &Settings, keys: &Keys, shell_read: bool) -> Search {
     let chosen = settings.web.search;
-    if !keys_loaded && KeyKind::for_search(chosen).is_some() {
+    if !shell_read && KeyKind::for_search(chosen).is_some_and(|kind| keys.get(kind).is_none()) {
         return chosen.with_key(None);
     }
     settings.search(keys)
@@ -636,7 +673,6 @@ mod tests {
 
     use mirage_chat::{ChatEvent, ChatStore, Engine};
     use mirage_core::live::BoxFuture;
-    use mirage_core::os::KEY_SERVICE;
     use mirage_core::{LiveError, PageRecord, SearchHit, SearchProvider, Variant, load_environment};
     use mirage_eval::judges::{JudgeChoice, JudgeWith};
     use mirage_gateway::Target;
@@ -702,7 +738,6 @@ mod tests {
             client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
             client_judge: Arc::new(|_, _, _| Arc::new(ScriptedModel::default())),
             listen: Listen::InProcess,
-            credentials: Credentials::memory(),
             login_item: Arc::new(MemoryLoginItem::default()),
             env: HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), DOWN.to_owned())]),
             shell_env: Arc::new(|| None),
@@ -821,7 +856,8 @@ mod tests {
         let mut s = b.settings();
         let mut brave = s.clone();
         brave.web.search = SearchProvider::Brave;
-        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the keys are read, Brave waits for its key");
+        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the shell is read, Brave waits for a key it may hold");
+        assert_eq!(search_for(&brave, &Keys::default().with(KeyKind::Brave, "b"), false), Search::Brave(Some("b".into())), "a saved key needs no waiting");
         assert_eq!(search_for(&brave, &Keys::default(), true), Search::Keyless);
         let mut serper = s.clone();
         serper.web.search = SearchProvider::Serper;
@@ -840,11 +876,11 @@ mod tests {
         s.web.search = SearchProvider::Brave;
         assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Search, Status::Done)]));
         assert_eq!(b.search(), Search::Keyless, "Brave without a key stays keyless");
-        b.set_key(KeyKind::Brave, Some("k")).unwrap();
+        b.save_key(KeyKind::Brave, "main", "k").unwrap();
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key arriving turns Brave on");
-        b.set_key(KeyKind::Brave, None).unwrap();
+        b.remove_key(KeyKind::Brave, "main").unwrap();
         assert_eq!(b.search(), Search::Keyless, "and removing it falls back");
-        b.set_key(KeyKind::Brave, Some("k")).unwrap();
+        b.save_key(KeyKind::Brave, "main", "k").unwrap();
         s.web.search = SearchProvider::Keyless;
         b.apply_settings(s).unwrap();
         assert_eq!(b.search(), Search::Keyless, "a saved key doesn't keep Brave on once Yahoo (no key) is picked");
@@ -853,30 +889,62 @@ mod tests {
     }
 
     #[test]
-    fn a_keyed_search_waits_for_its_key_until_the_keys_are_read() {
-        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut o = options(home.path(), repo.path());
-        if let Some(s) = &mut o.settings {
-            s.web.search = SearchProvider::Brave;
-        }
-        let credentials = Credentials::memory();
-        credentials.write_account(KEY_SERVICE, KeyKind::Brave.account(), b" k ").unwrap();
-        // The login shell is slow to answer, which holds startup before the keys are read.
-        let (answer, shell) = std::sync::mpsc::channel::<()>();
-        let shell = Mutex::new(shell);
-        let shell_env: ShellEnv = Arc::new(move || {
-            let _ = shell.lock().unwrap().recv();
-            Some(HashMap::from([("FROM_THE_SHELL".to_owned(), "1".to_owned())]))
+    fn saved_keys_are_in_use_at_once_and_a_search_waits_only_for_the_shells_key() {
+        let slow_shell = |with: &'static [(&'static str, &'static str)]| {
+            let (answer, shell) = std::sync::mpsc::channel::<()>();
+            let shell = Mutex::new(shell);
+            let shell_env: ShellEnv = Arc::new(move || {
+                let _ = shell.lock().unwrap().recv();
+                Some(with.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect())
+            });
+            (answer, shell_env)
+        };
+        let on_brave = |home: &Path, repo: &Path| {
+            let mut o = options(home, repo);
+            if let Some(s) = &mut o.settings {
+                s.web.search = SearchProvider::Brave;
+            }
+            o
+        };
+        type Asked = Vec<(Provider, Option<String>)>;
+        let asked: Arc<Mutex<Asked>> = Arc::default();
+        let models: Models = Arc::new({
+            let asked = asked.clone();
+            move |provider, key, _| {
+                asked.lock().unwrap().push((provider, key.map(str::to_owned)));
+                Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))
+            }
         });
-        let b = Backend::start(o, Outside { credentials, shell_env, ..offline() }).unwrap();
+
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = \" k \"\n[anthropic.main]\nkey = \"sk-ant-saved\"\n").unwrap();
+        let (answer, shell_env) = slow_shell(&[("FROM_THE_SHELL", "1"), ("BRAVE_API_KEY", "from-the-shell")]);
+        let b = Backend::start(on_brave(home.path(), repo.path()), Outside { models, shell_env, ..offline() }).unwrap();
         assert!(!b.started());
-        assert_eq!(b.search(), Search::Brave(None), "Brave waits for its key");
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the file holds, trimmed, before the shell has answered");
+        assert_eq!(b.keys().in_use(KeyKind::Anthropic), Some("main"));
+        assert_eq!(asked.lock().unwrap().first(), Some(&(Provider::Anthropic, Some("sk-ant-saved".to_owned()))), "the first client made is the saved key's");
+        answer.send(()).unwrap();
+        wait_started(&b);
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "and the saved key still wins over the shell's");
+        assert_eq!(b.env().get("FROM_THE_SHELL").map(String::as_str), Some("1"), "the shell's environment is merged in");
+        assert_eq!(b.env().get("ANTHROPIC_BASE_URL"), None, "a provider's variable is the shell's alone, and the shell has none");
+        b.shutdown();
+
+        // No saved key: the shell may hold one, so Brave waits for the shell rather than search keyless.
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (answer, shell_env) = slow_shell(&[("BRAVE_API_KEY", "from-the-shell")]);
+        let b = Backend::start(on_brave(home.path(), repo.path()), Outside { shell_env, ..offline() }).unwrap();
+        assert_eq!((b.started(), b.search()), (false, Search::Brave(None)), "Brave waits for its key");
         assert_eq!(b.keys(), Keys::default());
         answer.send(()).unwrap();
         wait_started(&b);
-        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the store holds, trimmed");
-        assert_eq!(b.env().get("FROM_THE_SHELL").map(String::as_str), Some("1"), "the shell's environment is merged in");
-        assert_eq!(b.env().get("ANTHROPIC_BASE_URL"), None, "a provider's variable is the shell's alone, and the shell has none");
+        assert_eq!(b.search(), Search::Brave(Some("from-the-shell".into())));
+        b.shutdown();
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = Backend::start(on_brave(home.path(), repo.path()), offline()).unwrap();
+        wait_started(&b);
+        assert_eq!(b.search(), Search::Keyless);
         b.shutdown();
     }
 
@@ -1325,8 +1393,8 @@ mod tests {
         let later = b.clone();
         *first.first.lock().unwrap() = Some(Box::new(move || {
             // An Anthropic key and Brave's key, saved in Settings while the first sample's turn is in flight.
-            later.set_key(KeyKind::Anthropic, Some("sk-new")).unwrap();
-            later.set_key(KeyKind::Brave, Some("k")).unwrap();
+            later.save_key(KeyKind::Anthropic, "main", "sk-new").unwrap();
+            later.save_key(KeyKind::Brave, "main", "k").unwrap();
         }));
         let job = run_recall(&b);
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
@@ -1341,11 +1409,16 @@ mod tests {
         let search = mirage_gateway::clientenv::Shell::native().prefix("MIRAGE_SEARCH", "keyless");
         assert!(job.command.starts_with(&search), "its command searches as it did: {}", job.command);
         assert!(!provenance.to_string().contains("\"k\""));
+        assert_eq!(provenance["keys"], json!({"anthropic": {"source": "environment"}}), "{provenance}");
+        assert!(!job.command.contains("--key"), "no saved key to name: {}", job.command);
         let next = run_recall(&b);
         assert_eq!((first.calls.load(Ordering::SeqCst), second.calls.load(Ordering::SeqCst)), (4, 4));
         let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["search"]), (&json!("http://second.test"), &json!("brave")), "{provenance}");
+        assert_eq!(provenance["keys"], json!({"anthropic": {"source": "file", "name": "main"}, "brave": {"source": "file", "name": "main"}}), "{provenance}");
+        assert!(next.command.ends_with(" --key anthropic=main --key brave=main"), "{}", next.command);
+        assert!(!provenance.to_string().contains("sk-new") && !next.command.contains("sk-new"));
         b.shutdown();
     }
 
@@ -1513,8 +1586,8 @@ mod tests {
         let later = b.clone();
         *gpt.0.first.lock().unwrap() = Some(Box::new(move || {
             // Both providers' keys, saved in Settings while the first sample's turn is in flight.
-            later.set_key(KeyKind::OpenAi, Some("sk-new")).unwrap();
-            later.set_key(KeyKind::Anthropic, Some("sk-ant-new")).unwrap();
+            later.save_key(KeyKind::OpenAi, "main", "sk-new").unwrap();
+            later.save_key(KeyKind::Anthropic, "main", "sk-ant-new").unwrap();
         }));
         let calls = |pair: &(Arc<Answering>, Arc<Answering>)| (pair.0.calls.load(Ordering::SeqCst), pair.1.calls.load(Ordering::SeqCst));
         let job = run_recall_on(&b, "gpt-6-luna", "haiku-5-5");
@@ -1554,7 +1627,9 @@ mod tests {
         // The judge is Claude's, and the key arrives during its first verdict: this run's GPT
         // calls still fail, each saying why.
         let later = b.clone();
-        *claude.first.lock().unwrap() = Some(Box::new(move || later.set_key(KeyKind::OpenAi, Some("sk-new")).unwrap()));
+        *claude.first.lock().unwrap() = Some(Box::new(move || {
+            later.save_key(KeyKind::OpenAi, "main", "sk-new").unwrap();
+        }));
         let pinned = b.model().pinned().expect("the app's model pins");
         let (gpt_call, claude_call) = (mirage_model::Request::for_model("gpt-6-luna"), mirage_model::Request::for_model("haiku-5-5"));
         let call = |model: Arc<dyn Model>, request: &mirage_model::Request| b.block(model.generate(request)).expect("the engine runs").map(|_| ()).map_err(|e| e.to_string());
@@ -1604,7 +1679,29 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_key_writes_the_store_and_moves_calls_to_its_client() {
+    fn key_edits_at_once_all_land() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
+        wait_started(&b);
+        let names: Vec<String> = (0..24).map(|n| format!("key-{n}")).collect();
+        std::thread::scope(|scope| {
+            for name in &names {
+                let b = b.clone();
+                scope.spawn(move || b.save_key(KeyKind::Brave, name, "k").unwrap());
+            }
+        });
+        let saved = mirage_core::keys::Keys::load(&b.keys_path()).unwrap();
+        let mut found: Vec<&str> = saved.of(KeyKind::Brave).iter().map(|s| s.name.as_str()).collect();
+        found.sort_unstable();
+        let mut wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+        wanted.sort_unstable();
+        assert_eq!(found, wanted, "an edit read the file before another's save and wrote over it");
+        assert_eq!(b.keys().file, saved, "the keys in use are the file's");
+        b.shutdown();
+    }
+
+    #[test]
+    fn saving_a_key_writes_the_keys_file_and_moves_calls_to_its_client() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let (shell, keyed) = (Answering::new("http://shell.test"), Answering::new("http://key.test"));
@@ -1618,39 +1715,69 @@ mod tests {
             }
         });
         let asked_for = move |provider: Provider| asked.lock().unwrap().iter().rev().find(|(p, _)| *p == provider).map(|(_, key)| key.clone()).expect("the provider was asked for");
-        let store = Credentials::memory();
         let mut env = offline().env;
         env.insert("BRAVE_API_KEY".into(), "from-the-shell".into());
-        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, credentials: store.clone(), env, ..offline() });
-        let stored = |kind: KeyKind| store.read_account(KEY_SERVICE, kind.account()).unwrap().map(|c| String::from_utf8(c.secret().to_vec()).unwrap());
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, env, ..offline() });
+        let file = mirage_core::keys::path(home.path());
+        assert_eq!(b.keys_path(), file);
+        let stored = |kind: KeyKind| mirage_core::keys::Keys::load(&file).unwrap().of(kind).iter().map(|saved| (saved.name.clone(), saved.key.clone())).collect::<Vec<_>>();
         let found = |kind: KeyKind| (b.keys().get(kind).map(str::to_owned), b.keys().source(kind));
         assert_eq!(found(KeyKind::Anthropic), (None, None));
-        assert_eq!(found(KeyKind::Brave), (Some("from-the-shell".into()), Some(KeySource::Env)), "the shell's search key is used while the store has none");
+        assert_eq!(found(KeyKind::Brave), (Some("from-the-shell".into()), Some(KeySource::Env)), "the shell's search key is used while the file has none");
         assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (None, None), "calls start on the shell's credentials");
 
-        b.set_key(KeyKind::Anthropic, Some("  sk-test  ")).unwrap();
-        assert_eq!(stored(KeyKind::Anthropic).as_deref(), Some("sk-test"), "saved trimmed, under its own account");
-        assert_eq!(found(KeyKind::Anthropic), (Some("sk-test".into()), Some(KeySource::Store)));
+        assert_eq!(b.save_key(KeyKind::Anthropic, "main", "  sk-test  "), Ok(false));
+        assert_eq!(stored(KeyKind::Anthropic), [("main".to_owned(), "sk-test".to_owned())], "saved trimmed, under its provider");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "the file is its owner's alone");
+        }
+        assert_eq!(found(KeyKind::Anthropic), (Some("sk-test".into()), Some(KeySource::File)));
         assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (Some("sk-test".to_owned()), None), "the engine asks for the key's client, and OpenAI's stays on the shell's");
-        b.set_key(KeyKind::OpenAi, Some("sk-openai")).unwrap();
-        assert_eq!(stored(KeyKind::OpenAi).as_deref(), Some("sk-openai"), "OpenAI's key under its own account");
+        b.save_key(KeyKind::OpenAi, "main", "sk-openai").unwrap();
+        assert_eq!(stored(KeyKind::OpenAi), [("main".to_owned(), "sk-openai".to_owned())], "OpenAI's key under its own provider");
         assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (Some("sk-test".to_owned()), Some("sk-openai".to_owned())));
-        b.set_key(KeyKind::OpenAi, None).unwrap();
-        assert_eq!((stored(KeyKind::OpenAi), asked_for(Provider::OpenAi)), (None, None));
+        b.remove_key(KeyKind::OpenAi, "main").unwrap();
+        assert_eq!((stored(KeyKind::OpenAi), asked_for(Provider::OpenAi)), (Vec::new(), None));
+        assert_eq!(b.remove_key(KeyKind::OpenAi, "main").unwrap_err(), "no OpenAI API key is called main");
         let job = run_recall(&b);
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!((shell.calls.load(Ordering::SeqCst), keyed.calls.load(Ordering::SeqCst)), (0, 4), "every call of the next run goes to it");
 
-        b.set_key(KeyKind::Anthropic, None).unwrap();
-        assert_eq!((stored(KeyKind::Anthropic), found(KeyKind::Anthropic)), (None, (None, None)), "removed from the store");
+        assert_eq!(b.save_key(KeyKind::Anthropic, "work", "sk-work"), Ok(false));
+        assert_eq!((b.keys().in_use(KeyKind::Anthropic).map(str::to_owned), asked_for(Provider::Anthropic)), (Some("main".to_owned()), Some("sk-test".to_owned())));
+        b.set_default_key(KeyKind::Anthropic, "work").unwrap();
+        assert_eq!((b.keys().in_use(KeyKind::Anthropic).map(str::to_owned), asked_for(Provider::Anthropic)), (Some("work".to_owned()), Some("sk-work".to_owned())));
+        assert_eq!(b.save_key(KeyKind::Anthropic, "work", "sk-work-2"), Ok(true));
+        assert_eq!(asked_for(Provider::Anthropic), Some("sk-work-2".to_owned()));
+        assert_eq!(b.set_default_key(KeyKind::Anthropic, "gone").unwrap_err(), "no Anthropic API key is called gone");
+        b.remove_key(KeyKind::Anthropic, "work").unwrap();
+        assert_eq!(asked_for(Provider::Anthropic), Some("sk-test".to_owned()), "the one left is in use");
+
+        b.remove_key(KeyKind::Anthropic, "main").unwrap();
+        assert_eq!((stored(KeyKind::Anthropic), found(KeyKind::Anthropic)), (Vec::new(), (None, None)), "removed from the file");
         run_recall(&b);
         assert_eq!((shell.calls.load(Ordering::SeqCst), keyed.calls.load(Ordering::SeqCst)), (4, 4), "and calls go back to the shell's credentials");
 
-        b.set_key(KeyKind::Brave, Some("saved")).unwrap();
-        assert_eq!((stored(KeyKind::Brave).as_deref(), found(KeyKind::Brave)), (Some("saved"), (Some("saved".into()), Some(KeySource::Store))), "a saved key wins over the shell's");
-        b.set_key(KeyKind::Brave, Some("   ")).unwrap();
-        assert_eq!((stored(KeyKind::Brave), found(KeyKind::Brave)), (None, (Some("from-the-shell".into()), Some(KeySource::Env))), "a blank key removes it, back to the shell's");
-        assert_eq!(stored(KeyKind::Serper), None, "no other account is touched");
+        b.save_key(KeyKind::Brave, "main", "saved").unwrap();
+        assert_eq!(found(KeyKind::Brave), (Some("saved".into()), Some(KeySource::File)), "a saved key wins over the shell's");
+        assert_eq!(b.save_key(KeyKind::Brave, "main", "   ").unwrap_err(), "paste the Brave Search API key first");
+        b.remove_key(KeyKind::Brave, "main").unwrap();
+        assert_eq!((stored(KeyKind::Brave), found(KeyKind::Brave)), (Vec::new(), (Some("from-the-shell".into()), Some(KeySource::Env))), "removed, back to the shell's");
+        assert_eq!(stored(KeyKind::Serper), Vec::new(), "no other provider is touched");
+
+        std::fs::write(&file, "[anthropic.hand]\nkey = \"sk-hand\"\n").unwrap();
+        assert!(b.reload_keys());
+        assert!(!b.reload_keys(), "nothing changed since");
+        assert_eq!(asked_for(Provider::Anthropic), Some("sk-hand".to_owned()));
+        std::fs::write(&file, "[anthropic.hand]\nkey = sk-unquoted\n").unwrap();
+        let refused = b.save_key(KeyKind::OpenAi, "main", "sk-openai").unwrap_err();
+        assert!(refused.starts_with("can't read the keys file ") && refused.ends_with("nothing was saved") && !refused.contains("sk-unquoted"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[anthropic.hand]\nkey = sk-unquoted\n");
+        assert!(b.reload_keys());
+        assert!(b.keys().error.is_some_and(|e| e.starts_with("can't read the keys file ")));
+        assert_eq!(asked_for(Provider::Anthropic), None, "no saved key is used while the file doesn't read");
         b.shutdown();
     }
 
@@ -1701,8 +1828,8 @@ mod tests {
         // only: read from the second, it would go to the live web, which fails in this test.
         let web = first.join(recall.load().web_name());
         mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
-        b.set_key(KeyKind::Brave, Some("b")).unwrap();
-        b.set_key(KeyKind::Serper, Some("s")).unwrap();
+        b.save_key(KeyKind::Brave, "main", "b").unwrap();
+        b.save_key(KeyKind::Serper, "main", "s").unwrap();
         let mut s = b.settings();
         s.web.search = SearchProvider::Brave;
         b.apply_settings(s.clone()).unwrap();
