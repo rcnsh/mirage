@@ -164,7 +164,6 @@ async fn running(upstream: Vec<Reply>) -> Running {
 }
 
 impl Running {
-    /// A client that sends everything through the proxy as `user`, trusting the gateway's CA.
     fn client(&self, user: Option<&str>) -> reqwest::Client {
         let url = match user {
             Some(u) => self.proxy.replace("http://", &format!("http://{u}:x@")),
@@ -326,7 +325,6 @@ fn a_missing_ca_is_made_in_mitmproxys_files() {
     let der = B64.decode(body).unwrap();
     let names = |needle: &[u8]| der.windows(needle.len()).filter(|w| *w == needle).count();
     assert_eq!((names(b"mirage"), names(b"mitmproxy")), (4, 0), "a new CA names mirage as its subject and issuer (CN and O)");
-    // Loading again keeps the same CA: clients that trust it keep working.
     let again = ca::load_or_create(dir.path()).unwrap();
     assert_eq!(std::fs::read_to_string(&again.cert_path).unwrap(), cert);
     assert_eq!(first.cert_path, again.cert_path);
@@ -421,7 +419,6 @@ fn a_ca_mitmproxy_made_loads() {
     std::fs::create_dir_all(&ca_dir).unwrap();
     std::fs::write(ca_dir.join(CA_KEY_AND_CERT), format!("{key_text}{}", std::fs::read_to_string(&cert).unwrap())).unwrap();
     let loaded = ca::load_or_create(&ca_dir).unwrap();
-    // The certificate clients trust is written next to it, the same certificate.
     let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
     let theirs = std::fs::read_to_string(&cert).unwrap();
     assert_eq!(written.trim(), theirs.trim());

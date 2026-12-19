@@ -1,6 +1,5 @@
-//! A conversation as text: the turns an operator reads, the history an eval promoted from it
-//! replays, and what a session row shows of it. Pure functions of the Messages API JSON a client
-//! sent; a Responses API client's conversation is read as that JSON first ([`super::responses`]).
+//! A conversation as text (an operator's turns, a promoted eval's history, a session row's
+//! prompt), from the Messages API JSON a client sent.
 
 use mirage_core::{HistoryTurn, Role};
 use serde_json::Value;
@@ -8,7 +7,6 @@ use serde_json::Value;
 use super::{PromoteError, Turn, Who};
 use crate::clientfetch;
 
-/// A turn as a history holds it: the role mapped to [`Role`], or why it can't be.
 pub(super) fn history_turn(t: Turn) -> Result<HistoryTurn, PromoteError> {
     let role = match t.role.as_str() {
         "user" => Role::User,
@@ -18,7 +16,6 @@ pub(super) fn history_turn(t: Turn) -> Result<HistoryTurn, PromoteError> {
     Ok(HistoryTurn { role, text: t.text })
 }
 
-/// A long text cut to `n` characters, saying so.
 fn cut(text: &str, n: usize) -> String {
     let count = text.chars().count();
     if count <= n { text.to_string() } else { format!("{}… [{} more characters]", text.chars().take(n).collect::<String>(), count - n) }
@@ -79,7 +76,6 @@ pub(super) fn history_turns(m: &Value) -> Vec<Turn> {
 /// session keeps: a WebFetch summary from any client, and from Claude Code (a request naming its
 /// conversation) a one-message call without client tools (its WebSearch, a title, a quota check),
 /// since its main loop always sends its tools. Every other request is the conversation as it is
-/// now, so a client asking one-message questions one after another is on its latest.
 pub(super) fn side_call(who: &Who, body: &Value) -> bool {
     if clientfetch::summary_text(body).is_some() {
         return true;
@@ -89,7 +85,6 @@ pub(super) fn side_call(who: &Who, body: &Value) -> bool {
     who.conversation.is_some() && one_message && !body.get("tools").and_then(Value::as_array).is_some_and(|tools| tools.iter().any(client_tool))
 }
 
-/// A message as a turn of text; tool results longer than `limit` characters are cut.
 pub(super) fn turn(m: &Value, limit: usize) -> Turn {
     let role = m.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
     let text = match m.get("content") {
@@ -100,8 +95,6 @@ pub(super) fn turn(m: &Value, limit: usize) -> Turn {
     Turn { role, text }
 }
 
-/// The first user text that isn't tagged context (Claude Code's `<system-reminder>` and the
-/// like), cut to 200 characters.
 pub(super) fn first_prompt(body: &Value) -> String {
     let cut = |s: &str| s.chars().take(200).collect::<String>();
     for m in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
@@ -167,10 +160,8 @@ mod tests {
         ]});
         let turns = history_turns(&both);
         assert_eq!(turns.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["[tool result: page]\n<system-reminder>x</system-reminder>", "now answer"]);
-        // Only words, or only results: one turn.
         assert_eq!(history_turns(&json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})).len(), 1);
         assert_eq!(history_turns(&json!({"role": "user", "content": [{"type": "tool_result", "content": "page"}]})).len(), 1);
-        // An assistant message is never split.
         assert_eq!(history_turns(&json!({"role": "assistant", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "<b>"}]})).len(), 1);
     }
 

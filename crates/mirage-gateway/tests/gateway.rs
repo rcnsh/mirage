@@ -348,7 +348,6 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     assert_eq!(same, log);
     let none: Value = h.control(Method::GET, "/mirage/api/events?session=other").send().await.unwrap().json().await.unwrap();
     assert_eq!(none, json!([]));
-    // Subscribers hear each search as it happens.
     let heard = events.try_recv().unwrap();
     assert_eq!(serde_json::to_value(&heard).unwrap(), log[0]);
 
@@ -1194,8 +1193,6 @@ fn text_stream_events() -> Vec<Value> {
     ]
 }
 
-// What the gateway's own decoder read from each of these before it took mirage-model's; only a
-// bare `data` line reads differently.
 #[test]
 fn an_upstream_stream_decodes_to_the_events_it_carries() {
     let events = text_stream_events();
@@ -1221,7 +1218,7 @@ fn an_upstream_stream_decodes_to_the_events_it_carries() {
     let bad: Vec<u8> = lf.replace("é😀", "\u{1}").into_bytes().into_iter().map(|b| if b == 1 { 0xff } else { b }).collect();
     assert_eq!(read_sse_bytes(&bad)["content"][0]["text"], "\u{fffd}");
     // A bare `data` line is a data field with no value (as the SSE spec and the SDKs read it), so
-    // the event can't be parsed; the gateway's own decoder skipped the line.
+    // the event can't be parsed.
     assert!(sse_events(format!("data\n\n{lf}")).is_err());
 }
 
@@ -1251,8 +1248,6 @@ fn the_tap_reads_any_line_end_and_any_framing_the_api_may_send() {
     let cases = [
         ("lf", lf.clone(), &calls[..]),
         ("crlf", lf.replace('\n', "\r\n"), &calls[..]),
-        // The gateway's own framing split only at LF, joined no data lines and dropped an event
-        // left without its blank line, so it found none of these.
         ("cr", lf.replace('\n', "\r"), &calls[..]),
         ("data over two lines", lf.replace(",\"content_block\"", "\ndata: ,\"content_block\""), &calls[..]),
     ];

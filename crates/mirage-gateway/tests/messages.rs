@@ -1,17 +1,12 @@
 //! What the gateway rebuilds from an upstream stream (`accumulate`) and writes back to a streaming
 //! client (`render_sse`), byte for byte: streams built from the recorded API traffic in
 //! `tests/fixtures/`, and crafted streams for each block kind and each odd shape a stream can take.
-//! How a body is framed into events (line ends, comments, split data lines) is `gateway.rs`'s
-//! `an_upstream_stream_decodes_to_the_events_it_carries`; the broken streams the server answers with
-//! a 502 are there too.
 
 use futures::future::BoxFuture;
 use mirage_core::world::Allow;
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, WebBackend};
 use serde_json::{Value, json};
-
-// --- building streams ---
 
 fn fixture(name: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name);
@@ -75,7 +70,6 @@ fn whole(events: Vec<Value>, stop: &str) -> Vec<Value> {
     all
 }
 
-/// Splits a string into pieces of `n` characters.
 fn pieces(s: &str, n: usize) -> Vec<String> {
     s.chars().collect::<Vec<_>>().chunks(n).map(|c| c.iter().collect()).collect()
 }
@@ -132,8 +126,6 @@ fn recorded_stream(message_start: &Value, content: &[Value], message_delta: &Val
     sse(&events)
 }
 
-// --- reading what the gateway gives ---
-
 fn rebuilt(events: &[Value]) -> Result<Value, UpstreamError> {
     accumulate(sse_events(sse(events)).unwrap())
 }
@@ -152,7 +144,6 @@ fn written(sse: &str) -> Vec<String> {
         .collect()
 }
 
-/// The message the crafted streams rebuild to, with this content and stop reason.
 fn rebuilt_message(content: &str, stop: &str) -> String {
     format!(r#"{{"id":"msg_1","type":"message","role":"assistant","model":"m","content":{content},"stop_reason":"{stop}","stop_sequence":null,"usage":{{"input_tokens":12,"output_tokens":7}}}}"#)
 }
@@ -169,7 +160,6 @@ fn written_message(blocks: &[&str], stop: &str) -> Vec<String> {
 /// events it is written back with.
 type BlockCase<'a> = (&'a str, Vec<Value>, &'a str, &'a str, Vec<&'a str>);
 
-/// Each case's stream rebuilds to the message with its content and is written back with its blocks.
 fn check_blocks(cases: Vec<BlockCase<'_>>) {
     for (case, events, stop, content, blocks) in cases {
         let message = rebuilt(&events).unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -177,8 +167,6 @@ fn check_blocks(cases: Vec<BlockCase<'_>>) {
         assert_eq!(written(&render_sse(&message)), written_message(&blocks, stop), "{case}");
     }
 }
-
-// --- crafted streams ---
 
 #[test]
 fn each_block_kind_is_rebuilt_and_written_back_as_one_delta() {
@@ -510,8 +498,6 @@ fn a_stream_that_cant_be_one_message_is_a_502_saying_why() {
     assert_eq!(e.status, 502);
     assert_eq!(serde_json::from_slice::<Value>(&e.body).unwrap()["error"]["message"], "upstream stream broken: future_event before message_start");
 }
-
-// --- recorded streams ---
 
 /// The recorded reply's `message_start` with the recorded `message_delta`'s fields and usage merged
 /// in, in the order the API sent them.

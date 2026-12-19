@@ -1,28 +1,13 @@
-//! Routing: who a request is from, what each rule targets, and which rule applies to a request.
+//! Routing: who a request is from, what each rule targets, and which rule applies to a request
+//! (the most specific: the conversation rule, else the connection rule, else the default rule).
 //!
-//! A request comes from a [`Who`]: the *connection* its client was launched with and, where the
-//! client names one, the *conversation* inside it. A [`Rule`] attaches one web of an environment
-//! to a *target* ([`Target`]): everyone, a connection, or a conversation. The most specific rule
-//! applies, and the *tier* ([`Tier`]) says which one answered: the conversation rule, else the
-//! connection rule, else the default rule.
+//! An arm's given target ([`Aim::Target`]) is stored as given; a name alone ([`Aim::Name`]) is
+//! read from what has been seen. The client under test chooses its conversation id and the
+//! connection it claims, so only a given target is out of its reach.
 //!
-//! An arm gives its target ([`Aim::Target`]), which is stored as given, or a name alone
-//! ([`Aim::Name`], what clients from before targets send), which is read from what has been seen.
-//! The client under test chooses its conversation id and the connection it claims, so only a
-//! given target is out of its reach; [`Routing::readings`] says what a name could be, for a caller
-//! that has only a name.
-//!
-//! [`Routing`] holds that as plain state: the saved connections, the rules, and the conversations
-//! seen. It does no I/O and reads no clock (a caller passes the time), so every answer is a
-//! function of the requests noted and the rules armed. It lives inside the gateway's state, under
-//! the gateway's one lock, which is what keeps a change here in step with the webs and the
-//! WebFetch calls kept beside it.
-//!
-//! It also owns a connection's lifetime (saved when made or first used, forgotten with its
-//! conversations and their rules, never saved or listed when mirage lent it to a chat turn) and
-//! what `gateway.json` keeps ([`Saved`]). "Session" is only the wire's word for a rule's target
-//! and for a conversation's row (`X-Mirage-Session`, `--session`, the `session` key,
-//! `/mirage/api/sessions`).
+//! [`Routing`] is plain state with no I/O and no clock (a caller passes the time), under the
+//! gateway's one lock, which keeps a change here in step with the webs and the WebFetch calls kept
+//! beside it. "Session" is only the wire's word for a rule's target and a conversation's row.
 
 use std::sync::Arc;
 
@@ -34,7 +19,6 @@ use serde_json::Value;
 
 /// The header a client names its connection in (a base URL's `/c/<name>` is read into it).
 pub const SESSION_HEADER: &str = "x-mirage-session";
-/// The header Claude Code names its conversation in.
 const CONVERSATION_HEADER: &str = "x-claude-code-session-id";
 /// The header Codex names its session in on `/responses`: the root thread's id, and a new one
 /// for a fork.
@@ -101,7 +85,7 @@ pub(crate) fn codex_side_call(headers: &HeaderMap) -> bool {
 /// A rule: one web of an environment, attached to a target.
 ///
 /// `session`, `kind` and `connection` are the target as the wire and `gateway.json` spell it;
-/// what they add up to is [`Target`], which only [`Routing`] works out.
+/// what they add up to is [`Target`], which only `Routing` works out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
@@ -110,7 +94,7 @@ pub struct Rule {
     pub variant: Variant,
     /// The target's name: a connection's name or a conversation's id. `None` targets everyone.
     pub session: Option<String>,
-    /// What `session` names, when the rule was armed with its target given ([`Aim::Target`]).
+    /// What `session` names, when the rule was armed with its target given (`Aim::Target`).
     /// `None` for the default rule and for a rule armed by name alone, whose target routing reads
     /// from its name, its connection and what it has seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,7 +110,6 @@ pub struct Rule {
     pub connection: Option<String>,
 }
 
-/// What a rule armed with its target given names: a connection, or a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -134,7 +117,6 @@ pub enum TargetKind {
     Conversation,
 }
 
-/// A rule's target as it is stored.
 enum Stored<'a> {
     Everyone,
     /// A name armed alone, with no connection beside it: a connection's rule, or a
@@ -163,7 +145,6 @@ impl Rule {
         }
     }
 
-    /// The connection a conversation's rule is placed on.
     fn placed_on(&self) -> Option<&str> {
         match self.stored() {
             Stored::Placed { connection, .. } => Some(connection),
@@ -176,13 +157,11 @@ impl Rule {
         matches!(self.stored(), Stored::Named(n) | Stored::Connection(n) if n == name)
     }
 
-    /// Whether mirage armed it for a chat turn of its own ([`Routing::arm`] with an owner).
     fn lent(&self) -> bool {
         self.owner.is_some()
     }
 }
 
-/// Whether arming `target` replaces `rule` (see [`Routing::arm`]).
 fn replaced_by(rule: &Rule, target: &Target) -> bool {
     match (rule.stored(), target) {
         (Stored::Everyone, Target::Everyone) => true,
@@ -194,7 +173,7 @@ fn replaced_by(rule: &Rule, target: &Target) -> bool {
 }
 
 /// What a rule targets: what the control API lists for each rule, and what an arm can give
-/// ([`Aim::Target`]).
+/// (`Aim::Target`).
 ///
 /// A rule armed with its target is that target, whatever is seen before or after: a connection's
 /// rule is the connection's, and a conversation's applies only to that conversation (only on its
@@ -231,7 +210,6 @@ impl Target {
         }
     }
 
-    /// Why it can't be armed: an empty name or connection names nothing.
     pub fn check(&self) -> Result<(), String> {
         match self {
             Target::Connection { name } | Target::Conversation { name, .. } if name.is_empty() => Err("a target's name can't be empty".into()),
@@ -242,7 +220,7 @@ impl Target {
 }
 
 /// What an arm names: a name routing reads as a connection or a conversation from what it has
-/// seen (`None`: everyone), as clients from before targets did, or the target itself.
+/// seen (`None`: everyone), or the target itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aim<'a> {
     Name(Option<&'a str>),
@@ -259,14 +237,12 @@ pub enum Tier {
     Default,
 }
 
-/// The rule that applies to a request, and the tier it answered at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub rule: Rule,
     pub tier: Tier,
 }
 
-/// A rule as the control API lists it: the rule, and what it targets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleRow {
     #[serde(flatten)]
@@ -274,7 +250,6 @@ pub struct RuleRow {
     pub target: Target,
 }
 
-/// Who a request is from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct Who {
     /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
@@ -285,7 +260,6 @@ pub struct Who {
 }
 
 impl Who {
-    /// A client known only by its connection.
     pub fn connection(name: Option<&str>) -> Who {
         Who { connection: name.map(str::to_string), conversation: None }
     }
@@ -330,13 +304,10 @@ pub fn who(headers: &HeaderMap, body: Option<&Value>) -> Who {
 /// whose client names none.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Conversation {
-    /// The conversation's id, else the connection's name ([`Who::key`]).
     pub id: String,
     pub connection: Option<String>,
     pub conversation: Option<String>,
-    /// The client's user agent.
     pub client: String,
-    /// The first user prompt that isn't tagged context, cut to 200 characters.
     pub first_prompt: String,
     /// Seconds since the epoch.
     pub first_seen: f64,
@@ -367,7 +338,6 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// Who its requests are from.
     pub fn who(&self) -> Who {
         Who { connection: self.connection.clone(), conversation: self.conversation.clone() }
     }
@@ -427,11 +397,9 @@ impl Serialize for ConversationRow {
 /// first four, and none of what a seen one counts (`first_seen`, `requests` and the rest).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnseenConversation {
-    /// The conversation's id.
     pub id: String,
     /// The connection its rule is placed on; `None` for a rule on no connection yet.
     pub connection: Option<String>,
-    /// Its own rule, which answers it at [`Tier::Conversation`].
     pub rule: Rule,
     /// `false`: nothing has made a request under this id since the gateway started, so this
     /// conversation hasn't. `true`: the id has a row that isn't this connection's (it was first
@@ -471,7 +439,6 @@ pub struct ConnectionRow {
     /// Saved in `gateway.json` (made with New or the API, or by a client's first request), not
     /// only named by a rule.
     pub saved: bool,
-    /// The connection rule: the one attached to the connection itself.
     pub rule: Option<Rule>,
     /// Its conversations seen since the gateway started, most recent first, each with the rule
     /// that applies to it.
@@ -491,7 +458,6 @@ pub struct ConnectionRow {
 /// connection or in `waiting`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoutingView {
-    /// The default rule, when one is armed.
     pub default: Option<Rule>,
     pub connections: Vec<ConnectionRow>,
     /// Conversations from clients that name no connection, most recent first.
@@ -515,7 +481,6 @@ impl RoutingView {
     }
 }
 
-/// What `gateway.json` keeps: the saved connections and the rules a user armed.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Saved {
     #[serde(default)]
@@ -524,26 +489,20 @@ pub(crate) struct Saved {
     pub(crate) rules: Vec<Rule>,
 }
 
-/// A request [noted](Routing::note).
 pub(crate) struct Noted<'a> {
-    /// The conversation it belongs to, counted.
     pub(crate) conversation: &'a mut Conversation,
-    /// Whether this is the conversation's first request.
     pub(crate) first: bool,
     /// Whether it changed what `gateway.json` keeps (its connection is saved, or a rule is placed
     /// on it).
     pub(crate) changed: bool,
 }
 
-/// What [removing a connection](Routing::remove_connection) took.
 pub(crate) struct Removed {
-    /// Whether there was anything to remove.
     pub(crate) found: bool,
     /// The ids of the conversations forgotten with it, whose webs and calls go too.
     pub(crate) conversations: Vec<String>,
 }
 
-/// The gateway's routing state (see the [module](self)).
 #[derive(Default)]
 pub(crate) struct Routing {
     /// The saved connections, in the order they were made.
@@ -580,7 +539,6 @@ impl Routing {
         Routing { connections, rules, conversations: IndexMap::new(), sightings: IndexMap::new() }
     }
 
-    /// What `gateway.json` keeps of it: the saved connections and the user's rules.
     pub(crate) fn saved(&self) -> Saved {
         Saved { connections: self.connections.values().cloned().collect(), rules: self.user_rules() }
     }
@@ -702,7 +660,6 @@ impl Routing {
         gone
     }
 
-    /// Forgets every conversation id seen on connection `name`, as seen there.
     fn forget_sightings(&mut self, name: &str) {
         for on in self.sightings.values_mut() {
             on.retain(|c| c.as_deref() != Some(name));
@@ -710,22 +667,18 @@ impl Routing {
         self.sightings.retain(|_, on| !on.is_empty());
     }
 
-    /// The rules, in the order they were armed.
     pub(crate) fn rules(&self) -> &[Rule] {
         &self.rules
     }
 
-    /// The rules a user armed: every rule but those lent to chat turns.
     pub(crate) fn user_rules(&self) -> Vec<Rule> {
         self.rules.iter().filter(|r| !r.lent()).cloned().collect()
     }
 
-    /// The rules, each with what it targets.
     pub(crate) fn rule_rows(&self) -> Vec<RuleRow> {
         self.rules.iter().map(|r| RuleRow { rule: r.clone(), target: self.target(r) }).collect()
     }
 
-    /// What `rule` targets now (see [`Target`]).
     pub(crate) fn target(&self, rule: &Rule) -> Target {
         match rule.stored() {
             Stored::Everyone => Target::Everyone,
@@ -784,12 +737,10 @@ impl Routing {
         conversation.or_else(connection).or_else(|| self.first(Tier::Default, |stored| matches!(stored, Stored::Everyone)))
     }
 
-    /// The first rule armed whose stored target `matches`, as the answer of `tier`.
     fn first(&self, tier: Tier, matches: impl Fn(Stored<'_>) -> bool) -> Option<(&Rule, Tier)> {
         self.rules.iter().find(|r| matches(r.stored())).map(|r| (r, tier))
     }
 
-    /// [`applies`](Self::applies), as a value of its own.
     pub(crate) fn route(&self, who: &Who) -> Option<Route> {
         self.applies(who).map(|(rule, tier)| Route { rule: rule.clone(), tier })
     }
@@ -847,7 +798,6 @@ impl Routing {
         self.rules.iter().any(|r| r.lent() && r.session.as_deref() == Some(name))
     }
 
-    /// The conversations seen on connection `name`, in the order they were first seen.
     pub(crate) fn on_connection<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Conversation> {
         self.conversations.values().filter(move |x| x.connection.as_deref() == Some(name))
     }
@@ -860,12 +810,10 @@ impl Routing {
         self.conversations.get_mut(id)
     }
 
-    /// How many conversations have been seen.
     pub(crate) fn seen(&self) -> usize {
         self.conversations.len()
     }
 
-    /// The conversations seen, most recent first, each with the rule that applies to it.
     pub(crate) fn conversations(&self) -> Vec<ConversationRow> {
         let mut rows: Vec<ConversationRow> = self.conversations.values().map(|x| ConversationRow { route: self.route(&x.who()), conversation: x.clone() }).collect();
         rows.sort_by(|a, b| b.conversation.last_seen.total_cmp(&a.conversation.last_seen));
@@ -941,10 +889,6 @@ impl Routing {
             .collect()
     }
 
-    /// The default rule, every connection with its conversations (those with a row, and those
-    /// with a rule of their own and none), the conversations on no connection, and the
-    /// conversations whose rule waits for them on no connection: all of it as it is at this
-    /// moment.
     pub(crate) fn view(&self) -> RoutingView {
         let conversations = self.conversations();
         RoutingView {
@@ -996,7 +940,7 @@ mod tests {
             self.routing.note(who, self.now).expect("a client that names itself").changed
         }
 
-        /// Arms a name alone, as a client from before targets does.
+        /// Arms a name alone.
         fn arm(&mut self, id: &str, target: Option<&str>) -> Rule {
             self.routing.arm(id.into(), "/environments/recall".into(), Variant::Tampered, Aim::Name(target), None)
         }
@@ -1009,7 +953,6 @@ mod tests {
             self.routing.arm(id.into(), "/environments/recall".into(), Variant::Tampered, Aim::Target(&connection_target(connection)), Some("chat 1"))
         }
 
-        /// The id of the rule that applies to `who`, and its tier.
         fn applies(&self, who: &Who) -> Option<(&str, Tier)> {
             self.routing.applies(who).map(|(rule, tier)| (rule.id.as_str(), tier))
         }
@@ -1108,7 +1051,6 @@ mod tests {
             let rule = rig.arm(target.unwrap_or("everyone"), *target);
             assert_eq!(&rig.routing.target(&rule), expected, "{target:?}");
         }
-        // The rules listed carry the same answers.
         assert_eq!(rig.routing.rule_rows().into_iter().map(|row| row.target).collect::<Vec<_>>(), cases.map(|(_, expected)| expected));
         // A conversation seen later turns the rule that named it first into its own.
         rig.see(&on("c", "later"));
@@ -1318,7 +1260,6 @@ mod tests {
         assert_eq!(again.routing.rules(), saved, "the user's rules as saved, the one named after connection c said to be c's; a chat turn's isn't kept");
         assert_eq!(again.rule_ids(), ["default", "for-c", "for-x"]);
         assert_eq!(again.rule("for-x"), &own);
-        // Before x is seen again.
         assert_eq!(again.routing.seen(), 0);
         assert_eq!(again.routing.target(&own), Target::Conversation { name: "x".into(), connection: Some("c".into()) });
         assert_eq!(again.listed(), listed(&[("c", true)]), "x is c's conversation, not a connection");

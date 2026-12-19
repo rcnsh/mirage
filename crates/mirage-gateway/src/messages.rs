@@ -1,17 +1,12 @@
 //! The Messages API's streamed (SSE) form: rebuild a message from events, and write one back out.
-//!
-//! The gateway reads a stream with mirage-model's SSE decoder and gives an `error` event mirage-model's
-//! status for its type, but rebuilds the message ([`accumulate`]) and writes it back ([`render_sse`]) with
-//! its own code, on JSON as it came. mirage-model's typed message can't keep the order the API sent its
-//! fields in, and it rebuilds an `error` event without the `request_id` beside it, so swapping would change
-//! the bytes of every reply a client gets. `tests/messages.rs` pins those bytes.
+//! Rebuilt on the JSON as it came, not mirage-model's typed message, which loses the order the API
+//! sent fields in and an `error` event's `request_id`, so would change the bytes every client gets
+//! (`tests/messages.rs` pins them).
 
 use mirage_model::status_for;
 use mirage_model::stream::SseDecoder;
 use serde_json::{Map, Value, json};
 
-/// The upstream API answered with an error, as an HTTP status or as an `error` event. The gateway
-/// hands it to the client as this status, body and headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamError {
     pub status: u16,
@@ -24,7 +19,6 @@ impl UpstreamError {
         UpstreamError { status, body: body.to_string().into_bytes(), headers: vec![("content-type".into(), "application/json".into())] }
     }
 
-    /// A 502 for a stream that can't be read as a whole message.
     pub fn broken(what: impl std::fmt::Display) -> Self {
         Self::json(502, &json!({"type": "error", "error": {"type": "api_error", "message": format!("upstream stream broken: {what}")}}))
     }
@@ -38,8 +32,6 @@ impl std::fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
-/// Each `data:` payload of a server-sent event stream, parsed, framed by mirage-model's
-/// [`SseDecoder`] (lines end in LF, CRLF or CR).
 pub fn sse_events(body: impl AsRef<[u8]>) -> Result<Vec<Value>, serde_json::Error> {
     let mut decoder = SseDecoder::new();
     let mut frames = decoder.push(body.as_ref());
@@ -65,11 +57,6 @@ fn append(block: &mut Map<String, Value>, key: &str, more: &str) {
     block.insert(key.into(), Value::String(s));
 }
 
-/// The complete message a stream of Messages API events describes.
-///
-/// An `error` event becomes that error, with the status the API gives its type; a stream that
-/// can't be read as one whole message (no `message_start`, events out of order, closed before
-/// its end) is a 502.
 pub fn accumulate(events: impl IntoIterator<Item = Value>) -> Result<Value, UpstreamError> {
     let mut message: Option<Map<String, Value>> = None;
     let mut partial: std::collections::HashMap<usize, String> = Default::default();
@@ -220,7 +207,6 @@ fn block_events(index: usize, block: &Value) -> Vec<Value> {
     out
 }
 
-/// A complete message as the event stream the API would have sent for it.
 pub fn render_sse(message: &Value) -> String {
     let empty = Map::new();
     let m = message.as_object().unwrap_or(&empty);

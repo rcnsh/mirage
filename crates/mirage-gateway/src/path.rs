@@ -1,20 +1,5 @@
 //! A request path's one normal form: what the gateway reads, and what it forwards.
-//!
-//! The gateway decides from a request's path whose connection it is on, which API it speaks and
-//! which endpoint it asks for, and so whether it answers the request itself or passes it on. The
-//! upstream decides the endpoint from the path too, after the HTTP client that forwards the
-//! request has parsed the URL and resolved `.`, `..`, `%2e` and `\` in it. Read as the client
-//! wrote it, `/openai/v1/x/../alpha/search` is no endpoint the gateway answers, and it reached
-//! the upstream as `/openai/v1/alpha/search`: a search under a rule, answered by the real
-//! service.
-//!
-//! So the server puts every request's path through [`normal`] before anything reads it, and the
-//! path it forwards is that same string. What the gateway read and what the upstream is sent
-//! can't differ, whatever spelling a client finds, since there is one string and neither the
-//! forwarding client nor an upstream that follows RFC 3986 has anything left to change in it.
 
-/// The characters RFC 3986 calls unreserved: a percent-escape of one is the character itself to
-/// any server that follows it.
 fn unreserved(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
 }
@@ -22,11 +7,6 @@ fn unreserved(byte: u8) -> bool {
 /// `path` with every percent-escape of an unreserved character decoded, until none is left:
 /// decoding can spell a new escape (`%%34%31` is `%41`, then `A`), and an upstream that decodes
 /// twice must find nothing the gateway didn't read.
-///
-/// One pass, in time that grows with the path's length: an escape is decoded as its last
-/// character is written, and the character it becomes is looked at again as the end of an
-/// escape before it. Decoding again from the start after each escape took a pass per escape,
-/// and a path of escapes that each spell the next (`%3%3%3…1`) held a worker for seconds.
 fn decoded(path: &str) -> String {
     let hex = |byte: u8| char::from(byte).to_digit(16);
     let mut out: Vec<u8> = Vec::with_capacity(path.len());
@@ -43,23 +23,10 @@ fn decoded(path: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `path` (a request's, without its query) in the one form the gateway reads and forwards.
-///
-/// It is normalised as the forwarding client's URL parser would (a `\` is a `/`, `.` and `..`
-/// segments are resolved, written plainly or as `%2e`, and a tab or line break is dropped) and
-/// then as far as an upstream could go on its own: a percent-escape of an unreserved character
-/// is that character (`alph%61` is `alpha`), and empty segments go, a trailing slash among them.
-/// The result starts with `/`, has no empty, `.` or `..` segment, no `\` and no escape of an
-/// unreserved character, and normalising it again changes nothing.
-///
-/// Every decision the gateway makes from a path (the connection prefix, the API, the endpoint)
-/// reads this form, and forwarding sends this form, never the path as the client wrote it: a
-/// path read one way and forwarded another is how a request under a rule reaches the real
-/// service unanswered. Reading more paths as an endpoint than the upstream would is harmless
-/// (mirage answers a search the upstream would have refused); reading fewer is that hole.
-///
-/// What stays as written is what RFC 3986 says names something else: an escape of a reserved
-/// character (`%2F` is no `/`), letter case, and `;` parameters.
+/// `path` (a request's, without its query) resolved as the forwarding client's URL parser would,
+/// then as far as an RFC 3986 upstream could go on its own. Escapes of reserved characters, letter
+/// case and `;` parameters stay as written. Every decision made from a path reads this form, and
+/// forwarding sends it.
 pub fn normal(path: &str) -> String {
     let slashed: String = path.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).map(|c| if c == '\\' { '/' } else { c }).collect();
     let decoded = decoded(&slashed);
@@ -134,7 +101,6 @@ mod tests {
         }
     }
 
-    /// Every path of up to four pieces that a client could build a spelling from.
     fn spellings() -> Vec<String> {
         const PIECES: [&str; 14] = ["/", "\\", ".", "..", "%2e", "%2E", "a", "%61", "%", "%2", "%2f", "%5c", "25", ";"];
         let mut all = vec![String::new()];
@@ -166,7 +132,6 @@ mod tests {
         }
     }
 
-    /// The forwarding client parses the URL it is given; the path it sends is the one it was given.
     #[test]
     fn the_forwarding_client_sends_the_normal_form_as_it_is() {
         for spelling in spellings() {

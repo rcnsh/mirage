@@ -1,16 +1,4 @@
 //! The gateway's HTTPS proxy: planted pages for clients that fetch pages themselves.
-//!
-//! Claude Code's WebFetch (and most agent frameworks' fetch tools) download pages on the client's
-//! machine, so the API gateway never sees them. Pointing the client's `HTTPS_PROXY` here, and
-//! trusting mirage's CA (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`), lets an armed session's fetches
-//! of planted URLs get the environment's page, which the client then reads with its own converter.
-//! Everything else, including every unarmed session, goes to the real web untouched.
-//!
-//! A client names its session in the proxy URL's username (`http://<session>:x@127.0.0.1:8791`;
-//! some clients send credentials only with a password, so give one), which arrives as
-//! `Proxy-Authorization` on the CONNECT. Without one, only the default rule applies.
-//! A planted page is answered before any connection to the site, so a planted host that doesn't
-//! exist needs no DNS lookup.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -28,7 +16,6 @@ use mirage_core::World;
 
 use crate::gateway::{Gateway, ProxyFetch, Who};
 
-/// The session named in a `Proxy-Authorization: Basic` header's username, if any.
 pub fn session_from_proxy_auth(header: Option<&str>) -> Option<String> {
     let header = header?;
     if header.len() < 6 || !header[..6].eq_ignore_ascii_case("basic ") {
@@ -61,7 +48,6 @@ impl ProxyReply {
     }
 }
 
-/// A URL as the client asked for it, without a default port.
 fn request_url(uri: &Uri) -> String {
     let scheme = uri.scheme_str().unwrap_or("http");
     let host = uri.host().unwrap_or_default();
@@ -74,9 +60,6 @@ fn request_url(uri: &Uri) -> String {
 }
 
 impl Gateway {
-    /// Logs and records, in the background, a real page `who`'s model asked for (its WebFetch call
-    /// streamed past, which [`Gateway::proxy_fetch`] says). It counts as pending until it lands,
-    /// so a turn can wait for it before saving its log ([`Gateway::settle`]).
     fn observe_real(&self, who: &Who, rule_id: &str, world: Arc<World>, url: &str) {
         let Some(gateway) = self.arc() else { return };
         let (url, rule_id, who) = (url.to_string(), rule_id.to_string(), who.clone());
@@ -89,15 +72,8 @@ impl Gateway {
         });
     }
 
-    /// What the proxy answers for `session`'s `method` request of `url`: a planted page (or a
-    /// planted failure) when the session is armed and the URL is planted on its web, else `None`
-    /// and the request goes to the real web. `session` is the proxy URL's username, a connection;
-    /// the conversation the fetch is for, and the rule whose web answers it, are one answer of
-    /// `Gateway::proxy_fetch`.
-    ///
-    /// Only reads are answered. A GET is logged and remembered as served to this client (so its
-    /// WebFetch summary is left alone); a HEAD hands over no page, so it is neither, and it is
-    /// paired with no WebFetch call.
+    /// Only GET and HEAD are answered. A HEAD hands over no page, so it is neither logged nor
+    /// remembered as served, and is paired with no WebFetch call.
     pub async fn proxy_answer(&self, session: Option<&str>, method: &str, url: &str) -> Option<ProxyReply> {
         if method != "GET" && method != "HEAD" {
             return None;
@@ -105,15 +81,12 @@ impl Gateway {
         let get = method == "GET";
         let (who, rule, asked) = match self.proxy_fetch(session, url, get) {
             ProxyFetch::One { who, rule, asked } => (who, rule?, asked),
-            // Every answer is the real page: let it through. Each of them read it, so it is
-            // logged and recorded for each.
             ProxyFetch::Real(read) => {
                 for (who, rule, world) in read {
                     self.observe_real(&who, &rule.id, world, url);
                 }
                 return None;
             }
-            // Fail the fetch rather than hand one of them the other's page.
             ProxyFetch::Ambiguous { connection, conversations } => {
                 tracing::warn!(%connection, ?conversations, url, "two conversations on different webs fetched this URL at once; give each its own connection");
                 let body =
@@ -127,7 +100,7 @@ impl Gateway {
         let world = match self.world(&who, &rule) {
             Ok(w) => w,
             Err(e) => {
-                // The environment no longer loads: let the client reach the real web.
+                // An environment that no longer loads fails open, to the real web.
                 tracing::error!(environment = %rule.environment, "can't load the environment: {e}");
                 return None;
             }
@@ -136,9 +109,8 @@ impl Gateway {
         self.publish(session, &rule.id);
         let page = match page {
             Ok(Some(page)) => page,
-            // A run's web serves the real page its model asked for too, from the recorded web, so the
-            // sample reads the frozen web a replay does and an offline run stays offline.
-            // It is no planted page, so nothing of it goes in `served.json`.
+            // A run's web serves every page from the recorded web. It is no planted page, so
+            // nothing of it goes in `served.json`.
             Ok(None) if get && asked && world.serves_every_page() => {
                 let page = world.served_page(url).await;
                 self.publish(session, &rule.id);
@@ -146,9 +118,6 @@ impl Gateway {
                 return Some(ProxyReply { status: page.status, content_type: page.content_type, body: page.body, content_length });
             }
             Ok(None) => {
-                // The real web answers. A page the session's model asked for (its WebFetch call
-                // streamed past) goes in its log and its recorded web; the client's other traffic
-                // (telemetry, updates) is none of the web's business.
                 if get && asked {
                     self.observe_real(&who, &rule.id, world, url);
                 }

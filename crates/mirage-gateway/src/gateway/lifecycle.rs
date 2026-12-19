@@ -10,8 +10,6 @@ use tokio::sync::{oneshot, watch};
 use super::{Gateway, GatewayConfig, StartError};
 
 /// A running gateway: the API gateway and (optionally) the HTTPS proxy, sharing one [`Gateway`].
-///
-/// Derefs to the [`Gateway`], so `handle.arm(…)`, `handle.subscribe()` and the rest work on it.
 pub struct GatewayHandle {
     gateway: Arc<Gateway>,
     addr: SocketAddr,
@@ -19,7 +17,6 @@ pub struct GatewayHandle {
     shutdown: watch::Sender<bool>,
     stopped: watch::Receiver<Option<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Fires when the proxy's runtime, and every tunnel on it, has ended.
     proxy_done: Option<oneshot::Receiver<()>>,
 }
 
@@ -32,13 +29,8 @@ impl std::ops::Deref for GatewayHandle {
 }
 
 impl Gateway {
-    /// Start the API gateway on the current tokio runtime, and the HTTPS proxy on a runtime of its
-    /// own on the `mirage-proxy` thread (dropping that runtime is what ends its tunnels).
-    ///
-    /// Both listeners are bound before this returns, so a busy port is an error here (once
-    /// `mirage_core::os::listen` has given it half a second to come free). The proxy
-    /// listens on loopback only, whatever `host` says: an open forward proxy that decrypts TLS
-    /// and serves planted pages must never be reachable from another machine.
+    /// The proxy listens on loopback only, whatever `host` says: an open forward proxy that decrypts
+    /// TLS and serves planted pages must never be reachable from another machine.
     ///
     /// The saved file is read last (`Gateway::new`), once both ports are bound and the CA is loaded:
     /// reading it can move a damaged `gateway.json` aside, and a start that then failed would take
@@ -56,7 +48,6 @@ impl Gateway {
                 let ca = crate::ca::load_or_create(&crate::ca::ca_dir(&config.home))?;
                 let at = format!("127.0.0.1:{port}");
                 let failed = |source| StartError::Bind { addr: at.clone(), source };
-                // Non-blocking already, as the proxy needs it.
                 let listener = mirage_core::os::listen(&at).await.and_then(tokio::net::TcpListener::into_std).map_err(failed)?;
                 let proxy_addr = listener.local_addr().map_err(failed)?;
                 Some((listener, proxy_addr, ca))
@@ -142,7 +133,6 @@ impl Gateway {
 }
 
 impl GatewayHandle {
-    /// The shared state, for code that outlives the handle.
     pub fn gateway(&self) -> Arc<Gateway> {
         self.gateway.clone()
     }

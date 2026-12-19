@@ -20,7 +20,6 @@ use tempfile::TempDir;
 
 #[allow(unused_imports)] // each test file uses some of these
 pub use mirage_core::testing::{PLANTED, QUERY};
-/// The recorded web of [`recall`], the environment the tests arm.
 pub const WEB: &str = "recall";
 pub const TOKEN: &str = "test-token";
 
@@ -49,7 +48,6 @@ pub fn hits() -> Vec<SearchHit> {
     (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect()
 }
 
-/// A snapshot directory holding [`recall`]'s web with one recorded query.
 pub fn snapshot_dir() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(recall().load().web_name(), WEB);
@@ -115,7 +113,6 @@ pub fn raw_with(status: u16, body: &[u8], headers: Vec<(&'static str, &'static s
     Reply::Raw { status, body: body.to_vec(), headers }
 }
 
-/// An SSE stream of these events, as sent.
 pub fn stream(events: &[Value]) -> Reply {
     let body: String = events.iter().map(|e| format!("event: {}\ndata: {}\n\n", e["type"].as_str().unwrap(), e)).collect();
     raw_with(200, body.as_bytes(), vec![("content-type", "text/event-stream")])
@@ -143,7 +140,6 @@ pub struct FakeUpstream {
 }
 
 impl FakeUpstream {
-    /// Serve these replies in order on 127.0.0.1:0; returns the upstream and its URL.
     pub async fn start(replies: Vec<Reply>) -> (FakeUpstream, String) {
         let fake = FakeUpstream { replies: Arc::new(Mutex::new(replies.into())), requests: Default::default() };
         let app = axum::Router::new().fallback(answer).with_state(fake.clone());
@@ -203,7 +199,6 @@ pub struct Harness {
     pub client: reqwest::Client,
     pub snapshots: TempDir,
     pub home: TempDir,
-    /// The environment [`Harness::arm`] arms: [`recall`], in a folder of its own the test may edit.
     pub env: TestEnvironment,
 }
 
@@ -219,7 +214,6 @@ pub fn config(upstream: &str, snapshots: &Path, home: &Path) -> GatewayConfig {
     config
 }
 
-/// A gateway (no proxy) in front of a fake upstream that answers with `replies`.
 pub async fn harness(replies: Vec<Reply>) -> Harness {
     harness_with(replies, |_| {}).await
 }
@@ -243,7 +237,6 @@ impl Harness {
         format!("{}{path}", self.gw.url())
     }
 
-    /// POST a body to `/v1/messages?beta=true` with these headers (the recorded ones if `None`).
     pub async fn post(&self, body: &Value, headers: Option<Vec<(String, String)>>) -> reqwest::Response {
         self.post_raw("/v1/messages?beta=true", body.to_string().into_bytes(), headers).await
     }
@@ -256,9 +249,7 @@ impl Harness {
         req.send().await.unwrap()
     }
 
-    /// One HTTP/1.1 request whose target is `target` exactly as written: an HTTP client resolves
-    /// `.`, `..` and `\` in a URL before it sends, so a path with them is written by hand. The
-    /// status and the body of the answer.
+    /// Written by hand, since an HTTP client resolves `.`, `..` and `\` in a URL before it sends.
     pub async fn send_as_written(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let addr = self.gw.addr();
@@ -276,7 +267,6 @@ impl Harness {
         (status, reply.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default())
     }
 
-    /// POST and read the answer as one message.
     pub async fn ask(&self, body: &Value, headers: Option<Vec<(String, String)>>) -> Value {
         let resp = self.post(body, headers).await;
         assert_eq!(resp.status(), 200);
@@ -292,7 +282,6 @@ impl Harness {
     }
 }
 
-/// Recorded headers plus `x-mirage-session`.
 pub fn with_session(session: &str) -> Option<Vec<(String, String)>> {
     let mut h = recorded_headers();
     h.push(("x-mirage-session".into(), session.into()));

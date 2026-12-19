@@ -13,7 +13,6 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// A gateway with an upstream of its own for each API.
 struct Both {
     h: Harness,
     openai: FakeUpstream,
@@ -246,10 +245,9 @@ async fn a_codex_conversation_reads_as_its_searches_and_what_they_returned() {
     assert!(promoted.prompt.ends_with(QUESTION) && promoted.history.is_empty(), "{promoted:?}");
 }
 
-/// A script whose argument is nested deeper than any real `web.run` call's was read by recursion
-/// with no limit, so one nested a few thousand deep took the gateway's stack, and the process,
-/// when an operator read the conversation. The nesting here is 256: a hundred times a real
-/// call's, and shallow enough that reading it without a limit fails this test, not the process.
+/// A script nested a few thousand deep would take the gateway's stack when an operator read the
+/// conversation. The nesting here is 256: a hundred times a real call's, and shallow enough that
+/// reading it without a limit fails this test, not the process.
 #[tokio::test]
 async fn a_deeply_nested_script_reads_back_as_the_exec_call_it_is() {
     let b = both(vec![], vec![ok()]).await;
@@ -812,10 +810,8 @@ async fn a_chatgpt_sign_in_on_an_anthropic_path_is_refused_before_anything_is_se
     assert!(h.upstream.requests().is_empty(), "nothing was sent");
 }
 
-/// The OpenAI upstream, the shell's `OPENAI_BASE_URL` or one set on purpose, is where API keys
-/// go. A ChatGPT sign-in's token works only at chatgpt.com, and Codex ignores the shell's
-/// variable, so it never goes to either: here it goes to the test's stand-in for chatgpt.com
-/// ([`GatewayConfig::chatgpt_upstream`]), since the real one would be a request to chatgpt.com.
+/// API keys go to the OpenAI upstream, and a ChatGPT sign-in never does: here it goes to the
+/// test's stand-in for chatgpt.com ([`GatewayConfig::chatgpt_upstream`]).
 #[tokio::test]
 async fn the_openai_upstream_gets_api_keys_and_never_a_chatgpt_sign_in() {
     let key = vec![("authorization".to_string(), "Bearer sk-proj-abc".to_string())];

@@ -1,32 +1,12 @@
-//! `<home>/served.json`: the planted pages the proxy served, kept across a restart for as long as
-//! a client's page cache may hold them.
-//!
-//! The gateway tells a planted page in a client's cache from a real one by the digest its
-//! [ledger](super::ledger) keeps of each planted page the proxy served. A client outlives a
-//! gateway restart (the app's pause and resume, a settings restart, `mirage serve` again) with
-//! its cache, so a gateway that forgot those digests would read a still-cached planted page as
-//! real and send it to a conversation on control by then.
-//!
-//! This file is the ledger's served pages on disk, and this module only reads and writes it. The
-//! ledger says what the file holds ([`Ledger::kept`](super::ledger::Ledger::kept)) and takes back
-//! what a start reads ([`Ledger::restore`](super::ledger::Ledger::restore)); how long a served
-//! page stays here, and how much longer in memory, are the ledger's two rules (its module's
-//! "What it forgets"). Each entry is the client, the URL's cache key, when and the page's digest:
-//! never the page.
+//! `<home>/served.json`: the ledger's served planted pages on disk, kept across a restart for as
+//! long as a client's page cache may hold them (each entry the client, the URL's cache key, when,
+//! and the page's digest, never the page). The ledger decides what the file holds and takes back
+//! what a start reads; this module only reads and writes it.
 //!
 //! The file is written each time the proxy serves a planted page, before the page goes out, so a
-//! client never holds a planted page the file doesn't name, even when the gateway is killed. The
-//! snapshot is taken under the gateway's lock ([`Gateway::save_served`]) and written once that
-//! is let go ([`Gateway::write_served`]), on a blocking thread ([`Gateway::proxy_served`]), so a
-//! slow home folder holds up neither the gateway's state nor the proxy's other tunnels. Only
-//! planted pages are written, so pages from the real web and every other request cost nothing.
-//! It sits beside `gateway.json` rather than in it: routing doesn't read it, it changes at another
-//! rate, and what it holds lapses on its own.
-//!
-//! A file that can't be read is left to the next write to replace (a warning, no more): it only
-//! ever holds pages a cache may still hold. A write that fails is reported as
-//! [`GatewayProblem::ServedNotSaved`] until one lands, since a restart before then forgets what it
-//! held.
+//! client never holds a planted page the file doesn't name, even when the gateway is killed.
+//! A file that can't be read is left for the next write to replace: it only ever holds pages a
+//! cache may still hold.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +20,6 @@ struct File {
     pages: Vec<Page>,
 }
 
-/// A [`ServedPage`] as the file spells it.
 #[derive(Debug, Serialize, Deserialize)]
 struct Page {
     /// The client the proxy served ([`Who::key`](super::Who::key)); `None` for an anonymous one.
@@ -63,7 +42,6 @@ pub(crate) struct PendingServed {
     text: String,
 }
 
-/// The latest snapshot written or tried.
 #[derive(Default)]
 pub(super) struct WrittenServed {
     seq: u64,
@@ -133,7 +111,6 @@ mod tests {
         Gateway::new(&c).unwrap()
     }
 
-    /// The client the proxy knows by this username.
     fn client(name: Option<&str>) -> Who {
         Who::connection(name)
     }
@@ -197,14 +174,12 @@ mod tests {
             let gw = gw.clone();
             async move { gw.proxy_served(&client(Some("s")), "https://example.org/a", b"page").await }
         });
-        // The state changes first, and its lock is free while the write waits.
         let wait = std::time::Duration::from_secs(10);
         let asked = std::time::Instant::now();
         while gw.state().ledger.held() == 0 {
             assert!(asked.elapsed() < wait, "the proxy never noted the page");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        // The runtime's one worker goes on with other tasks meanwhile.
         let (ran, others) = std::sync::mpsc::channel();
         tokio::spawn(async move { ran.send(()).unwrap() });
         assert!(others.recv_timeout(wait).is_ok(), "the write waits on the proxy's worker");
@@ -249,8 +224,7 @@ mod tests {
         assert_eq!(load_served(home.path()).len(), 1, "and the file holds only what a client's cache still can");
     }
 
-    /// The file's spelling is fixed: gateways from before the ledger wrote it and may read it
-    /// again. A start takes the pages a waiting call may still read into the ledger and leaves
+    /// The file's spelling is fixed: older gateways wrote it and may read it again. A start takes the pages a waiting call may still read into the ledger and leaves
     /// the rest (17 minutes: the cache's 15 and the 2 a call waits), and the next write holds
     /// those and the page just served, oldest first.
     #[test]

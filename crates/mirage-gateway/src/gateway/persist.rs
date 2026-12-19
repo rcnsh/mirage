@@ -1,6 +1,5 @@
-//! `<home>/gateway.json` on disk: reading what routing keeps there ([`Saved`]: the connections
-//! and the rules a user armed), saving it without holding the state lock while the disk is
-//! written, and what went wrong reading or saving it ([`GatewayProblem`]).
+//! `<home>/gateway.json`: the connections and rules routing keeps, saved without holding the
+//! state lock while the disk is written.
 
 use std::path::{Path, PathBuf};
 
@@ -9,12 +8,11 @@ use serde::{Deserialize, Serialize};
 use super::routing::{Routing, Saved};
 use super::{Gateway, Rule, State};
 
-/// Something wrong with `gateway.json` (or `served.json`, see `gateway/served.rs`) that the gateway
-/// works around but its user should hear of.
+/// Something wrong with `gateway.json` or `served.json` that the gateway works around but its
+/// user should hear of.
 ///
-/// The gateway logs each one, and also keeps it as a value ([`Gateway::problems`], the control
-/// API's status), since only the `mirage` command shows the log: the app reads these to say why
-/// connections are gone or changes aren't kept. Paths are absolute, as the gateway was given its home.
+/// Kept as a value as well as logged ([`Gateway::problems`]), since only the `mirage` command
+/// shows the log: the app reads these to say why connections are gone or changes aren't kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GatewayProblem {
@@ -29,8 +27,7 @@ pub enum GatewayProblem {
     /// The latest save of `file` failed (`error`): changes since the last good save aren't kept.
     /// Gone once a later save lands.
     SaveFailed { file: String, error: String },
-    /// The latest save of `file`, `served.json` (which planted pages clients' WebFetch caches may
-    /// hold, see `gateway/served.rs`), failed (`error`): a restart before a later save lands
+    /// The latest save of `file`, `served.json`, failed (`error`): a restart before a later save lands
     /// forgets the pages served since, and a client still holding one could take it to control.
     /// Gone once a later save lands.
     ServedNotSaved { file: String, error: String },
@@ -69,8 +66,6 @@ fn saved_path(home: &Path) -> PathBuf {
     home.join("gateway.json")
 }
 
-/// What `<home>/gateway.json` holds, and what went wrong reading it.
-///
 /// A missing file starts empty. One that can't be read or parsed is never saved over: it is moved
 /// aside to `gateway.json.damaged-<seconds since the epoch>` for repair and the gateway starts
 /// empty ([`GatewayProblem::MovedAside`]), or, when even that fails, the gateway keeps nothing it
@@ -97,19 +92,16 @@ pub(super) fn load_saved(home: &Path) -> (Saved, Option<GatewayProblem>) {
     (Saved::default(), Some(problem))
 }
 
-/// The rules a user armed, as `<home>/gateway.json` holds them now: what a gateway started on
-/// `home` begins with, each rule with its id and its connection. For a reader with no gateway
-/// running (the app, paused). It only reads: a missing file, or one that can't be read or parsed,
-/// gives none, and is left where it is for the next start to deal with.
+/// The rules a user armed, for a reader with no gateway running (the app, paused). It only reads:
+/// a missing file, or one that can't be read or parsed, gives none and is left for the next start.
 pub fn saved_rules(home: &Path) -> Vec<Rule> {
     let saved = std::fs::read_to_string(saved_path(home)).ok().and_then(|text| serde_json::from_str::<Saved>(&text).ok());
     saved.map(|saved| Routing::restored(saved).user_rules()).unwrap_or_default()
 }
 
 impl Gateway {
-    /// The connections and the user's rules as `gateway.json` keeps them, when persisting: take it
-    /// under the state lock, then [`write`](Self::write) it after letting the lock go, so other
-    /// requests never wait on the disk.
+    /// Taken under the state lock and [written](Self::write) after it goes, so other requests never
+    /// wait on the disk. `None` when not persisting.
     pub(super) fn save(&self, s: &mut State) -> Option<PendingSave> {
         if !self.persist {
             return None;
@@ -143,10 +135,6 @@ impl Gateway {
         *written = Written { seq: save.seq, text: Some(save.text) };
     }
 
-    /// What is wrong with `gateway.json` now: what its start found ([`GatewayProblem::MovedAside`]
-    /// or [`GatewayProblem::NotSaving`]), then a save that failed and hasn't been followed by one
-    /// that landed; then the same for `served.json` (see [`super::served`]). Empty when the
-    /// gateway doesn't persist.
     pub fn problems(&self) -> Vec<GatewayProblem> {
         let failed = self.save_failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let served = self.served_failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -218,8 +206,6 @@ mod tests {
         assert_eq!(saved_names(home.path()), ["t3"]);
     }
 
-    /// A request from conversation `conversation` on connection `connection`, noted and saved as
-    /// the server does it.
     fn seen(gw: &Gateway, connection: &str, conversation: &str) {
         let who = Who { connection: Some(connection.into()), conversation: Some(conversation.into()) };
         let save = gw.note(&who, "test", &serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}));
@@ -246,7 +232,6 @@ mod tests {
         assert_eq!(again.rules(), rules, "the same ids and connections, in the order armed");
         assert_eq!(again.user_rules(), rules);
         assert!(again.conversations().is_empty());
-        // Before x is seen again.
         assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"], "x is c's conversation, not a connection");
         again.disarm(Some(&rules[1].id));
         again.disarm(Some(&rules[2].id));

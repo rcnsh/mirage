@@ -1,11 +1,5 @@
-//! Connections and conversations through the running gateway: one client launch (a connection)
-//! holds many conversations, each on the web its rule attaches, each with its own web and log.
-//!
-//! Which rule applies to whom, what a rule targets, a connection's lifetime and what a restart
-//! brings back are tested where they are decided, with no server: `src/gateway/routing.rs`, and
-//! `src/gateway/persist.rs` for `gateway.json`. So is which `WebFetch` call a proxy fetch pairs
-//! with, and how long a call waits: `src/gateway/ledger.rs`. The tests here prove the wiring: the
-//! servers ask routing and the ledger, and the control API and the proxy answer from them.
+//! Connections and conversations through the running gateway. Routing and the ledger decide with
+//! no server and are tested where they decide; these tests prove the servers ask them.
 
 mod common;
 
@@ -15,7 +9,6 @@ use mirage_gateway::{GatewayConfig, Who};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-/// The recorded Claude Code headers as conversation `conversation` on connection `connection`.
 fn on(connection: &str, conversation: &str) -> Option<Vec<(String, String)>> {
     let mut h: Vec<(String, String)> = recorded_headers().into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("x-claude-code-session-id")).collect();
     h.push(("x-claude-code-session-id".into(), conversation.into()));
@@ -56,7 +49,7 @@ async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
 }
 
 /// The control API says which rule each conversation reads and at which tier, and what each rule
-/// targets, beside the fields it had before those.
+/// targets.
 #[tokio::test]
 async fn the_control_api_lists_each_conversations_tier_and_each_rules_target() {
     let mut replies = searched();
@@ -140,8 +133,7 @@ fn fetch_reply_for(url: &str) -> common::Reply {
 }
 
 /// A `GET` through the proxy is paired with the call it is for, so the next one is the next
-/// call's; a `HEAD` hands over no page and is paired with none. The order calls pair in is the
-/// ledger's, tested there.
+/// call's; a `HEAD` hands over no page and is paired with none.
 #[tokio::test]
 async fn each_get_through_the_proxy_is_paired_with_one_call_and_a_head_with_none() {
     let h = harness(vec![fetch_reply(), fetch_reply()]).await;
@@ -189,7 +181,6 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
     let logged = |h: &Harness| (h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len());
     assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0, "the pages recorded on the side landed");
     assert_eq!(logged(&h), (1, 1), "each conversation logged the real fetch once");
-    // Their calls are paired now: a second proxy GET is a retry by the latest conversation alone.
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none());
     assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0);
     assert_eq!(logged(&h), (1, 2), "x is not logged twice for one call");
@@ -375,7 +366,6 @@ async fn a_gateway_started_on_a_saved_rule_serves_under_it() {
     assert_eq!((h.gw.rules()[0].id.as_str(), h.gw.rules()[0].connection.as_deref()), ("r1", Some("c")));
 }
 
-/// The harness's environment folder, which the test edits.
 fn editable(h: &Harness) -> std::path::PathBuf {
     h.env.path().to_path_buf()
 }
@@ -616,7 +606,7 @@ async fn a_removed_connections_webfetch_calls_go_with_it() {
 
 /// A session id is percent-decoded from its path segment, so an id holding `+`, `=` or `&` (a
 /// client may name its conversation with any string) reads its own conversation, sent as it is or
-/// encoded as `mirage mcp` sends it. Form decoding read `a+b` as `a b`, and `a=b` and `a&b` as `a`.
+/// encoded as `mirage mcp` sends it, never form-decoded (`a+b` as `a b`).
 #[tokio::test]
 async fn a_session_id_in_the_path_reads_that_conversation() {
     let ids = ["a", "a b", "a+b", "a=b", "a&b"];

@@ -1,69 +1,14 @@
 //! The WebFetch ledger: the `WebFetch` calls each conversation's model made, what answered each
 //! one, and what each client's page cache holds.
 //!
-//! Claude Code fetches a page on the client's machine, through the HTTPS proxy, then sends it to
-//! a summary side call ([`crate::clientfetch`]). The proxy sees only the *connection* a fetch
-//! comes in on, and the summary call carries the page and a prompt but no URL. The `WebFetch`
-//! call the gateway [records](Ledger::record) as it streams past is what ties both to a
-//! *conversation* and a URL. The ledger holds:
+//! Plain state under the gateway's one lock, beside routing, which keeps a connection's removal,
+//! a request being noted and a lent web's return in step across the two. It does no I/O, reads
+//! no clock (each operation takes the time, in seconds since the epoch) and never sees a web:
+//! routing's answers come in as [`Routed`], and whether a web plants a URL through
+//! [`Contested::unplanted`].
 //!
-//! - **The calls**, per conversation, oldest first. A call waits [`WAIT`] seconds for what
-//!   answers it; after that nothing reads it.
-//! - **Which call a proxy fetch pairs with** ([`Ledger::pair`]): the oldest call for the URL that
-//!   nothing has answered, among the connection's conversations, so conversations on one web each
-//!   get their fetch in their own log, first asked, first served. Conversations on different webs
-//!   waiting on one URL are [`Contested`]: the fetch is nobody's when either web plants the URL,
-//!   and every waiting conversation's when neither does. With no call for the URL, the fetch is
-//!   the connection's only conversation's, else the connection's own.
-//! - **Which call a summary call answers** ([`Ledger::summary`]): the waiting one whose prompt
-//!   follows the page, once.
-//! - **The summary calls answered**, per client and text, each with the call it answered, for
-//!   [`CACHE_TTL`] seconds from its latest attempt. Claude Code sends a failed summary call
-//!   again with no new `WebFetch` call for it, so a retry is known by its text and answers the
-//!   call its first attempt did. Only the call is remembered, never what was decided for it: the
-//!   gateway decides each attempt again. Text alone can't tell a retry from the first summary of
-//!   another URL that holds the very same page, so while a call for another URL waits with the
-//!   same prompt, the text is a retry only within [`WAIT`] seconds of the attempt before it.
-//! - **What a client's cache holds** ([`Holds`]): a digest of each planted page the proxy
-//!   [served](Ledger::served) each client, read by a call seen up to [`CACHE_TTL`] seconds
-//!   later, Claude Code's cache lifetime. The cache belongs to one process, so a page counts
-//!   only for the client it was served to; one served to an anonymous proxy client can't be told
-//!   apart, so it counts for every client. A client keeps its cache across a gateway restart, so
-//!   the served pages are also what `served.json` holds: [`Ledger::kept`] is what to write and
-//!   [`Ledger::restore`] takes back what was read (`gateway/served.rs` does both).
-//!
-//! What it forgets:
-//!
-//! - A conversation's calls beyond the latest [`KEEP`].
-//! - An answered summary call [`CACHE_TTL`] seconds after its latest attempt, when the client's
-//!   cache can no longer hold the page it carried. The next summary call drops it.
-//! - A served page, by one rule for `served.json` and one for memory, both [`Served`]'s. A call
-//!   reads back [`CACHE_TTL`] seconds from when it was seen and waits [`WAIT`] seconds for its
-//!   summary call, so a page served more than [`CACHE_TTL`] + [`WAIT`] seconds ago has
-//!   [lapsed](Served::lapsed): no waiting call can read it. The file holds, and a gateway that
-//!   starts takes back, only pages that haven't. A gateway that keeps running also remembers the
-//!   summary calls it answered, and decides each retry from the page its call read, so memory
-//!   keeps a page for as long as a retry can read it, until both have passed:
-//!   2 × [`CACHE_TTL`] + [`WAIT`] seconds from when it was served ([`Served::forgotten`]), and
-//!   [`CACHE_TTL`] seconds from the latest attempt of each remembered summary call whose call can
-//!   have read it ([`Answered::read`]). Each attempt keeps its summary call [`CACHE_TTL`] seconds
-//!   more, so a summary call sent again and again keeps its page for as long as it comes, and
-//!   lets it go once it stops. A page goes when the proxy next serves a planted page (the only
-//!   time the served pages grow).
-//! - A conversation's calls when its connection is removed ([`Ledger::forget`]), and its calls
-//!   and answered summary calls when the chat turn it belongs to ends ([`Ledger::end`]).
-//!
-//! [`Ledger`] is plain state: it does no I/O, reads no clock (every operation that needs the time
-//! takes it, in seconds since the epoch) and never sees a web. Routing's answers come in as
-//! arguments ([`Routed`]), and whether a web plants a URL comes in as a function
-//! ([`Contested::unplanted`]). It lives in the gateway's state under the gateway's one lock,
-//! beside routing, which is what keeps a connection's removal, a request being noted and a lent
-//! web's return in step across the two.
-//!
-//! A *client* is known here by the id routing keeps its conversation under
-//! ([`Who::key`](super::Who::key)): the conversation's where the client names one, else its
-//! connection's name, and `None` for a client that names neither (an anonymous proxy client, an
-//! untagged API client).
+//! A client is known by the id routing keeps its conversation under ([`Who::key`](super::Who::key)),
+//! `None` for one that names neither a conversation nor a connection.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -80,11 +25,8 @@ struct Call {
     /// The page it asks for: the URL as the client's cache keys it ([`cache_key`]).
     page: String,
     prompt: String,
-    /// When it streamed past.
     seen: f64,
-    /// A proxy fetch paired with it.
     paired: bool,
-    /// A summary call answered it.
     summarised: bool,
 }
 
@@ -94,7 +36,6 @@ impl Call {
         at - self.seen <= WAIT
     }
 
-    /// Whether it is a call for `page` (a [`cache_key`]) that still waits at `at`.
     fn asks(&self, at: f64, page: &str) -> bool {
         self.waits(at) && self.page == page
     }
@@ -105,17 +46,14 @@ impl Call {
         !(self.paired || self.summarised)
     }
 
-    /// It, as the call a summary call that came at `at` answered.
     fn answered(&self, at: f64) -> Answered {
         Answered { url: self.url.clone(), page: self.page.clone(), prompt: self.prompt.clone(), seen: self.seen, at }
     }
 }
 
-/// A planted page the proxy served one client.
 #[derive(Debug)]
 struct Served {
     at: f64,
-    /// [`digest`] of the body served.
     digest: String,
 }
 
@@ -188,7 +126,6 @@ pub(crate) struct ServedPage {
     pub(crate) page: String,
     /// When, in seconds since the epoch.
     pub(crate) at: f64,
-    /// [`digest`] of the body served.
     pub(crate) digest: String,
 }
 
@@ -197,7 +134,6 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// A client as the ledger's maps key it.
 fn owned(client: Option<&str>) -> Option<String> {
     client.map(str::to_string)
 }
@@ -206,13 +142,11 @@ fn owned(client: Option<&str>) -> Option<String> {
 /// for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Routed<'a> {
-    /// The conversation's id.
     pub(crate) conversation: &'a str,
     /// The web it reads: the id of the rule that applies to it, `None` on the real web.
     pub(crate) web: Option<&'a str>,
 }
 
-/// Whose a proxy fetch is.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Pairing {
     /// This conversation's, by its place among those given: a call of its asked for the URL, or
@@ -220,7 +154,6 @@ pub(crate) enum Pairing {
     Conversation(usize),
     /// No call says whose: the connection's own, or an anonymous client's.
     Connection,
-    /// Conversations on different webs wait on it.
     Contested(Contested),
 }
 
@@ -229,7 +162,6 @@ pub(crate) enum Pairing {
 /// [`Contested::unplanted`] says what becomes of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Contested {
-    /// The ids of the conversations waiting, in the order they were given.
     waiting: Vec<String>,
 }
 
@@ -252,7 +184,6 @@ impl Contested {
 /// than be guessed at.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Ambiguous {
-    /// The ids of the conversations that were waiting on it.
     pub(crate) conversations: Vec<String>,
 }
 
@@ -271,10 +202,7 @@ pub(crate) enum Holds {
     /// the cache's lifetime before the call.
     Real,
     /// The planted page the proxy last served it.
-    Planted {
-        /// [`digest`] of the body.
-        digest: String,
-    },
+    Planted { digest: String },
 }
 
 impl Holds {
@@ -295,12 +223,9 @@ pub(crate) struct SummaryCall {
     pub(crate) holds: Holds,
 }
 
-/// The gateway's WebFetch ledger (see the [module](self)).
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    /// The calls seen, by client, oldest first.
     calls: HashMap<Option<String>, Vec<Call>>,
-    /// The planted page the proxy last served, by client and cache key.
     served: HashMap<(Option<String>, String), Served>,
     /// The summary calls answered, by client and [`digest`] of the call's text. Claude Code
     /// sends a failed summary call again (streamed once more, then without streaming) with no
@@ -308,7 +233,6 @@ pub(crate) struct Ledger {
     answered: HashMap<(Option<String>, String), Answered>,
 }
 
-/// A call for the URL of a proxy fetch, among the conversations given.
 struct Match {
     seen: f64,
     open: bool,
@@ -323,8 +247,6 @@ impl Ledger {
         self.calls.get(&owned(client)).map_or(&[], Vec::as_slice)
     }
 
-    /// Records a `WebFetch` call for `url` with `prompt`, seen at `at` in a main response to
-    /// `client`.
     pub(crate) fn record(&mut self, at: f64, client: Option<&str>, url: &str, prompt: &str) {
         let calls = self.calls.entry(owned(client)).or_default();
         calls.push(Call { url: url.to_string(), page: cache_key(url), prompt: prompt.to_string(), seen: at, paired: false, summarised: false });
@@ -372,9 +294,8 @@ impl Ledger {
         }
     }
 
-    /// Whose a proxy fetch of `url` at `at` is (see the [module](self)), among `on`, the
-    /// conversations seen on its connection: none for an anonymous client. The call it is for is
-    /// paired, so the next fetch of the URL is another call's.
+    /// [`find`](Self::find), and the call the fetch is for is paired, so the next fetch of the URL
+    /// is another call's.
     pub(crate) fn pair(&mut self, at: f64, url: &str, on: &[Routed<'_>]) -> Pairing {
         let (pairing, call) = self.find(at, url, on);
         if let Some((conversation, call)) = call
@@ -427,9 +348,8 @@ impl Ledger {
         pages
     }
 
-    /// Takes back the served pages a gateway that starts at `at` read from `served.json`
-    /// ([`kept`](Self::kept), as an earlier gateway on the same home wrote it): the ones that
-    /// haven't [lapsed](Served::lapsed) by then.
+    /// Takes back the served pages a gateway that starts at `at` read from `served.json`: the ones
+    /// that haven't [lapsed](Served::lapsed) by then.
     pub(crate) fn restore(&mut self, at: f64, pages: impl IntoIterator<Item = ServedPage>) {
         for page in pages {
             let served = Served { at: page.at, digest: page.digest };
@@ -439,7 +359,6 @@ impl Ledger {
         }
     }
 
-    /// How many served pages memory holds, lapsed ones included.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.served.len()
@@ -464,7 +383,6 @@ impl Ledger {
     /// first summary. Either way what the client holds is read from the served pages as they are
     /// at `at`, not kept from the attempt before.
     pub(crate) fn summary(&mut self, at: f64, client: Option<&str>, text: &str) -> Option<SummaryCall> {
-        // What is left after this is still remembered.
         self.answered.retain(|_, answered| answered.remembered(at));
         let follows = |prompt: &str| {
             let Some(i) = text.rfind(&format!("{PAGE_END}{prompt}")) else { return false };
@@ -477,25 +395,19 @@ impl Ledger {
         let before = self.answered.get(&key);
         let again = before.and_then(|first| waiting.iter().copied().find(|&i| calls[i].page == first.page));
         let answered = match (before, again) {
-            // Sent before, and a call for that page waits: the page was fetched again.
             (Some(_), Some(i)) => {
                 calls[i].summarised = true;
                 calls[i].answered(at)
             }
-            // Sent before, and no call for that page waits: a retry, which leaves other pages'
-            // calls waiting for their own summary calls.
             (Some(first), None) if waiting.is_empty() || first.just_tried(at) => Answered { at, ..first.clone() },
-            // Not sent before, or too long ago to be a retry while another page's call waits.
             _ => {
                 let pages: HashSet<&str> = waiting.iter().map(|&i| calls[i].page.as_str()).collect();
                 if pages.len() > 1 {
-                    // They can't be told apart, at `at` or on a retry: none is answered.
                     for &i in &waiting {
                         calls[i].summarised = true;
                     }
                     return None;
                 }
-                // The oldest call for the one page answers; another for it waits for its own.
                 let &i = waiting.first()?;
                 calls[i].summarised = true;
                 calls[i].answered(at)
@@ -553,12 +465,10 @@ mod tests {
         Pairing::Contested(Contested { waiting: waiting.iter().map(|c| c.to_string()).collect() })
     }
 
-    /// A summary call's text for a page read under `prompt`.
     fn text(prompt: &str) -> String {
         text_of("the page", prompt)
     }
 
-    /// A summary call's text for `page` read under `prompt`.
     fn text_of(page: &str, prompt: &str) -> String {
         format!("{page}\n---\n\n{prompt}\n\nProvide a concise response")
     }
@@ -567,12 +477,10 @@ mod tests {
         Some(SummaryCall { url: url.into(), prompt: prompt.into(), holds })
     }
 
-    /// The URL of the call a summary call answers.
     fn url_of(known: Option<SummaryCall>) -> Option<String> {
         known.map(|known| known.url)
     }
 
-    /// When the call that `client`'s summary call with `text` last answered was seen.
     fn seen(ledger: &Ledger, client: &str, text: &str) -> f64 {
         ledger.answered[&(Some(client.to_string()), digest(text.as_bytes()))].seen
     }
@@ -710,14 +618,12 @@ mod tests {
         let Pairing::Contested(found) = ledger.pair(3.0, URL, &all) else { panic!("contested") };
         let unplanted = found.unplanted(|_| false).expect("no web plants it");
         assert_eq!(ledger.pair_each(3.0, URL, &unplanted), ["x", "y"]);
-        // Their calls are paired: a second fetch is a retry by the latest conversation alone.
         assert_eq!(ledger.pair(3.0, URL, &all), mine(1));
         assert_eq!(ledger.pair_each(3.0, URL, &unplanted), Vec::<String>::new(), "nobody is paired twice for one call");
 
         // A conversation on the real web and one on a web are on different webs too.
         let mut ledger = waiting();
         assert_eq!(ledger.pair(3.0, URL, &[Routed { conversation: "x", web: None }, on("y", "tampered")]), contested(&["x", "y"]));
-        // On one web, nothing is contested.
         assert_eq!(waiting().pair(3.0, URL, &[on("x", "tampered"), on("y", "tampered")]), mine(0));
         // A call that expired, or one whose fetch came, no longer contests.
         assert_eq!(waiting().pair(1.5 + WAIT, URL, &all), mine(1));
@@ -747,7 +653,6 @@ mod tests {
         // x's WebFetch came from Claude Code's cache: its summary arrives and no proxy fetch does.
         assert_eq!(ledger.summary(1.5, Some("x"), &text("q")), answers(URL, "q", Holds::Real));
         ledger.record(2.0, Some("y"), URL, "q");
-        // So the fetch is y's alone, not one to fail as contested, and not x's by age.
         assert_eq!(ledger.pair(3.0, URL, &[on("x", "control"), on("y", "tampered")]), mine(1));
     }
 
@@ -929,7 +834,6 @@ mod tests {
         let s = Some("s");
         ledger.record(10.0, s, URL, "p");
         assert_eq!(ledger.summary(11.0, s, &text("p")), answers(URL, "p", Holds::Real));
-        // The proxy serves the client the planted page between attempts, then an edited one.
         ledger.served(12.0, s, URL, b"v1");
         assert_eq!(ledger.summary(13.0, s, &text("p")), answers(URL, "p", planted(b"v1")));
         ledger.served(14.0, s, URL, b"v2");
@@ -1177,7 +1081,6 @@ mod tests {
         // (when, how many of the pages are left, the latest ones)
         let cases = [(6.0, 3), (1.0 + CACHE_TTL + WAIT, 3), (1.5 + CACHE_TTL + WAIT, 2), (5.0 + CACHE_TTL + WAIT, 1), (5.5 + CACHE_TTL + WAIT, 0)];
         for (at, left) in cases {
-            // A gateway that starts then.
             let mut after = Ledger::default();
             after.restore(at, kept.clone());
             assert_eq!((after.kept(at), after.held()), (kept[kept.len() - left..].to_vec(), left), "restored at {at}");

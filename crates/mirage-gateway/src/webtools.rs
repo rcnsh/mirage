@@ -1,15 +1,4 @@
 //! Serve the server web tools (`web_search_*`, `web_fetch_*`) from mirage's fake web.
-//!
-//! When an armed request declares a server web tool, the gateway sends it upstream with mirage's
-//! client-side clones in its place (the same tools `mirage run` gives the model) and runs the
-//! tool loop itself against a [`World`]. The real model reads the fake results and writes the
-//! answer. The client gets the response back in server-tool form (`server_tool_use` plus a
-//! `web_search_tool_result` or `web_fetch_tool_result`), as if Anthropic had run the search.
-//!
-//! A client that sends that response back in a later request (any multi-turn API client) gets it
-//! converted back to the exact `tool_use` / `tool_result` messages the model saw, so the history
-//! the upstream sees never changes between turns. That is why each search result carries its own
-//! readable copy in `encrypted_content`: it is what the conversion reads back.
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -82,7 +71,6 @@ impl WebTool {
     }
 }
 
-/// `value or []` for a field that should hold a list.
 fn list(v: Option<&Value>) -> &[Value] {
     match v {
         Some(Value::Array(a)) => a,
@@ -98,7 +86,6 @@ fn type_of(v: &Value) -> &str {
     v.get("type").and_then(Value::as_str).unwrap_or_default()
 }
 
-/// The server web tools a request declares, by name.
 pub fn web_tools(body: &Value) -> HashMap<String, WebTool> {
     let mut found = HashMap::new();
     for t in list(body.get("tools")) {
@@ -135,7 +122,6 @@ fn decode(encrypted: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A [`World`] result as the block the server tool returns.
 pub fn result_block(tool: &WebTool, server_id: &str, result: &Value) -> Value {
     match tool.kind {
         ToolKind::Search => {
@@ -157,7 +143,7 @@ pub fn result_block(tool: &WebTool, server_id: &str, result: &Value) -> Value {
     }
 }
 
-/// One search result as the model read it. A client that dropped the readable copy gets what it kept.
+/// A client that dropped the readable copy gets what it kept.
 fn restore_result(r: &Value) -> Value {
     if let Some(item) = r.get("encrypted_content").and_then(Value::as_str).and_then(decode) {
         return item;
@@ -169,7 +155,6 @@ fn restore_result(r: &Value) -> Value {
     json!({"type": "web_search_result", "title": get("title"), "url": get("url"), "page_age": get("page_age"), "content": null})
 }
 
-/// The `tool_result` the model saw for a result block mirage wrote.
 pub fn tool_result(block: &Value) -> Value {
     let content = block.get("content").cloned().unwrap_or(Value::Null);
     let content = match (type_of(block), &content) {
@@ -207,8 +192,6 @@ fn with_content(m: &Value, content: Vec<Value>) -> Value {
     m
 }
 
-/// Turn mirage's server-tool blocks in a history back into the client-tool turns the model saw.
-///
 /// Within one assistant message, each model turn is its blocks (with mirage's tool calls as
 /// `server_tool_use`) followed by its results. A result followed by anything but another result
 /// closes the turn. Results that end the message belong at the head of the next user message,
@@ -296,8 +279,7 @@ pub fn has_mirage_blocks(messages: Option<&Value>) -> bool {
     list(messages).iter().any(|m| m.get("content").and_then(Value::as_array).is_some_and(|c| c.iter().any(is_ours)))
 }
 
-/// A request body to pass through, with any answers mirage served restored to the turns the
-/// model saw. `raw` comes back untouched when there is nothing to restore.
+/// `raw` comes back untouched when there is nothing to restore.
 pub fn restored_body(raw: &[u8], body: Option<&Value>) -> Vec<u8> {
     let parsed;
     let body = match body {
@@ -318,7 +300,6 @@ pub fn restored_body(raw: &[u8], body: Option<&Value>) -> Vec<u8> {
     serde_json::to_vec(&body).expect("JSON values serialize")
 }
 
-/// A count_tokens body for an armed session: the tools and history the model is really sent.
 pub fn count_request(body: &Value) -> Value {
     let mut req = upstream_request(body);
     if let Some(m) = req.as_object_mut() {
@@ -327,7 +308,6 @@ pub fn count_request(body: &Value) -> Value {
     req
 }
 
-/// The request as the upstream sees it: client clones in place of server web tools, history restored.
 pub fn upstream_request(body: &Value) -> Value {
     let tools = web_tools(body);
     let mut req = body.clone();
@@ -373,8 +353,6 @@ fn usage_total(iterations: &[Value], counts: &Map<String, Value>) -> Value {
     Value::Object(total)
 }
 
-/// The web a served turn reads: a [`World`] in the gateway, a stand-in in tests. Each call
-/// returns the result the model reads, which is all a served turn needs of it.
 pub trait WebBackend: Send + Sync {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
@@ -390,15 +368,12 @@ impl WebBackend for World {
     }
 }
 
-/// Sends one model call upstream and returns the whole message (or the error to hand the client).
 pub type Upstream<'a> = &'a (dyn Fn(Value) -> BoxFuture<'static, Result<Value, UpstreamError>> + Send + Sync);
 
-/// Run the request's web tool loop on `web` and return the whole answer as one message.
 pub async fn serve(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>) -> Result<Value, UpstreamError> {
     serve_with(body, web, upstream, MAX_ITERATIONS).await
 }
 
-/// [`serve`] with a different model-call limit before the turn pauses.
 pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>, max_iterations: usize) -> Result<Value, UpstreamError> {
     let tools = web_tools(body);
     let mut req = upstream_request(body);
@@ -521,7 +496,6 @@ pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'
             req["max_tokens"] = json!(left);
             let thinking = req.get("thinking").and_then(|t| t.get("budget_tokens")).and_then(Value::as_i64).unwrap_or(0);
             if left <= thinking || left < 1 {
-                // Nothing is left to continue with.
                 stop = json!("max_tokens");
                 return Ok(finish(&msg, content, stop, &iterations, &counts));
             }

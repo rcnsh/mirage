@@ -1,26 +1,16 @@
-//! A Responses API conversation read as Messages API messages, so one set of readers
-//! ([`super::transcript`], the app's transcript) serves both APIs' conversations. Pure functions
-//! of the `input` items a client sent.
+//! A Responses API conversation read as Messages API messages, so one set of readers serves both
+//! APIs' conversations.
 //!
-//! Each item becomes a block of the message it belongs to, and neighbours of one role join into
-//! one message, as a Messages API client would have sent them:
-//!
-//! - a `message` of the user or the assistant is its text. A `developer` message is the client's
-//!   prompt and is left out, as are `reasoning` and `additional_tools` (the tools Codex declares).
-//! - `function_call` and `custom_tool_call` are a `tool_use` block, and `function_call_output` and
-//!   `custom_tool_call_output` its `tool_result`, so they read `[calls …]` and `[tool result: …]`
-//!   as an Anthropic client's do (promotion's `split_conversation` tells a question from a result
-//!   by that text).
-//! - any other item is named by its type, on the assistant's side unless it is an `…_output`.
+//! Calls and their outputs become `tool_use` and `tool_result` blocks, so they read `[calls …]`
+//! and `[tool result: …]` as an Anthropic client's do: promotion's `split_conversation` tells a
+//! question from a result by that text. A `developer` message (the client's prompt), `reasoning`
+//! and `additional_tools` are left out.
 //!
 //! Codex's models reach search from code mode: a `custom_tool_call` named `exec` whose input is
-//! JavaScript, `const r = await tools.web__run({search_query:[{q:"…"}]}); text(r);`, answered by
-//! an output whose first part is the runner's own (`Script completed`, `Wall time …`, `Output:`).
-//! A script that makes that one call and no other is read as the call it makes, `web.run` with
-//! the commands it passed, and its output as what the search returned: the wrapper says nothing
-//! about the web. Any other script is left as the `exec` call it is, one whose argument is nested
-//! deeper than any real call's among them ([`MAX_DEPTH`]): a script is whatever a client under
-//! test sends, and reading it must never cost the gateway its stack.
+//! JavaScript calling `tools.web__run(…)`, answered by an output that opens with the runner's own
+//! part (`Script completed`, `Wall time …`, `Output:`). A script that makes that one call and no
+//! other is read as `web.run` with the commands it passed, and its output without the runner's
+//! part, which says nothing about the web. Any other script stays the `exec` call it is.
 
 use std::collections::HashSet;
 
@@ -29,14 +19,12 @@ use serde_json::{Map, Number, Value, json};
 /// The name `web.run` goes by in a transcript: the namespace and the function, as the model
 /// knows the tool outside code mode.
 const WEB_RUN: &str = "web.run";
-/// How a code-mode script calls it.
 const WEB_RUN_CALL: &str = "tools.web__run(";
 
 fn text_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// A request's `input` as items: a bare string is one user message.
 pub(super) fn items(input: &Value) -> Vec<Value> {
     match input {
         Value::Array(items) => items.clone(),
@@ -45,7 +33,6 @@ pub(super) fn items(input: &Value) -> Vec<Value> {
     }
 }
 
-/// A message item's content as Messages API blocks.
 fn content_blocks(content: Option<&Value>) -> Vec<Value> {
     let part = |p: &Value| match text_of(p, "type") {
         "input_text" | "output_text" | "text" | "summary_text" => json!({"type": "text", "text": text_of(p, "text")}),
@@ -59,7 +46,6 @@ fn content_blocks(content: Option<&Value>) -> Vec<Value> {
     }
 }
 
-/// A tool output as a `tool_result`'s content: its text, or its parts where some aren't text.
 /// With `unwrapped`, the code-mode runner's opening part is left off.
 fn output_content(output: Option<&Value>, unwrapped: bool) -> Value {
     let parts = match output {
@@ -78,8 +64,6 @@ fn output_content(output: Option<&Value>, unwrapped: bool) -> Value {
     Value::Array(content_blocks(Some(&Value::Array(parts.to_vec()))))
 }
 
-/// The commands a code-mode script passes `web.run`, when that call is the only tool call it
-/// makes and its argument is a literal.
 fn web_run_commands(script: &str) -> Option<Value> {
     if script.matches("tools.").count() != 1 {
         return None;
@@ -102,7 +86,6 @@ const MAX_DEPTH: usize = 32;
 /// [`MAX_DEPTH`].
 struct Literal<'a> {
     rest: &'a str,
-    /// How many objects and arrays the value being read is inside.
     depth: usize,
 }
 
@@ -182,7 +165,6 @@ impl<'a> Literal<'a> {
         }
     }
 
-    /// A bare object key.
     fn name(&mut self) -> Option<String> {
         let end = self.rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(self.rest.len());
         let (name, rest) = self.rest.split_at(end);
@@ -253,7 +235,6 @@ fn hex(chars: &mut std::str::CharIndices<'_>, digits: usize) -> Option<char> {
     (code.len() == digits).then(|| u32::from_str_radix(&code, 16).ok()).flatten().and_then(char::from_u32)
 }
 
-/// A function call's arguments: the JSON they are written as, or the text where it isn't JSON.
 fn arguments(item: &Value) -> Value {
     let raw = text_of(item, "arguments");
     serde_json::from_str(raw).unwrap_or_else(|_| json!(raw))
@@ -299,15 +280,12 @@ fn block(item: &Value, unwrapped: &mut HashSet<String>) -> Option<(&'static str,
     }
 }
 
-/// The first thing the user wrote in `items` that isn't tagged context (Codex's
-/// `<environment_context>` and the like), cut as [`super::transcript::first_prompt`] cuts it.
 pub(super) fn first_prompt(items: &[Value]) -> String {
     let users = items.iter().filter(|item| matches!(text_of(item, "type"), "message" | "") && text_of(item, "role") == "user");
     let messages: Vec<Value> = users.map(|item| json!({"role": "user", "content": content_blocks(item.get("content"))})).collect();
     super::transcript::first_prompt(&json!({"messages": messages}))
 }
 
-/// `items` (a Responses API request's `input`) as Messages API messages.
 pub(super) fn messages(items: &[Value]) -> Vec<Value> {
     let mut out: Vec<(&'static str, Vec<Value>)> = Vec::new();
     let mut unwrapped = HashSet::new();
@@ -416,7 +394,6 @@ mod tests {
         }
     }
 
-    /// `depth` arrays or objects, one inside another, around a number.
     fn nest(depth: usize, object: bool) -> String {
         let (open, close) = if object { ("{a:", "}") } else { ("[", "]") };
         format!("{}1{}", open.repeat(depth), close.repeat(depth))

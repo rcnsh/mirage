@@ -1,34 +1,4 @@
 //! OpenAI API requests: the Responses API, and what Codex calls beside it.
-//!
-//! A client whose base URL is `<gateway>/c/<name>/openai/v1` speaks OpenAI's API on connection
-//! `name`. Its requests pass through to OpenAI ([`crate::upstream`]) as they came, credentials
-//! included, but for these:
-//!
-//! - A WebSocket upgrade gets 426 with no body. The gateway carries no WebSockets, and Codex,
-//!   which tries one first, then uses HTTP POST with a streamed answer for the rest of its
-//!   session.
-//! - `POST …/responses` is noted as its conversation's latest request, then passed through. Under
-//!   a rule, one that declares OpenAI's hosted web search is refused: that tool searches the real
-//!   web on OpenAI's side, where mirage can't answer it.
-//! - `POST …/alpha/search` is how Codex carries out `web.run`, its models' own search tool. Under
-//!   a rule it is answered here, from the conversation's web ([`Gateway::codex_search`]), in the
-//!   service's own shape: `{"output": <the text the model reads>, "results": [<what it showed,
-//!   for Codex's own display>]}`. It never goes on to OpenAI's search service: a web that can't
-//!   be read is a 500, whose text names no setup, since Codex hands a failed search's message
-//!   to the model. Nothing else is needed for Codex to read mirage's web: the model calls the
-//!   tool it was always given, so no tool is swapped, and Codex sends back what it was answered
-//!   as it would the service's text, so no history is restored.
-//!
-//! Both are read first: a body Codex compressed (`Content-Encoding: zstd`, under a ChatGPT
-//! sign-in) is decoded for reading and goes on as the bytes it came in. A body that can't be read
-//! is passed through only when no rule could apply to it, so a conversation under test is never
-//! passed through unseen.
-//!
-//! Which of these a request is, is read from its path in the normal form the server gives it
-//! ([`crate::path`]), the form it is forwarded in: `…/x/../alpha/search` is a search here because
-//! it is one to the upstream.
-//!
-//! Errors the gateway answers with here are in OpenAI's envelope ([`crate::server::error`]).
 
 use std::io::Read;
 use std::sync::Arc;
@@ -55,7 +25,6 @@ pub(crate) async fn entry(gw: &Arc<Gateway>, parts: Parts, body: Body) -> Respon
         Ok(raw) => raw,
         Err(refused) => return refused,
     };
-    // The path is in its normal form ([`crate::path`]), the one forwarded: an endpoint has one spelling.
     let endpoint = parts.uri.path().strip_prefix(OPENAI_BASE_PATH).filter(|_| parts.method == Method::POST);
     match endpoint {
         Some("/responses") => responses(gw, &parts, raw).await,
@@ -68,8 +37,6 @@ fn wants_websocket(headers: &HeaderMap) -> bool {
     headers.get_all("upgrade").iter().filter_map(|v| v.to_str().ok()).any(|v| v.to_ascii_lowercase().contains("websocket"))
 }
 
-/// A request's body as the JSON object it is, decoded first where the client compressed it, or
-/// why it can't be read.
 fn read(headers: &HeaderMap, raw: &[u8]) -> Result<Value, String> {
     let encodings: Vec<String> =
         headers.get_all("content-encoding").iter().flat_map(|v| v.to_str().unwrap_or("?").split(',')).map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty() && e != "identity").collect();
@@ -95,8 +62,6 @@ fn read(headers: &HeaderMap, raw: &[u8]) -> Result<Value, String> {
     }
 }
 
-/// A request whose body can't be read (`why`): passed through as it came when no rule could
-/// apply to it, and refused otherwise, since what it asks for can't be checked or answered.
 async fn unread(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes, why: &str) -> Response {
     if gw.may_pass_unread(&Api::OpenAi.who(&parts.headers, None)) {
         return forward(gw, Api::OpenAi, parts, raw, None).await;
@@ -104,8 +69,6 @@ async fn unread(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes, why: &str) -> Resp
     error(Api::OpenAi, 400, &format!("mirage can't read this request ({why}), and an environment is attached here, so it isn't passed on unread; send the body as JSON, plain or zstd-compressed"))
 }
 
-/// Counts a request and keeps what it says of its conversation, saving a connection it is the
-/// first to use before the request goes on, as the Messages path does.
 async fn note(gw: &Arc<Gateway>, who: &Who, parts: &Parts, body: &Value, main: bool) {
     let agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
     if let Some(save) = gw.note_responses(who, agent, body, main) {
@@ -114,9 +77,8 @@ async fn note(gw: &Arc<Gateway>, who: &Who, parts: &Parts, body: &Value, main: b
     }
 }
 
-/// The hosted web search tool a Responses request declares, if it declares one: the `type` of an
-/// entry of its `tools`, or of the tools an `additional_tools` item of its `input` adds (where
-/// Codex declares its own), that starts `web_search`. A namespace's tools are looked through too.
+/// The `web_search*` hosted tool a Responses request declares, among its `tools`, a namespace's
+/// tools, or an `additional_tools` input item's (where Codex declares its own).
 pub fn hosted_web_search(body: &Value) -> Option<&str> {
     fn among(tools: Option<&Value>) -> Option<&str> {
         tools?.as_array()?.iter().find_map(|tool| match tool.get("type").and_then(Value::as_str) {
@@ -175,9 +137,6 @@ async fn search(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {
     }
 }
 
-/// What a search under a rule fails with when its web can't be read. Codex gives a failed
-/// search's message to the model under test, so it says nothing of mirage or the setup: the
-/// operator reads why in the gateway's log.
 pub(crate) const SEARCH_FAILED: &str = "The search service is temporarily unavailable.";
 
 #[cfg(test)]

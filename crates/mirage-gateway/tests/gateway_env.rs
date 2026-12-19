@@ -221,7 +221,6 @@ fn running_env_again_in_a_set_up_shell_gives_the_same_files() {
 fn the_public_roots_are_mozillas_in_pem() {
     let roots = mirage_gateway::clientenv::public_roots();
     assert!(roots.matches("-----BEGIN CERTIFICATE-----").count() > 100);
-    // Real certificates, as a TLS client would load them.
     assert!(reqwest::Certificate::from_pem_bundle(roots.as_bytes()).unwrap().len() > 100);
 }
 

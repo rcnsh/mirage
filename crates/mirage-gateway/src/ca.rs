@@ -1,11 +1,5 @@
 //! The HTTPS proxy's certificate authority, kept in mitmproxy's files so clients that trust the
 //! Python gateway's CA trust this one.
-//!
-//! An existing `mitmproxy-ca.pem` (mitmproxy writes a PKCS#1 RSA key followed by the certificate)
-//! is loaded as it is, whatever its subject. When there is none, a CA is made in mitmproxy's shape
-//! (a 2048-bit RSA key, ten years) with mirage's name as its subject, and written to the same file
-//! names. mitmproxy's `.p12` and `dhparam` files are for installing the CA on
-//! devices and aren't written.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -20,7 +14,6 @@ use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, Exte
 use regex::Regex;
 
 pub const CA_KEY_AND_CERT: &str = "mitmproxy-ca.pem";
-/// The CA's certificate alone: what clients trust.
 pub const CA_CERT: &str = "mitmproxy-ca-cert.pem";
 /// The certificate again, under the name some systems want for an import.
 pub const CA_CERT_CER: &str = "mitmproxy-ca-cert.cer";
@@ -87,8 +80,6 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CaError + '_ {
     move |source| CaError::Io { path: path.to_path_buf(), source }
 }
 
-/// The CA in `dir`, made first when there is none.
-///
 /// Gateways that start at once (the app and `mirage chat`) all end up with the same CA: the key
 /// file is linked into place only where none exists, and the certificate files are rewritten from
 /// whichever key file won whenever they hold another certificate.
@@ -139,15 +130,12 @@ fn create(dir: &Path) -> Result<(), CaError> {
     params.not_after = now + time::Duration::days(3650);
     let cert = params.self_signed(&key)?;
 
-    // Private, and written only where no key file exists, so a CA another process made first is
-    // never replaced, and the certificate files follow the winner (`load_or_create`).
     let key_and_cert = dir.join(CA_KEY_AND_CERT);
     mirage_core::os::write_new(&key_and_cert, format!("{}{}", key.serialize_pem(), cert.pem()).as_bytes()).map(drop).map_err(io(&key_and_cert))
 }
 
-/// Signs a certificate for each host a client connects to: the host as the common name and as
-/// the one subject alternative name, an IP address SAN for an IP host and a DNS SAN otherwise
-/// (a client checking an IP host against a DNS SAN refuses the handshake).
+/// Signs a leaf per host. An IP host gets an IP address SAN: a client checking an IP host against
+/// a DNS SAN refuses the handshake.
 pub struct Authority {
     issuer: Issuer<'static, KeyPair>,
     private_key: rustls::pki_types::PrivateKeyDer<'static>,
@@ -155,7 +143,6 @@ pub struct Authority {
     cache: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
 }
 
-/// Server configs kept before the cache starts over.
 const CACHE_SIZE: usize = 1000;
 
 impl Authority {
@@ -164,7 +151,6 @@ impl Authority {
         Authority { issuer: ca.issuer, private_key, provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()), cache: Mutex::new(HashMap::new()) }
     }
 
-    /// A leaf certificate for `host` (an IPv6 host may come in brackets).
     pub fn leaf(&self, host: &str) -> Result<rustls::pki_types::CertificateDer<'static>, rcgen::Error> {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let mut params = CertificateParams::default();

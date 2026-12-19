@@ -1,16 +1,5 @@
 //! The gateway's HTTP server: Anthropic Messages API traffic, OpenAI API traffic
 //! ([`crate::openai`]) and mirage's control API.
-//!
-//! A request's path is read in one normal form ([`crate::path`]), which is also the path
-//! forwarded: `.`, `..`, `%2e`, `\` and the like are resolved before anything decides from it, so
-//! no spelling is read as one endpoint and sent on as another. It says which API the request
-//! speaks ([`Api::of_path`]), once the connection's prefix is
-//! off it, and each API has its own upstream ([`crate::upstream`]). Every Anthropic API request
-//! passes through to its upstream untouched unless a rule arms its session and it declares a
-//! server web tool; those go through [`crate::webtools::serve`]. The control API lives under
-//! `/mirage/api/` and needs the gateway's token in `X-Mirage-Token`: it can read session prompts
-//! and re-route every session, so neither another machine nor a web page in a local browser may
-//! reach it.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -40,13 +29,10 @@ use crate::webtools;
 const DROP_REQUEST: [&str; 10] = ["host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection", SESSION_HEADER, TOKEN_HEADER, CALLER_HEADER];
 const DROP_RESPONSE: [&str; 4] = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
 
-/// The control API's path. A request for it or anything under it is the control API's, whatever it
-/// asks for, so nothing under it can reach the upstream.
+/// Everything at or under this path is the control API's, so nothing under it can reach the
+/// upstream.
 const CONTROL: &str = "/mirage/api";
 
-/// The gateway's routes: the control API ([`control_router`]) for every path under [`CONTROL`],
-/// and one handler for everything else. Each request's path is put in its normal form first
-/// ([`normalised`]), so that is the only path any of them reads.
 pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
     let control = control_router(gateway.clone());
     Router::new()
@@ -64,10 +50,6 @@ pub(crate) fn router(gateway: Arc<Gateway>) -> Router {
         .with_state(gateway)
 }
 
-/// `req` with its path in the one form the gateway reads and forwards ([`crate::path::normal`]);
-/// its query stays as written. This is the only place a path as the client wrote it is read:
-/// everything after decides from `req`'s path and builds the upstream's URL from it
-/// ([`upstream_url`], [`openai_url`]), so the path the gateway read is the path it sends.
 fn normalised(mut req: Request) -> Result<Request, Response> {
     let path = crate::path::normal(req.uri().path());
     if path == req.uri().path() {
@@ -78,7 +60,6 @@ fn normalised(mut req: Request) -> Result<Request, Response> {
     Ok(req)
 }
 
-/// `uri` with `path` in place of its own, and its query as it was.
 fn with_path(uri: &Uri, path: &str) -> Result<Uri, http::Error> {
     let path_and_query = match uri.query() {
         Some(q) => format!("{path}?{q}"),
@@ -93,9 +74,6 @@ pub(crate) fn json_response(status: u16, body: &impl Serialize) -> Response {
     Response::builder().status(status).header("content-type", "application/json").body(Body::from(serde_json::to_vec(body).expect("JSON values serialize"))).expect("a response from valid parts")
 }
 
-/// An error of the gateway's own, as the JSON `api`'s clients read errors in: Anthropic's
-/// `{"type": "error", "error": {"type", "message"}}`, or OpenAI's `{"error": {"message", "type",
-/// "param", "code"}}`. The error's type is the one each API gives the status.
 pub(crate) fn error_body(api: Api, status: u16, message: &str) -> Value {
     match api {
         Api::Anthropic => {
@@ -113,7 +91,6 @@ pub(crate) fn error_body(api: Api, status: u16, message: &str) -> Value {
     }
 }
 
-/// [`error_body`], as the response.
 pub(crate) fn error(api: Api, status: u16, message: &str) -> Response {
     json_response(status, &error_body(api, status, message))
 }
@@ -134,27 +111,23 @@ async fn entry(gw: Arc<Gateway>, req: Request) -> Response {
         Ok(raw) => raw,
         Err(resp) => return resp,
     };
-    // The normal form has no trailing slash, so an endpoint is its path and nothing else.
     let path = parts.uri.path();
     if parts.method == Method::POST && path == "/v1/messages" {
         return messages(&gw, parts, raw).await;
     }
     if parts.method == Method::POST && path.starts_with("/v1/messages/") {
-        // count_tokens and the like
         let body = side_body(&gw, &parts, &raw);
         return passthrough(&gw, &parts, body, None).await;
     }
     passthrough(&gw, &parts, raw, None).await
 }
 
-/// The whole of a request's body, or the 400 for one that stops part way.
 pub(crate) async fn read_body(api: Api, body: Body) -> Result<Bytes, Response> {
     axum::body::to_bytes(body, usize::MAX).await.map_err(|e| error(api, 400, &format!("couldn't read the request body: {e}")))
 }
 
-/// Takes a [`CONNECTION_PREFIX`] off the request's path and sets the session header from it, so
-/// everything after reads the request as the client sent it to a plain base URL. A request whose
-/// path and header name different connections is refused, rather than put on either one's web.
+/// Moves the connection from the path into the session header, so everything after reads the
+/// request as sent to a plain base URL.
 fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
     // The prefix with no name after it (`/c/`, which the normal form writes `/c`) names no
     // connection, and is refused as a name that isn't one.
@@ -171,7 +144,6 @@ fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
         return Err(bad(format!("the URL path names connection {name:?} but {SESSION_HEADER} names {header:?}; set one of them")));
     }
     if path == "/mirage" || path.starts_with("/mirage/") {
-        // The control API answers on its own path only.
         return Err(error(Api::Anthropic, 404, "the control API isn't under a connection's path"));
     }
     parts.uri = with_path(&parts.uri, &path).map_err(|e| bad(format!("bad path: {e}")))?;
@@ -179,21 +151,11 @@ fn connection_from_path(parts: &mut Parts) -> Result<(), Response> {
     Ok(())
 }
 
-/// An Anthropic API request's URL at `upstream`: the path the gateway read ([`normalised`]), with
-/// the query as the client wrote it.
 fn upstream_url(upstream: &str, parts: &Parts) -> String {
     let query = parts.uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     format!("{upstream}{}{query}", parts.uri.path())
 }
 
-/// Where a request of `api` goes: the upstream it is bound for, as an error names it, and its
-/// URL there. An OpenAI request whose upstream has no place for its path is a 404, and one that
-/// would carry a provider's credentials to the other provider's host is refused
-/// ([`crate::upstream`]); nothing is sent for either.
-///
-/// A ChatGPT sign-in on a path that isn't OpenAI's is refused whatever the Anthropic upstream
-/// is: that upstream is the shell's `ANTHROPIC_BASE_URL` unless one was chosen, often a host
-/// that is neither provider's, and the sign-in's token goes to `chatgpt.com` and nowhere else.
 fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), Response> {
     let openai_base = "an OpenAI client's base URL is the gateway's, or its connection's (/c/<name>), followed by /openai/v1";
     let (upstream, url) = match api {
@@ -209,7 +171,6 @@ fn bound_for(gw: &Gateway, api: Api, parts: &Parts) -> Result<(String, String), 
         Api::OpenAi => {
             let configured = gw.openai_upstream();
             let url = openai_url(configured.as_ref(), &gw.chatgpt_upstream(), &parts.headers, parts.uri.path(), parts.uri.query()).map_err(|e| error(api, 404, &e.to_string()))?;
-            // The gateway's own upstream when this request goes there, else the URL itself.
             let own = configured.as_ref().and_then(|upstream| upstream.takes(&parts.headers));
             let upstream = own.unwrap_or_else(|| url.split('?').next().unwrap_or_default()).to_string();
             (upstream, url)
@@ -239,14 +200,11 @@ pub(crate) fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
-/// Forward an Anthropic API request as is. With `watch` (the session's id), read the response
-/// for the session's WebFetch calls on the way.
+/// With `watch` (the session's id), the response is read for its WebFetch calls on the way.
 async fn passthrough(gw: &Arc<Gateway>, parts: &Parts, body: Bytes, watch: Option<Option<String>>) -> Response {
     forward(gw, Api::Anthropic, parts, body, watch).await
 }
 
-/// Forward a request to `api`'s upstream as is: its method, path, query, headers (credentials
-/// among them) and body. With `watch`, the response is read on the way ([`passthrough`]).
 pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: Bytes, watch: Option<Option<String>>) -> Response {
     let (upstream, url) = match bound_for(gw, api, parts) {
         Ok(bound) => bound,
@@ -281,8 +239,8 @@ pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: By
     builder.body(body).expect("a response from valid parts")
 }
 
-/// The response stream, unchanged, with each WebFetch call recorded as its block ends (before
-/// the client gets the chunk that ends it).
+/// Each WebFetch call is recorded as its block ends, before the client gets the chunk that ends
+/// it.
 fn tapped(gw: Arc<Gateway>, sid: Option<String>, stream: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static {
     let mut tap = Some(Tap::new(move |args| gw.saw_fetch(sid.as_deref(), args)));
     let mut stream = Box::pin(stream);
@@ -363,9 +321,6 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         let out = match &rewritten {
             Summary::Page(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
             Summary::AsIs => webtools::restored_body(&raw, Some(&body)),
-            // A 400, which clients don't retry: a retry would read the same cache. The client may
-            // show this text to the model under test, so it says nothing of mirage or the setup:
-            // the operator reads why in the session's `stale` list and the gateway's log.
             Summary::Stale(url) => {
                 return error(Api::Anthropic, 400, &format!("unable to read {url}"));
             }
@@ -408,7 +363,6 @@ fn upstream_error(e: UpstreamError) -> Response {
     builder.body(Body::from(e.body)).expect("a response from valid parts")
 }
 
-/// One model call for a served turn: the whole message, or the error to hand the client.
 async fn call_upstream(gw: &Gateway, base: &str, url: &str, mut headers: HeaderMap, body: &Value) -> Result<Value, UpstreamError> {
     headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
     headers.insert("accept", HeaderValue::from_static("text/event-stream"));
@@ -433,9 +387,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The control API: the token and caller checks run first on every request ([`guard`]), and one a
-/// route doesn't answer (another path, or another method) gets a 404 here. `get` routes answer
-/// `HEAD` too.
+/// `get` routes answer `HEAD` too.
 fn control_router(gw: Arc<Gateway>) -> Router {
     Router::new()
         .route("/mirage/api/status", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.status()) }))
@@ -454,7 +406,6 @@ fn control_router(gw: Arc<Gateway>) -> Router {
         .with_state(gw)
 }
 
-/// A request under [`CONTROL`], answered by the control API's router.
 async fn control_call(control: Router, req: Request) -> Response {
     let Ok(mut resp) = control.oneshot(req).await;
     // Axum lists the methods a path has on a method it lacks; the control API answers that with a
@@ -479,23 +430,18 @@ async fn guard(State(gw): State<Arc<Gateway>>, req: Request, next: Next) -> Resp
     next.run(req).await
 }
 
-/// Anything else under the control prefix stays here; it must never reach the upstream.
 async fn no_route(method: Method, uri: Uri) -> Response {
     json_response(404, &json!({"error": format!("no control route {method} {}", uri.path())}))
 }
 
-/// The name in the path segment at `index` (0 is the empty one before the first `/`),
-/// percent-decoded. Every name the control API takes in its path (a session id, a connection, a
-/// rule id) is read here, so a name it lists is one it can be given back: a client names its
-/// connection and conversation with any header value, and `mirage mcp` percent-encodes them. A
-/// name mirage makes ([`crate::clientenv::check_session`], a hex rule id) has nothing to decode.
+/// Percent-decoded (segment 0 is the empty one before the first `/`), so a name the control API
+/// lists is one it can be given back: a client names its connection and conversation with any
+/// header value, and `mirage mcp` percent-encodes them.
 fn segment(uri: &Uri, index: usize) -> String {
     let raw = uri.path().split('/').nth(index).unwrap_or_default();
     percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned()
 }
 
-/// A session id from its path segment (`/mirage/api/sessions/{id}/…`). `None` for an empty
-/// segment, which names no session and no route.
 fn session_id(uri: &Uri) -> Option<String> {
     Some(segment(uri, 4)).filter(|id| !id.is_empty())
 }
@@ -578,10 +524,7 @@ async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway)
 }
 
 /// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "session":
-/// name | null, "target": target}`. With `target` ([`Target`]'s shape), the rule targets exactly
-/// that, and `session`, which may be left out, must be its name. Without it, `session` is a name
-/// alone, read from what the gateway has seen. The answer is the rule as the rules list has it, so
-/// it says what the gateway took the target as.
+/// name | null, "target": target}`. With `target`, `session` may be left out and must be its name.
 fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::RuleRow, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
@@ -646,9 +589,6 @@ mod tests {
         bound_for(gw, Api::of_path(parts.uri.path()), &parts).unwrap_or_else(|refused| panic!("{target} is refused with {}", refused.status()))
     }
 
-    /// Codex ignores `OPENAI_BASE_URL`, so without mirage a ChatGPT sign-in's token only ever
-    /// goes to chatgpt.com, and through the gateway it does too, whatever upstream API keys go
-    /// to: a router there couldn't answer it.
     #[test]
     fn a_chatgpt_sign_in_is_bound_for_chatgpt_whatever_the_openai_upstream() {
         const ROUTER: &str = "https://llm-router.example/api/v1";
@@ -659,15 +599,12 @@ mod tests {
         let chatgpt = [("authorization", "Bearer eyJ-chatgpt-token"), ("chatgpt-account-id", "acct")];
         let key = [("authorization", "Bearer sk-proj-abc")];
 
-        // The shell's upstream: the API key goes where the shell's key goes, the sign-in to chatgpt.com.
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &chatgpt), ("https://chatgpt.com/backend-api/codex/responses".to_owned(), "https://chatgpt.com/backend-api/codex/responses?a=b".to_owned()));
         assert_eq!(bound(&gw, "/openai/v1/alpha/search", &chatgpt).1, "https://chatgpt.com/backend-api/codex/alpha/search");
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &key), (ROUTER.to_owned(), format!("{ROUTER}/responses?a=b")));
-        // The same upstream chosen on purpose takes the API key's alone too.
         gw.set_openai_upstream(Some(OpenAiUpstream::chosen(ROUTER)));
         assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
         assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, format!("{ROUTER}/responses"));
-        // And with none, each goes to OpenAI's own host for it, as before.
         gw.set_openai_upstream(None);
         assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
         assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, "https://api.openai.com/v1/responses");

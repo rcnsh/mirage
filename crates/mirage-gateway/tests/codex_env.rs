@@ -25,7 +25,6 @@ fn codex_is_given_its_base_url_as_arguments_or_a_config_line() {
     assert_eq!(codex.typed_args(Shell::Posix), format!("-c 'openai_base_url=\"{URL}\"'"));
     assert_eq!(codex.typed_args(Shell::PowerShell), format!("-c 'openai_base_url=\"{URL}\"'"));
     assert!(Codex::new(GW, "a b").is_err() && Codex::new(GW, "mirage").is_err(), "a connection's name, as everywhere");
-    // The base URL names its connection, as an Anthropic client's does.
     assert_eq!(connection_in_url(codex.base_url()).as_deref(), Some("research"));
     assert_eq!(connection_in_url(&format!("{URL}/")).as_deref(), Some("research"));
     assert_eq!(openai_base_url(GW, None), format!("{GW}/openai/v1"));
@@ -80,7 +79,6 @@ fn arguments_that_set_the_base_url_themselves_are_told_apart() {
         // A key in quotes is another key to Codex, which refuses it.
         args(&["-c", "\"openai_base_url\"=x"]),
         args(&["-c='openai_base_url'=x"]),
-        // Options that only look like it.
         args(&["--configure=openai_base_url=x"]),
         args(&["--color=openai_base_url=x"]),
         args(&["-C", "openai_base_url=x"]),
@@ -98,7 +96,6 @@ fn the_variables_for_codex_send_its_shell_through_the_proxy_and_never_the_api() 
     assert_eq!(e["OPENAI_BASE_URL"], URL);
     assert_eq!(e[CONNECTION_VARIABLE], format!("{GW}/c/research"));
     assert!(!e.contains_key("ANTHROPIC_BASE_URL") && !e.contains_key("ANTHROPIC_CUSTOM_HEADERS"), "an Anthropic client's are its own: {e:?}");
-    // The proxy and CA variables are the ones an Anthropic client gets.
     let claude = client_env(GW, "research", Some(PROXY), Some("/ca/node.pem"), Some("/ca/bundle.pem"), Existing { headers: None, no_proxy: Some("internal.corp") }).unwrap();
     for (name, value) in claude.iter().filter(|(name, _)| *name != "ANTHROPIC_BASE_URL") {
         assert_eq!(e.get(name), Some(value), "{name}");
@@ -151,13 +148,11 @@ fn the_typed_arguments_reach_a_program_as_the_arguments() {
 fn the_openai_upstream_follows_the_shell_unless_that_is_this_gateway() {
     assert_eq!(default_openai_upstream(&env(&[]), 8790), None, "OpenAI's own hosts");
     assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", " ")]), 8790), None);
-    // It is the shell's, never a chosen one: it takes API keys only (`upstream.rs`).
     assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "http://127.0.0.1:8317/v1/")]), 8790), Some(OpenAiUpstream::shell("http://127.0.0.1:8317/v1")));
     assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", "https://api.openai.com/v1")]), 8790), Some(OpenAiUpstream::shell("https://api.openai.com/v1")));
     // A shell set up for a Codex client of this gateway would send the gateway's requests back to it.
     for own in ["http://127.0.0.1:8790/c/research/openai/v1", "http://localhost:8790/openai/v1"] {
         assert_eq!(default_openai_upstream(&env(&[("OPENAI_BASE_URL", own)]), 8790), None, "{own}");
     }
-    // An Anthropic base URL says nothing of where OpenAI requests go.
     assert_eq!(default_openai_upstream(&env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:8317")]), 8790), None);
 }
