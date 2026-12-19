@@ -4,15 +4,17 @@
 
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
-use rune::{El, Tx, text};
-use rune_kit::Kit;
+use mirage_model::Api;
+use rune::{El, col, row, text};
+use rune_kit::{Kit, MenuState};
 
 use crate::backend::Client;
 use crate::state::State;
+use crate::theme::space;
 use crate::ui;
-use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
-use crate::ui::model_picker::{self, ModelChoice, Offer};
+use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::route_pick::{self, Route};
 
 #[derive(Default)]
 pub struct JudgePick {
@@ -20,12 +22,45 @@ pub struct JudgePick {
     pub api: ModelChoice,
     pub claude_code: ModelChoice,
     pub codex: ModelChoice,
+    /// The API an endpoint judge is spoken to in, where it serves more than one.
+    pub speak: Option<Api>,
+    /// The API route picked while its model is still to be typed, since a blank slug names no route.
+    pub picked: Option<Route>,
+    pub menu: MenuState,
 }
 
 impl JudgePick {
+    pub fn engine(&self) -> JudgeEngine {
+        self.with.engine().unwrap_or(JudgeEngine::Api)
+    }
+
+    /// As Settings saved it.
+    pub fn saved(evals: &crate::settings::EvalSettings) -> JudgePick {
+        JudgePick { speak: evals.judge_api, ..JudgePick::of(&evals.judge_choice()) }
+    }
+
+    /// The API to save with the judge: one is picked only for an endpoint.
+    pub fn saved_api(&self) -> Option<Api> {
+        self.speak.filter(|_| matches!(self.route(), Route::Endpoint(_)))
+    }
+
+    pub fn route(&self) -> Route {
+        let slug = self.model(self.engine()).slug();
+        match &self.picked {
+            Some(route) if self.engine() == JudgeEngine::Api && slug.trim().is_empty() => route.clone(),
+            _ => Route::of(self.engine(), slug),
+        }
+    }
+
     pub fn of(choice: &JudgeChoice) -> JudgePick {
         let model = |engine: JudgeEngine| ModelChoice::new(choice.model(engine));
-        JudgePick { with: choice.with, api: model(JudgeEngine::Api), claude_code: model(JudgeEngine::ClaudeCode), codex: model(JudgeEngine::Codex) }
+        JudgePick {
+            with: choice.with.engine().unwrap_or(JudgeEngine::Api).into(),
+            api: model(JudgeEngine::Api),
+            claude_code: model(JudgeEngine::ClaudeCode),
+            codex: model(JudgeEngine::Codex),
+            ..JudgePick::default()
+        }
     }
 
     pub fn model(&self, engine: JudgeEngine) -> &ModelChoice {
@@ -47,24 +82,8 @@ impl JudgePick {
     /// An engine whose model is left blank judges with its default.
     pub fn choice(&self) -> JudgeChoice {
         let named = |engine: JudgeEngine| Some(self.model(engine).slug().trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
-        JudgeChoice { with: self.with, api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
+        JudgeChoice { with: self.engine().into(), api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
     }
-
-    pub fn typing(&self) -> impl Iterator<Item = &str> {
-        JudgeEngine::ALL.into_iter().filter_map(|engine| self.model(engine).custom.as_ref().map(|edit| edit.text.as_str()))
-    }
-}
-
-impl Choice for JudgeWith {
-    const ALL: &'static [JudgeWith] = &JudgeWith::ALL;
-
-    fn label(self) -> &'static str {
-        JudgeWith::label(self)
-    }
-}
-
-pub fn offer(engine: JudgeEngine) -> Offer {
-    Client::of(engine).map_or(Offer::Apis, Offer::Client)
 }
 
 pub fn walk(s: &State, choice: &JudgeChoice) -> Walked {
@@ -115,41 +134,61 @@ pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>
     if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
-pub fn with_control<L>(k: &Kit, pick: &JudgePick, key: &str, lens: L, changed: fn(&mut State)) -> El
-where
-    L: for<'a> Fn(&'a mut State) -> &'a mut JudgePick + Clone + 'static,
-{
-    choice::segmented(pick.with)
-        .label("Judge with")
-        .width(None)
-        .on_pick(move |s: &mut State, i, _: &mut Tx| {
-            lens(s).with = JudgeWith::at(i);
-            changed(s);
-        })
-        .build(k)
-        .key(key.to_owned())
+/// The API spoken to the judge's endpoint, where it serves more than one and one was picked.
+pub fn speaking(s: &State, pick: &JudgePick) -> Option<Api> {
+    let Route::Endpoint(host) = pick.route() else { return None };
+    pick.speak.filter(|api| route_pick::apis(s, &host).contains(api))
 }
 
-/// Under Automatic, the one that would judge now (the API's while nothing can, since a key is what
-/// Automatic looks for first).
-pub fn shown_engine(s: &State, choice: &JudgeChoice) -> JudgeEngine {
-    choice.with.engine().unwrap_or_else(|| match walk(s, choice) {
-        Walked::Chosen { engine, .. } => engine,
-        Walked::Waiting(client) => client.engine(),
-        Walked::Refused(_) => JudgeEngine::Api,
-    })
-}
-
+/// The judge's route, then its model from that route's list; `speak` adds the endpoint API toggle.
 #[allow(clippy::too_many_arguments)]
-pub fn model<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, engine: JudgeEngine, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), speak: bool) -> El
 where
     L: for<'a> Fn(&'a mut State) -> &'a mut JudgePick + Clone + 'static,
 {
-    let label = match engine {
-        JudgeEngine::Api => "Judge model".to_owned(),
-        client => format!("Judge model through {}", client.label()),
-    };
-    model_picker::picker(s, k, layer, key, &label, pick.model(engine), offer(engine), move |s| Some(lens(s).model_mut(engine)), changed, submit)
+    let route = pick.route();
+    let engine = route.engine();
+    let (on_menu, on_pick) = (lens.clone(), lens.clone());
+    let menu = route_pick::menu(
+        s,
+        k,
+        layer,
+        &format!("{key}-route"),
+        &route,
+        &pick.menu,
+        move |s: &mut State| &mut on_menu(s).menu,
+        move |s: &mut State, route: Route| {
+            let mut api = on_pick(s).api.clone();
+            if route.engine() == JudgeEngine::Api && Route::of(JudgeEngine::Api, api.slug()) != route {
+                api.custom = None;
+                model_picker::fit(s.lists(), &route.offer(), &mut api);
+                // A route with no list to fit onto leaves a slug to type, never a model it doesn't run.
+                if Route::of(JudgeEngine::Api, api.slug()) != route {
+                    api = ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() };
+                }
+            }
+            let p = on_pick(s);
+            (p.with, p.speak, p.api, p.picked) = (route.engine().into(), None, api, Some(route));
+            changed(s);
+        },
+    );
+    let on_model = lens.clone();
+    let picker = model_picker::picker(s, k, layer, key, "Judge model", pick.model(engine), &route.offer(), move |s| Some(on_model(s).model_mut(engine)), changed, submit);
+    let mut field =
+        col().w_full().gap(space::S).child(row().w_full().gap(space::S).items_center().child(col().w(150.0).shrink().min_w(0.0).child(menu)).child(col().grow(1.0).shrink().w(0.0).child(picker)));
+    if let Some(typed) = &pick.model(engine).custom {
+        field = field.child(model_picker::note(s, k, &route.offer(), &[typed.text.as_str()]));
+    }
+    if speak {
+        let on_api = lens.clone();
+        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.speak, move |s: &mut State, api| {
+            on_api(s).speak = Some(api);
+            changed(s);
+        }) {
+            field = field.child(control);
+        }
+    }
+    field
 }
 
 #[cfg(test)]
@@ -182,7 +221,7 @@ mod tests {
 
     #[test]
     fn a_form_says_what_its_judge_comes_to_now() {
-        let automatic = JudgeChoice::default();
+        let automatic = JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() };
         let keyed = State::new(None);
         assert_eq!(line(&keyed, &automatic, None), ("Judges with sonnet-5-5 on the API".to_owned(), false));
         assert_eq!(line(&keyed, &automatic, Some(8)), ("8 verdicts by sonnet-5-5 on the API".to_owned(), false));
@@ -193,7 +232,6 @@ mod tests {
         signed_in(&mut s, Client::ClaudeCode, "a Claude Max subscription");
         assert_eq!(line(&s, &automatic, None), ("Judges with sonnet-5-5 via Claude Code".to_owned(), false));
         assert_eq!(line(&s, &automatic, Some(1)), ("1 verdict by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription".to_owned(), false));
-        assert_eq!(shown_engine(&s, &automatic), JudgeEngine::ClaudeCode);
 
         said(&mut s, Client::ClaudeCode, Ok(SignIn::Out));
         assert_eq!(walk(&s, &automatic), Walked::Waiting(Client::Codex));
@@ -203,7 +241,6 @@ mod tests {
         let (nothing, problem) = line(&s, &automatic, None);
         assert!(problem && nothing.starts_with("Nothing can judge: sonnet-5-5 can't be called: no Anthropic credentials"), "{nothing}");
         assert!(nothing.ends_with("Claude Code isn't signed in: run `claude auth login` in a terminal; Codex can't judge: no `codex` on PATH."), "{nothing}");
-        assert_eq!(shown_engine(&s, &automatic), JudgeEngine::Api);
 
         let api = JudgeChoice { with: JudgeWith::Api, api: "gpt-6-luna".into(), ..JudgeChoice::default() };
         assert_eq!(line(&s, &api, None), ("Judges with gpt-6-luna on the API".to_owned(), false));
@@ -224,7 +261,5 @@ mod tests {
         assert_eq!(pick.choice(), choice);
         pick.codex = ModelChoice::new(" ");
         assert_eq!(pick.choice().codex, "gpt-6.1-terra");
-        assert_eq!(JudgeWith::ALL.map(<JudgeWith as Choice>::label), ["Automatic", "API", "Claude Code", "Codex"]);
-        assert_eq!([JudgeEngine::Api, JudgeEngine::ClaudeCode, JudgeEngine::Codex].map(offer), [Offer::Apis, Offer::CLAUDE_CODE, Offer::CODEX]);
     }
 }

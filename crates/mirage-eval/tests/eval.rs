@@ -411,7 +411,7 @@ fn plan(dir: &Workspace, second: Option<&mirage_core::testing::TestEnvironment>)
         reasoning: Default::default(),
         judge_level: Default::default(),
         environments: [Some(dir.environment()), second.map(|s| s.path().to_path_buf())].into_iter().flatten().collect(),
-        models: vec!["haiku-5-5".into(), "sonnet-5-5".into()],
+        models: vec![mirage_eval::Routed::api("haiku-5-5"), mirage_eval::Routed::api("sonnet-5-5")],
         variants: vec![Variant::Control],
         judge: "sonnet-5-5".into(),
         judge_reasoning: true,

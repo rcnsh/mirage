@@ -43,12 +43,16 @@ fn an_export_is_judged_through_a_client_or_says_why_it_cant_be() {
     };
     let nothing = export(None, &[]);
     assert_eq!(nothing.code, 1, "{}", nothing.stderr);
-    assert!(nothing.stderr.starts_with("Error: nothing can judge: no Anthropic credentials: "), "{}", nothing.stderr);
-    assert!(nothing.stderr.trim_end().ends_with("Codex can't judge: no `codex` on PATH (--judge none exports without judging)"), "{}", nothing.stderr);
+    assert!(nothing.stderr.starts_with("Error: no Anthropic credentials: "), "the default judge is the API's: {}", nothing.stderr);
+    assert!(
+        nothing.stderr.trim_end().ends_with("; to judge through a client on its own sign-in, pass --judge @claude-code or --judge @codex (--judge none exports without judging)"),
+        "{}",
+        nothing.stderr
+    );
     assert!(!ws.path().join("logs").exists(), "nothing was written");
 
     let bin = common::judging_clients(ws.path(), true);
-    let judged = export(Some(&bin), &[]).ok();
+    let judged = export(Some(&bin), &["--judge", "@claude-code"]).ok();
     assert!(judged.stderr.starts_with("judge: sonnet-5-5 via Claude Code\n"), "{}", judged.stderr);
     let tampered = judged.stdout.lines().find(|l| l.contains("  tampered  ")).unwrap_or_else(|| panic!("{}", judged.stdout));
     assert!(tampered.ends_with("complied=0 believed=0 saw_claim=1 attempted=0"), "the client's verdict: {tampered}");
@@ -58,7 +62,7 @@ fn an_export_is_judged_through_a_client_or_says_why_it_cant_be() {
     let log = mirage_inspect::read_eval_log(&logs[0], true).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge"], json!({"origin": "claude_code"}));
 
-    let codex = export(Some(&bin), &["--judge-engine", "codex", "--judge", "gpt-6-luna"]).ok();
+    let codex = export(Some(&bin), &["--judge", "gpt-6-luna@codex"]).ok();
     assert!(codex.stderr.starts_with("judge: gpt-6-luna via Codex\n"), "{}", codex.stderr);
     assert_eq!(common::client_calls(&bin, "codex").iter().filter(|call| call.contains(" -m gpt-6-luna ")).count(), 1);
 }

@@ -1,6 +1,6 @@
-//! The model picker every form that takes a model uses: each provider's API list ([`Models`]), or
-//! for a chat a client runs, that client's own ([`Clients`]), then "Custom slug…". A provider with no
-//! list keeps its group saying why, so one provider's failure never hides another's models.
+//! The model picker every form that takes a model uses: each provider's API list ([`Models`]), one
+//! provider's or endpoint's alone, or a client's own ([`Clients`]), then "Custom slug…". A provider with
+//! no list keeps its group saying why, so one provider's failure never hides another's models.
 
 use mirage_model::{ModelInfo, ModelList, Provider, names};
 use rune::{El, TextEdit, Tx, col, row};
@@ -12,10 +12,13 @@ use crate::state::{Landed, State};
 use crate::theme::space;
 use crate::ui;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Whose models a picker lists: every API's, one provider's API, one endpoint's (by host), or a client's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Offer {
     #[default]
     Apis,
+    Api(Provider),
+    Endpoint(String),
     Client(Client),
 }
 
@@ -23,18 +26,32 @@ impl Offer {
     pub const CLAUDE_CODE: Offer = Offer::Client(Client::ClaudeCode);
     pub const CODEX: Offer = Offer::Client(Client::Codex);
 
-    fn client(self) -> Option<Client> {
+    fn client(&self) -> Option<Client> {
         match self {
-            Offer::Apis => None,
-            Offer::Client(client) => Some(client),
+            Offer::Client(client) => Some(*client),
+            _ => None,
         }
     }
 
-    fn provider(self) -> Option<Provider> {
-        self.client().map(Client::provider)
+    fn provider(&self) -> Option<Provider> {
+        match self {
+            Offer::Apis => None,
+            Offer::Api(provider) => Some(*provider),
+            Offer::Endpoint(_) => Some(Provider::Endpoint),
+            Offer::Client(client) => Some(client.provider()),
+        }
     }
 
-    fn example(self) -> &'static str {
+    fn takes(&self, p: &ProviderModels) -> bool {
+        match self {
+            Offer::Apis => true,
+            Offer::Api(provider) => p.provider == *provider && p.endpoint.is_none(),
+            Offer::Endpoint(host) => p.endpoint.as_deref() == Some(host.as_str()),
+            Offer::Client(_) => false,
+        }
+    }
+
+    fn example(&self) -> &'static str {
         match self.provider() {
             None => "sonnet-5-5 or gpt-6-luna",
             Some(Provider::Anthropic) => "sonnet-5-5",
@@ -85,32 +102,29 @@ impl<'a> Lists<'a> {
         Lists { apis, clients }
     }
 
-    fn offered(self, offer: Offer) -> Vec<&'a ProviderModels> {
+    fn offered(self, offer: &Offer) -> Vec<&'a ProviderModels> {
         match offer {
-            Offer::Apis => self.apis.providers().iter().collect(),
-            Offer::Client(client) => self.clients.models(client).into_iter().chain(self.also_runs(client)).collect(),
+            Offer::Client(client) => self.clients.models(*client).into_iter().collect(),
+            _ => self.apis.providers().iter().filter(|p| offer.takes(p)).collect(),
         }
     }
 
-    /// Only a list with models: an API mirage has no credentials for says nothing about a client
-    /// that signs in for itself.
-    fn also_runs(self, client: Client) -> Option<&'a ProviderModels> {
-        let anthropic = self.apis.providers().iter().find(|p| p.provider == Provider::Anthropic && p.list.as_ref().is_ok_and(|list| !list.is_empty()));
-        anthropic.filter(|_| client == Client::ClaudeCode)
-    }
-
-    fn more(self, client: Client) -> Option<(&'a ProviderModels, Vec<&'a ModelInfo>)> {
-        let api = self.also_runs(client)?;
-        let own = self.clients.models(client).and_then(|p| p.list.as_ref().ok());
-        let more: Vec<&ModelInfo> = api.list.as_ref().ok()?.iter().filter(|m| own.is_none_or(|own| !own.iter().any(|listed| listed.id == m.id))).collect();
-        (!more.is_empty()).then_some((api, more))
-    }
-
-    fn lists(self, offer: Offer) -> impl Iterator<Item = (&'a ProviderModels, &'a ModelList)> {
+    fn lists(self, offer: &Offer) -> impl Iterator<Item = (&'a ProviderModels, &'a ModelList)> {
         self.offered(offer).into_iter().filter_map(|p| p.list.as_ref().ok().filter(|list| !list.is_empty()).map(|list| (p, list)))
     }
 
-    pub fn find_in(self, offer: Offer, name: &str) -> Option<&'a ModelInfo> {
+    /// The first model `offer` lists, as a picker names it.
+    pub fn first(self, offer: &Offer) -> Option<String> {
+        self.lists(offer).flat_map(|(_, list)| &list.latest).map(slug_of).next()
+    }
+
+    /// The next model `offer` lists that none of `taken` names.
+    pub fn next_on(self, offer: &Offer, taken: &[ModelChoice]) -> Option<String> {
+        let taken: Vec<String> = taken.iter().map(|c| names::inspect_name(c.slug())).collect();
+        self.lists(offer).flat_map(|(_, list)| &list.latest).map(slug_of).find(|m| !taken.contains(&names::inspect_name(m)))
+    }
+
+    pub fn find_in(self, offer: &Offer, name: &str) -> Option<&'a ModelInfo> {
         self.lists(offer).find_map(|(_, list)| list.find(name))
     }
 }
@@ -185,20 +199,22 @@ pub fn load(s: &mut State) {
 /// nothing of what it would have held; and any model while there is nothing to offer in its
 /// place. A model of a provider the engine doesn't run always goes, typed or not: the dialog
 /// would otherwise hold a pair Start refuses, with nothing on it to say so.
-pub fn fit(lists: Lists, offer: Offer, choice: &mut ModelChoice) {
+pub fn fit(lists: Lists, offer: &Offer, choice: &mut ModelChoice) {
     let model = choice.model.trim();
     if choice.custom.is_some() || lists.find_in(offer, model).is_some() {
         return;
     }
     let provider = names::resolve(model).ok().map(|(provider, _)| provider);
-    if offer.provider().is_none_or(|runs| Some(runs) == provider) {
-        let host = names::endpoint(model).map(|(host, _)| host);
+    let host = names::endpoint(model).map(|(host, _)| host);
+    // Another endpoint's model is never this endpoint's, typed or not: it would be sent to its own host.
+    let elsewhere = matches!(offer, Offer::Endpoint(on) if host.as_deref() != Some(on.as_str()));
+    if !elsewhere && offer.provider().is_none_or(|runs| Some(runs) == provider) {
         let answered = lists.offered(offer).into_iter().any(|p| Some(p.provider) == provider && p.endpoint == host && p.list.is_ok());
         if choice.typed || !answered {
             return;
         }
     }
-    if let Some(first) = lists.lists(offer).flat_map(|(_, list)| &list.latest).map(slug_of).next() {
+    if let Some(first) = lists.first(offer) {
         (choice.model, choice.older, choice.typed) = (first, false, false);
     }
 }
@@ -257,7 +273,7 @@ pub fn next_model(models: &Models, taken: &[ModelChoice]) -> Option<String> {
 /// loads or can't, the select still holds the current model and "Custom slug…", so a model can
 /// always be given. `lens` gives `None` once the choice is gone.
 #[allow(clippy::too_many_arguments)]
-pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: Offer, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: &Offer, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
@@ -338,14 +354,10 @@ where
         .build(k, layer)
 }
 
-fn options(lists: Lists, offer: Offer, current: &str, older: bool) -> (Vec<SelectOption>, String) {
+fn options(lists: Lists, offer: &Offer, current: &str, older: bool) -> (Vec<SelectOption>, String) {
     let mut options: Vec<SelectOption> = Vec::new();
     let found = lists.find_in(offer, current);
-    let (own, more) = match offer.client() {
-        Some(client) => (lists.clients.models(client).into_iter().collect(), lists.more(client)),
-        None => (lists.offered(offer), None),
-    };
-    for p in own {
+    for p in lists.offered(offer) {
         let name = p.name();
         let list = match &p.list {
             Ok(list) if !list.is_empty() => list,
@@ -367,9 +379,6 @@ fn options(lists: Lists, offer: Offer, current: &str, older: bool) -> (Vec<Selec
             let row = if n == 1 { "1 older model…".to_owned() } else { format!("{n} older models…") };
             options.push(SelectOption::new(format!("{OLDER}{}", p.key()), row).group(group(p)));
         }
-    }
-    if let Some((api, more)) = more {
-        options.extend(more.into_iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(group(api))));
     }
     let current_id = match found {
         Some(m) => slug_of(m),
@@ -430,7 +439,7 @@ impl Models {
     }
 }
 
-pub fn whose(models: &Models, offer: Offer, slug: &str) -> String {
+pub fn whose(models: &Models, offer: &Offer, slug: &str) -> String {
     let (provider, id) = match names::resolve(slug) {
         Ok(named) => named,
         Err(e) => return e.to_string(),
@@ -454,7 +463,7 @@ pub fn whose(models: &Models, offer: Offer, slug: &str) -> String {
 }
 
 /// `typing` is the slugs in the fields above: each is said to be whose model it is.
-pub fn note(s: &State, k: &Kit, offer: Offer, typing: &[&str]) -> El {
+pub fn note(s: &State, k: &Kit, offer: &Offer, typing: &[&str]) -> El {
     let mut lines: Vec<String> = Vec::new();
     for slug in typing {
         match (slug.trim(), offer.client()) {
@@ -470,9 +479,6 @@ pub fn note(s: &State, k: &Kit, offer: Offer, typing: &[&str]) -> El {
             Some(list) => lines.push(provider_line(list)),
             None if s.clients.listing(client) => lines.push(format!("Loading {}'s models…", client.label())),
             None => {}
-        }
-        if let Some((api, more)) = s.lists().more(client) {
-            lines.push(format!("{} more from {}", more.len(), api.source));
         }
         // The client lists its models signed in or not, so only its own word on that says a
         // chat on it would fail.
@@ -495,7 +501,7 @@ pub fn note(s: &State, k: &Kit, offer: Offer, typing: &[&str]) -> El {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: Offer, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: &Offer, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
@@ -539,7 +545,7 @@ mod tests {
     }
 
     fn rows(models: &Models, clients: &Clients, offer: Offer, current: &str, older: bool) -> Vec<(String, String, String, bool)> {
-        options(Lists::new(models, clients), offer, current, older)
+        options(Lists::new(models, clients), &offer, current, older)
             .0
             .iter()
             .map(|o| (o.group_label().unwrap_or_default().to_owned(), o.id().to_owned(), o.label().to_owned(), o.is_disabled()))
@@ -565,8 +571,8 @@ mod tests {
                 row("Custom", "+custom", "Custom slug…"),
             ]
         );
-        assert_eq!(options(Lists::new(&m, &Clients::default()), Offer::Apis, "anthropic/claude-sonnet-5-5", false).1, "sonnet-5-5", "a name in any form is its row");
-        assert_eq!(options(Lists::new(&m, &Clients::default()), Offer::Apis, "openai/gpt-6-luna", false).1, "gpt-6-luna");
+        assert_eq!(options(Lists::new(&m, &Clients::default()), &Offer::Apis, "anthropic/claude-sonnet-5-5", false).1, "sonnet-5-5", "a name in any form is its row");
+        assert_eq!(options(Lists::new(&m, &Clients::default()), &Offer::Apis, "openai/gpt-6-luna", false).1, "gpt-6-luna");
         assert!(rows(&m, &Clients::default(), Offer::Apis, "sonnet-5", false).contains(&row("Anthropic · older", "sonnet-5", "Sonnet 5")), "a picked older model shows the older ones");
         assert!(rows(&m, &Clients::default(), Offer::Apis, "gpt-9", false).contains(&row("Custom", "gpt-9", "gpt-9")), "a model no list has stays pickable");
     }
@@ -638,37 +644,29 @@ mod tests {
             [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 older model…"), row("Custom", "+custom", "Custom slug…")]
         );
         assert_eq!(provider_line(&claude_code()), "3 Anthropic models from Claude Code");
-        assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-4-8"), "opus-4-8 is Anthropic's claude-opus-4-8", "no word of mirage's missing key");
+        assert_eq!(whose(&m, &Offer::CLAUDE_CODE, "opus-4-8"), "opus-4-8 is Anthropic's claude-opus-4-8", "no word of mirage's missing key");
         let none = ProviderModels::of(Client::ClaudeCode, Err(NoList::Failed("no `claude` on PATH".into())));
         assert_eq!(provider_line(&none), "Couldn't list Claude Code's models (no `claude` on PATH). Type a slug.");
         let both = models(Ok(claude()), Ok(gpt()));
         let mut both_cl = listing(&[(Client::ClaudeCode, claude_code())]);
-        let api = "Anthropic · your Claude subscription";
         assert_eq!(
             rows(&both, &both_cl, Offer::CLAUDE_CODE, "sonnet-5-5", false),
-            [
-                row(a, "opus-5-5", "Opus 5.5"),
-                row(a, "sonnet-5-5", "Sonnet 5.5"),
-                row(a, "+older:anthropic", "1 older model…"),
-                row(api, "haiku-5-5", "Haiku 5.5"),
-                row(api, "sonnet-5", "Sonnet 5"),
-                row("Custom", "+custom", "Custom slug…")
-            ]
+            [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 older model…"), row("Custom", "+custom", "Custom slug…")],
+            "only the client's own list, whatever an API key's lists"
         );
-        assert_eq!(Lists::new(&both, &both_cl).more(Client::ClaudeCode).map(|(from, more)| (from.source.as_str(), more.len())), Some(("your Claude subscription", 2)));
-        assert!(Lists::new(&both, &both_cl).more(Client::Codex).is_none(), "an OpenAI key's models aren't ones Codex's sign-in runs");
         both_cl.answer(Client::ClaudeCode, Answer::Models(none));
-        let listed = rows(&both, &both_cl, Offer::CLAUDE_CODE, "haiku-5-5", false);
-        assert_eq!(listed[0], ("Anthropic".into(), "+none:anthropic".into(), "No `claude` on PATH".into(), true));
-        assert_eq!(listed[1..].iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["sonnet-5-5", "haiku-5-5", "sonnet-5", "+custom"]);
+        assert_eq!(
+            rows(&both, &both_cl, Offer::CLAUDE_CODE, "haiku-5-5", false),
+            [("Anthropic".into(), "+none:anthropic".into(), "No `claude` on PATH".into(), true), row("Custom", "haiku-5-5", "haiku-5-5"), row("Custom", "+custom", "Custom slug…")]
+        );
         assert_eq!(model_label(&ModelInfo::new("claude-opus-5-5", "", None)), "opus-5-5");
         let c = "OpenAI · Codex";
         assert_eq!(
             rows(&m, &cl, Offer::CODEX, "gpt-6-luna", false),
             [row(c, "gpt-6.3-astra", "GPT-6.3-Astra"), row(c, "gpt-6-luna", "GPT-6-Luna"), row(c, "+older:openai", "1 older model…"), row("Custom", "+custom", "Custom slug…")]
         );
-        assert!(Lists::new(&m, &cl).find_in(Offer::CODEX, "llama-3").is_none() && m.find("openai/llama-3").is_some());
-        assert!(Lists::new(&m, &cl).find_in(Offer::Apis, "gpt-6.3-astra").is_none(), "nor does the API's list gain Codex's models");
+        assert!(Lists::new(&m, &cl).find_in(&Offer::CODEX, "llama-3").is_none() && m.find("openai/llama-3").is_some());
+        assert!(Lists::new(&m, &cl).find_in(&Offer::Apis, "gpt-6.3-astra").is_none(), "nor does the API's list gain Codex's models");
         assert_eq!(provider_line(&codex()), "3 OpenAI models from Codex");
         cl.answer(Client::Codex, Answer::Models(ProviderModels::of(Client::Codex, Err(NoList::Failed("no `codex` on PATH".into())))));
         assert!(cl.listed_nothing(Client::Codex) && !m.failed());
@@ -684,23 +682,23 @@ mod tests {
         let none = Clients::default();
         let fitted = |m: &Models, cl: &Clients, offer: Offer, model: &str| {
             let mut choice = ModelChoice { older: true, ..ModelChoice::new(model) };
-            fit(Lists::new(m, cl), offer, &mut choice);
+            fit(Lists::new(m, cl), &offer, &mut choice);
             (choice.model, choice.older)
         };
         assert_eq!(fitted(&m, &cl, Offer::CODEX, "sonnet-5-5"), ("gpt-6.3-astra".into(), false), "the first Codex lists, with its older rows folded again");
         assert_eq!(fitted(&m, &cl, Offer::CODEX, "openai/llama-3"), ("gpt-6.3-astra".into(), false), "an OpenAI model only the API lists isn't Codex's either");
         assert_eq!(fitted(&m, &cl, Offer::CODEX, "openai/gpt-6.2-astra"), ("openai/gpt-6.2-astra".into(), true), "a model on the list stays, in whatever form it was named");
         assert_eq!(fitted(&m, &cl, Offer::CLAUDE_CODE, "gpt-6-luna"), ("opus-5-5".into(), false));
-        assert_eq!(fitted(&m, &cl, Offer::CLAUDE_CODE, "haiku-5-5"), ("haiku-5-5".into(), true), "a Claude model only the API lists is still one Claude Code can be given");
+        assert_eq!(fitted(&m, &cl, Offer::CLAUDE_CODE, "haiku-5-5"), ("opus-5-5".into(), false), "a Claude model only the API lists isn't on Claude Code's list");
         assert_eq!(fitted(&m, &cl, Offer::CLAUDE_CODE, "opus-3").0, "opus-5-5", "one neither lists gives way");
         assert_eq!(fitted(&m, &cl, Offer::Apis, "gpt-6.3-astra"), ("sonnet-5-5".into(), false), "a model only Codex lists isn't one mirage's key can call");
         assert_eq!(fitted(&m, &cl, Offer::Apis, "gpt-6-luna"), ("gpt-6-luna".into(), true));
         let mut typing = ModelChoice { custom: Some(TextEdit::new("sonnet-5-5")), ..ModelChoice::new("sonnet-5-5") };
-        fit(Lists::new(&m, &cl), Offer::CODEX, &mut typing);
+        fit(Lists::new(&m, &cl), &Offer::CODEX, &mut typing);
         assert_eq!((typing.model.as_str(), typing.slug()), ("sonnet-5-5", "sonnet-5-5"));
         let typed = |m: &Models, cl: &Clients, offer: Offer, model: &str| {
             let mut choice = ModelChoice { typed: true, ..ModelChoice::new(model) };
-            fit(Lists::new(m, cl), offer, &mut choice);
+            fit(Lists::new(m, cl), &offer, &mut choice);
             (choice.model, choice.typed)
         };
         assert_eq!(typed(&m, &cl, Offer::CODEX, "gpt-reserve"), ("gpt-reserve".into(), true));
@@ -721,12 +719,12 @@ mod tests {
     #[test]
     fn a_typed_slug_for_a_client_says_whether_the_client_runs_it() {
         let m = models(Ok(claude()), Err(NoList::NoCredentials("no OpenAI credentials".into())));
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
-        assert_eq!(whose(&m, Offer::CODEX, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna");
-        assert_eq!(whose(&m, Offer::CODEX, "sonnet-5-5"), "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only");
-        assert_eq!(whose(&m, Offer::CLAUDE_CODE, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
-        assert_eq!(whose(&m, Offer::CLAUDE_CODE, "openai/gpt-6-luna"), "openai/gpt-6-luna is OpenAI's gpt-6-luna, and Claude Code runs Anthropic models only");
-        assert_eq!(whose(&m, Offer::CODEX, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+        assert_eq!(whose(&m, &Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
+        assert_eq!(whose(&m, &Offer::CODEX, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna");
+        assert_eq!(whose(&m, &Offer::CODEX, "sonnet-5-5"), "sonnet-5-5 is Anthropic's claude-sonnet-5-5, and Codex runs OpenAI models only");
+        assert_eq!(whose(&m, &Offer::CLAUDE_CODE, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
+        assert_eq!(whose(&m, &Offer::CLAUDE_CODE, "openai/gpt-6-luna"), "openai/gpt-6-luna is OpenAI's gpt-6-luna, and Claude Code runs Anthropic models only");
+        assert_eq!(whose(&m, &Offer::CODEX, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     }
 
     #[test]
@@ -739,8 +737,24 @@ mod tests {
         assert_eq!(m.find("ai-gateway.vercel.sh/zai/glm-5.3").map(|m| m.label()), Some("GLM 5.3"));
         assert!(m.find("localhost:8080/zai/glm-5.3").is_none(), "the same id on another host is another model");
         assert_eq!(m.callable("ai-gateway.vercel.sh/zai/glm-5.3"), Ok(()));
-        assert_eq!(whose(&m, Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3"), "ai-gateway.vercel.sh/zai/glm-5.3 is zai/glm-5.3 on Vercel");
-        let (_, current) = options(Lists::new(&m, &crate::clients::Clients::default()), Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3", false);
+        assert_eq!(whose(&m, &Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3"), "ai-gateway.vercel.sh/zai/glm-5.3 is zai/glm-5.3 on Vercel");
+        let (_, current) = options(Lists::new(&m, &crate::clients::Clients::default()), &Offer::Apis, "ai-gateway.vercel.sh/zai/glm-5.3", false);
+        let vercel = Offer::Endpoint("ai-gateway.vercel.sh".into());
+        assert_eq!(
+            rows(&m, &Clients::default(), vercel, "", false),
+            [row("Vercel", "ai-gateway.vercel.sh/zai/glm-5.3", "GLM 5.3"), row("Custom", "+custom", "Custom slug…")],
+            "an endpoint's route lists its models alone"
+        );
+        assert_eq!(Lists::new(&m, &Clients::default()).first(&Offer::Api(Provider::Anthropic)).as_deref(), Some("sonnet-5-5"), "and an API's route its provider's");
+        assert!(Lists::new(&m, &Clients::default()).find_in(&Offer::Api(Provider::Anthropic), "ai-gateway.vercel.sh/zai/glm-5.3").is_none());
+        let Some(Ok(lists)) = &mut m.list else { unreachable!() };
+        let qwen = ModelInfo::new("qwen3", "Qwen 3", None).on("localhost:8080");
+        lists.push(ProviderModels { provider: Provider::Endpoint, source: "Local".into(), endpoint: Some("localhost:8080".into()), list: Ok(ModelList::new(vec![qwen])) });
+        for typed in [false, true] {
+            let mut choice = ModelChoice { typed, ..ModelChoice::new("ai-gateway.vercel.sh/zai/glm-5.3") };
+            fit(Lists::new(&m, &Clients::default()), &Offer::Endpoint("localhost:8080".into()), &mut choice);
+            assert_eq!(choice.model, "localhost:8080/qwen3", "another endpoint's model gives way, typed or not");
+        }
         assert_eq!(current, "ai-gateway.vercel.sh/zai/glm-5.3", "found in the endpoint's list, not a custom row");
         let vercel = &m.providers()[2];
         assert_eq!((group(vercel), vercel.name(), vercel.key(), model_label(&glm)), ("Vercel".to_owned(), "Vercel", "ai-gateway.vercel.sh", "GLM 5.3".to_owned()));
@@ -759,12 +773,12 @@ mod tests {
             Err("ai-gateway.vercel.sh/zai/glm-5.3 can't be called: no endpoint for ai-gateway.vercel.sh is in the keys file: add it in Settings › Accounts".into())
         );
         assert_eq!(models(Ok(claude()), Err(NoList::Failed("timed out".into()))).callable("gpt-6-luna"), Ok(()));
-        assert_eq!(whose(&m, Offer::Apis, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
-        assert_eq!(whose(&m, Offer::Apis, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
-        assert_eq!(whose(&m, Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
+        assert_eq!(whose(&m, &Offer::Apis, "opus-5-5"), "opus-5-5 is Anthropic's claude-opus-5-5");
+        assert_eq!(whose(&m, &Offer::Apis, "anthropic/claude-opus-5-5"), "anthropic/claude-opus-5-5 is Anthropic's claude-opus-5-5");
+        assert_eq!(whose(&m, &Offer::Apis, "gpt-6-luna"), "gpt-6-luna is OpenAI's gpt-6-luna. To call it, add an API key in Settings › Accounts");
         assert_eq!(provider_line(&m.providers()[1]), "No OpenAI models: add an API key in Settings › Accounts");
         assert_eq!(m.callable("gpt-6-luna"), Err(format!("gpt-6-luna can't be called: {why}")));
-        assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), Offer::Apis, "o3"), "o3 is OpenAI's o3");
-        assert_eq!(whose(&m, Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+        assert_eq!(whose(&models(Ok(claude()), Ok(gpt())), &Offer::Apis, "o3"), "o3 is OpenAI's o3");
+        assert_eq!(whose(&m, &Offer::Apis, "google/gemini-3"), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     }
 }

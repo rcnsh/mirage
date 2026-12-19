@@ -10,7 +10,6 @@ use crate::model::*;
 use crate::screens::{environments, runs};
 use crate::state::{Followed, Screen, State};
 use crate::ui;
-use mirage_model::names;
 use rune::El;
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, MenuItem};
 
@@ -201,7 +200,7 @@ pub fn subject(j: &JobInfo) -> String {
 pub fn about(j: &JobInfo) -> String {
     match &j.spec {
         JobSpec::Run(r) => {
-            let models = r.models.iter().map(|m| names::short(m).to_owned()).collect::<Vec<_>>().join(", ");
+            let models = r.models.iter().map(mirage_eval::Routed::short).collect::<Vec<_>>().join(", ");
             format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
         }
         JobSpec::Preview { web, .. } => format!("browser · {web} web"),
@@ -300,12 +299,10 @@ mod tests {
             reasoning: Default::default(),
             judge_level: Default::default(),
             environments: environments.iter().map(Into::into).collect(),
-            models: vec!["anthropic/claude-haiku-5-5".into()],
-            engines: vec![mirage_eval::judges::JudgeEngine::Api],
+            models: vec![mirage_eval::Routed::api("anthropic/claude-haiku-5-5")],
             epochs: 2,
             variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
-            judge: "sonnet-5-5".into(),
-            judge_engine: mirage_eval::judges::JudgeEngine::Api,
+            judge: mirage_eval::Routed::api("sonnet-5-5"),
             judge_reasoning: true,
             live: true,
             max_connections: 4,

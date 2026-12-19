@@ -282,8 +282,9 @@ pub struct LibraryScreen {
 pub struct RunSheet {
     pub open: bool,
     pub picked: BTreeMap<String, bool>,
-    pub models: Vec<ModelChoice>,
-    pub engine: mirage_eval::judges::JudgeWith,
+    pub rows: Vec<crate::ui::route_pick::RouteRow>,
+    /// Stands in for the menu state of a row removed while its menu closes.
+    pub spare_menu: rune_kit::MenuState,
     pub profile: crate::ui::choice::ProfilePick,
     pub epochs: TextEdit,
     pub judge: JudgePick,
@@ -473,8 +474,8 @@ impl State {
             run_sheet: RunSheet {
                 open: false,
                 picked: BTreeMap::new(),
-                models: vec![ModelChoice::new("haiku-5-5")],
-                engine: mirage_eval::judges::JudgeWith::Automatic,
+                rows: vec![crate::ui::route_pick::RouteRow::new(crate::ui::route_pick::Route::Api(mirage_model::Provider::Anthropic), "haiku-5-5")],
+                spare_menu: rune_kit::MenuState::default(),
                 profile: Default::default(),
                 epochs: TextEdit::new("1"),
                 judge: JudgePick::default(),
@@ -502,7 +503,7 @@ impl State {
 
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
-        self.run_sheet.judge = JudgePick::of(&settings.evals.judge_choice());
+        self.run_sheet.judge = JudgePick::saved(&settings.evals);
         for choice in [&mut self.run_sheet.judge.api, &mut self.run_sheet.judge.claude_code, &mut self.run_sheet.judge.codex] {
             choice.reasoning = settings.evals.judge_level.clone();
         }
@@ -556,11 +557,15 @@ impl State {
         self.environments.iter().map(|r| r.name.clone()).collect()
     }
 
-    /// A list of models changes what the New chat dialog's model can be, whether it shows or not.
+    /// A list of models changes what the New chat dialog's model can be, whether it shows or not. Any answer
+    /// can change the route an untouched Run sheet row would take.
     pub fn landed(&mut self, what: Landed) {
         match what {
             Landed::ApiModels | Landed::ClientModels(_) => crate::screens::chat::fit_new_model(self),
             Landed::SignIn(_) => {}
+        }
+        if self.run_sheet.open {
+            crate::screens::run_sheet::follow(self);
         }
     }
 

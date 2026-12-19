@@ -10,6 +10,7 @@ pub mod model_picker;
 pub mod output;
 pub mod profile;
 pub mod reasoning;
+pub mod route_pick;
 pub mod scores;
 pub mod transcript;
 

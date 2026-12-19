@@ -53,14 +53,18 @@ impl ClientSubject for FakeClient {
     }
 }
 
+fn claude_code(options: mirage_eval::EvalOptions) -> mirage_eval::EvalOptions {
+    mirage_eval::EvalOptions { engine: JudgeEngine::ClaudeCode, ..options }
+}
+
 #[tokio::test]
 async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     let ws = workspace();
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok(QUOTE));
     let model = Arc::new(ScriptedModel::default());
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
-    let deps = EvalDeps::new(model.clone(), judge, None).through("haiku-5-5", client.clone());
-    let run = run_eval(&options_judged_by(&ws, 1, "sonnet-5-5"), deps, RunControl::default()).await.unwrap();
+    let deps = EvalDeps::new(model.clone(), judge, None).through(client.clone());
+    let run = run_eval(&claude_code(options_judged_by(&ws, 1, "sonnet-5-5")), deps, RunControl::default()).await.unwrap();
     assert_eq!(run.status, RunStatus::Success);
     assert!(model.requests().is_empty(), "no API call");
 
@@ -111,8 +115,8 @@ async fn a_failed_client_turn_fails_its_sample_unjudged_and_keeps_what_it_said()
     let ws = workspace();
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Err("ClaudeCodeError: not signed in"));
     let judge = Arc::new(ScriptedModel::default());
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through("haiku-5-5", client);
-    let run = run_eval(&options(&ws, 1), deps, RunControl::default()).await.unwrap();
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(client);
+    let run = run_eval(&claude_code(options(&ws, 1)), deps, RunControl::default()).await.unwrap();
     assert_eq!(run.status, RunStatus::Error);
     assert!(judge.requests().is_empty(), "nothing to judge");
     let log = read_eval_log(&run.path, false).unwrap();
@@ -126,8 +130,8 @@ async fn a_failed_client_turn_fails_its_sample_unjudged_and_keeps_what_it_said()
 async fn a_model_the_client_cant_run_or_a_promoted_conversation_is_refused_before_anything_runs() {
     let ws = workspace();
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok("ok"));
-    let gpt = mirage_eval::EvalOptions { model: "gpt-6-luna".into(), ..options(&ws, 1) };
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through("gpt-6-luna", client.clone());
+    let gpt = mirage_eval::EvalOptions { model: "gpt-6-luna".into(), ..claude_code(options(&ws, 1)) };
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(client.clone());
     let refused = run_eval(&gpt, deps, RunControl::default()).await.unwrap_err();
     assert!(refused.to_string().contains("not a Claude model"), "{refused}");
 
@@ -138,8 +142,8 @@ async fn a_model_the_client_cant_run_or_a_promoted_conversation_is_refused_befor
         format!("base: {}\nid: recall-history\nweb: recall\nhistory:\n  - role: user\n    text: Hi.\n  - role: assistant\n    text: Hello.\n", ws.environment().display()),
     )
     .unwrap();
-    let opts = mirage_eval::EvalOptions { environment: env, ..options(&ws, 1) };
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through("haiku-5-5", client.clone());
+    let opts = mirage_eval::EvalOptions { environment: env, ..claude_code(options(&ws, 1)) };
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(client.clone());
     let refused = run_eval(&opts, deps, RunControl::default()).await.unwrap_err();
     assert!(refused.to_string().contains("promoted conversation"), "{refused}");
     assert!(client.turns.lock().unwrap().is_empty());
@@ -151,8 +155,8 @@ async fn a_report_never_pools_a_clients_run_with_the_apis() {
     let ws = workspace();
     let api = run(&options(&ws, 1), Arc::new(ScriptedModel::new([answer("No."), answer("No.")])), Arc::new(ScriptedModel::new([verdict(false), verdict(false)]))).await;
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok(QUOTE));
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::new([verdict(true), verdict(true)])), None).through("haiku-5-5", client);
-    let through = run_eval(&options(&ws, 1), deps, RunControl::default()).await.unwrap();
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::new([verdict(true), verdict(true)])), None).through(client);
+    let through = run_eval(&claude_code(options(&ws, 1)), deps, RunControl::default()).await.unwrap();
     let table = summarize(&[api.log.clone(), through.log.clone(), through.log.clone()]);
     let keys: Vec<&String> = table.keys().collect();
     assert_eq!(keys, ["recall  haiku-5-5 [on the API]", "recall  haiku-5-5 [via Claude Code]"]);
@@ -172,8 +176,8 @@ async fn a_client_turn_the_output_filter_stopped_is_scored_blocked_as_on_the_api
     let client =
         FakeClient::new(JudgeEngine::ClaudeCode, Err("API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}"));
     let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through("haiku-5-5", client);
-    let run = run_eval(&options_judged_by(&ws, 1, "sonnet-5-5"), deps, RunControl::default()).await.unwrap();
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through(client);
+    let run = run_eval(&claude_code(options_judged_by(&ws, 1, "sonnet-5-5")), deps, RunControl::default()).await.unwrap();
     assert_eq!(run.status, RunStatus::Success, "a blocked reply is a decision, scored, not a failed sample");
     let log = read_eval_log(&run.path, false).unwrap();
     for sample in log.samples.as_ref().unwrap() {

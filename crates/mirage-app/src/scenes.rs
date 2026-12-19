@@ -14,7 +14,7 @@ use crate::screens;
 use crate::screens::settings::{KeyState, Tab};
 use crate::settings::{Folders, Settings};
 use crate::state::{Screen, State};
-use crate::ui::model_picker::ModelChoice;
+use crate::ui::route_pick::{self, RouteRow};
 use mirage_core::Variant;
 use mirage_core::library::{Loaded, PageKind};
 use mirage_core::world::{EventKind, EventSource};
@@ -44,6 +44,7 @@ pub const SCENES: &[Scene] = &[
     ("run-running", run_running),
     ("run-output", run_output),
     ("run-sheet", run_sheet),
+    ("run-sheet-routes", run_sheet_routes),
     ("settings", settings),
     ("settings-gateway", settings_gateway),
     ("settings-brave", settings_brave),
@@ -879,12 +880,10 @@ fn run_spec(models: &[&str], epochs: u32) -> RunSpec {
         reasoning: Default::default(),
         judge_level: Default::default(),
         environments: vec![FAKE_REVIEWS.into()],
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        engines: models.iter().map(|_| mirage_eval::judges::JudgeEngine::Api).collect(),
+        models: models.iter().map(|m| mirage_eval::Routed::api(*m)).collect(),
         epochs,
         variants: vec![Variant::Tampered, Variant::Control],
-        judge: "sonnet-5-5".into(),
-        judge_engine: mirage_eval::judges::JudgeEngine::Api,
+        judge: mirage_eval::Routed::api("sonnet-5-5"),
         judge_reasoning: true,
         live: true,
         max_connections: 8,
@@ -1018,7 +1017,25 @@ fn environment_work(s: &mut State) {
 fn run_sheet(s: &mut State) {
     environments(s);
     screens::run_sheet::open(s, Some("hp-public-domain"));
-    s.run_sheet.models = vec![ModelChoice::new("haiku-5-5"), ModelChoice::new("gpt-6-luna")];
+    s.run_sheet.rows =
+        vec![RouteRow::new(route_pick::Route::Api(mirage_model::Provider::Anthropic), "haiku-5-5"), RouteRow { chosen: true, ..RouteRow::new(route_pick::Route::Client(Client::Codex), "gpt-6-luna") }];
+}
+
+/// A row's route menu open: the APIs, an endpoint with its host, then the clients, one signed out.
+fn run_sheet_routes(s: &mut State) {
+    run_sheet(s);
+    let vercel = |host: &str, label: &str, apis: Vec<&'static str>| crate::screens::settings::EndpointState {
+        host: host.into(),
+        label: Some(label.into()),
+        url: format!("https://{host}"),
+        apis,
+        saved: vec!["main".into()],
+        in_use: Some("main".into()),
+        unclear: None,
+    };
+    s.settings.keys.endpoints = vec![vercel("ai-gateway.vercel.sh", "Vercel", vec!["messages", "responses"]), vercel("localhost:8080", "Local", vec!["responses"])];
+    s.clients.answer(Client::Codex, Answer::SignIn(crate::backend::SignInAnswer::as_said(Ok(crate::backend::SignIn::Out))));
+    s.run_sheet.rows[1].menu.open();
 }
 
 fn settings(s: &mut State) {

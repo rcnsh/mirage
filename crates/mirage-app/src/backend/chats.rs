@@ -155,10 +155,11 @@ impl Backend {
     /// With nothing to judge with, the log is written all the same, without scores, and the
     /// result says why.
     pub fn chat_export(&self, id: &str) -> Result<ExportResult, String> {
-        let choice = self.settings().evals.judge_choice();
+        let evals = self.settings().evals;
+        let choice = evals.judge_choice();
         let logs = self.folders().logs;
         let chats = self.chats();
-        let judged = self.block(self.judge(&choice))?;
+        let judged = self.block(self.judge(&choice, self.saved_judge_api(&choice, evals.judge_api)))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let evals = self.settings().evals;
         let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level() });
@@ -173,7 +174,7 @@ impl Backend {
     }
 
     pub fn judge_now(&self, choice: &JudgeChoice) -> Result<String, String> {
-        self.block(self.judge(choice))?.map(|judged| judged.judging.label())
+        self.block(self.judge(choice, None))?.map(|judged| judged.judging.label())
     }
 
     /// With the epoch it belongs to, so a follower notices the service being replaced.

@@ -132,7 +132,7 @@ async fn a_model_whose_id_names_no_maker_or_whose_route_speaks_another_api_runs_
     assert_eq!(provenance(&log)["route"]["identity"], "anthropic/claude-sonnet-5-5", "read, but not spoken to in its maker's API");
     let asked = EvalOptions { profile: Some(Profile::Native), ..on(&dir, "anthropic/claude-sonnet-5.5") };
     let err = run_on(&asked, Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Responses))).await.unwrap_err();
-    assert!(err.contains("spoken in the messages API") && err.contains("--api"), "{err}");
+    assert!(err.contains("spoken in the messages API") && err.contains("anthropic/claude-sonnet-5.5@messages speaks the other"), "{err}");
 }
 
 #[tokio::test]

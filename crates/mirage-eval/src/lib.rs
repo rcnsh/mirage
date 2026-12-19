@@ -7,6 +7,7 @@ pub mod judge;
 pub mod judges;
 pub mod logs;
 mod plan;
+pub mod probe;
 pub mod record;
 pub mod report;
 mod results;
@@ -28,6 +29,7 @@ pub use plan::{LevelsAsked, PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, 
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, RouteGroup, RouteOf, RouteRow, Table, format_routes, format_table, latest_run, route_groups, route_of, summarize, web_cells};
 pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
+pub use routes::Routed;
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use spec::{JUDGE_REASONING_LEVEL, REASONING, ROUTE, generation, judge_generation, level_provenance, scorer_digest, scorer_params, scorer_provenance, tools_provenance};
 pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, Resolved, RunControl, RunCounts, RunStatus, Totals, WebTotals, resolve_levels, run_eval, run_prepared};

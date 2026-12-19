@@ -154,7 +154,7 @@ pub struct JudgeChoice {
 impl Default for JudgeChoice {
     fn default() -> Self {
         let model = |engine: JudgeEngine| engine.default_model().to_owned();
-        JudgeChoice { with: JudgeWith::Automatic, api: model(JudgeEngine::Api), claude_code: model(JudgeEngine::ClaudeCode), codex: model(JudgeEngine::Codex) }
+        JudgeChoice { with: JudgeWith::Api, api: model(JudgeEngine::Api), claude_code: model(JudgeEngine::ClaudeCode), codex: model(JudgeEngine::Codex) }
     }
 }
 
@@ -306,7 +306,8 @@ mod tests {
         assert_eq!(terra.candidates(), [JudgeEngine::Api, JudgeEngine::Codex]);
         assert_eq!(JudgeChoice::naming(JudgeWith::Codex, Some("opus-5-5")), Err("Codex judges with OpenAI models only, not 'opus-5-5'".to_owned()));
         assert_eq!(JudgeChoice::naming(JudgeWith::ClaudeCode, None).unwrap(), JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() });
-        assert_eq!(JudgeChoice::naming(JudgeWith::Automatic, Some(" ")).unwrap(), JudgeChoice::default());
+        assert_eq!(JudgeChoice::naming(JudgeWith::Automatic, Some(" ")).unwrap(), JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() });
+        assert_eq!(JudgeChoice::default().with, JudgeWith::Api, "a judge nobody picked is the API's");
     }
 
     #[test]

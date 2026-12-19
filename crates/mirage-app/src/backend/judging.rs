@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use mirage_chat::choice::Machine;
 use mirage_chat::judge::choose;
 use mirage_chat::{Client, SignIn};
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
+use mirage_eval::Routed;
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
 use mirage_model::names::{endpoint, resolve};
-use mirage_model::{Model, ModelList};
+use mirage_model::{Api, Model, ModelList};
 
 use super::Backend;
 
@@ -17,6 +18,8 @@ use super::Backend;
 #[derive(Clone)]
 pub struct Judged {
     pub judging: Judging,
+    /// The API spoken to the judge's endpoint, where it was named one.
+    pub api: Option<Api>,
     pub model: Arc<dyn Model>,
     pub note: Option<String>,
 }
@@ -44,21 +47,37 @@ impl Machine for Backend {
 }
 
 impl Backend {
-    /// `Err` names a model nothing can run, and why.
-    pub(super) async fn subjects(&self, with: JudgeWith, models: &[String]) -> Result<Vec<JudgeEngine>, String> {
-        let mut engines = Vec::new();
+    /// `Err` names a model its route can't reach, and why.
+    pub(super) async fn subjects(&self, models: &[Routed]) -> Result<(), String> {
         for model in models {
-            engines.push(mirage_chat::subject::choose(with, model, self).await.map_err(|e| format!("{model}: {e}"))?);
+            mirage_chat::subject::choose(model.engine.into(), &model.model, self).await.map_err(|e| format!("{model}: {e}"))?;
+            if let (Some(api), Some((host, _))) = (model.api, endpoint(&model.model))
+                && let Some(why) = self.0.model.endpoint_speaks(&host, api)
+            {
+                return Err(format!("{model}: {why}"));
+            }
         }
-        Ok(engines)
+        Ok(())
     }
 
-    pub(super) async fn judge(&self, choice: &JudgeChoice) -> Result<Judged, String> {
+    /// The saved API for an endpoint judge, while its endpoint still serves it; else `None`, its first.
+    pub(super) fn saved_judge_api(&self, choice: &JudgeChoice, api: Option<Api>) -> Option<Api> {
+        let api = api.filter(|_| choice.with.engine() == Some(JudgeEngine::Api))?;
+        let (host, _) = endpoint(&choice.api)?;
+        self.0.model.endpoint_speaks(&host, api).is_none().then_some(api)
+    }
+
+    /// `api` is spoken to the judge's endpoint, where it is one.
+    pub(super) async fn judge(&self, choice: &JudgeChoice, api: Option<Api>) -> Result<Judged, String> {
         let (judging, note) = choose(choice, self).await?;
-        let model = match Client::of(judging.engine) {
-            None => self.model(),
-            Some(client) => (self.0.client_judge)(client, self.home(), &self.env()),
+        // One the endpoint no longer serves is its first, as the Run sheet's toggle shows.
+        let api = api.filter(|api| endpoint(&judging.model).is_none_or(|(host, _)| self.0.model.endpoint_speaks(&host, *api).is_none()));
+        let model = match (Client::of(judging.engine), api) {
+            (Some(client), _) => (self.0.client_judge)(client, self.home(), &self.env()),
+            (None, None) => self.model(),
+            (None, Some(api)) => self.0.model.speaking(api),
         };
-        Ok(Judged { judging, model, note })
+        let api = api.filter(|_| judging.engine == JudgeEngine::Api && endpoint(&judging.model).is_some());
+        Ok(Judged { judging, api, model, note })
     }
 }

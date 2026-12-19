@@ -11,13 +11,15 @@ use mirage_model::{Profile, Reasoning, Settled};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::judges::JudgeEngine;
+use crate::routes::Routed;
 use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, RunCounts, RunStatus, check_settings, run_prepared};
 
 #[derive(Debug, Clone)]
 pub struct RunPlan {
     pub environments: Vec<PathBuf>,
-    /// Each once: `haiku-5-5` and `anthropic/claude-haiku-5-5` are one.
-    pub models: Vec<String>,
+    /// Each once: `haiku-5-5` and `anthropic/claude-haiku-5-5` are one, and one model on two routes is two.
+    pub models: Vec<Routed>,
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
@@ -51,7 +53,8 @@ impl LevelsAsked {
             match arg.rsplit_once('=') {
                 Some((model, level)) => {
                     let model = model.trim();
-                    if asked.by_model.iter().any(|(named, _)| inspect_name(named) == inspect_name(model)) {
+                    let routed = Routed::read(model)?;
+                    if asked.by_model.iter().any(|(named, _)| Routed::read(named).is_ok_and(|named| named.same(&routed))) {
                         return Err(format!("{model} is given a reasoning level twice"));
                     }
                     asked.by_model.push((model.to_owned(), level.parse()?));
@@ -66,8 +69,20 @@ impl LevelsAsked {
         Ok(asked)
     }
 
-    pub fn for_model(&self, model: &str) -> Reasoning {
-        self.by_model.iter().find(|(named, _)| inspect_name(named) == inspect_name(model)).map_or_else(|| self.every.clone(), |(_, level)| level.clone())
+    /// A level named for `model` on its route wins over one named for the model alone.
+    pub fn for_model(&self, model: &Routed) -> Reasoning {
+        let on_route = self.by_model.iter().find(|(named, _)| Routed::read(named).is_ok_and(|named| named.same(model)));
+        on_route.or_else(|| self.by_model.iter().find(|(named, _)| LevelsAsked::names(named, model))).map_or_else(|| self.every.clone(), |(_, level)| level.clone())
+    }
+
+    /// Whether `named` (as `--reasoning` gives it, `MODEL[@ROUTE]`) is `model`: the model on any of its routes
+    /// where it names none.
+    fn names(named: &str, model: &Routed) -> bool {
+        match Routed::read(named) {
+            Ok(named) if named.engine == JudgeEngine::Api && named.api.is_none() => inspect_name(&named.model) == inspect_name(&model.model),
+            Ok(named) => named.same(model),
+            Err(_) => false,
+        }
     }
 
     /// As `--reasoning` takes them, none for a plan that asks only for default.
@@ -80,6 +95,7 @@ impl LevelsAsked {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutcome {
     pub environment: PathBuf,
+    /// As `-m` writes it: the model and its route.
     pub model: String,
     pub status: RunStatus,
     pub counts: RunCounts,
@@ -129,14 +145,18 @@ impl RunPlan {
         }
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
-            resolve(model).map_err(|e| e.to_string())?;
-            Profile::settle(self.profile, model)?;
-            if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
-                return Err(format!("{earlier} and {model} name the same model"));
+            model.check()?;
+            if model.engine == JudgeEngine::Api {
+                Profile::settle(self.profile, &model.model)?;
+            } else if let Some(profile) = self.profile {
+                return Err(format!("{model} runs through {}, which gives the model its own tools, so the {profile} profile can't apply: run it on its API", model.engine.label()));
+            }
+            if let Some(earlier) = self.models[..i].iter().find(|m| m.same(model)) {
+                return Err(format!("{earlier} and {model} name the same model on the same route"));
             }
         }
         resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
-        if let Some((named, _)) = self.reasoning.by_model.iter().find(|(named, _)| !self.models.iter().any(|m| inspect_name(m) == inspect_name(named))) {
+        if let Some((named, _)) = self.reasoning.by_model.iter().find(|(named, _)| !self.models.iter().any(|m| LevelsAsked::names(named, m))) {
             return Err(format!("--reasoning names {named}, which the run doesn't"));
         }
         let mut prepared: Vec<(PathBuf, Arc<Environment>)> = Vec::new();
@@ -167,8 +187,10 @@ impl RunPlan {
         ))
     }
 
-    fn options(&self, environment: &Path, model: &str, run_id: &str) -> EvalOptions {
+    fn options(&self, environment: &Path, model: &Routed, run_id: &str) -> EvalOptions {
         EvalOptions {
+            engine: model.engine,
+            api: model.api,
             variants: self.variants.clone(),
             judge: self.judge.clone(),
             judge_reasoning: self.judge_reasoning,
@@ -181,7 +203,7 @@ impl RunPlan {
             max_connections: self.max_connections,
             log_dir: self.log_dir.clone(),
             run_id: Some(run_id.to_owned()),
-            ..EvalOptions::new(environment, model)
+            ..EvalOptions::new(environment, model.model.as_str())
         }
     }
 }
@@ -215,7 +237,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     let mut resolved = std::collections::HashMap::new();
     for model in &plan.models {
         let options = plan.options(Path::new(""), model, "");
-        match crate::task::resolve_levels(&options, &deps, deps.client_for(model).as_deref()).await {
+        match crate::task::resolve_levels(&options, &deps).await {
             Ok(levels) => {
                 resolved.insert(model.clone(), levels);
             }
@@ -229,11 +251,11 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     }
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
-    for model in plan.models.iter().filter(|m| deps.client_for(m).is_none()) {
-        match resolved.get(model).and_then(|r: &crate::Resolved| r.route.as_ref()) {
-            Some(routed) => routed.notes.iter().for_each(|note| on_line(note.clone())),
+    for model in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
+        match resolved.get(model).and_then(|r: &crate::Resolved| r.probed.as_ref()) {
+            Some(probed) => probed.notes.iter().for_each(|note| on_line(note.clone())),
             None => {
-                if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, model) {
+                if let Ok(Settled { note: Some(note), .. }) = Profile::settle(plan.profile, &model.model) {
                     on_line(note);
                 }
             }
@@ -246,7 +268,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         let runs = plan.models.iter().map(|model| {
             let options = EvalOptions { client_day: Some(client_day), resolved: resolved.get(model).cloned(), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
-            let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
+            let (watch, folder, named) = (watch.clone(), path.clone(), model.to_string());
             let progress: ProgressFn = Arc::new(move |event| {
                 if let Some(watch) = &watch {
                     watch(PlanProgress { environment: &folder, model: &named, event: Some(event) });
@@ -258,7 +280,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             });
             let control = RunControl { cancel: cancel.clone(), progress: Some(progress) };
             let (deps, environment) = (deps.clone(), environment.clone());
-            async move { (model, run_prepared(environment, &options, deps, control).await) }
+            async move { (model.to_string(), run_prepared(environment, &options, deps, control).await) }
         });
         for (model, result) in futures::future::join_all(runs).await {
             let planned = plan.variants.len() * plan.epochs as usize;
@@ -278,7 +300,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
                 Err(e) => {
                     on_line(format!("{} on {model}: {e}", path.display()));
                     if let Some(watch) = &watch {
-                        watch(PlanProgress { environment: path, model, event: None });
+                        watch(PlanProgress { environment: path, model: &model, event: None });
                     }
                     let counts = RunCounts { planned, not_run: planned, ..RunCounts::default() };
                     outcome.runs.push(RunOutcome { environment: path.clone(), model: model.clone(), status: RunStatus::Error, counts, path: None, error: Some(e.to_string()) });

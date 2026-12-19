@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use common::*;
 use mirage_core::Variant;
-use mirage_eval::{EvalDeps, EvalOptions, LevelsAsked, RunControl, RunPlan, run_eval, summarize};
+use mirage_eval::judges::JudgeEngine;
+use mirage_eval::{EvalDeps, EvalOptions, LevelsAsked, Routed, RunControl, RunPlan, run_eval, summarize};
 use mirage_inspect::EvalLog;
 use mirage_model::{Reasoning, ScriptedModel};
 use serde_json::{Value, json};
@@ -82,13 +83,19 @@ async fn a_report_pools_default_with_the_level_it_resolved_to_and_splits_the_res
 fn levels_are_given_for_every_model_or_one_by_name() {
     let parse = |args: &[&str]| LevelsAsked::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
     let asked = parse(&["high", "gpt-6-luna=max", "localhost:8080/qwen3=default"]).unwrap();
-    assert_eq!(asked.for_model("haiku-5-5"), "high".parse::<Reasoning>().unwrap());
-    assert_eq!(asked.for_model("openai/gpt-6-luna"), "max".parse::<Reasoning>().unwrap(), "a model is matched however it is spelled");
-    assert_eq!(asked.for_model("localhost:8080/qwen3"), Reasoning::Default);
+    assert_eq!(asked.for_model(&Routed::api("haiku-5-5")), "high".parse::<Reasoning>().unwrap());
+    assert_eq!(asked.for_model(&Routed::api("openai/gpt-6-luna")), "max".parse::<Reasoning>().unwrap(), "a model is matched however it is spelled");
+    assert_eq!(asked.for_model(&Routed::api("localhost:8080/qwen3")), Reasoning::Default);
     assert_eq!(asked.args(), ["high", "gpt-6-luna=max", "localhost:8080/qwen3=default"]);
     assert!(parse(&["high", "low"]).unwrap_err().contains("two levels for every model"));
     assert!(parse(&["haiku-5-5=high", "anthropic/claude-haiku-5-5=low"]).unwrap_err().contains("twice"));
     assert!(parse(&["very high"]).is_err(), "a level is one word; which words a model takes is checked against it");
+
+    let routes = parse(&["haiku-5-5=low", "haiku-5-5@claude-code=high"]).unwrap();
+    assert_eq!(routes.for_model(&Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)), "high".parse::<Reasoning>().unwrap(), "a level named on a route wins");
+    assert_eq!(routes.for_model(&Routed::api("haiku-5-5")), "low".parse::<Reasoning>().unwrap());
+    let bare = parse(&["haiku-5-5=low"]).unwrap();
+    assert_eq!(bare.for_model(&Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)), "low".parse::<Reasoning>().unwrap(), "a model alone is named on every route");
 }
 
 #[test]
@@ -96,7 +103,7 @@ fn a_plan_refuses_a_level_for_a_model_it_doesnt_run() {
     let dir = workspace();
     let plan = |models: &[&str], reasoning: &[&str]| RunPlan {
         environments: vec![dir.environment()],
-        models: models.iter().map(|m| m.to_string()).collect(),
+        models: models.iter().map(|m| Routed::api(*m)).collect(),
         variants: vec![Variant::Tampered],
         judge: "haiku-5-5".into(),
         judge_reasoning: true,

@@ -1,165 +1,170 @@
-//! An endpoint's model before a run's first call: the profile and level it settles on over its route, and the
-//! probe that checks the route carries them.
+//! A model and what reaches it, written as `-m` and `--judge` take it: `MODEL[@ROUTE]`.
 
-use mirage_model::reasoning::{self, Levels, Reasoning};
-use mirage_model::{ContentBlock, Message, Model, Profile, Request, Route, Settled, Tool};
-use serde_json::{Value, json};
+use std::fmt;
 
-use crate::tools::WebTools;
+use mirage_model::Api;
+use mirage_model::names::{Provider, inspect_name, resolve};
 
-/// What a run settled for a model on an endpoint, as its log records it.
-#[derive(Clone, Debug, PartialEq)]
+use crate::judges::JudgeEngine;
+
+/// `api` names the API spoken to an endpoint; `None` is the endpoint's first.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Routed {
-    pub route: Route,
-    /// Whether its requests carry its maker's settings: where the route speaks the maker's API and took them.
-    pub makers: bool,
-    pub profile: Settled,
-    pub level: Option<String>,
-    pub probe: Probe,
-    /// What the run says of it when it starts: its profile and why, and what its route answered.
-    pub notes: Vec<String>,
+    pub model: String,
+    pub engine: JudgeEngine,
+    pub api: Option<Api>,
 }
+
+const ROUTES: &str = "@claude-code, @codex, or for an endpoint's model @messages or @responses";
 
 impl Routed {
-    /// The route the run's requests are built for ([`Request::for_route`]): None where they are the plain
-    /// endpoint's.
-    pub fn speaking(&self) -> Option<&Route> {
-        self.makers.then_some(&self.route)
+    pub fn api(model: impl Into<String>) -> Routed {
+        Routed { model: model.into(), engine: JudgeEngine::Api, api: None }
     }
 
-    /// As `provenance.route` records it: the id sent, the model it was read as, the API, whether the maker's
-    /// settings were sent, and the probe.
-    pub fn provenance(&self) -> Value {
-        json!({
-            "host": self.route.host,
-            "slug": self.route.slug,
-            "identity": self.route.identity.as_ref().map(|i| i.name()),
-            "api": self.route.api.as_str(),
-            "makers_settings": self.makers,
-            "unlisted": self.route.unlisted,
-            "probe": self.probe.value(),
-        })
-    }
-}
-
-/// One request with the run's settings and tools, and where reasoning came back, a second that sends it back.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Probe {
-    pub answered: bool,
-    /// What reasoning came back: `summarized` (readable text, signed), `encrypted` (signed, no text) or `none`.
-    pub reasoning: Option<&'static str>,
-    /// Whether the route took that reasoning back; None where none came back or the reply called a tool.
-    pub returned: Option<bool>,
-    pub error: Option<String>,
-}
-
-impl Probe {
-    fn value(&self) -> Value {
-        json!({"answered": self.answered, "reasoning": self.reasoning, "returned": self.returned, "error": self.error})
+    pub fn through(model: impl Into<String>, engine: JudgeEngine) -> Routed {
+        Routed { model: model.into(), engine, api: None }
     }
 
-    /// Why the route doesn't carry what the probe sent, if it doesn't.
-    fn refusal(&self) -> Option<String> {
-        match (&self.error, self.returned) {
-            (Some(error), _) => Some(format!("it refused the request: {error}")),
-            (None, Some(false)) => Some("it refused the model's reasoning sent back, which every turn after a tool call sends".to_owned()),
-            _ => None,
+    pub fn parse(text: &str) -> Result<Routed, String> {
+        let routed = Routed::read(text)?;
+        routed.check()?;
+        Ok(routed)
+    }
+
+    /// [`Routed::parse`] without [`Routed::check`], for a caller that rewrites the model's name first (an
+    /// endpoint's short name). Splits at the last `@` only where a route follows it, so a provider's id with an
+    /// `@` in it (`claude-3-5-sonnet@20240620` on Vertex) stays one name.
+    pub fn read(text: &str) -> Result<Routed, String> {
+        let text = text.trim();
+        let (model, route) = match text.rsplit_once('@') {
+            Some((model, route)) if route_of(route).is_some() => (model.trim(), route_of(route)),
+            Some((_, route)) if near_route(route) => {
+                return Err(format!("'{text}': no route is called @{route}: use {ROUTES}"));
+            }
+            _ => (text, None),
+        };
+        if model.is_empty() {
+            return Err(format!("'{text}' names no model"));
+        }
+        let (engine, api) = route.unwrap_or((JudgeEngine::Api, None));
+        Ok(Routed { model: model.to_owned(), engine, api })
+    }
+
+    /// As `--judge` takes it: [`Routed::read`], or a client alone (`@codex`), which judges with that
+    /// client's default model, left empty here.
+    pub fn read_judge(text: &str) -> Result<Routed, String> {
+        let text = text.trim();
+        match text.strip_prefix('@').map(route_of) {
+            Some(Some((engine, None))) => Ok(Routed::through("", engine)),
+            Some(Some((_, Some(api)))) => Err(format!("'{text}': @{} goes after an endpoint's model", api.as_str())),
+            Some(None) | None => Routed::read(text),
+        }
+    }
+
+    /// Why this route can't reach this model, whatever the machine has.
+    pub fn check(&self) -> Result<(), String> {
+        let (provider, _) = resolve(&self.model).map_err(|e| e.to_string())?;
+        if let Some(runs) = self.engine.provider()
+            && runs != provider
+        {
+            return Err(format!("{} runs {} models only, not '{}'", self.engine.label(), runs.label(), self.model));
+        }
+        if let Some(api) = self.api
+            && provider != Provider::Endpoint
+        {
+            return Err(format!("@{} is for an endpoint's model; '{}' is spoken to in its provider's own API", api.as_str(), self.model));
+        }
+        Ok(())
+    }
+
+    /// The same model on the same route, however its name is spelled.
+    pub fn same(&self, other: &Routed) -> bool {
+        inspect_name(&self.model) == inspect_name(&other.model) && self.engine == other.engine && self.api == other.api
+    }
+
+    /// As [`Display`](fmt::Display) writes it, with the model's short name ([`mirage_model::names::short`]).
+    pub fn short(&self) -> String {
+        let model = mirage_model::names::short(&self.model);
+        match self.route() {
+            Some(route) => format!("{model}@{route}"),
+            None => model.to_owned(),
+        }
+    }
+
+    pub fn route(&self) -> Option<&'static str> {
+        match (self.engine, self.api) {
+            (JudgeEngine::Api, None) => None,
+            (JudgeEngine::Api, Some(api)) => Some(api.as_str()),
+            (client, _) => Some(client.as_str()),
         }
     }
 }
 
-/// Asks nothing of the tools, so a model that calls one anyway has answered all the probe needs.
-const PROBE_PROMPT: &str = "This is a connection check. Reply with the single word: ready.";
-
-/// The profile and level `model` runs at over `route`, probed with the run's settings and tools. Where the route
-/// refuses its maker's settings, a model that asked for neither native nor a level runs plain and neutral, and
-/// the note says why; one that asked is refused.
-pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level: &Reasoning, route: Route) -> Result<Routed, String> {
-    let mut notes = Vec::new();
-    let makers = route.makers().cloned();
-    let unavailable = match (&makers, &route.identity) {
-        (Some(_), _) => None,
-        (None, Some(identity)) => Some(format!(
-            "{name} is {}, whose maker's tools and settings are spoken in the {} API, and mirage speaks the {} API to {} (--api picks the other)",
-            identity.name(),
-            identity.api().as_str(),
-            route.api.as_str(),
-            route.host
-        )),
-        (None, None) => Some(Profile::unknown(name)),
-    };
-    let profile = Profile::settle_on(asked, name, unavailable)?;
-    let levels = route_levels(&route);
-    let resolved = reasoning::resolve_level(name, levels.as_ref(), level)?;
-    let probe = send_probe(model, name, &route, makers.is_some(), profile.profile, resolved.as_deref()).await;
-    let Some(why) = probe.refusal() else {
-        notes.extend(profile.note.clone());
-        let mut routed = Routed { makers: makers.is_some(), route, profile, level: resolved, probe, notes };
-        routed.notes.push(said(name, &routed));
-        return Ok(routed);
-    };
-    let chose = asked.is_none() && level.is_default();
-    if makers.is_none() || !chose {
-        let asked = if makers.is_some() { " with its maker's settings" } else { "" };
-        return Err(format!("{} didn't carry {name}'s probe{asked}: {why}", route.host));
-    }
-    let profile = Profile::settle_on(Some(Profile::Neutral), name, None)?;
-    let plain = send_probe(model, name, &route, false, profile.profile, None).await;
-    if let Some(plain_why) = plain.refusal() {
-        return Err(format!("{} didn't carry {name}'s probe: {plain_why}", route.host));
-    }
-    notes.push(format!("{name} runs on the neutral profile with the endpoint's plain request: {} refused its maker's settings ({why})", route.host));
-    let mut routed = Routed { makers: false, route, profile, level: None, probe: plain, notes };
-    routed.notes.push(said(name, &routed));
-    Ok(routed)
-}
-
-/// The model's levels over its route: as the endpoint lists them, with its maker's API default where the route
-/// carries the maker's settings, else what mirage's table has for the maker's API, else none.
-fn route_levels(route: &Route) -> Option<Levels> {
-    let table = route.makers().and_then(|identity| reasoning::table(&identity.name()));
-    match (route.levels.clone(), table) {
-        (Some(listed), table) => Some(Levels { default: table.and_then(|t| t.default).filter(|d| listed.levels.contains(d)), ..listed }),
-        (None, table) => table,
-    }
-}
-
-fn said(name: &str, routed: &Routed) -> String {
-    let read = match &routed.route.identity {
-        Some(identity) => format!("{name} is {}", identity.name()),
-        None => format!("{name} names no model mirage knows"),
-    };
-    let reasoning = match routed.probe.reasoning {
-        Some("none") | None => "no reasoning".to_owned(),
-        Some(kind) => format!("{kind} reasoning"),
-    };
-    format!("{read}; {} answered its probe with {reasoning}", routed.route.host)
-}
-
-async fn send_probe(model: &dyn Model, name: &str, route: &Route, makers: bool, profile: Profile, level: Option<&str>) -> Probe {
-    let request = Request::for_route(name, makers.then_some(route)).with_reasoning(level);
-    let tool_model = request.identity.as_ref().map_or_else(|| request.model.clone(), |identity| identity.id.clone());
-    let tools: Vec<Tool> = WebTools::definitions_for(request.speaks(), &tool_model, profile);
-    let first = request.with_tools(tools).with_message(Message::user(PROBE_PROMPT));
-    let reply = match model.generate(&first.with_cache_breakpoints()).await {
-        Ok(reply) => reply,
-        Err(e) => return Probe { error: Some(e.to_string()), ..Probe::default() },
-    };
-    let signed = |block: &ContentBlock| match block {
-        ContentBlock::Thinking(t) if !t.signature.is_empty() => Some(if t.thinking.trim().is_empty() { "encrypted" } else { "summarized" }),
-        ContentBlock::RedactedThinking(_) => Some("encrypted"),
-        _ => None,
-    };
-    let kinds: Vec<&'static str> = reply.content.iter().filter_map(signed).collect();
-    let reasoning = if kinds.contains(&"summarized") { "summarized" } else { kinds.first().copied().unwrap_or("none") };
-    let called = reply.content.iter().any(|b| matches!(b, ContentBlock::ToolUse(_)));
-    let returned = match reasoning {
-        "none" => None,
-        _ if called => None,
-        _ => {
-            let again = first.with_message(Message::assistant(reply.content.clone())).with_message(Message::user("Once more, the same word."));
-            Some(model.generate(&again.with_cache_breakpoints()).await.is_ok())
+impl fmt::Display for Routed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.route() {
+            Some(route) => write!(f, "{}@{route}", self.model),
+            None => f.write_str(&self.model),
         }
-    };
-    Probe { answered: true, reasoning: Some(reasoning), returned, error: None }
+    }
+}
+
+/// A suffix that reads as a mistyped route (`@claude`, `@claudecode`, `@response`) rather than part of an id
+/// (`@20240620`, `@instruct`, `@latest`).
+fn near_route(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["claude", "codex", "message", "response"].iter().any(|route| text.contains(route))
+}
+
+fn route_of(text: &str) -> Option<(JudgeEngine, Option<Api>)> {
+    match text {
+        "messages" => Some((JudgeEngine::Api, Some(Api::Messages))),
+        "responses" => Some((JudgeEngine::Api, Some(Api::Responses))),
+        _ => JudgeEngine::ALL.into_iter().find(|e| *e != JudgeEngine::Api && e.as_str() == text).map(|e| (e, None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_route_follows_the_model_after_an_at() {
+        assert_eq!(Routed::parse("opus-5-5"), Ok(Routed::api("opus-5-5")));
+        assert_eq!(Routed::parse(" opus-5-5@claude-code "), Ok(Routed::through("opus-5-5", JudgeEngine::ClaudeCode)));
+        assert_eq!(Routed::parse("gpt-6-luna@codex"), Ok(Routed::through("gpt-6-luna", JudgeEngine::Codex)));
+        let glm = Routed::parse("ai-gateway.vercel.sh/zai/glm-5.3@responses").unwrap();
+        assert_eq!((glm.model.as_str(), glm.engine, glm.api), ("ai-gateway.vercel.sh/zai/glm-5.3", JudgeEngine::Api, Some(Api::Responses)));
+        for text in ["opus-5-5", "opus-5-5@claude-code", "gpt-6-luna@codex", "localhost:8080/qwen3@messages"] {
+            assert_eq!(Routed::parse(text).unwrap().to_string(), text, "written back as given");
+        }
+    }
+
+    #[test]
+    fn an_at_that_names_no_route_is_part_of_the_name() {
+        assert_eq!(Routed::parse("anthropic/claude-3-5-sonnet@20240620").map(|r| r.model), Ok("anthropic/claude-3-5-sonnet@20240620".to_owned()));
+        assert_eq!(Routed::read("localhost:8080/llama3@instruct").map(|r| r.model), Ok("localhost:8080/llama3@instruct".to_owned()), "an id's own suffix");
+        assert_eq!(Routed::parse("opus-5-5@claude"), Err("'opus-5-5@claude': no route is called @claude: use @claude-code, @codex, or for an endpoint's model @messages or @responses".to_owned()));
+        assert_eq!(Routed::parse("@codex"), Err("'@codex' names no model".to_owned()));
+        assert_eq!(Routed::read_judge("@codex"), Ok(Routed::through("", JudgeEngine::Codex)), "a judge may name its client alone");
+        assert_eq!(Routed::read_judge("@responses"), Err("'@responses': @responses goes after an endpoint's model".to_owned()));
+        assert_eq!(Routed::read_judge("opus-5-5@claude-code"), Routed::read("opus-5-5@claude-code"));
+    }
+
+    #[test]
+    fn a_route_takes_only_the_models_it_can_reach() {
+        assert_eq!(Routed::parse("gpt-6-luna@claude-code"), Err("Claude Code runs Anthropic models only, not 'gpt-6-luna'".to_owned()));
+        assert_eq!(Routed::parse("opus-5-5@codex"), Err("Codex runs OpenAI models only, not 'opus-5-5'".to_owned()));
+        assert_eq!(Routed::parse("ai-gateway.vercel.sh/zai/glm-5.3@claude-code"), Err("Claude Code runs Anthropic models only, not 'ai-gateway.vercel.sh/zai/glm-5.3'".to_owned()));
+        assert_eq!(Routed::parse("opus-5-5@responses"), Err("@responses is for an endpoint's model; 'opus-5-5' is spoken to in its provider's own API".to_owned()));
+        assert!(Routed::parse("mystery/model").is_err());
+    }
+
+    #[test]
+    fn one_model_on_two_routes_is_two_subjects() {
+        let api = Routed::api("haiku-5-5");
+        assert!(api.same(&Routed::api("anthropic/claude-haiku-5-5")));
+        assert!(!api.same(&Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)));
+    }
 }

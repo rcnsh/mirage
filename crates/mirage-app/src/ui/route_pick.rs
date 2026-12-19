@@ -1,0 +1,222 @@
+//! A model picked route first: where it is reached (its provider's API, a custom endpoint, or a
+//! client), then that route's own models. The Run sheet's rows and its judge take a model this way.
+
+use mirage_chat::choice::{Choosing, Walked};
+use mirage_eval::Routed;
+use mirage_eval::judges::{JudgeEngine, JudgeWith};
+use mirage_model::{Api, Provider, names};
+use rune::{El, Tx, row};
+use rune_kit::{Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, SelectOption};
+
+use crate::backend::{Client, NoList, SignIn};
+use crate::state::State;
+use crate::theme::space;
+use crate::ui;
+use crate::ui::choice::{self, Choice};
+use crate::ui::engines;
+use crate::ui::model_picker::{self, Lists, ModelChoice, Offer};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Anthropic's or OpenAI's own API.
+    Api(Provider),
+    /// The custom endpoint at this host, from the keys file.
+    Endpoint(String),
+    Client(Client),
+}
+
+impl Route {
+    pub fn engine(&self) -> JudgeEngine {
+        match self {
+            Route::Client(client) => client.engine(),
+            Route::Api(_) | Route::Endpoint(_) => JudgeEngine::Api,
+        }
+    }
+
+    pub fn offer(&self) -> Offer {
+        match self {
+            Route::Api(provider) => Offer::Api(*provider),
+            Route::Endpoint(host) => Offer::Endpoint(host.clone()),
+            Route::Client(client) => Offer::Client(*client),
+        }
+    }
+
+    /// The route `engine` reaches `model` by. A name no provider takes is Anthropic's API's, which
+    /// Start refuses in its own words.
+    pub fn of(engine: JudgeEngine, model: &str) -> Route {
+        if let Some(client) = Client::of(engine) {
+            return Route::Client(client);
+        }
+        if let Some((host, _)) = names::endpoint(model) {
+            return Route::Endpoint(host);
+        }
+        Route::Api(names::resolve(model).map_or(Provider::Anthropic, |(provider, _)| provider))
+    }
+
+    fn id(&self) -> String {
+        match self {
+            Route::Api(provider) => provider.as_str().to_owned(),
+            Route::Endpoint(host) => format!("endpoint-{host}"),
+            Route::Client(client) => client.engine().as_str().to_owned(),
+        }
+    }
+}
+
+/// What the route menu calls it: "Anthropic API", an endpoint's label, "Claude Code".
+pub fn label(s: &State, route: &Route) -> String {
+    match route {
+        Route::Api(provider) => format!("{} API", provider.label()),
+        Route::Endpoint(host) => s.settings.keys.endpoints.iter().find(|e| e.host == *host).and_then(|e| e.label.clone()).unwrap_or_else(|| host.clone()),
+        Route::Client(client) => client.label().to_owned(),
+    }
+}
+
+/// In the menu's order: the APIs, each endpoint in the keys file, then the clients.
+pub fn routes(s: &State) -> Vec<Route> {
+    let apis = [Provider::Anthropic, Provider::OpenAi].map(Route::Api);
+    let endpoints = s.settings.keys.endpoints.iter().map(|e| Route::Endpoint(e.host.clone()));
+    apis.into_iter().chain(endpoints).chain(Client::ALL.map(Route::Client)).collect()
+}
+
+/// Why nothing can run on `route` now, in words that say what to do. `None` while it can, or hasn't
+/// said: Start asks again.
+pub fn unusable(s: &State, route: &Route) -> Option<String> {
+    let no_credentials = |p: &crate::backend::ProviderModels| match &p.list {
+        Err(NoList::NoCredentials(why)) => Some(ui::sentence(why)),
+        _ => None,
+    };
+    match route {
+        Route::Api(provider) => s.models.providers().iter().find(|p| p.provider == *provider && p.endpoint.is_none()).and_then(no_credentials),
+        Route::Endpoint(host) => s.models.providers().iter().find(|p| p.endpoint.as_deref() == Some(host.as_str())).and_then(no_credentials),
+        Route::Client(client) => match s.clients.usable(*client) {
+            Some(Ok(SignIn::Out)) => Some(ui::sentence(&client.signed_out())),
+            Some(Err(why)) => Some(format!("{} can't run here: {why}", client.label())),
+            Some(Ok(SignIn::In { .. })) | None => None,
+        },
+    }
+}
+
+/// The APIs the endpoint at `host` serves, its first the one spoken unless another is picked.
+pub fn apis(s: &State, host: &str) -> Vec<Api> {
+    let apis = s.settings.keys.endpoints.iter().find(|e| e.host == host).map(|e| e.apis.clone()).unwrap_or_default();
+    apis.into_iter()
+        .filter_map(|api| match api {
+            "messages" => Some(Api::Messages),
+            "responses" => Some(Api::Responses),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One model with its route. `api` is the API an endpoint is spoken to in, where it serves more than one.
+#[derive(Clone, Debug)]
+pub struct RouteRow {
+    pub route: Route,
+    pub model: ModelChoice,
+    pub api: Option<Api>,
+    pub menu: MenuState,
+    /// Its route was picked, so it no longer follows the one the app would take.
+    pub chosen: bool,
+}
+
+impl RouteRow {
+    pub fn new(route: Route, model: impl Into<String>) -> RouteRow {
+        RouteRow { route, model: ModelChoice::new(model), api: None, menu: MenuState::default(), chosen: false }
+    }
+
+    /// As the run named it.
+    pub fn of(routed: &Routed) -> RouteRow {
+        RouteRow { api: routed.api, ..RouteRow::new(Route::of(routed.engine, &routed.model), routed.model.trim()) }
+    }
+
+    /// `model` on the route the app would reach it by now: its API where that can call it, else the
+    /// client that runs its provider's models, where that is signed in.
+    pub fn settled(s: &State, model: &str) -> RouteRow {
+        let engine = match engines::walk(s, &Choosing::Subject { with: JudgeWith::Automatic, model }) {
+            Walked::Chosen { engine, .. } => engine,
+            Walked::Waiting(_) | Walked::Refused(_) => JudgeEngine::Api,
+        };
+        RouteRow::new(Route::of(engine, model), model)
+    }
+
+    pub fn slug(&self) -> &str {
+        self.model.slug()
+    }
+
+    pub fn routed(&self) -> Routed {
+        let api = self.api.filter(|_| matches!(self.route, Route::Endpoint(_)));
+        Routed { model: self.slug().to_owned(), engine: self.route.engine(), api }
+    }
+
+    /// Onto `route`, keeping the model where the route lists it, else on the route's first.
+    pub fn switch(&mut self, lists: Lists, route: Route) {
+        let moved = route != self.route;
+        self.route = route;
+        if moved {
+            self.api = None;
+            self.model.custom = None;
+        }
+        model_picker::fit(lists, &self.route.offer(), &mut self.model);
+        // A route with no list to fit onto leaves a slug to type, never a model it doesn't run.
+        if Route::of(self.route.engine(), self.slug()) != self.route {
+            self.model = ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() };
+        }
+    }
+}
+
+impl Choice for Api {
+    const ALL: &'static [Api] = &[Api::Messages, Api::Responses];
+
+    fn label(self) -> &'static str {
+        match self {
+            Api::Messages => "Anthropic Messages",
+            Api::Responses => "OpenAI Responses",
+        }
+    }
+}
+
+/// The route's menu: its trigger reads as the model picker beside it does.
+#[allow(clippy::too_many_arguments)]
+pub fn menu<L, P>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, current: &Route, state: &MenuState, lens: L, pick: P) -> El
+where
+    L: for<'a> Fn(&'a mut State) -> &'a mut MenuState + 'static,
+    P: Fn(&mut State, Route) + Clone + 'static,
+{
+    let shown = label(s, current);
+    let trigger =
+        Select::options(format!("{key}-field"), vec![SelectOption::new(current.id(), shown)]).current(Some(&current.id())).label("Route").appearance(SelectAppearance::Field).fill().trigger(k);
+    let mut m = Menu::new(key.to_owned()).trigger(trigger).open_state(state, lens).min_width(220.0);
+    let mut after_apis = false;
+    for route in routes(s) {
+        if matches!(route, Route::Client(_)) && !after_apis {
+            m = m.separator();
+            after_apis = true;
+        }
+        let mut item = MenuItem::new(label(s, &route)).key(format!("{key}-{}", route.id())).checked(route == *current);
+        if let Route::Endpoint(host) = &route {
+            item = item.description(host.clone());
+        }
+        match unusable(s, &route) {
+            Some(why) => item = item.aria_disabled(true).help(why),
+            None => {
+                let pick = pick.clone();
+                item = item.on_select(move |s: &mut State| pick(s, route.clone()));
+            }
+        }
+        m = m.item(item);
+    }
+    m.build(k, layer)
+}
+
+/// "Speak to it as": only on an endpoint's route, where the endpoint serves both APIs. `picked` is the
+/// API picked, if any; `pick` sets it.
+pub fn api_control(s: &State, k: &Kit, key: String, route: &Route, picked: Option<Api>, pick: impl Fn(&mut State, Api) + Clone + 'static) -> Option<El> {
+    let Route::Endpoint(host) = route else { return None };
+    let served = apis(s, host);
+    if served.len() < 2 {
+        return None;
+    }
+    let speaking = picked.filter(|api| served.contains(api)).unwrap_or(served[0]);
+    let control = choice::segmented(speaking).label("Speak to it as").width(None).on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key);
+    Some(row().w_full().gap(space::S).items_center().child(ui::faint(k, "Speak to it as")).child(control))
+}

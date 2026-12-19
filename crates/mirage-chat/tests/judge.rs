@@ -198,7 +198,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let env: HashMap<String, String> = [(home.to_owned(), users.path().to_string_lossy().into_owned())].into();
     let signed_in = || Ok(SignIn::In { with: None });
-    let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice::default()).able(client, said);
+    let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() }).able(client, said);
     assert_eq!(Client::Codex.usable(mirage.path(), &env, signed_in()), signed_in());
     let own = mirage.path().join(codex::HOME);
     assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), mirage_core::os::resolve(users.path()).join(".codex/auth.json"), "the sign-in is the user's, by a link");
@@ -343,7 +343,7 @@ impl Machine for Table {
 #[tokio::test]
 async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant() {
     let judging = |engine, model: &str| Judging { engine, model: model.to_owned() };
-    let automatic = JudgeChoice::default();
+    let automatic = JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() };
 
     let keyed = Table::new(true, true, true);
     assert_eq!(choose(&automatic, &keyed).await, Ok((judging(JudgeEngine::Api, "sonnet-5-5"), None)));

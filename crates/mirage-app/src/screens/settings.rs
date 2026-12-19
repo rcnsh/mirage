@@ -20,7 +20,6 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
-use mirage_eval::judges::JudgeEngine;
 
 impl Choice for OnClose {
     const ALL: &'static [OnClose] = &[OnClose::KeepRunning, OnClose::Quit];
@@ -330,7 +329,7 @@ impl SettingsScreen {
         self.environments = TextEdit::new(s.folders.environments.clone());
         self.snapshots = TextEdit::new(s.folders.snapshots.clone());
         self.logs = TextEdit::new(s.folders.logs.clone());
-        self.judge = JudgePick::of(&s.evals.judge_choice());
+        self.judge = JudgePick::saved(&s.evals);
         self.judge_reasoning = s.evals.judge_reasoning;
         self.judge_level = s.evals.judge_level.clone();
         self.epochs = TextEdit::new(s.evals.epochs.to_string());
@@ -401,7 +400,7 @@ impl SettingsScreen {
             judge_level: self.judge_level.clone(),
             ..EvalSettings::default()
         };
-        Ok(fields.with_judge(self.judge.choice()))
+        Ok(EvalSettings { judge_api: self.judge.saved_api(), ..fields.with_judge(self.judge.choice()) })
     }
 
     pub fn dirty(&self) -> bool {
@@ -567,6 +566,7 @@ fn toggled(s: &mut State) {
     w.web.record = f.record;
     w.web.search = f.search;
     w.evals.judge_with = f.judge.with;
+    w.evals.judge_api = f.judge.saved_api();
     w.evals.judge_reasoning = f.judge_reasoning;
     w.evals.judge_level = f.judge_level.clone();
     if !f.upstream_custom {
@@ -578,8 +578,10 @@ fn toggled(s: &mut State) {
     push(s);
 }
 
-fn judge_with_picked(s: &mut State) {
+/// A route or model picked applies at once, as a switch does: a new route can move the model with it.
+fn judge_picked(s: &mut State) {
     toggled(s);
+    apply(s);
     let judge = s.settings.judge.choice();
     engines::ask(s, &Choosing::Judge(&judge));
 }
@@ -1286,7 +1288,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 fn judge_level(s: &State, k: &Kit) -> El {
     let f = &s.settings;
     let judge = f.judge.choice();
-    let engine = judge_pick::shown_engine(s, &judge);
+    let engine = f.judge.engine();
     let model = judge.model(engine);
     let levels = ui::reasoning::levels(s, model, engine);
     let control = ui::reasoning::control(k, "settings-judge-reasoning-level", model, &f.judge_level, levels.as_ref(), |s, level| {
@@ -1302,28 +1304,18 @@ const REASONING_NOTE: &str =
 
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let f = &s.settings;
-    // Four choices are too wide to sit beside their words, so the control has a line of its own under them.
-    let with = col()
+    // The route menu and model picker are too wide to sit beside their words, so they have a line of their own.
+    let judge_field = col()
         .w_full()
         .py(space::M)
         .gap(space::S)
-        .child(
-            col()
-                .w_full()
-                .gap(space::HAIR)
-                .child(row_name(k, "Judge with"))
-                .child(ui::faint(k, "Automatic: the API when the judge's provider has a key, else Claude Code, else Codex, whichever is signed in.").wrap()),
-        )
-        .child(row().w(440.0).child(judge_pick::with_control(k, &f.judge, "settings-judge-with", |s| &mut s.settings.judge, judge_with_picked)))
+        .child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge")).child(
+            ui::faint(k, "The model that scores each sample, and what it runs on. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each.").wrap(),
+        ))
+        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true)))
         .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
-    let model = |layer: &mut Vec<El>, engine: JudgeEngine, title: &str, detail: &str, key: &str| {
-        setting(k, title, Some(detail.into()), col().w(240.0).child(judge_pick::model(s, k, layer, key, &f.judge, engine, |s| &mut s.settings.judge, apply, apply)))
-    };
     let judge = vec![
-        with,
-        model(layer, JudgeEngine::Api, "On the API", "Mirage's own call on a key: the request holds the judge's prompt and nothing else.", "settings-judge"),
-        model(layer, JudgeEngine::ClaudeCode, "Through Claude Code", "On Claude Code's sign-in, one run of it per verdict. Claude Code adds its own context to each.", "settings-judge-claude-code"),
-        model(layer, JudgeEngine::Codex, "Through Codex", "On Codex's sign-in, one run of it per verdict. Codex adds its own context to each.", "settings-judge-codex"),
+        judge_field,
         setting(
             k,
             "Read the model's reasoning",

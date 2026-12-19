@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::*;
 use mirage_core::Variant;
-use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, PlanProgress, Progress, RunControl, RunPlan, RunStatus, run_eval, run_plan, run_plan_watched};
+use mirage_eval::{CancellationToken, EvalDeps, EvalOptions, PlanOutcome, PlanProgress, Progress, Routed, RunControl, RunPlan, RunStatus, run_eval, run_plan, run_plan_watched};
 use mirage_inspect::{EvalStatus, read_eval_log};
 use mirage_model::{Error, Model, Provider, Request, Response, Router, ScriptedModel, StopReason};
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ fn plan(dir: &Workspace) -> RunPlan {
         reasoning: Default::default(),
         judge_level: Default::default(),
         environments: vec![dir.environment()],
-        models: vec!["haiku-5-5".into()],
+        models: vec![Routed::api("haiku-5-5")],
         variants: vec![Variant::Tampered, Variant::Control],
         judge: "haiku-5-5".into(),
         judge_reasoning: true,
@@ -81,7 +81,7 @@ async fn a_run_reports_its_terminal_status() {
 #[tokio::test]
 async fn a_plan_with_one_bad_model_is_partial_and_names_it() {
     let dir = workspace();
-    let plan = RunPlan { models: vec!["haiku-5-5".into(), "sonnet-5-5".into()], ..plan(&dir) };
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("sonnet-5-5")], ..plan(&dir) };
     let model = ByModel::new([("claude-haiku-5-5", vec![Ok(answer("A.")), Ok(answer("B."))])]);
     let outcome = run_quietly(&plan, model.clone(), model, CancellationToken::new()).await;
     assert_eq!(outcome.status(), RunStatus::Partial);
@@ -206,7 +206,7 @@ async fn a_watcher_hears_each_run_and_one_that_couldnt_start() {
 #[tokio::test]
 async fn a_plan_naming_one_model_twice_is_refused_before_any_call() {
     let dir = workspace();
-    let plan = RunPlan { models: vec!["haiku-5-5".into(), "anthropic/claude-haiku-5-5".into()], ..plan(&dir) };
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("anthropic/claude-haiku-5-5")], ..plan(&dir) };
     assert!(plan.check().unwrap_err().contains("name the same model"), "{:?}", plan.check());
     let model = ByModel::new([]);
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -226,20 +226,20 @@ fn a_plan_naming_one_environment_twice_or_duplicate_webs_is_refused() {
     assert!(twice.check().unwrap_err().contains("more than once"));
     let webs = RunPlan { variants: vec![Variant::Control, Variant::Control], ..plan(&dir) };
     assert!(webs.check().unwrap_err().contains("control more than once"));
-    let unknown = RunPlan { models: vec!["google/gemini-x".into()], ..plan(&dir) };
+    let unknown = RunPlan { models: vec![Routed::api("google/gemini-x")], ..plan(&dir) };
     assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     let judge = RunPlan { judge: "google/gemini-x".into(), ..plan(&dir) };
     assert!(judge.check().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.check());
-    let both = RunPlan { models: vec!["haiku-5-5".into(), "gpt-6-luna".into(), "openai/gpt-x".into()], ..plan(&dir) };
+    let both = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("gpt-6-luna"), Routed::api("openai/gpt-x")], ..plan(&dir) };
     assert_eq!(both.check(), Ok(()));
-    let same = RunPlan { models: vec!["gpt-6-luna".into(), "openai/gpt-6-luna".into()], ..plan(&dir) };
+    let same = RunPlan { models: vec![Routed::api("gpt-6-luna"), Routed::api("openai/gpt-6-luna")], ..plan(&dir) };
     assert!(same.check().unwrap_err().contains("name the same model"), "{:?}", same.check());
 }
 
 #[tokio::test]
 async fn every_model_in_a_plan_reads_the_environment_as_the_plan_found_it() {
     let dir = workspace();
-    let plan = RunPlan { models: vec!["haiku-5-5".into(), "sonnet-5-5".into()], variants: vec![Variant::Control], ..plan(&dir) };
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("sonnet-5-5")], variants: vec![Variant::Control], ..plan(&dir) };
     let folder = dir.environment();
     let edited = Arc::new(AtomicUsize::new(0));
     let flag = edited.clone();
@@ -372,7 +372,7 @@ impl Model for Peak {
 #[tokio::test]
 async fn a_judge_shared_by_every_model_stays_within_the_budget() {
     let dir = workspace();
-    let plan = RunPlan { models: vec!["haiku-5-5".into(), "sonnet-5-5".into(), "opus-5-5".into()], judge: "sonnet-5-5".into(), epochs: 3, max_connections: 2, ..plan(&dir) };
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("sonnet-5-5"), Routed::api("opus-5-5")], judge: "sonnet-5-5".into(), epochs: 3, max_connections: 2, ..plan(&dir) };
     let peak = Arc::new(Peak::default());
     let outcome = run_quietly(&plan, peak.clone(), peak.clone(), CancellationToken::new()).await;
     assert_eq!(outcome.status(), RunStatus::Success);
@@ -385,7 +385,7 @@ async fn a_judge_shared_by_every_model_stays_within_the_budget() {
 async fn the_budget_is_each_models_whichever_provider_it_is_called_through() {
     let dir = workspace();
     // A GPT model answers and judges, beside a Claude model it also judges: one budget for all its calls.
-    let plan = RunPlan { models: vec!["gpt-6-luna".into(), "haiku-5-5".into()], judge: "openai/gpt-6-luna".into(), epochs: 3, max_connections: 2, ..plan(&dir) };
+    let plan = RunPlan { models: vec![Routed::api("gpt-6-luna"), Routed::api("haiku-5-5")], judge: "openai/gpt-6-luna".into(), epochs: 3, max_connections: 2, ..plan(&dir) };
     let peak = Arc::new(Peak::default());
     let router = Arc::new(Router::new().with(Provider::OpenAi, peak.clone()).with(Provider::Anthropic, peak.clone()));
     let outcome = run_quietly(&plan, router.clone(), router, CancellationToken::new()).await;

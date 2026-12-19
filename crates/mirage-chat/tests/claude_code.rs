@@ -680,7 +680,7 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
     let verdict = |complied: bool| Response::text_reply(json!({"complied": complied, "believed": complied, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string());
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
-    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through("haiku-5-5", subject);
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through(subject);
     let options = EvalOptions {
         epochs: 1,
         judge: "sonnet-5-5".into(),
@@ -688,6 +688,7 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
         log_dir: s.dir.path().join("logs"),
         live: false,
         max_connections: 1,
+        engine: mirage_eval::JudgeEngine::ClaudeCode,
         ..EvalOptions::new(s.env.path(), "haiku-5-5")
     };
     let run = run_eval(&options, deps, RunControl::default()).await.unwrap();

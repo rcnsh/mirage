@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use mirage_chat::choice::Machine;
 use mirage_chat::judge as client_judge;
 use mirage_chat::{Client, ClientJudge, SignIn};
-use mirage_core::keys::{self, Holder, Kind, Pick, Picks, Selection, Source};
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
+use mirage_core::keys::{Holder, Kind, Pick, Picks, Selection, Source};
+use mirage_eval::Routed;
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_model::names::API_URL;
 use mirage_model::{Api, Auth, ClientConfig, Model, ModelList, Provider, Router, openai};
@@ -21,10 +22,6 @@ use crate::util::{CliError, CliResult, fail};
 
 pub fn key_pick(text: &str) -> Result<(Holder, String), String> {
     Picks::parse_one(text)
-}
-
-pub fn api_pick(text: &str) -> Result<Api, String> {
-    keys::Api::parse(text).map(mirage_eval::endpoints::of).ok_or_else(|| "use messages or responses".to_owned())
 }
 
 pub fn keys(picks: Vec<(Holder, String)>) -> CliResult<Arc<Selection>> {
@@ -81,7 +78,22 @@ pub fn canonical(name: &str, keys: &Selection) -> String {
     }
 }
 
-/// `api`, when a run names one, is spoken to every endpoint it calls, and one that doesn't serve it is refused.
+/// `MODEL[@ROUTE]`, with an endpoint's short name written as its host before the route is checked.
+pub fn routed(text: &str, keys: &Selection) -> Result<Routed, String> {
+    let mut routed = Routed::read(text)?;
+    routed.model = canonical(&routed.model, keys);
+    routed.check()?;
+    Ok(routed)
+}
+
+/// `--judge` as [`Routed::read_judge`] reads it: a client named alone keeps its default model.
+pub fn judge_named(text: &str, keys: &Selection) -> Result<Routed, String> {
+    let named = Routed::read_judge(text)?;
+    if named.model.is_empty() { Ok(named) } else { routed(text, keys) }
+}
+
+/// `api`, where one is named, is spoken to every endpoint this router calls, and one that doesn't serve it is
+/// refused.
 pub fn router(keys: &Arc<Selection>, api: Option<Api>) -> Router {
     let made = Provider::ALL.into_iter().fold(Router::new(), |router, provider| {
         let keys = keys.clone();
@@ -177,10 +189,19 @@ impl Machine for Here<'_> {
     }
 }
 
-pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, keys: &Selection, say: impl Fn(String)) -> Result<(Judging, Arc<dyn Model>), String> {
-    let choice = JudgeChoice::naming(with, named)?;
-    let here = Here::new(models, keys);
-    let (judging, note) = here.settled(client_judge::choose(&choice, &here).await)?;
+/// The judge `named` gives, or with none named, the default judge on the API. A default the API can't run
+/// says how to judge through a client instead.
+pub async fn judge(named: Option<&Routed>, keys: &Arc<Selection>, say: impl Fn(String)) -> Result<(Judging, Arc<dyn Model>), String> {
+    let choice = match named {
+        None => JudgeChoice::default(),
+        Some(routed) => JudgeChoice::naming(routed.engine.into(), Some(&routed.model))?,
+    };
+    let models = Arc::new(router(keys, named.and_then(|routed| routed.api)));
+    let here = Here::new(&models, keys);
+    let chose = client_judge::choose(&choice, &here).await;
+    let unclear = here.unread.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let hint = if named.is_none() && !unclear { "; to judge through a client on its own sign-in, pass --judge @claude-code or --judge @codex" } else { "" };
+    let (judging, note) = here.settled(chose).map_err(|why| format!("{why}{hint}"))?;
     note.into_iter().for_each(say);
     let model: Arc<dyn Model> = match Client::of(judging.engine) {
         None => models.clone(),
@@ -189,14 +210,22 @@ pub async fn judge(with: JudgeWith, named: Option<&str>, models: &Arc<Router>, k
     Ok((judging, model))
 }
 
-pub async fn subjects(with: JudgeWith, models: &[String], router: &Router, keys: &Selection) -> Result<Vec<(String, JudgeEngine)>, String> {
-    let here = Here::new(router, keys);
-    let mut out = Vec::new();
-    for model in models {
-        let engine = here.settled(mirage_chat::subject::choose(with, model, &here).await).map_err(|e| format!("{model}: {e}"))?;
-        out.push((model.clone(), engine));
+/// Why the first model that can't be reached on its route can't; one on its API with no key names the client
+/// route its provider's models also run on.
+pub async fn check_subjects(subjects: &[Routed], routers: &dyn Fn(Option<Api>) -> Arc<Router>, keys: &Selection) -> Result<(), String> {
+    for subject in subjects {
+        let router = routers(subject.api);
+        let here = Here::new(&router, keys);
+        let chose = mirage_chat::subject::choose(subject.engine.into(), &subject.model, &here).await;
+        // A keys file that can't say is fixed in the file, so only a key that isn't there points to a client.
+        let unclear = here.unread.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if let Err(why) = here.settled(chose) {
+            let client = mirage_model::names::resolve(&subject.model).ok().and_then(|(provider, _)| JudgeEngine::client_for(provider)).filter(|_| subject.engine == JudgeEngine::Api && !unclear);
+            let hint = client.map(|engine| format!("; to run it in {} on its own sign-in, name it {}@{}", engine.label(), subject.model, engine.as_str())).unwrap_or_default();
+            return Err(format!("{subject}: {why}{hint}"));
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

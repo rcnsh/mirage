@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn the_api_comes_first_while_it_can() {
-        let automatic = JudgeChoice::default();
+        let automatic = JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() };
         let haiku = subject(JudgeWith::Automatic, "haiku-5-5");
         for clients in [None, Some(false), Some(true)] {
             let known = table(true, clients, clients);
@@ -233,13 +233,13 @@ mod tests {
             assert_eq!(walk(&haiku, &known), chosen(JudgeEngine::Api, "haiku-5-5"));
             assert_eq!(turns_on(&Choosing::Judge(&automatic), &known), [], "nobody is asked again");
         }
-        let gpt = JudgeChoice { api: "gpt-6-luna".into(), ..JudgeChoice::default() };
+        let gpt = JudgeChoice { api: "gpt-6-luna".into(), with: JudgeWith::Automatic, ..JudgeChoice::default() };
         assert_eq!(walk(&Choosing::Judge(&gpt), &table(true, None, None)), chosen(JudgeEngine::Api, "gpt-6-luna"), "the API runs either provider's");
     }
 
     #[test]
     fn a_client_is_waited_on_only_once_the_ones_before_it_cant() {
-        let judge = JudgeChoice::default();
+        let judge = JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() };
         let judge = Choosing::Judge(&judge);
         assert_eq!(walk(&judge, &table(false, None, None)), Walked::Waiting(Client::ClaudeCode));
         assert_eq!(walk(&judge, &table(false, None, Some(true))), Walked::Waiting(Client::ClaudeCode), "Codex's answer waits on Claude Code's");
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn the_clients_to_ask_again_are_the_ones_the_choice_turns_on() {
-        let judge = JudgeChoice::default();
+        let judge = JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() };
         let judge = Choosing::Judge(&judge);
         assert_eq!(turns_on(&judge, &table(false, None, None)), [Client::ClaudeCode, Client::Codex]);
         assert_eq!(turns_on(&judge, &table(false, Some(false), Some(true))), [Client::ClaudeCode]);
@@ -287,11 +287,11 @@ mod tests {
         assert_eq!(walk(&opus, &table(false, Some(false), None)), refused(&format!("nothing can judge: {NO_KEY}; {CLAUDE_OUT}")), "Codex is never waited on for a Claude judge");
         assert_eq!(turns_on(&opus, &table(false, Some(false), None)), [Client::ClaudeCode]);
 
-        let wrong = JudgeChoice { claude_code: "gpt-6-luna".into(), ..JudgeChoice::default() };
+        let wrong = JudgeChoice { claude_code: "gpt-6-luna".into(), with: JudgeWith::Automatic, ..JudgeChoice::default() };
         assert_eq!(walk(&Choosing::Judge(&wrong), &table(false, None, Some(true))), chosen(JudgeEngine::Codex, "gpt-6.1-terra"), "Claude Code isn't waited on");
         let named = JudgeChoice { with: JudgeWith::ClaudeCode, ..wrong };
         assert_eq!(walk(&Choosing::Judge(&named), &table(true, Some(true), Some(true))), refused("Claude Code judges with Anthropic models only, not 'gpt-6-luna'"));
-        let none = JudgeChoice { api: String::new(), claude_code: String::new(), codex: String::new(), ..JudgeChoice::default() };
+        let none = JudgeChoice { api: String::new(), claude_code: String::new(), codex: String::new(), with: JudgeWith::Automatic };
         assert_eq!(walk(&Choosing::Judge(&none), &table(true, None, None)), refused("no judge is set: name a model for an engine to judge with"));
     }
 

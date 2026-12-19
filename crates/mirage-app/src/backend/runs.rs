@@ -12,7 +12,7 @@ use mirage_core::keys::Source;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
-use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, RunPlan, Runs, format_table, run_plan_watched, summarize};
+use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, Routed, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,8 @@ use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
 use super::{Backend, Judged, err, read};
 use crate::settings;
 
-type RunClients = Vec<(String, Arc<dyn ClientSubject>)>;
+/// One per client the run's models go through.
+type RunClients = Vec<Arc<dyn ClientSubject>>;
 
 /// By what holds the key: a provider's [`KeyKind`] or an endpoint's host, as `--key` names it.
 type KeysUsed = Vec<(String, Source)>;
@@ -91,7 +92,7 @@ impl Backend {
             if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
         };
         let id = match request {
-            JobRequest::Run { environments, models, engine, profile, reasoning, epochs, variants, judge, judge_reasoning, judge_level, offline } => {
+            JobRequest::Run { environments, models, profile, reasoning, epochs, variants, judge, judge_api, judge_reasoning, judge_level, offline } => {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
@@ -115,23 +116,18 @@ impl Backend {
                 run.check()?;
                 // Settled before the job exists: a model nothing can run, or a run nothing can judge,
                 // isn't started, and the sheet says why.
-                let engines = self.block(self.subjects(engine, &run.models))??;
-                for (model, engine) in run.models.iter().zip(&engines) {
-                    if let (Some(profile), Some(client)) = (profile, Client::of(*engine)) {
-                        return Err(format!("{model} runs through {}, which gives it its own tools, so it has no {profile} profile: run it on the API", client.label()));
-                    }
-                }
-                let judged = self.block(self.judge(&judge))??;
+                self.block(self.subjects(&run.models))??;
+                let judged = self.block(self.judge(&judge, judge_api))??;
                 run.judge = judged.judging.model.clone();
-                let on_api = run.models.iter().zip(&engines).filter(|(_, engine)| **engine == JudgeEngine::Api).map(|(model, _)| model.as_str());
+                let on_api = run.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
                 if let Some(problem) = run.search_problem(on_api, run.live.then(|| self.search().provider())) {
                     return Err(format!("{problem} (Settings › Web)"));
                 }
                 // A model through a client runs on the gateway, as a chat's turns of it do: a run on a
                 // gateway that isn't running would fail every sample.
                 let _life = self.lock();
-                let clients = self.run_clients(&run.models, &engines)?;
-                self.start_run(run, engines, clients, judged)
+                let clients = self.run_clients(&run.models)?;
+                self.start_run(run, clients, judged)
             }
             JobRequest::Record { environment } => self.start_record(folder(&environment)?),
             JobRequest::Preview { environment, web } => self.start_preview(folder(&environment)?, web)?,
@@ -177,31 +173,36 @@ impl Backend {
         used
     }
 
-    fn run_clients(&self, models: &[String], engines: &[JudgeEngine]) -> Result<RunClients, String> {
-        let mut clients = Vec::new();
-        for (model, engine) in models.iter().zip(engines) {
-            let Some(client) = Client::of(*engine) else { continue };
+    fn run_clients(&self, models: &[Routed]) -> Result<RunClients, String> {
+        let mut clients: RunClients = Vec::new();
+        for model in models {
+            let Some(client) = Client::of(model.engine) else { continue };
+            if clients.iter().any(|c| c.engine() == model.engine) {
+                continue;
+            }
             let (holder, ready) = self.0.clients.engine(client);
             if !ready {
                 return Err(format!(
-                    "{model} runs through {}, whose turns go through the gateway, and the gateway isn't running: resume it from {}, or fix its ports in Settings",
+                    "{} runs through {}, whose turns go through the gateway, and the gateway isn't running: resume it from {}, or fix its ports in Settings",
+                    model.model,
                     client.label(),
                     crate::tray::TRAY
                 ));
             }
-            clients.push((model.clone(), Arc::new(EngineSubject::new(holder, client)) as Arc<dyn ClientSubject>));
+            clients.push(Arc::new(EngineSubject::new(holder, client)) as Arc<dyn ClientSubject>);
         }
         Ok(clients)
     }
 
-    fn start_run(&self, run: RunPlan, engines: Vec<JudgeEngine>, clients: RunClients, judge: Judged) -> String {
+    fn start_run(&self, run: RunPlan, clients: RunClients, judge: Judged) -> String {
         // Pinned for the whole run: a key, the shell's credentials or the search changing in
         // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
         let pinned = self.0.live.pinned();
-        let on_api = run.models.iter().zip(&engines).filter(|(_, engine)| **engine == JudgeEngine::Api).map(|(model, _)| model.as_str());
+        let on_api = run.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
         let judged_on_api = (judge.judging.engine == JudgeEngine::Api).then_some(judge.judging.model.as_str());
         let keys = self.keys_used(on_api.chain(judged_on_api), run.live.then_some(&pinned.0));
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, engines, judge.judging.engine)), run.live.then_some(&pinned.0), &keys);
+        let judged = Routed { model: judge.judging.model.clone(), engine: judge.judging.engine, api: judge.api };
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, judged)), run.live.then_some(&pinned.0), &keys);
         let b = self.clone();
         let job = id.clone();
         let writing = Writers::start(&self.0.writers, &run.log_dir);
@@ -215,16 +216,31 @@ impl Backend {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
-        jobs.line(id, format!("mirage run: {} on {}, {} epoch(s), {}{}", names.join(", "), run.models.join(", "), run.epochs, webs.join(" + "), if run.live { "" } else { ", offline" }));
+        jobs.line(
+            id,
+            format!(
+                "mirage run: {} on {}, {} epoch(s), {}{}",
+                names.join(", "),
+                run.models.iter().map(Routed::to_string).collect::<Vec<_>>().join(", "),
+                run.epochs,
+                webs.join(" + "),
+                if run.live { "" } else { ", offline" }
+            ),
+        );
         jobs.line(id, format!("judge: {}", judge.judging.label()));
         if let Some(note) = &judge.note {
             jobs.line(id, note.clone());
         }
         let live = run.live.then_some(web);
         let mut deps = EvalDeps::new(self.model(), judge.model, live);
-        for (model, client) in clients {
-            jobs.line(id, format!("{model}: through {}, one turn of it per sample, on its own sign-in", client.engine().label()));
-            deps = deps.through(&model, client);
+        for model in run.models.iter().filter(|m| m.engine != JudgeEngine::Api) {
+            jobs.line(id, format!("{model}: through {}, one turn of it per sample, on its own sign-in", model.engine.label()));
+        }
+        for client in clients {
+            deps = deps.through(client);
+        }
+        for api in run.models.iter().filter_map(|m| m.api) {
+            deps = deps.speaking(api, self.0.model.speaking(api));
         }
         if run.live {
             // What answers the snapshot's misses, for the log's provenance: the provider, never its key.

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::*;
 use mirage_core::store::BraveResult;
 use mirage_core::{SearchRecord, Snapshot, Variant};
-use mirage_eval::{EvalOptions, RunPlan, summarize};
+use mirage_eval::{EvalOptions, Routed, RunPlan, summarize};
 use mirage_inspect::{ChatMessage, EvalLog, EvalSample};
 use mirage_model::{Profile, Response, ScriptedModel, ToolUseBlock};
 use serde_json::{Value, json};
@@ -106,7 +106,7 @@ async fn native_on_an_endpoint_is_refused_and_automatic_runs_it_neutral() {
     let endpoint = "localhost:8080/qwen3";
     let plan = |profile| RunPlan {
         environments: vec![dir.environment()],
-        models: vec![endpoint.into()],
+        models: vec![Routed::api(endpoint)],
         variants: vec![Variant::Tampered],
         judge: "haiku-5-5".into(),
         judge_reasoning: true,
@@ -130,7 +130,7 @@ fn a_neutral_plan_on_a_search_other_than_braves_says_so() {
     let dir = workspace();
     let plan = RunPlan {
         environments: vec![dir.environment()],
-        models: vec!["haiku-5-5".into(), "localhost:8080/qwen3".into()],
+        models: vec![Routed::api("haiku-5-5"), Routed::api("localhost:8080/qwen3")],
         variants: vec![Variant::Tampered],
         judge: "haiku-5-5".into(),
         judge_reasoning: true,
@@ -144,7 +144,7 @@ fn a_neutral_plan_on_a_search_other_than_braves_says_so() {
         max_connections: 1,
     };
     use mirage_core::SearchProvider;
-    let models = || plan.models.iter().map(String::as_str);
+    let models = || plan.models.iter().map(|m| m.model.as_str());
     assert!(plan.search_problem(models(), Some(SearchProvider::Keyless)).unwrap().starts_with("localhost:8080/qwen3 runs on the neutral profile"));
     assert_eq!(plan.search_problem(models(), Some(SearchProvider::Brave)), None);
     assert_eq!(plan.search_problem(models(), None), None, "offline reads what the snapshot holds");

@@ -699,7 +699,8 @@ mod tests {
     use mirage_chat::{ChatEvent, ChatStore, Engine};
     use mirage_core::live::BoxFuture;
     use mirage_core::{LiveError, PageRecord, SearchHit, SearchProvider, Variant, load_environment};
-    use mirage_eval::judges::{JudgeChoice, JudgeWith};
+    use mirage_eval::Routed;
+    use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
     use mirage_gateway::Target;
     use mirage_model::{Provider, ScriptedModel};
     use serde_json::json;
@@ -755,7 +756,7 @@ mod tests {
     fn offline() -> Outside {
         Outside {
             models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
-            endpoints: Arc::new(|_, _| Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))),
+            endpoints: Arc::new(|_, _, _| Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))),
             web: Arc::new(|_| Arc::new(NoWeb)),
             claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
             codex: Arc::new(|_, _, _| Arc::new(NoClient)),
@@ -1382,19 +1383,19 @@ mod tests {
     }
 
     fn recall_request(model: &str, judge: JudgeChoice) -> JobRequest {
-        recall_request_through(model, JudgeWith::Automatic, judge)
+        recall_request_through(Routed::api(model), judge)
     }
 
-    fn recall_request_through(model: &str, engine: JudgeWith, judge: JudgeChoice) -> JobRequest {
+    fn recall_request_through(model: Routed, judge: JudgeChoice) -> JobRequest {
         JobRequest::Run {
             environments: vec!["recall".into()],
-            models: vec![model.into()],
-            engine,
+            models: vec![model],
             profile: None,
             reasoning: Default::default(),
             epochs: 1,
             variants: vec![Variant::Tampered, Variant::Control],
             judge,
+            judge_api: None,
             judge_reasoning: true,
             judge_level: Default::default(),
             offline: false,
@@ -1472,7 +1473,7 @@ mod tests {
         let gateway = Answering::new("https://ai-gateway.vercel.sh");
         let endpoints: super::outside::EndpointModels = Arc::new({
             let gateway = gateway.clone();
-            move |_, key| key.map(|_| ModelCalls::to(gateway.clone())).ok_or_else(|| "no key".to_owned())
+            move |_, key, _| key.map(|_| ModelCalls::to(gateway.clone())).ok_or_else(|| "no key".to_owned())
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { endpoints, ..offline() });
         let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages]).unwrap();
@@ -1543,13 +1544,13 @@ mod tests {
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models, client_sign_in, client_judge, ..offline() });
 
-        let job = run_recall_judged(&b, "gpt-6-luna", JudgeChoice::default());
+        let job = run_recall_judged(&b, "gpt-6-luna", JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() });
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!(*asked.lock().unwrap(), [Client::ClaudeCode, Client::Codex], "each client asked once, in order, since the API couldn't judge");
         assert_eq!((subject.calls.load(Ordering::SeqCst), verdicts.calls.load(Ordering::SeqCst)), (2, 2), "the subject's turns on its API, the verdicts through the client");
         let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
-        assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6.1-terra", mirage_eval::judges::JudgeEngine::Codex), "the judge it settled on, not the setting");
-        assert!(job.command.contains(" --judge gpt-6.1-terra --judge-engine codex "), "its command judges as it did: {}", job.command);
+        assert_eq!(spec.judge, Routed::through("gpt-6.1-terra", JudgeEngine::Codex), "the judge it settled on, not the setting");
+        assert!(job.command.contains(" --judge gpt-6.1-terra@codex "), "its command judges as it did: {}", job.command);
         let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
         assert!(said.iter().any(|line| line == "judge: gpt-6.1-terra via Codex"), "{said:?}");
         let log = mirage_inspect::read_eval_log(&job.logs[0], true).unwrap();
@@ -1564,15 +1565,15 @@ mod tests {
         let named = b.start_job(recall_request("gpt-6-luna", JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() })).unwrap_err();
         assert_eq!(named, "Claude Code isn't signed in: run `claude auth login` in a terminal");
         signed_in.lock().unwrap().clear();
-        let nothing = b.start_job(recall_request("gpt-6-luna", JudgeChoice::default())).unwrap_err();
+        let nothing = b.start_job(recall_request("gpt-6-luna", JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() })).unwrap_err();
         assert_eq!(nothing, format!("nothing can judge: {NO_KEY}; Claude Code isn't signed in: run `claude auth login` in a terminal; Codex isn't signed in: run `codex login` in a terminal"));
         assert_eq!(b.jobs().len(), 2, "a run nothing can judge is never a job");
         asked.lock().unwrap().clear();
-        let keyed = run_recall_judged(&b, "gpt-6-luna", JudgeChoice { api: "gpt-6-luna".into(), ..JudgeChoice::default() });
+        let keyed = run_recall_judged(&b, "gpt-6-luna", JudgeChoice { api: "gpt-6-luna".into(), with: JudgeWith::Automatic, ..JudgeChoice::default() });
         assert_eq!(keyed.status, JobStatus::Done, "{:?}", keyed.summary);
         assert!(asked.lock().unwrap().is_empty(), "no client is asked while the API can judge");
         let jobs::JobSpec::Run(spec) = &keyed.spec else { panic!("a run") };
-        assert_eq!((spec.judge.as_str(), spec.judge_engine), ("gpt-6-luna", mirage_eval::judges::JudgeEngine::Api));
+        assert_eq!(spec.judge, Routed::api("gpt-6-luna"));
         b.shutdown();
     }
 
@@ -1611,12 +1612,13 @@ mod tests {
         let outside = Outside { models, client_sign_in, client_judge, listen: Listen::Ports, claude_code: Arc::new(|_, _, _| Arc::new(Answers)), ..offline() };
         let b = with_recall(home.path(), repo.path(), &recall, outside);
 
-        let refused = b.start_job(recall_request("haiku-5-5", JudgeChoice::default())).unwrap_err();
+        let through = || recall_request_through(Routed::through("haiku-5-5", JudgeEngine::ClaudeCode), JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() });
+        let refused = b.start_job(through()).unwrap_err();
         assert!(refused.starts_with("haiku-5-5 runs through Claude Code, whose turns go through the gateway, and the gateway isn't running"), "{refused}");
         assert!(b.jobs().is_empty(), "never a job");
 
         serve(&b);
-        let id = b.start_job(recall_request("haiku-5-5", JudgeChoice::default())).unwrap().id;
+        let id = b.start_job(through()).unwrap().id;
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let job = loop {
             let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
@@ -1628,18 +1630,18 @@ mod tests {
         };
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
-        assert_eq!(spec.engines, [mirage_eval::judges::JudgeEngine::ClaudeCode]);
-        assert!(job.command.contains(" -m haiku-5-5 --engine claude-code "), "its command runs as it did: {}", job.command);
+        assert_eq!(spec.models, [Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)]);
+        assert!(job.command.contains(" -m haiku-5-5@claude-code "), "its command runs as it did: {}", job.command);
         let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
-        assert!(said.iter().any(|line| line == "haiku-5-5: through Claude Code, one turn of it per sample, on its own sign-in"), "{said:?}");
+        assert!(said.iter().any(|line| line == "haiku-5-5@claude-code: through Claude Code, one turn of it per sample, on its own sign-in"), "{said:?}");
         let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
         assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "claude-code");
         let replies: Vec<String> = log.samples.unwrap().iter().map(|s| s.output.completion.clone()).collect();
         assert!(replies.contains(&"No, on tampered.".to_owned()) && replies.contains(&"No, on control.".to_owned()), "{replies:?}");
 
-        let named = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Codex, JudgeChoice::default())).unwrap_err();
-        assert_eq!(named, "haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'");
-        let api = b.start_job(recall_request_through("haiku-5-5", JudgeWith::Api, JudgeChoice::default())).unwrap_err();
+        let named = b.start_job(recall_request_through(Routed::through("haiku-5-5", JudgeEngine::Codex), JudgeChoice { with: JudgeWith::ClaudeCode, ..JudgeChoice::default() })).unwrap_err();
+        assert_eq!(named, "Codex runs OpenAI models only, not 'haiku-5-5'");
+        let api = b.start_job(recall_request("haiku-5-5", JudgeChoice::default())).unwrap_err();
         assert_eq!(api, format!("haiku-5-5: {NO_KEY}"));
         b.shutdown();
     }
@@ -1999,13 +2001,13 @@ mod tests {
         assert_eq!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err(), format!("no environment 'nope' in {}", b.library().root().display()));
         let none = JobRequest::Run {
             environments: vec![],
-            models: vec!["haiku-5-5".into()],
-            engine: JudgeWith::Automatic,
+            models: vec![Routed::api("haiku-5-5")],
             profile: None,
             reasoning: Default::default(),
             epochs: 1,
             variants: vec![Variant::Tampered],
             judge: JudgeChoice::default(),
+            judge_api: None,
             judge_reasoning: true,
             judge_level: Default::default(),
             offline: true,
@@ -2517,6 +2519,50 @@ mod tests {
         assert_ne!(kept.log, judged.log, "a log of its own");
         let row = b.run_list().into_iter().find(|r| kept.log.ends_with(r.file())).expect("Runs lists it");
         assert!(row.summary().is_some_and(|r| r.unjudged), "as Not judged, never as a failed run");
+        b.shutdown();
+    }
+
+    /// An endpoint judge saved with its API is spoken to in that API when a chat is exported, and in the
+    /// endpoint's first once the keys file no longer lists the saved one.
+    #[test]
+    fn a_chat_export_judges_over_the_api_saved_with_the_judge() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (messages, responses) = (Answering::new("https://messages.test"), Answering::new("https://responses.test"));
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let (messages, responses) = (messages.clone(), responses.clone());
+            // As `mirage_eval::endpoints::client` does: an API the keys file doesn't list for the endpoint is refused.
+            move |endpoint: &mirage_core::keys::Endpoint, _: Option<&mirage_core::keys::Saved>, api: Option<mirage_model::Api>| {
+                let served: Vec<&str> = endpoint.apis.iter().map(|a| a.as_str()).collect();
+                match api {
+                    Some(api) if !served.contains(&api.as_str()) => Err(format!("{} doesn't serve {}", endpoint.host, api.as_str())),
+                    Some(mirage_model::Api::Responses) => Ok(ModelCalls::to(responses.clone())),
+                    _ => Ok(ModelCalls::to(messages.clone())),
+                }
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Arc::new(Reader)), endpoints, ..offline() });
+        let both = [mirage_core::keys::Api::Messages, mirage_core::keys::Api::Responses];
+        let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &both).unwrap();
+        b.save_endpoint_key(&host, "pass", "vck-pass").unwrap();
+        let mut settings = b.settings();
+        settings.evals = settings.evals.with_judge(JudgeChoice::naming(JudgeWith::Api, Some(&format!("{host}/zai/glm-5.3"))).unwrap());
+        settings.evals.judge_api = Some(mirage_model::Api::Responses);
+        b.apply_settings(settings).unwrap();
+
+        let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap();
+        let chat = opened.chat.id.clone();
+        b.chat_send(&chat, opened.revision.as_deref(), &[None], &opened.prompt.unwrap(), None, &Default::default()).unwrap();
+        settled(&b, &chat);
+        b.chat_export(&chat).unwrap();
+        assert!(responses.calls.load(Ordering::SeqCst) > 0, "judged over the saved API");
+        assert_eq!(messages.calls.load(Ordering::SeqCst), 0, "and never the endpoint's first");
+
+        b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages]).unwrap();
+        let before = responses.calls.load(Ordering::SeqCst);
+        b.chat_export(&chat).unwrap();
+        assert!(messages.calls.load(Ordering::SeqCst) > 0, "the first API the endpoint still serves, not a failure");
+        assert_eq!(responses.calls.load(Ordering::SeqCst), before);
         b.shutdown();
     }
 }

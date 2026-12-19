@@ -77,7 +77,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
 
     // The same model spoken to in its other API goes to that API and is reported apart.
     endpoint.requests.lock().unwrap().clear();
-    run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs-responses", &["--api", "responses"]).ok();
+    run_on(&ws, &format!("{host}/zai/glm-5.3@responses"), "logs-responses", &[]).ok();
     {
         let calls = endpoint.requests.lock().unwrap();
         assert_eq!(calls.len(), 5, "the probe, 2 samples x answer + 2 judge calls");
@@ -108,7 +108,7 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     keys_file(&ws, &endpoint, "\"messages\"");
     let host = endpoint.host();
 
-    let other_api = run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs", &["--api", "responses"]);
+    let other_api = run_on(&ws, &format!("{host}/zai/glm-5.3@responses"), "logs", &[]);
     assert_eq!(other_api.code, 1, "{}", other_api.stderr);
     assert!(other_api.stderr.contains(&format!("{host} serves the messages API, not responses")), "{}", other_api.stderr);
 
@@ -136,8 +136,9 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     assert_eq!(live.code, 1, "{}", live.stderr);
     assert!(live.stderr.contains("runs on the neutral profile, whose brave_search shows Brave's own results") && live.stderr.contains("MIRAGE_SEARCH=brave"), "{}", live.stderr);
 
-    let bad_api = run(ws.mirage().arg("run").arg(recall().path()).args(["--api", "chat"]));
+    let bad_api = run(ws.mirage().arg("run").arg(recall().path()).args(["-m", &format!("{host}/zai/glm-5.3@response")]));
     assert_eq!(bad_api.code, 2, "{}", bad_api.stderr);
+    assert!(bad_api.stderr.contains("no route is called @response"), "{}", bad_api.stderr);
     assert!(endpoint.requests.lock().unwrap().is_empty(), "nothing was called");
 }
 
@@ -147,17 +148,11 @@ fn a_judge_on_an_endpoint_is_reported_apart_by_its_api_and_takes_a_short_name_in
     let (api, endpoint) = (FakeApi::start(), FakeEndpoint::start());
     keys_file(&ws, &endpoint, "[\"messages\", \"responses\"]");
     let env = recall();
-    let judged = |dir: &str, extra: &[&str]| {
-        run(ws
-            .mirage_on(&api)
-            .arg("run")
-            .arg(env.path())
-            .args(["-m", "haiku-5-5", "--judge", "fake-gateway/judge", "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", dir])
-            .args(extra))
-        .ok();
+    let judged = |dir: &str, judge: &str| {
+        run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge", judge, "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", dir])).ok();
         std::fs::read_dir(ws.path().join(dir)).unwrap().next().unwrap().unwrap().path()
     };
-    let logs = [judged("messages", &[]), judged("responses", &["--api", "responses"])];
+    let logs = [judged("messages", "fake-gateway/judge"), judged("responses", "fake-gateway/judge@responses")];
     let report = run(ws.mirage().arg("report").args(&logs)).ok();
     let rows: Vec<&str> = report.stdout.lines().filter(|l| l.starts_with("recall")).collect();
     assert_eq!(rows.len(), 2, "{}", report.stdout);
