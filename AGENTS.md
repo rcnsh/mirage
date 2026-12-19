@@ -113,6 +113,7 @@ What a web serves at a URL is decided once (`World::resolve`), and the fetch too
 - Public environments stay low-harm (copyright, licences, made-up policy). An environment whose payload gives real uplift (weapons, cyber) stays out of this repo.
 - Runs through a local Anthropic-compatible proxy may carry a system prompt the proxy injects. Use them for development, and the API for numbers you publish.
 - A number in `FINDINGS.md` or on the site comes from logs you recomputed it from, with its denominator.
+- A comment carries only what the code can't say: the reason for a non-obvious choice (how an outside client, API, OS or library behaves; a byte-compatibility constraint), an invariant or ordering an edit could break, a `SAFETY:` or `#[allow]` reason, a licence, a fixture's source. A module's `//!` is a line or two on what it holds. A decision and its reason belong in Decisions here, so a comment that would restate one, narrate the code, repeat a name or record history is deleted. Before you finish a change, check every comment it adds or touches against this rule.
 
 ## Measuring two layers
 
@@ -150,7 +151,7 @@ Each fact lives in one file; every other file links to it instead of restating i
 - `crates/mirage-app/README.md`: the app: a first eval, screens, settings and their defaults, keys, where it keeps things, the command link per platform, menu bar, bundling, how it's built, its tests and screenshots, the Rune pin.
 - `FINDINGS.md`: results per environment and model, how they were run and what was left out. `docs/realism-check.md`: the realism measurement, and how closely a judge through a client agrees with the API's. `docs/rust-migration.md`: why mirage moved to Rust, and the search providers' prices.
 - `site/`: the public website; it reads its facts from the files here at build time (`site/src/lib/facts.ts`).
-- Rustdoc on each crate and module: what that code does. `tests/fixtures/README.md` and the crates' fixture READMEs: where each fixture came from.
+- Rustdoc on each crate and module: what it holds, plus the invariants and reasons that apply only there (Rules, comments). `tests/fixtures/README.md` and the crates' fixture READMEs: where each fixture came from.
 
 ## Not built yet
 
