@@ -1193,11 +1193,13 @@ mod tests {
         b.shutdown();
     }
 
-    struct Gated(tokio::sync::watch::Receiver<bool>);
+    /// A turn that ends once the gate opens, counting the turns that have reached it.
+    struct Gated(tokio::sync::watch::Receiver<bool>, Arc<Counter>);
 
     #[async_trait::async_trait]
     impl Engine for Gated {
         async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
+            self.1.bump();
             let _ = self.0.clone().wait_for(|open| *open).await;
             Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some("stop".into()), meta: Default::default() })
         }
@@ -1209,7 +1211,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let environment = mirage_core::testing::recall();
         let (open, gate) = tokio::sync::watch::channel(false);
-        let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
+        let engine: Arc<dyn Engine> = Arc::new(Gated(gate, Arc::default()));
         let claude_code: ClientEngine = Arc::new(move |_, _, _| engine.clone());
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         let old_port = serve(&b);
@@ -2113,7 +2115,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let environment = mirage_core::testing::recall();
         let (open, gate) = tokio::sync::watch::channel(false);
-        let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
+        let engine: Arc<dyn Engine> = Arc::new(Gated(gate, Arc::default()));
         let starts = Arc::new(AtomicUsize::new(0));
         let claude_code: ClientEngine = Arc::new({
             let starts = starts.clone();
@@ -2259,11 +2261,15 @@ mod tests {
 
     fn with_a_turn_running(home: &Path, repo: &Path, environment: &mirage_core::testing::TestEnvironment) -> (Backend, String, tokio::sync::watch::Sender<bool>) {
         let (open, gate) = tokio::sync::watch::channel(false);
-        let engine: Arc<dyn Engine> = Arc::new(Gated(gate));
+        let entered = Arc::new(Counter::default());
+        let engine: Arc<dyn Engine> = Arc::new(Gated(gate, entered.clone()));
         let b = start(home, repo, Outside { listen: Listen::Ports, claude_code: Arc::new(move |_, _, _| engine.clone()), ..offline() });
         serve(&b);
         let chat = b.chat_create(environment.path().to_str().unwrap(), "haiku-5-5", mirage_chat::engines::CLAUDE_CODE, "tampered", mirage_chat::ClientPrompt::Keep, None).unwrap().chat.id;
         b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        // The send returns before the turn is lent its web, and a gateway paused before then
+        // fails the turn, which lands the put-off change early.
+        assert!(entered.wait_past(0, Duration::from_secs(5)).is_some(), "the turn never started");
         (b, chat, open)
     }
 
