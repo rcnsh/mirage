@@ -125,12 +125,8 @@ impl Models {
         }
     }
 
-    /// Whether the list says something else about a provider's credentials than the engine
-    /// does now, `uncredentialed` being the providers it can't call
-    /// (`Backend::uncredentialed`). A list is as old as the credentials it was fetched with, and
-    /// those change under it: the keys are read after the window opens (once the login shell
-    /// has answered), so the first list may say a provider has none when the engine goes on to
-    /// read its key.
+    /// The login shell's environment is read after the window opens, so the first list may say a
+    /// provider has no credentials when the engine goes on to get them from the shell.
     pub fn outdated(&self, uncredentialed: &[Provider]) -> bool {
         self.providers().iter().any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
     }

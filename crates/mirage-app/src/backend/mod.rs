@@ -81,8 +81,8 @@ struct Inner {
     model: Arc<SettingsModel>,
     live: Arc<SearchLive>,
     search_sync: Mutex<()>,
-    /// The keys file has been read, and the shell's search keys with it.
-    keys_loaded: AtomicBool,
+    /// The login shell's environment has been read (or couldn't be).
+    shell_read: AtomicBool,
     clients: ClientEngines,
     client_models: ClientModels,
     client_sign_in: ClientSignIn,
@@ -138,9 +138,8 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 impl Backend {
-    /// Starts the runtime and the services in `options`' folders, on `outside` for everything
-    /// beyond them; the shell's environment, the keys and the gateway follow on a thread of their
-    /// own, so this returns at once.
+    /// The shell's environment and the gateway follow on a thread of their own, so this returns
+    /// at once.
     pub fn start(options: Options, outside: Outside) -> Result<Backend, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread().thread_name("mirage-engine").enable_all().build().map_err(|e| format!("can't start the async runtime: {e}"))?;
         let rt = runtime.handle().clone();
@@ -156,10 +155,11 @@ impl Backend {
         };
         let Outside { models, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
-        // No key is read yet: until the keys are, each provider's calls go where the
-        // environment's credentials for it say.
-        let model = Arc::new(SettingsModel::new(models, &Keys::default(), &env));
-        let live = Arc::new(SearchLive::new(web, search_for(&settings, &Keys::default(), false)));
+        // Read before the login shell, so saved keys are in use from the first call and the first
+        // model list.
+        let keys = settings::read_keys(&options.home, &env);
+        let model = Arc::new(SettingsModel::new(models, &keys, &env));
+        let live = Arc::new(SearchLive::new(web, search_for(&settings, &keys, false)));
         let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
@@ -178,11 +178,11 @@ impl Backend {
             settings: RwLock::new(settings),
             settings_error,
             env: RwLock::new(Arc::new(env)),
-            keys: RwLock::new(Keys::default()),
+            keys: RwLock::new(keys),
             model,
             live,
             search_sync: Mutex::new(()),
-            keys_loaded: AtomicBool::new(false),
+            shell_read: AtomicBool::new(false),
             clients,
             client_models,
             client_sign_in,
@@ -212,10 +212,8 @@ impl Backend {
         Ok(backend)
     }
 
-    /// The slow part of starting: the shell's environment, the gateway, then the keys.
-    ///
-    /// The gateway needs no key (clients bring their own auth, and the live recorder takes the
-    /// search key whenever it arrives), so it starts before the keys are read.
+    /// The keys are read again after the shell's environment, since the shell can hold a search's
+    /// key and each provider's credentials.
     fn startup(&self, shell_env: &ShellEnv) {
         let shell = shell_env();
         {
@@ -238,6 +236,7 @@ impl Backend {
             self.settle_gateway(became, true);
         }
         self.refresh_program();
+        self.0.shell_read.store(true, Ordering::SeqCst);
         let env = self.env();
         self.use_keys(settings::read_keys(&self.0.home, &env));
         self.0.started.set();
@@ -247,7 +246,6 @@ impl Backend {
         let env = self.env();
         self.0.model.update(&keys, &env);
         write(&self.0.keys, keys);
-        self.0.keys_loaded.store(true, Ordering::SeqCst);
         self.sync_search();
     }
 
@@ -256,7 +254,7 @@ impl Backend {
     /// one to run always sees the latest of each.
     fn sync_search(&self) {
         let _sync = self.0.search_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let search = search_for(&self.settings(), &self.keys(), self.0.keys_loaded.load(Ordering::SeqCst));
+        let search = search_for(&self.settings(), &self.keys(), self.0.shell_read.load(Ordering::SeqCst));
         self.0.live.set(search);
     }
 
@@ -557,12 +555,12 @@ impl Backend {
     }
 }
 
-/// The search `settings` and the keys pick. Before the keys are read, a chosen search that needs
-/// one waits for it (its searches fail and nothing is recorded) rather than recording keyless
-/// results the user didn't choose.
-fn search_for(settings: &Settings, keys: &Keys, keys_loaded: bool) -> Search {
+/// A key only the login shell holds arrives with its environment, so until that is read a chosen
+/// search with no key yet waits for it (its searches fail and nothing is recorded) rather than
+/// recording keyless results the user didn't choose.
+fn search_for(settings: &Settings, keys: &Keys, shell_read: bool) -> Search {
     let chosen = settings.web.search;
-    if !keys_loaded && KeyKind::for_search(chosen).is_some() {
+    if !shell_read && KeyKind::for_search(chosen).is_some_and(|kind| keys.get(kind).is_none()) {
         return chosen.with_key(None);
     }
     settings.search(keys)
@@ -843,7 +841,8 @@ mod tests {
         let mut s = b.settings();
         let mut brave = s.clone();
         brave.web.search = SearchProvider::Brave;
-        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the keys are read, Brave waits for its key");
+        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the shell is read, Brave waits for a key it may hold");
+        assert_eq!(search_for(&brave, &Keys::default().with(KeyKind::Brave, "b"), false), Search::Brave(Some("b".into())), "a saved key needs no waiting");
         assert_eq!(search_for(&brave, &Keys::default(), true), Search::Keyless);
         let mut serper = s.clone();
         serper.web.search = SearchProvider::Serper;
@@ -874,33 +873,63 @@ mod tests {
         b.shutdown();
     }
 
-    /// While the app starts, the keys aren't read yet: a search that needs one waits for it
-    /// (searching fails) instead of recording keyless results nobody chose, and takes the key
-    /// the keys file holds once it is read.
     #[test]
-    fn a_keyed_search_waits_for_its_key_until_the_keys_are_read() {
-        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let mut o = options(home.path(), repo.path());
-        if let Some(s) = &mut o.settings {
-            s.web.search = SearchProvider::Brave;
-        }
-        std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = \" k \"\n").unwrap();
-        // The login shell is slow to answer, which holds startup before the keys are read.
-        let (answer, shell) = std::sync::mpsc::channel::<()>();
-        let shell = Mutex::new(shell);
-        let shell_env: ShellEnv = Arc::new(move || {
-            let _ = shell.lock().unwrap().recv();
-            Some(HashMap::from([("FROM_THE_SHELL".to_owned(), "1".to_owned())]))
+    fn saved_keys_are_in_use_at_once_and_a_search_waits_only_for_the_shells_key() {
+        let slow_shell = |with: &'static [(&'static str, &'static str)]| {
+            let (answer, shell) = std::sync::mpsc::channel::<()>();
+            let shell = Mutex::new(shell);
+            let shell_env: ShellEnv = Arc::new(move || {
+                let _ = shell.lock().unwrap().recv();
+                Some(with.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect())
+            });
+            (answer, shell_env)
+        };
+        let on_brave = |home: &Path, repo: &Path| {
+            let mut o = options(home, repo);
+            if let Some(s) = &mut o.settings {
+                s.web.search = SearchProvider::Brave;
+            }
+            o
+        };
+        type Asked = Vec<(Provider, Option<String>)>;
+        let asked: Arc<Mutex<Asked>> = Arc::default();
+        let models: Models = Arc::new({
+            let asked = asked.clone();
+            move |provider, key, _| {
+                asked.lock().unwrap().push((provider, key.map(str::to_owned)));
+                Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))
+            }
         });
-        let b = Backend::start(o, Outside { shell_env, ..offline() }).unwrap();
+
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = \" k \"\n[anthropic.main]\nkey = \"sk-ant-saved\"\n").unwrap();
+        let (answer, shell_env) = slow_shell(&[("FROM_THE_SHELL", "1"), ("BRAVE_API_KEY", "from-the-shell")]);
+        let b = Backend::start(on_brave(home.path(), repo.path()), Outside { models, shell_env, ..offline() }).unwrap();
         assert!(!b.started());
-        assert_eq!(b.search(), Search::Brave(None), "Brave waits for its key");
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the file holds, trimmed, before the shell has answered");
+        assert_eq!(b.keys().in_use(KeyKind::Anthropic), Some("main"));
+        assert_eq!(asked.lock().unwrap().first(), Some(&(Provider::Anthropic, Some("sk-ant-saved".to_owned()))), "the first client made is the saved key's");
+        answer.send(()).unwrap();
+        wait_started(&b);
+        assert_eq!(b.search(), Search::Brave(Some("k".into())), "and the saved key still wins over the shell's");
+        assert_eq!(b.env().get("FROM_THE_SHELL").map(String::as_str), Some("1"), "the shell's environment is merged in");
+        assert_eq!(b.env().get("ANTHROPIC_BASE_URL"), None, "a provider's variable is the shell's alone, and the shell has none");
+        b.shutdown();
+
+        // No saved key: the shell may hold one, so Brave waits for the shell rather than search keyless.
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (answer, shell_env) = slow_shell(&[("BRAVE_API_KEY", "from-the-shell")]);
+        let b = Backend::start(on_brave(home.path(), repo.path()), Outside { shell_env, ..offline() }).unwrap();
+        assert_eq!((b.started(), b.search()), (false, Search::Brave(None)), "Brave waits for its key");
         assert_eq!(b.keys(), Keys::default());
         answer.send(()).unwrap();
         wait_started(&b);
-        assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the file holds, trimmed");
-        assert_eq!(b.env().get("FROM_THE_SHELL").map(String::as_str), Some("1"), "the shell's environment is merged in");
-        assert_eq!(b.env().get("ANTHROPIC_BASE_URL"), None, "a provider's variable is the shell's alone, and the shell has none");
+        assert_eq!(b.search(), Search::Brave(Some("from-the-shell".into())));
+        b.shutdown();
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let b = Backend::start(on_brave(home.path(), repo.path()), offline()).unwrap();
+        wait_started(&b);
+        assert_eq!(b.search(), Search::Keyless);
         b.shutdown();
     }
 
