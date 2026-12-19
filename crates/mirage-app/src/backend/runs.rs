@@ -11,6 +11,7 @@ use mirage_chat::{Client, EngineSubject};
 use mirage_core::keys::Source;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
+use mirage_eval::credentials;
 use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, Routed, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
@@ -143,25 +144,8 @@ impl Backend {
     /// Never a key. `models` are the ones mirage calls itself for the job.
     fn keys_used<'a>(&self, models: impl IntoIterator<Item = &'a str>, search: Option<&Search>) -> KeysUsed {
         let keys = self.keys();
-        let mut used = KeysUsed::new();
-        for model in models {
-            let found = match mirage_model::names::endpoint(model) {
-                // An endpoint sends only its own saved key, or none.
-                Some((host, _)) => keys.file.endpoint(&host).and_then(|e| e.in_use().ok().flatten()).map(|saved| (host, Source::File(saved.name.clone()))),
-                None => mirage_model::names::resolve(model).ok().and_then(|(provider, _)| {
-                    let kind = settings::model_key(provider).kind;
-                    match keys.in_use(kind) {
-                        Some(name) => Some((kind.as_str().to_owned(), Source::File(name.to_owned()))),
-                        None if self.0.model.unavailable(provider).is_none() => Some((kind.as_str().to_owned(), Source::Environment)),
-                        // No credentials at all: its calls fail, and there is nothing to record.
-                        None => None,
-                    }
-                }),
-            };
-            if let Some((holder, source)) = found.filter(|(holder, _)| !used.iter().any(|(h, _)| h == holder)) {
-                used.push((holder, source));
-            }
-        }
+        let env = self.env();
+        let mut used: KeysUsed = credentials::sources(models, &keys.selection(), &|name| env.get(name).cloned());
         if let Some(kind) = search.filter(|search| search.key().is_some()).and_then(|search| search.provider().key()) {
             match (keys.source(kind), keys.in_use(kind)) {
                 (Some(settings::KeySource::File), Some(name)) => used.push((kind.as_str().to_owned(), Source::File(name.to_owned()))),

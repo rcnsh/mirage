@@ -140,7 +140,7 @@ impl KeyState {
             }),
             unclear: KeyKind::ALL.map(|kind| keys.unclear(kind)),
             endpoints: keys.file.endpoints().iter().map(EndpointState::of).collect(),
-            error: keys.error.clone(),
+            error: keys.error.as_ref().map(ToString::to_string),
         }
     }
 

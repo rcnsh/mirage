@@ -174,7 +174,7 @@ pub async fn run(args: RunArgs) -> CliResult {
     let mut used = serde_json::Map::new();
     let on_api = plan.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
     let judged_on_api = (judging.engine == JudgeEngine::Api).then_some(judging.model.as_str());
-    for (holder, source) in on_api.chain(judged_on_api).filter_map(|name| crate::models::key_source(name, &keys)) {
+    for (holder, source) in mirage_eval::credentials::sources(on_api.chain(judged_on_api), &keys, &|name| std::env::var(name).ok()) {
         used.insert(holder, source.to_json());
     }
     if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.as_ref()?))) {

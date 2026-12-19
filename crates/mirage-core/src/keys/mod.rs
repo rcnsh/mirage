@@ -512,6 +512,8 @@ pub struct Selection {
     endpoint_picks: Vec<(String, String)>,
     /// Whether the command takes `--key`, so its messages only suggest the flag where it exists.
     takes_names: bool,
+    /// The app's order: a saved default before the environment's key.
+    saved_first: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -565,12 +567,18 @@ impl Selection {
                 }
             }
         }
-        Ok(Selection { path, file, picks, endpoint_picks, takes_names: true })
+        Ok(Selection { path, file, picks, endpoint_picks, takes_names: true, saved_first: false })
     }
 
     pub fn defaults(home: &Path) -> Selection {
         let path = path(home);
-        Selection { file: Keys::load(&path), path, picks: Picks::default(), endpoint_picks: Vec::new(), takes_names: false }
+        Selection { file: Keys::load(&path), path, picks: Picks::default(), endpoint_picks: Vec::new(), takes_names: false, saved_first: false }
+    }
+
+    /// The app's: `file`'s default key before the environment's, since the app's environment is only ever the
+    /// login shell's, and no `--key`.
+    pub fn saved_first(home: &Path, file: Result<Keys, KeysError>) -> Selection {
+        Selection { path: path(home), file, picks: Picks::default(), endpoint_picks: Vec::new(), takes_names: false, saved_first: true }
     }
 
     pub fn path(&self) -> &Path {
@@ -585,6 +593,11 @@ impl Selection {
         if let Some(name) = self.picks.get(kind) {
             let saved = self.file.as_ref().ok().and_then(|keys| keys.get(kind, name));
             return Ok(Pick::File(saved.expect("open checked every pick")));
+        }
+        if self.saved_first
+            && let Ok(Ok(Some(saved))) = self.file.as_ref().map(|keys| keys.in_use(kind))
+        {
+            return Ok(Pick::File(saved));
         }
         if in_environment {
             return Ok(Pick::Environment);
@@ -764,6 +777,18 @@ mod tests {
         assert_eq!(named.pick(Kind::Brave, true), Ok(Pick::Environment));
         assert_eq!(Source::File("work".into()).to_json(), serde_json::json!({"source": "file", "name": "work"}));
         assert_eq!(Source::Environment.to_json(), serde_json::json!({"source": "environment"}));
+    }
+
+    #[test]
+    fn the_app_takes_the_saved_default_then_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Selection::saved_first(dir.path(), Ok(Keys::parse(TWO).unwrap()));
+        assert_eq!(app.pick(Kind::Anthropic, true).unwrap().source(), Some(Source::File("work".into())), "the saved key beats the environment");
+        assert_eq!(app.pick(Kind::OpenAi, true), Ok(Pick::Environment));
+        assert_eq!(app.pick(Kind::OpenAi, false), Ok(Pick::Nothing));
+        let unclear = Selection::saved_first(dir.path(), Ok(Keys::parse("[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap()));
+        assert_eq!(unclear.pick(Kind::OpenAi, true), Ok(Pick::Environment), "no default is no saved key");
+        assert!(unclear.pick(Kind::OpenAi, false).unwrap_err().ends_with(": mark one default = true"));
     }
 
     #[test]

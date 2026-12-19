@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod convert;
+pub mod credentials;
 pub mod endpoints;
 pub mod judge;
 pub mod judges;

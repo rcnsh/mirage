@@ -321,7 +321,8 @@ pub struct Keys {
     pub file: mirage_core::keys::Keys,
     /// The shell's search keys, by [`KeyKind::index`].
     shell: [Option<String>; KeyKind::ALL.len()],
-    pub error: Option<String>,
+    pub error: Option<mirage_core::keys::KeysError>,
+    home: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for Keys {
@@ -332,6 +333,11 @@ impl std::fmt::Debug for Keys {
 }
 
 impl Keys {
+    /// Which key a model call sends, in the app's order: the saved default before the environment's.
+    pub fn selection(&self) -> mirage_core::keys::Selection {
+        mirage_core::keys::Selection::saved_first(&self.home, self.error.clone().map_or_else(|| Ok(self.file.clone()), Err))
+    }
+
     /// Several saved keys with no default are no key ([`Keys::unclear`] says so).
     pub fn get(&self, kind: KeyKind) -> Option<&str> {
         match self.file.in_use(kind) {
@@ -367,9 +373,9 @@ impl Keys {
 pub fn read_keys(home: &Path, env: &std::collections::HashMap<String, String>) -> Keys {
     let (file, error) = match mirage_core::keys::Keys::load(&mirage_core::keys::path(home)) {
         Ok(file) => (file, None),
-        Err(e) => (mirage_core::keys::Keys::default(), Some(e.to_string())),
+        Err(e) => (mirage_core::keys::Keys::default(), Some(e)),
     };
-    Keys { file, shell: KeyKind::ALL.map(|kind| env_key(env, kind)), error }
+    Keys { file, shell: KeyKind::ALL.map(|kind| env_key(env, kind)), error, home: home.to_path_buf() }
 }
 
 pub fn env_key(env: &std::collections::HashMap<String, String>, kind: KeyKind) -> Option<String> {
@@ -449,11 +455,11 @@ mod tests {
         let saved = read_keys(home.path(), &env);
         assert_eq!((saved.get(KeyKind::Brave), saved.source(KeyKind::Brave), saved.in_use(KeyKind::Brave)), (Some("s"), Some(KeySource::File), Some("main")));
         assert_eq!((saved.get(KeyKind::OpenAi), saved.unclear(KeyKind::OpenAi).as_deref()), (None, Some("2 OpenAI API keys are saved (a, b) and none is the default")));
-        assert_eq!((saved.error.as_deref(), saved.unclear(KeyKind::Brave)), (None, None));
+        assert_eq!((saved.error.as_ref(), saved.unclear(KeyKind::Brave)), (None, None));
         assert!(!format!("{saved:?}").contains("\"s\""), "Debug never prints a key");
         std::fs::write(mirage_core::keys::path(home.path()), "[brave.main]\nkey = unquoted\n").unwrap();
         let broken = read_keys(home.path(), &env);
-        assert!(broken.error.as_deref().is_some_and(|e| e.starts_with("can't read the keys file ")), "{:?}", broken.error);
+        assert!(broken.error.as_ref().is_some_and(|e| e.to_string().starts_with("can't read the keys file ")), "{:?}", broken.error);
         assert_eq!((broken.get(KeyKind::Brave), broken.source(KeyKind::Brave)), (Some("b"), Some(KeySource::Env)));
     }
 

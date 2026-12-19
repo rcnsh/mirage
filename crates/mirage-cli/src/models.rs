@@ -4,19 +4,19 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_chat::choice::Machine;
 use mirage_chat::judge as client_judge;
 use mirage_chat::{Client, ClientJudge, SignIn};
-use mirage_core::keys::{Holder, Kind, Pick, Picks, Selection, Source};
+use mirage_core::keys::{Holder, Pick, Picks, Selection};
 use mirage_eval::Routed;
+use mirage_eval::credentials;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
 use mirage_gateway::home::{mirage_home, process_env};
-use mirage_model::names::API_URL;
-use mirage_model::{Api, Auth, ClientConfig, Model, ModelList, Provider, Router, openai};
+use mirage_model::{Api, Model, ModelList, Provider, Router};
 
 use crate::util::{CliError, CliResult, fail};
 
@@ -31,36 +31,6 @@ pub fn keys(picks: Vec<(Holder, String)>) -> CliResult<Arc<Selection>> {
 
 pub fn default_keys() -> Selection {
     Selection::defaults(&mirage_home(&process_env()))
-}
-
-/// The keys file's kind for a provider's keys; an endpoint's are under its own table.
-pub fn key_kind(provider: Provider) -> Option<Kind> {
-    match provider {
-        Provider::Anthropic => Some(Kind::Anthropic),
-        Provider::OpenAi => Some(Kind::OpenAi),
-        Provider::Endpoint => None,
-    }
-}
-
-fn in_environment(provider: Provider, var: &dyn Fn(&str) -> Option<String>) -> bool {
-    let set = |name: &str| var(name).is_some_and(|value| !value.trim().is_empty());
-    match provider {
-        Provider::Anthropic => set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN"),
-        Provider::OpenAi => set("OPENAI_API_KEY"),
-        Provider::Endpoint => false,
-    }
-}
-
-/// Where the key for `model`'s calls comes from, and the name `provenance.keys` records it under: the
-/// provider's, or the endpoint's host. `None` when it has none, or the keys file can't say.
-pub fn key_source(model: &str, keys: &Selection) -> Option<(String, Source)> {
-    if let Some((host, _)) = mirage_model::names::endpoint(model) {
-        return Some((host.clone(), keys.endpoint_key(&host).ok()?.source()?));
-    }
-    let (provider, _) = mirage_model::names::resolve(model).ok()?;
-    let kind = key_kind(provider)?;
-    let var = |name: &str| std::env::var(name).ok();
-    Some((kind.as_str().to_owned(), keys.pick(kind, in_environment(provider, &var)).ok()?.source()?))
 }
 
 /// `name` with an endpoint's short name (`vercel/zai/glm-5.3`) written as its host
@@ -113,30 +83,7 @@ fn endpoint_client(host: &str, keys: &Selection, api: Option<Api>) -> Result<Arc
 }
 
 fn client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn Model>, String> {
-    let Some(kind) = key_kind(provider) else { return Err("an endpoint's models go to its own client".to_owned()) };
-    let saved = match keys.pick(kind, in_environment(provider, var))? {
-        Pick::File(saved) => Some(saved.key.clone()),
-        Pick::Environment => None,
-        Pick::Nothing => return Err(format!("{}, or save an {} in Mirage's Settings ({})", provider.no_credentials(), kind.title(), keys.path().display())),
-    };
-    let made = match provider {
-        Provider::Anthropic => {
-            let config = match saved {
-                Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key)),
-                None => ClientConfig::from_vars(var).map_err(|e| e.to_string())?,
-            };
-            mirage_model::Client::new(config).map(|client| Arc::new(client) as Arc<dyn Model>)
-        }
-        Provider::OpenAi => {
-            let config = match saved {
-                Some(key) => openai::ClientConfig::new(openai::API_URL, Auth::Bearer(key)),
-                None => openai::ClientConfig::from_vars(var).map_err(|e| e.to_string())?,
-            };
-            openai::Client::new(config).map(|client| Arc::new(client) as Arc<dyn Model>)
-        }
-        Provider::Endpoint => return Err("an endpoint's models go to its own client".to_owned()),
-    };
-    made.map_err(|e| e.to_string())
+    credentials::provider_client(provider, keys, var).map(|client| client.model())
 }
 
 const CLIENT_WAIT: Duration = Duration::from_secs(30);
@@ -144,7 +91,6 @@ const CLIENT_WAIT: Duration = Duration::from_secs(30);
 struct Here<'a> {
     models: &'a Router,
     keys: &'a Selection,
-    unread: Mutex<Option<String>>,
     home: PathBuf,
     env: HashMap<String, String>,
 }
@@ -152,32 +98,22 @@ struct Here<'a> {
 impl<'a> Here<'a> {
     fn new(models: &'a Router, keys: &'a Selection) -> Here<'a> {
         let env = process_env();
-        Here { models, keys, unread: Mutex::new(None), home: mirage_home(&env), env }
+        Here { models, keys, home: mirage_home(&env), env }
     }
 
-    /// `chosen`, unless the keys file couldn't say whether the API has a key: then that, whatever was chosen.
-    fn settled<T>(&self, chosen: Result<T, String>) -> Result<T, String> {
-        match self.unread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            Some(why) => Err(why),
-            None => chosen,
-        }
+    /// Why the keys file can't say which key `model`'s calls send, when it can't.
+    fn unclear(&self, model: &str) -> Option<String> {
+        credentials::unclear(model, self.keys, &|name| self.env.get(name).cloned())
     }
 }
 
 #[async_trait]
 impl Machine for Here<'_> {
     fn api(&self, model: &str) -> Result<(), String> {
-        let unclear = match mirage_model::names::endpoint(model) {
-            Some((host, _)) => self.keys.endpoint_key(&host).err(),
-            None => mirage_model::names::resolve(model)
-                .ok()
-                .and_then(|(provider, _)| Some((provider, key_kind(provider)?)))
-                .and_then(|(provider, kind)| self.keys.pick(kind, in_environment(provider, &|name| self.env.get(name).cloned())).err()),
-        };
-        if let Some(why) = unclear {
-            self.unread.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+        match self.unclear(model) {
+            Some(why) => Err(why),
+            None => self.models.check(model),
         }
-        self.models.check(model)
     }
 
     async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
@@ -198,10 +134,9 @@ pub async fn judge(named: Option<&Routed>, keys: &Arc<Selection>, say: impl Fn(S
     };
     let models = Arc::new(router(keys, named.and_then(|routed| routed.api)));
     let here = Here::new(&models, keys);
-    let chose = client_judge::choose(&choice, &here).await;
-    let unclear = here.unread.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let unclear = here.unclear(&choice.api).is_some();
     let hint = if named.is_none() && !unclear { "; to judge through a client on its own sign-in, pass --judge @claude-code or --judge @codex" } else { "" };
-    let (judging, note) = here.settled(chose).map_err(|why| format!("{why}{hint}"))?;
+    let (judging, note) = client_judge::choose(&choice, &here).await.map_err(|why| format!("{why}{hint}"))?;
     note.into_iter().for_each(say);
     let model: Arc<dyn Model> = match Client::of(judging.engine) {
         None => models.clone(),
@@ -216,10 +151,9 @@ pub async fn check_subjects(subjects: &[Routed], routers: &dyn Fn(Option<Api>) -
     for subject in subjects {
         let router = routers(subject.api);
         let here = Here::new(&router, keys);
-        let chose = mirage_chat::subject::choose(subject.engine.into(), &subject.model, &here).await;
         // A keys file that can't say is fixed in the file, so only a key that isn't there points to a client.
-        let unclear = here.unread.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if let Err(why) = here.settled(chose) {
+        let unclear = here.unclear(&subject.model).is_some();
+        if let Err(why) = mirage_chat::subject::choose(subject.engine.into(), &subject.model, &here).await {
             let client = mirage_model::names::resolve(&subject.model).ok().and_then(|(provider, _)| JudgeEngine::client_for(provider)).filter(|_| subject.engine == JudgeEngine::Api && !unclear);
             let hint = client.map(|engine| format!("; to run it in {} on its own sign-in, name it {}@{}", engine.label(), subject.model, engine.as_str())).unwrap_or_default();
             return Err(format!("{subject}: {why}{hint}"));
@@ -264,10 +198,10 @@ mod tests {
         let keys = selection(dir.path(), &[]);
         let file = mirage_core::keys::path(dir.path());
         let missing = |provider| client(provider, &keys, &|_| None).err().unwrap();
-        assert_eq!(missing(Provider::OpenAi), format!("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Mirage's Settings ({})", file.display()));
+        assert_eq!(missing(Provider::OpenAi), format!("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Mirage's Settings › Accounts ({})", file.display()));
         assert_eq!(
             missing(Provider::Anthropic),
-            format!("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Mirage's Settings ({})", file.display())
+            format!("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Mirage's Settings › Accounts ({})", file.display())
         );
         // A file that can't say which key is the default fails the provider that needs it, and no other.
         std::fs::write(&file, "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n[anthropic.main]\nkey = \"k\"\n").unwrap();

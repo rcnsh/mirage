@@ -17,7 +17,9 @@ use mirage_gateway::GatewayHandle;
 use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
 use super::outside::{ClientEngine, EndpointModels, ModelCalls, Models, Web};
-use crate::settings::{Keys, model_key};
+use crate::settings::Keys;
+use mirage_core::keys::Pick;
+use mirage_eval::credentials;
 
 /// A router over one client per provider and one per endpoint in the keys file. A provider with no
 /// credentials has no client: a call to one of its models fails saying which key to add, and the others' are
@@ -40,7 +42,15 @@ struct Current {
 
 impl Current {
     fn of(models: &Models, endpoints: &EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> Current {
-        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, models(provider, keys.get(model_key(provider).kind), env))).collect();
+        let selection = keys.selection();
+        let var = |name: &str| env.get(name).cloned();
+        // A keys file that can't say which key is the reason a provider has no client, not a missing key.
+        let made = |provider| match credentials::pick(provider, &selection, &var) {
+            Ok(Pick::File(saved)) => models(provider, Some(&saved.key), env),
+            Ok(_) => models(provider, None, env),
+            Err(unclear) => models(provider, None, env).map_err(|_| unclear),
+        };
+        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, made(provider))).collect();
         let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
             Ok(calls) => router.with(*provider, calls.model.clone()),
             // No client: every call for the provider fails this way, a pinned copy's too.

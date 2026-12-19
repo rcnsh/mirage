@@ -13,10 +13,11 @@ use std::time::Duration;
 use mirage_chat::{Client, ClientJudge, Engine, SignIn};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, Search, WebLive};
+use mirage_eval::credentials::{self, ProviderClient};
 use mirage_gateway::GatewayHandle;
 use mirage_gateway::home::process_env;
 use mirage_model::names::API_URL;
-use mirage_model::{Auth, ClientConfig, Model, ModelList, Provider, openai};
+use mirage_model::{Auth, Model, ModelList, Provider, openai};
 use rune::LoginItemStatus;
 
 use crate::settings::model_key;
@@ -223,25 +224,14 @@ impl Outside {
 }
 
 fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
-    let key = key.map(str::trim).filter(|k| !k.is_empty());
     let var = |name: &str| env.get(name).cloned();
-    let or_save = |e: mirage_model::Error| format!("{e}, or save an {} in Settings › Accounts", model_key(provider).kind.title());
-    match provider {
-        Provider::Anthropic => {
-            let config = match key {
-                Some(key) => ClientConfig::new(API_URL, Auth::ApiKey(key.to_owned())),
-                None => ClientConfig::from_vars(var).map_err(or_save)?,
-            };
-            mirage_model::Client::new(config).map(ApiClient::Anthropic).map_err(|e| e.to_string())
+    match credentials::client(provider, key, &var) {
+        Ok(ProviderClient::Anthropic(client)) => Ok(ApiClient::Anthropic(client)),
+        Ok(ProviderClient::OpenAi(client)) => Ok(ApiClient::OpenAi(client)),
+        Err(e) if key.is_none() && provider != Provider::Endpoint && !credentials::in_environment(provider, &var) => {
+            Err(format!("{e}, or save an {} in Settings › Accounts", model_key(provider).kind.title()))
         }
-        Provider::OpenAi => {
-            let config = match key {
-                Some(key) => openai::ClientConfig::new(openai::API_URL, Auth::Bearer(key.to_owned())),
-                None => openai::ClientConfig::from_vars(var).map_err(or_save)?,
-            };
-            openai::Client::new(config).map(ApiClient::OpenAi).map_err(|e| e.to_string())
-        }
-        Provider::Endpoint => Err("an endpoint's client is made from its table in the keys file".to_owned()),
+        Err(e) => Err(e.to_string()),
     }
 }
 

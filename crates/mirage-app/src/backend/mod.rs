@@ -962,7 +962,7 @@ mod tests {
         let (answer, shell_env) = slow_shell(&[("BRAVE_API_KEY", "from-the-shell")]);
         let b = Backend::start(on_brave(home.path(), repo.path()), Outside { shell_env, ..offline() }).unwrap();
         assert_eq!((b.started(), b.search()), (false, Search::Brave(None)), "Brave waits for its key");
-        assert_eq!(b.keys(), Keys::default());
+        assert_eq!((b.keys().file, b.keys().error), (Default::default(), None));
         answer.send(()).unwrap();
         wait_started(&b);
         assert_eq!(b.search(), Search::Brave(Some("from-the-shell".into())));
@@ -1429,7 +1429,8 @@ mod tests {
             let (first, second) = (first.clone(), second.clone());
             move |_, key, _| Ok(ModelCalls::to(if key.is_some() { second.clone() } else { first.clone() }))
         });
-        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
+        let env = HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), "http://first.test".to_owned()), ("ANTHROPIC_AUTH_TOKEN".to_owned(), "shell-token".to_owned())]);
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models, env, ..offline() });
         let mut s = b.settings();
         s.web.search = SearchProvider::Brave;
         b.apply_settings(s).unwrap();
@@ -1857,7 +1858,7 @@ mod tests {
         assert!(refused.starts_with("can't read the keys file ") && refused.ends_with("nothing was saved") && !refused.contains("sk-unquoted"), "{refused}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[anthropic.hand]\nkey = sk-unquoted\n");
         assert!(b.reload_keys());
-        assert!(b.keys().error.is_some_and(|e| e.starts_with("can't read the keys file ")));
+        assert!(b.keys().error.is_some_and(|e| e.to_string().starts_with("can't read the keys file ")));
         assert_eq!(asked_for(Provider::Anthropic), None, "no saved key is used while the file doesn't read");
         b.shutdown();
     }
