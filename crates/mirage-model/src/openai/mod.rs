@@ -1,7 +1,6 @@
 //! OpenAI's Responses API behind [`Model`](crate::Model): a client that takes the same Messages-shaped
 //! [`Request`](crate::Request) the Anthropic client takes and gives back the same [`Response`](crate::Response),
-//! translating at the boundary. The tool loop, the judge and everything that records a reply read one shape,
-//! whoever answered.
+//! translating at the boundary.
 //!
 //! # A request ([`body`])
 //!

@@ -9,7 +9,6 @@ use serde::Deserialize;
 use crate::models::{ModelInfo, ModelList};
 use crate::names::Provider;
 
-/// One model as `/models` lists it: `{"id": "gpt-6-luna", "object": "model", "created": 1789344000, "owned_by": "system"}`.
 #[derive(Deserialize)]
 pub(super) struct Listed {
     id: String,
@@ -27,7 +26,6 @@ pub(super) struct Page {
 /// `gpt-5-search-api`), or a text model kept for one field (`gpt-6-luna-healthcare`).
 const NOT_OFFERED: [&str; 13] = ["audio", "diarize", "embedding", "healthcare", "image", "instruct", "live", "moderation", "realtime", "search", "transcribe", "tts", "whisper"];
 
-/// Whether a picker offers `id`: a GPT or o-series model (`gpt-…`, `o3`) with none of [`NOT_OFFERED`] in its name.
 fn offered(id: &str) -> bool {
     let named = id.starts_with("gpt-") || id.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
     named && !id.split(['-', '.']).any(|word| NOT_OFFERED.contains(&word))

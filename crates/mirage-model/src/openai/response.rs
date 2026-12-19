@@ -7,8 +7,8 @@ use crate::error::Error;
 use crate::types::{ContentBlock, Extra, Response, Role, StopReason, TextBlock, ThinkingBlock, ToolUseBlock, Usage};
 
 /// The reply a response object holds: the body of a call that wasn't streamed, or the `response` of a stream's
-/// last event. `request_model` names the model where the response doesn't. The module's rustdoc says how each
-/// part is read, and which endings are errors: a `failed` response, and one the output filter stopped.
+/// last event. `request_model` names the model where the response doesn't. A `failed` response and one the
+/// output filter stopped are errors.
 pub fn reply(response: &Value, request_model: &str) -> Result<Response, Error> {
     let usage = usage(&response["usage"]);
     let status = response["status"].as_str().unwrap_or_default();
@@ -63,13 +63,11 @@ pub(super) fn message_text(item: &Value) -> String {
     parts_text(&item["content"], &["text", "refusal"], "")
 }
 
-/// The text of each of `parts` (under the first of `keys` it has), joined.
 fn parts_text(parts: &Value, keys: &[&str], between: &str) -> String {
     let text = |part: &Value| keys.iter().find_map(|key| part[*key].as_str().map(str::to_owned));
     parts.as_array().into_iter().flatten().filter_map(text).collect::<Vec<_>>().join(between)
 }
 
-/// OpenAI's usage as mirage counts it: see the module's rustdoc.
 fn usage(raw: &Value) -> Usage {
     let count = |value: &Value| value.as_u64().unwrap_or(0);
     let cached = count(&raw["input_tokens_details"]["cached_tokens"]);

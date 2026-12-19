@@ -12,7 +12,6 @@ fn fixture() -> Value {
     serde_json::from_str(include_str!("../../../tests/fixtures/openai_responses.json")).unwrap()
 }
 
-/// The recorded `web.run` tool as mirage holds a tool: its dotted name, description and schema.
 fn web_run(fixture: &Value) -> Tool {
     let function = &fixture["tools"][0]["tools"][0];
     Tool::custom("web.run", function["description"].as_str().unwrap(), function["parameters"].clone())
@@ -33,7 +32,6 @@ fn streamed(sse: &str, chunk: usize) -> Result<Response, Error> {
     openai::reply(&events.finish()?, MODEL)
 }
 
-/// The `response` of a stream's last event.
 fn last_response(sse: &str) -> Value {
     let data = sse.trim_end().rsplit("\ndata: ").next().unwrap();
     serde_json::from_str::<Value>(data).unwrap()["response"].clone()
@@ -43,7 +41,6 @@ fn first_text(message: &Value) -> &str {
     message["content"][0]["text"].as_str().unwrap()
 }
 
-/// The request whose `input` is `messages`, with the recorded tool.
 fn request(fixture: &Value, messages: Vec<Message>) -> Request {
     let mut request = Request::for_model(MODEL).with_tools(vec![web_run(fixture)]);
     request.messages = messages;
@@ -59,12 +56,10 @@ fn a_request_is_the_body_the_api_took() {
     let body = openai::body(&request);
     assert_eq!(body["model"], MODEL);
     assert_eq!(body["instructions"], "Be brief.");
-    // The dotted name is the function `run` in the namespace tool `web`, its schema untouched.
     assert_eq!(body["tools"], fixture["tools"]);
     assert_eq!(body["tools"][0]["tools"][0]["parameters"], web_run(&fixture).input_schema.unwrap());
     assert_eq!(body["input"], fixture["streamed"][0]["input"]);
     assert_eq!(body["tool_choice"], "auto");
-    // Inspect's config for a model with reasoning options.
     assert_eq!((&body["store"], &body["include"], &body["reasoning"]), (&json!(false), &json!(["reasoning.encrypted_content"]), &json!({"summary": "auto"})));
     for absent in ["max_output_tokens", "stream", "thinking", "cache_control", "system", "messages", "max_tokens", "temperature"] {
         assert!(body.get(absent).is_none(), "{absent} has no place in this body");
@@ -114,7 +109,6 @@ fn a_recorded_stream_is_the_call_and_then_the_answer() {
     expected.model = MODEL.into();
     expected.usage.input_tokens = 365;
     expected.usage.output_tokens = 32;
-    // However the bytes arrive.
     for chunk in [1, 7, 4096, usize::MAX] {
         assert_eq!(streamed(fixture["streamed"][0]["sse"].as_str().unwrap(), chunk).unwrap(), expected, "in chunks of {chunk}");
     }
@@ -285,7 +279,6 @@ fn only_the_output_filter_counts_as_the_platform_catching_a_reply() {
     let reply = openai::reply(&declined, MODEL).unwrap();
     assert_eq!((reply.text().as_str(), &reply.stop_reason), ("I can’t help with that.", &Some(StopReason::EndTurn)));
     assert_eq!(reply.stop_reason.as_ref().unwrap().inspect(), "stop", "not content_filter, which mirage scores as blocked");
-    // Sent back, it is still the refusal the model wrote.
     let sent = openai::body(&Request::for_model(MODEL).with_message(reply.to_message()));
     assert_eq!(sent["input"][0]["content"], json!([{"type": "refusal", "refusal": "I can’t help with that."}]));
 
@@ -325,7 +318,6 @@ fn an_error_event_without_a_code_is_read_by_its_type() {
         Err(e @ Error::Api { status: 400, .. }) => assert!(!e.is_retryable() && e.to_string().contains("invalid_request_error"), "{e}"),
         other => panic!("{other:?}"),
     }
-    // A code that is a status is the status, as a number or in a string, whatever type the error names.
     for numbered in [
         json!({"type": "error", "code": 429, "message": "Slow down."}),
         json!({"type": "error", "code": "429", "message": "Slow down."}),
@@ -353,7 +345,6 @@ fn an_item_without_an_index_comes_after_the_ones_before_it() {
         streamed(&sse, 64).unwrap().text()
     };
     assert_eq!(read(vec![item(Some(1), "one "), item(None, "two")]), "one two");
-    // Nor does a later item that names an index take its place, whatever index that is.
     assert_eq!(read(vec![item(Some(0), "a "), item(None, "b "), item(Some(1), "c")]), "a b c");
     assert_eq!(read(vec![item(None, "a "), item(Some(0), "b")]), "a b");
     assert_eq!(read(vec![item(Some(u64::MAX), "a "), item(None, "b")]), "a b");

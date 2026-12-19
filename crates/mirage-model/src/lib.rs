@@ -1,8 +1,6 @@
 //! The model APIs mirage calls, in place of Inspect's model layer: Anthropic's Messages API, whose request and
 //! reply every caller reads and writes, OpenAI's Responses API translated to that shape ([`openai`]), and a
 //! [`Router`] that sends each request to its model's provider.
-//!
-//! AGENTS.md (Layout) shows where this sits among the crates.
 
 mod client;
 mod config;

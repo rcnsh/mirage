@@ -3,14 +3,11 @@
 
 pub const API_URL: &str = "https://api.anthropic.com";
 
-/// Whose API a model is called through. mirage has one client for each, and a [`crate::Router`] picks between
-/// them by a request's provider.
+/// Whose API a model is called through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Provider {
-    /// The Messages API ([`crate::Client`]).
     #[default]
     Anthropic,
-    /// The Responses API ([`crate::openai::Client`]).
     OpenAi,
 }
 
@@ -25,7 +22,6 @@ impl Provider {
         }
     }
 
-    /// The provider as messages name it.
     pub fn label(self) -> &'static str {
         match self {
             Provider::Anthropic => "Anthropic",
@@ -33,7 +29,6 @@ impl Provider {
         }
     }
 
-    /// What a client with no credentials says: which variables would give them.
     pub fn no_credentials(self) -> &'static str {
         match self {
             Provider::Anthropic => "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN",
@@ -42,7 +37,6 @@ impl Provider {
     }
 }
 
-/// A model name whose provider mirage has no client for, such as `google/gemini-3`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}: mirage calls Anthropic and OpenAI models only")]
 pub struct UnknownProvider(pub String);
@@ -130,7 +124,6 @@ pub fn binds_thinking(api_id: &str) -> bool {
 /// release, `chat-latest`) it takes for the current frontier model, so that has them too (its
 /// `is_latest_model`); a name that says it generates no text (`text-embedding-3`) doesn't.
 pub fn has_reasoning_options(api_id: &str) -> bool {
-    /// What Inspect reads as a model that isn't a language model.
     const NOT_GENERATIVE: [&str; 7] = ["embedding", "whisper", "dall-e", "tts", "moderation", "image-1", "sora"];
     let name = api_id.to_lowercase();
     let o_and_digit = |s: &str| s.strip_prefix('o').is_some_and(|rest| rest.starts_with(|d: char| d.is_ascii_digit()));
@@ -182,7 +175,6 @@ mod tests {
         assert_eq!(inspect_name("opus-5-5"), "anthropic/claude-opus-5-5");
         assert_eq!(inspect_name("claude-haiku-5-5"), "anthropic/claude-haiku-5-5");
         assert_eq!(inspect_name(" sonnet-5-5 "), "anthropic/claude-sonnet-5-5");
-        // A bare OpenAI name is OpenAI's, never `anthropic/claude-gpt-5`.
         assert_eq!(inspect_name("gpt-5"), "openai/gpt-5");
         assert_eq!(inspect_name("openai/gpt-x"), "openai/gpt-x");
         assert_eq!(inspect_name("google/gemini-3"), "google/gemini-3", "a provider mirage can't call is still a name");
@@ -202,20 +194,16 @@ mod tests {
             assert_eq!(resolve(&format!("openai/{bare}")), openai(bare));
         }
         assert_eq!(resolve("openai/llama-3"), openai("llama-3"), "the prefix decides, whatever the id");
-        // A fine-tune's id and a name in capitals are OpenAI's too, sent as written.
         for bare in ["ft:gpt-4.1-mini:acme::abc123", "GPT-5", "O3"] {
             assert_eq!(resolve(bare), openai(bare), "{bare}");
         }
         assert_eq!(resolve("openai/ gpt-5"), openai("gpt-5"), "space around an id isn't part of it");
-        // A provider, and the `claude-` a name starts with, are read in any case.
         assert_eq!(resolve("OpenAI/gpt-5"), openai("gpt-5"));
         assert_eq!(resolve("Anthropic/claude-haiku-5-5"), anthropic("claude-haiku-5-5"));
         assert_eq!(resolve("Claude-Haiku-5-5"), anthropic("Claude-Haiku-5-5"));
-        // A provider alone names no model.
         for empty in ["openai/", "anthropic/", "openai/  "] {
             assert_eq!(resolve(empty).unwrap_err().0, empty.trim(), "{empty}");
         }
-        // Names that only look like OpenAI's are Claude's.
         for bare in ["opus-5-5", "omni", "o", "gpt", "codex"] {
             assert_eq!(resolve(bare).unwrap().0, Provider::Anthropic, "{bare}");
         }

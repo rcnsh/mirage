@@ -1,5 +1,5 @@
 //! The tool loop: call the model, run the client tools it calls, send the results back, until it answers.
-//! It does what Inspect's `generate(tool_calls="loop")` does, for eval samples and Direct chat turns alike.
+//! It does what Inspect's `generate(tool_calls="loop")` does.
 
 use std::sync::Arc;
 
@@ -10,8 +10,6 @@ use crate::error::{CONTENT_FILTER_REFUSAL, Error};
 use crate::provenance::ModelProvenance;
 use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason, ToolResultBlock, ToolUseBlock, Usage};
 
-/// Something that answers Messages-shaped requests: a provider's client, a [`crate::Router`] over several, or a
-/// `ScriptedModel` in tests.
 #[async_trait]
 pub trait Model: Send + Sync {
     async fn generate(&self, request: &Request) -> Result<Response, Error>;
@@ -37,10 +35,8 @@ pub trait Model: Send + Sync {
     }
 }
 
-/// Runs the client tools a model calls.
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
-    /// The text result of `call`, or the error the model is shown instead.
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError>;
 }
 
@@ -48,7 +44,6 @@ pub trait ToolExecutor: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct ToolError {
-    /// What the model reads.
     pub message: String,
 }
 
@@ -91,7 +86,7 @@ pub fn tool_result(call_id: &str, result: &Result<String, ToolError>) -> Content
 
 #[derive(Clone, Debug)]
 pub struct LoopConfig {
-    /// The most model calls in one loop: 40 by default, where Direct chat turns have always been cut off.
+    /// The most model calls in one loop: 40 by default.
     pub max_model_calls: u32,
     /// Send Inspect's cache breakpoints with each call (`Request::with_cache_breakpoints`). The messages the loop
     /// keeps and reports are left unmarked.
@@ -130,11 +125,8 @@ impl LoopEnd {
 
 #[derive(Clone, Debug)]
 pub struct LoopOutcome {
-    /// The messages the loop added, in order: each reply, and after each the tool results.
     pub messages: Vec<Message>,
-    /// Each model call's reply, in order.
     pub responses: Vec<Response>,
-    /// The usage of all the calls together.
     pub usage: Usage,
     pub end: LoopEnd,
 }
@@ -145,7 +137,6 @@ impl LoopOutcome {
     }
 }
 
-/// A loop that failed on a model call, with what it added before the failure.
 #[derive(Debug, thiserror::Error)]
 #[error("{error}")]
 pub struct LoopError {

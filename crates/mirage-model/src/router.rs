@@ -12,7 +12,6 @@ use crate::provenance::ModelProvenance;
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
-/// Makes a provider's client, or says why there is none (which key or variable is missing).
 type Make = Box<dyn Fn() -> Result<Arc<dyn Model>, String> + Send + Sync>;
 
 #[derive(Clone)]
@@ -33,12 +32,10 @@ pub struct Router {
 }
 
 impl Router {
-    /// A router with no clients: every call fails until one is given.
     pub fn new() -> Router {
         Router::default()
     }
 
-    /// Sends `provider`'s models to `model`.
     pub fn with(mut self, provider: Provider, model: Arc<dyn Model>) -> Router {
         self.clients.insert(provider, Slot::Ready(model));
         self
@@ -53,7 +50,6 @@ impl Router {
         self
     }
 
-    /// `provider`'s client, made now if it wasn't yet, or why there is none.
     pub fn client(&self, provider: Provider) -> Result<Arc<dyn Model>, String> {
         match self.clients.get(&provider) {
             Some(Slot::Ready(model)) => Ok(model.clone()),
@@ -97,7 +93,6 @@ impl Model for Router {
         Some(Arc::new(Router { clients }))
     }
 
-    /// Where the client `model` goes to sends its calls; unknown for a model no client here takes.
     fn provenance_for(&self, model: &str) -> ModelProvenance {
         let client = resolve(model).ok().and_then(|(provider, _)| self.client(provider).ok());
         client.map_or_else(ModelProvenance::unknown, |client| client.provenance_for(model))

@@ -9,10 +9,8 @@ use serde::Deserialize;
 
 use crate::names::Provider;
 
-/// One model from `/v1/models`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ModelInfo {
-    /// The API id, such as `claude-sonnet-5-5`.
     pub id: String,
     /// Whose model it is. No list says, so each client's does: Anthropic's unless [`of`](Self::of) says otherwise.
     #[serde(skip)]
@@ -43,7 +41,6 @@ impl ModelInfo {
         ModelInfo { id: id.into(), provider: Provider::Anthropic, display_name: display_name.into(), created_at: created_at.map(Into::into), line: None, owned_by: None }
     }
 
-    /// This model as `provider`'s.
     pub fn of(mut self, provider: Provider) -> ModelInfo {
         self.provider = provider;
         self
@@ -55,13 +52,10 @@ impl ModelInfo {
         self.provider != Provider::Anthropic || self.owned_by.as_deref().is_none_or(|o| o == "anthropic")
     }
 
-    /// The display name, else the id.
     pub fn label(&self) -> &str {
         if self.display_name.trim().is_empty() { &self.id } else { &self.display_name }
     }
 
-    /// The name mirage writes for it (`sonnet-5-5` for `claude-sonnet-5-5`, `gpt-6-luna` as it is), as
-    /// `mirage run -m` takes it.
     pub fn short(&self) -> &str {
         match self.provider {
             Provider::Anthropic => self.id.strip_prefix("claude-").unwrap_or(&self.id),
@@ -134,8 +128,6 @@ impl ModelList {
         self.latest.iter().chain(&self.older)
     }
 
-    /// The model `name` names in any form mirage takes (`sonnet-5-5`, `claude-sonnet-5-5`,
-    /// `anthropic/claude-sonnet-5-5`, `gpt-6-luna`).
     pub fn find(&self, name: &str) -> Option<&ModelInfo> {
         let (provider, id) = crate::names::resolve(name).ok()?;
         self.iter().find(|m| m.provider == provider && m.id == id)

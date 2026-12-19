@@ -1,16 +1,6 @@
 //! Requests the way Inspect built them for mirage, and Inspect's prompt-caching breakpoints.
-//!
-//! What inspect_ai 0.3.297 sent for `mirage run` and the direct chat engine (from a recorded log, and
-//! `GenerateConfig(internal_tools=False)` with nothing else set): `max_tokens` 32000, no `temperature`,
-//! `tool_choice` auto, no `thinking` unless the model binds thinking blocks (then adaptive thinking with
-//! `drop_block` and the `thinking-binding-controls-2026-08-01` beta), streamed, and prompt caching on.
-//!
-//! An OpenAI model gets what Inspect's Responses provider sends with the same config
-//! (`completion_params_responses`): `store` false, no `max_output_tokens`, no reasoning effort (the model's
-//! own default), `tool_choice` auto, and for a model with reasoning options
-//! ([`has_reasoning_options`]) its encrypted reasoning (`include: ["reasoning.encrypted_content"]`, which is
-//! what lets a reply be sent back with `store` off) and a reasoning summary (`reasoning.summary` auto).
-//! Nothing marks a cache breakpoint: OpenAI caches a prompt's prefix by itself.
+//! The defaults are inspect_ai 0.3.297's with `GenerateConfig(internal_tools=False)`: its Anthropic provider's,
+//! and its Responses provider's (`completion_params_responses`) for an OpenAI model.
 
 use serde_json::{Value, json};
 
@@ -74,7 +64,6 @@ impl Request {
         self
     }
 
-    /// Sets the tools, with `tool_choice` auto when there are any.
     pub fn with_tools(mut self, tools: Vec<Tool>) -> Request {
         self.tool_choice = (!tools.is_empty()).then(ToolChoice::auto);
         self.tools = Some(tools);
@@ -194,7 +183,6 @@ impl Request {
     }
 }
 
-/// The most cache breakpoints the API takes in one request.
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 
 fn mark() -> Value {
@@ -242,7 +230,6 @@ mod tests {
             assert!(req.thinking.is_none() && req.betas.is_empty() && req.cache_control.is_none(), "nothing of Claude's");
             assert_eq!(Value::Object(req.extra), json!({"include": ["reasoning.encrypted_content"], "store": false, "reasoning": {"summary": "auto"}}));
         }
-        // A model without reasoning options is asked for none.
         let req = Request::for_model("gpt-4.1");
         assert_eq!(req.provider, Provider::OpenAi);
         assert_eq!(Value::Object(req.extra), json!({"include": [], "store": false}));

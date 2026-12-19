@@ -18,7 +18,6 @@ use crate::stream::SseDecoder;
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
-/// OpenAI's own API, as a base URL: what `OPENAI_BASE_URL` stands in for.
 pub const API_URL: &str = "https://api.openai.com/v1";
 
 #[derive(Clone, Debug)]
@@ -28,9 +27,7 @@ pub struct ClientConfig {
     /// The key, sent as `Authorization: Bearer` whichever kind it is; `Auth::None` for a local endpoint that
     /// needs none.
     pub auth: Auth,
-    /// How many times a failed call is retried (so up to `max_retries + 1` attempts).
     pub max_retries: u32,
-    /// The deadline for one attempt, the whole streamed reply included.
     pub timeout: Duration,
     pub connect_timeout: Duration,
     pub backoff: Backoff,
@@ -46,7 +43,6 @@ impl ClientConfig {
         ClientConfig { base_url, auth, max_retries: 10, timeout: Duration::from_secs(30 * 60), connect_timeout: Duration::from_secs(30), backoff: Backoff::default() }
     }
 
-    /// The config the process environment describes; see `from_vars`.
     pub fn from_env() -> Result<Self, Error> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -93,7 +89,6 @@ impl Client {
         headers
     }
 
-    /// Sends `request` once, asking for a stream; an error status becomes an `Error`.
     async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
         let mut body = body(request);
         body["stream"] = true.into();
@@ -133,7 +128,6 @@ impl Client {
     }
 }
 
-/// `response`, or the error its status and body describe.
 async fn error_for_status(response: reqwest::Response) -> Result<reqwest::Response, Error> {
     let status = response.status();
     if status.is_success() {

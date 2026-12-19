@@ -58,7 +58,6 @@ async fn lists_the_credentials_models() {
     assert!(list.find(MODEL).is_some(), "{MODEL} is listed");
 }
 
-/// Answers `web.run` with one canned result, whatever the commands.
 struct CannedWeb;
 
 #[async_trait]

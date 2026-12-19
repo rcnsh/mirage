@@ -39,7 +39,6 @@ fn message(text: &str) -> mirage_model::Response {
     reply
 }
 
-/// What the fake API saw: each request's headers, body and arrival time.
 type Seen = Arc<Mutex<Vec<(HeaderMap, Value, Instant)>>>;
 
 #[derive(Clone)]
@@ -268,7 +267,6 @@ async fn list_models_follows_pages_with_the_clients_credentials() {
     use axum::routing::get;
     use std::collections::HashMap;
 
-    /// Each request's authorization, anthropic-beta and after_id.
     type Asked = Vec<(Option<String>, Option<String>, Option<String>)>;
     let seen: Arc<Mutex<Asked>> = Arc::default();
     let log = seen.clone();

@@ -13,7 +13,6 @@ use crate::types::{Request, Response};
 pub const DEFAULT_REPLY: &str = "Default output from ScriptedModel";
 
 /// Answers each call with the next scripted reply (or error) and records every request it gets.
-/// Once the script runs out it replies `DEFAULT_REPLY`.
 #[derive(Debug, Default)]
 pub struct ScriptedModel {
     script: Mutex<VecDeque<Result<Response, Error>>>,

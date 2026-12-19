@@ -22,7 +22,6 @@ macro_rules! open_enum {
         $(#[$meta])*
         $vis enum $name {
             $( $(#[$vmeta])* $variant($ty), )*
-            /// A type this crate doesn't model, kept as sent.
             Other(::serde_json::Value),
         }
 
@@ -64,7 +63,6 @@ pub(crate) use open_enum;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// The user, including tool results.
     User,
     Assistant,
 }
@@ -73,7 +71,6 @@ pub enum Role {
 /// provider's client translates it ([`crate::openai`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Request {
-    /// The API model id, such as `claude-haiku-5-5`.
     pub model: String,
     /// The most tokens the reply may use, thinking included. 0 sets no limit, where the provider has none of its
     /// own to require (OpenAI); the Messages API needs one.
@@ -89,16 +86,13 @@ pub struct Request {
     /// Sampling temperature. API version 2026-10-21 rejects it on current models; Inspect never sent it for mirage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
-    /// The thinking setting, such as `{"type": "adaptive"}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
-    /// Request metadata, such as `user_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     /// Whether the reply is streamed as server-sent events. The client sets this itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
-    /// Automatic prompt caching for the messages (`{"type": "ephemeral"}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<Value>,
     #[serde(flatten)]
@@ -117,7 +111,6 @@ pub struct Request {
 #[serde(untagged)]
 pub enum System {
     Text(String),
-    /// Content blocks (text, possibly with `cache_control`).
     Blocks(Vec<ContentBlock>),
 }
 
@@ -154,7 +147,6 @@ impl Message {
         Message { role: Role::User, content: Content::Blocks(blocks), extra: Extra::new() }
     }
 
-    /// The message's blocks (a string content is one text block).
     pub fn blocks(&self) -> Vec<ContentBlock> {
         match &self.content {
             Content::Text(text) => vec![ContentBlock::text(text.clone())],
@@ -162,7 +154,6 @@ impl Message {
         }
     }
 
-    /// The client tool calls in the message.
     pub fn tool_uses(&self) -> impl Iterator<Item = &ToolUseBlock> {
         let blocks: &[ContentBlock] = match &self.content {
             Content::Blocks(blocks) => blocks,
@@ -174,7 +165,6 @@ impl Message {
         })
     }
 
-    /// The message's text blocks joined together.
     pub fn text(&self) -> String {
         match &self.content {
             Content::Text(text) => text.clone(),
@@ -195,13 +185,11 @@ open_enum! {
     pub enum ContentBlock {
         "text" => Text(TextBlock),
         "thinking" => Thinking(ThinkingBlock),
-        /// Thinking the API returns encrypted.
         "redacted_thinking" => RedactedThinking(RedactedThinkingBlock),
         /// A call to a client tool, which the caller runs.
         "tool_use" => ToolUse(ToolUseBlock),
         /// A call to a server tool, which the API runs.
         "server_tool_use" => ServerToolUse(ToolUseBlock),
-        /// A client tool's result.
         "tool_result" => ToolResult(ToolResultBlock),
         "web_search_tool_result" => WebSearchToolResult(ServerToolResultBlock),
         "web_fetch_tool_result" => WebFetchToolResult(ServerToolResultBlock),
@@ -227,7 +215,6 @@ impl ContentBlock {
         }
     }
 
-    /// The fields the block doesn't name, where `cache_control` and the like live.
     pub fn extra(&self) -> Option<&Extra> {
         Some(match self {
             ContentBlock::Text(b) => &b.extra,
@@ -256,7 +243,6 @@ impl ContentBlock {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TextBlock {
     pub text: String,
-    /// Other fields, such as `citations` and `cache_control`.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -275,20 +261,17 @@ pub struct ThinkingBlock {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RedactedThinkingBlock {
-    /// The encrypted thinking.
     pub data: String,
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// A tool call, to a client tool (`tool_use`) or a server tool (`server_tool_use`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolUseBlock {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub input: Value,
-    /// Other fields, such as `caller`.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -306,23 +289,19 @@ pub struct ToolResultBlock {
     pub content: Option<Content>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
-    /// Other fields, such as `cache_control`.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// A server tool's result (`web_search_tool_result`, `web_fetch_tool_result`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerToolResultBlock {
     pub tool_use_id: String,
-    /// The result as the API sent it: a list of results, a fetched document, or an error object.
     #[serde(default)]
     pub content: Value,
     #[serde(flatten)]
     pub extra: Extra,
 }
 
-/// A tool definition: a client tool (`name`, `description`, `input_schema`) or a server tool (`type`, `name`, options).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tool {
     /// A server tool's versioned type, such as `web_search_20250305`. None for a client tool.
@@ -331,16 +310,13 @@ pub struct Tool {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// A client tool's arguments as JSON Schema.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<Value>,
-    /// Other fields, such as `max_uses` or `cache_control`.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 impl Tool {
-    /// A client tool.
     pub fn custom(name: impl Into<String>, description: impl Into<String>, input_schema: Value) -> Self {
         Tool { kind: None, name: name.into(), description: Some(description.into()), input_schema: Some(input_schema), extra: Extra::new() }
     }
@@ -348,13 +324,10 @@ impl Tool {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolChoice {
-    /// `auto`, `any`, `tool` or `none`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// The tool to call, for `tool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Other fields, such as `disable_parallel_tool_use`.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -369,10 +342,8 @@ impl ToolChoice {
 pub struct Response {
     #[serde(default)]
     pub id: String,
-    /// Always `message`.
     #[serde(rename = "type", default = "message_type")]
     pub kind: String,
-    /// Always `assistant`.
     #[serde(default = "assistant_role")]
     pub role: Role,
     #[serde(default)]
@@ -386,7 +357,6 @@ pub struct Response {
     pub stop_sequence: Option<String>,
     #[serde(default)]
     pub usage: Usage,
-    /// Other fields, such as `container` or `stop_details`.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -400,7 +370,6 @@ fn assistant_role() -> Role {
 }
 
 impl Response {
-    /// A reply holding `content`, for scripted models and tests.
     pub fn new(content: Vec<ContentBlock>, stop_reason: StopReason) -> Self {
         Response {
             id: String::new(),
@@ -423,12 +392,10 @@ impl Response {
         Response::new(calls.into_iter().map(ContentBlock::ToolUse).collect(), StopReason::ToolUse)
     }
 
-    /// The reply's text blocks joined together.
     pub fn text(&self) -> String {
         join_text(&self.content)
     }
 
-    /// The client tool calls in the reply.
     pub fn tool_uses(&self) -> impl Iterator<Item = &ToolUseBlock> {
         self.content.iter().filter_map(|b| match b {
             ContentBlock::ToolUse(t) => Some(t),
@@ -466,7 +433,6 @@ pub enum StopReason {
 }
 
 impl StopReason {
-    /// The API's name for it.
     pub fn as_str(&self) -> &str {
         match self {
             StopReason::EndTurn => "end_turn",
@@ -594,10 +560,8 @@ impl Usage {
     }
 }
 
-/// The body of an API error: `{"type": "error", "error": {"type": ..., "message": ...}}`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiErrorBody {
-    /// The error's type, such as `overloaded_error`.
     #[serde(rename = "type", default)]
     pub kind: String,
     #[serde(default)]

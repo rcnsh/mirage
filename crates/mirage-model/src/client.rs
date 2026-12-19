@@ -18,7 +18,6 @@ use crate::types::{Request, Response};
 /// The `anthropic-version` header: what the Python SDK (anthropic 2.21) under Inspect sent for mirage.
 pub const API_VERSION: &str = "2026-10-21";
 
-/// How long one page of `/v1/models` may take.
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
@@ -26,11 +25,8 @@ pub const OAUTH_BETA: &str = "oauth-2025-04-20";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
-    /// An API key, sent as `x-api-key`.
     ApiKey(String),
-    /// A bearer token (an OAuth token, or a local proxy's), sent as `Authorization: Bearer`.
     Bearer(String),
-    /// No credentials, for a local endpoint that needs none.
     None,
 }
 
@@ -48,11 +44,9 @@ impl std::fmt::Debug for Auth {
 pub struct Backoff {
     /// The wait before the first retry; it doubles each time.
     pub initial: Duration,
-    /// The longest computed wait.
     pub max: Duration,
     /// Up to this much random time is added to each computed wait, so parallel callers spread out.
     pub jitter: Duration,
-    /// The longest `retry-after` honoured.
     pub max_retry_after: Duration,
 }
 
@@ -76,8 +70,7 @@ impl Backoff {
 }
 
 /// Makes one call, again while it fails in a way another try could mend ([`Error::is_retryable`]) and fewer than
-/// `max_retries` retries were made, waiting between tries as `backoff` and the API say. Each provider's client
-/// calls through it.
+/// `max_retries` retries were made, waiting between tries as `backoff` and the API say.
 pub(crate) async fn with_retries<T, Fut: Future<Output = Result<T, Error>>>(max_retries: u32, backoff: &Backoff, mut attempt: impl FnMut() -> Fut) -> Result<T, Error> {
     let mut retries = 0;
     loop {
@@ -96,7 +89,6 @@ pub struct ClientConfig {
     /// The API's base URL, without `/v1/messages`.
     pub base_url: String,
     pub auth: Auth,
-    /// The `anthropic-version` header.
     pub api_version: String,
     /// Betas sent with every request, merged with each request's own.
     pub betas: Vec<String>,
@@ -123,7 +115,6 @@ impl ClientConfig {
         }
     }
 
-    /// The config the process environment describes; see `from_vars`.
     pub fn from_env() -> Result<Self, Error> {
         Self::from_vars(|name| std::env::var(name).ok())
     }
@@ -195,7 +186,6 @@ impl Client {
         headers
     }
 
-    /// Sends `request` once, asking for a stream; an error status becomes an `Error`.
     async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
         let mut body = request.clone();
         body.stream = Some(true);

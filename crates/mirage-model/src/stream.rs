@@ -12,15 +12,12 @@ use crate::types::{ApiErrorBody, ContentBlock, Extra, Response, StopReason, open
 open_enum! {
     #[derive(Clone, Debug, PartialEq)]
     pub enum StreamEvent {
-        /// The reply starts; `message` has no content yet.
         "message_start" => MessageStart(MessageStart),
         "content_block_start" => ContentBlockStart(ContentBlockStart),
         "content_block_delta" => ContentBlockDelta(ContentBlockDelta),
         "content_block_stop" => ContentBlockStop(ContentBlockStop),
-        /// The stop reason and final usage.
         "message_delta" => MessageDelta(MessageDelta),
         "message_stop" => MessageStop(Empty),
-        /// Keep-alive.
         "ping" => Ping(Empty),
         "error" => Error(ErrorEvent),
     }
@@ -59,13 +56,11 @@ pub struct ContentBlockStop {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageDelta {
-    /// Top-level message fields that changed: `stop_reason`, `stop_sequence`, `stop_details`, `container`.
     #[serde(default)]
     pub delta: Map<String, Value>,
     /// Usage fields to merge over the message's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Map<String, Value>>,
-    /// Other fields, such as `context_management`.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -77,7 +72,6 @@ pub struct ErrorEvent {
     pub extra: Extra,
 }
 
-/// An event with no fields of its own (`message_stop`, `ping`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Empty {
     #[serde(flatten)]
@@ -118,7 +112,6 @@ pub struct SignatureDelta {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CitationsDelta {
-    /// One citation to add to the block's `citations`.
     pub citation: Value,
 }
 
@@ -137,18 +130,15 @@ impl StreamEvent {
         }
     }
 
-    /// The event as the API frames it: `event: <type>\ndata: <json>\n\n`.
     pub fn to_sse(&self) -> String {
         let data = serde_json::to_string(self).expect("events serialize");
         format!("event: {}\ndata: {data}\n\n", self.kind())
     }
 }
 
-/// One server-sent event: its `event:` name and its `data:` lines joined.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SseFrame {
     pub event: Option<String>,
-    /// The `data:` lines joined with newlines.
     pub data: String,
 }
 
@@ -175,7 +165,6 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Reads `chunk` and returns the events it completed.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
         // Any byte ends the wait for a CRLF's LF, the LF itself included: judged on the chunk as it
         // came, or a chunk that is only that LF would leave the next line's LF to be dropped too.
@@ -253,7 +242,6 @@ impl SseDecoder {
     }
 }
 
-/// A whole body's events, for tests.
 #[cfg(test)]
 fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
     let mut decoder = SseDecoder::new();
@@ -262,7 +250,6 @@ fn decode_sse(body: &[u8]) -> Result<Vec<StreamEvent>, Error> {
     frames.iter().map(SseFrame::parse).collect()
 }
 
-/// Rebuilds the complete reply from a stream's events.
 #[derive(Debug, Default)]
 pub struct Accumulator {
     message: Option<Response>,
@@ -275,7 +262,6 @@ impl Accumulator {
         Self::default()
     }
 
-    /// The reply so far, once `message_start` has arrived.
     pub fn message(&self) -> Option<&Response> {
         self.message.as_ref()
     }
@@ -389,7 +375,6 @@ fn input_of(block: &mut ContentBlock) -> Option<&mut Value> {
     }
 }
 
-/// A complete reply as the events the API would have streamed for it.
 pub fn events_for(message: &Response) -> Vec<StreamEvent> {
     let mut head = message.clone();
     head.content.clear();
@@ -522,7 +507,6 @@ mod tests {
                 assert_eq!(frames[1].parse().unwrap().kind(), "message_stop");
             }
         }
-        // A CR ends its line at once, without waiting to see whether an LF follows.
         let mut d = SseDecoder::new();
         assert_eq!(d.push(b"data: {\"type\":\"ping\"}\r\r").len(), 1);
         // A CRLF split across chunks is one line end, not two (which would end an event early).

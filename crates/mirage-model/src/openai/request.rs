@@ -6,8 +6,7 @@ use super::ITEM;
 use super::response::message_text;
 use crate::types::{Content, ContentBlock, Message, Request, Role, System, TextBlock, Tool, ToolChoice, ToolResultBlock, ToolUseBlock};
 
-/// The `POST /responses` body for `request`, without `stream` (the client sets it). The module's rustdoc says
-/// how each part is written.
+/// The `POST /responses` body for `request`, without `stream` (the client sets it).
 pub fn body(request: &Request) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), request.model.clone().into());
@@ -48,8 +47,6 @@ fn text_of(block: &ContentBlock) -> Option<&str> {
     }
 }
 
-/// The namespace and function of a tool's name: `web.run` is `run` in `web`, and a name without a dot has no
-/// namespace.
 fn namespaced(name: &str) -> (Option<&str>, &str) {
     match name.split_once('.') {
         Some((namespace, function)) => (Some(namespace), function),

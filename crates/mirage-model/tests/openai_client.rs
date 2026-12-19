@@ -43,12 +43,10 @@ fn response(status: &str, text: &str) -> Value {
     })
 }
 
-/// A whole streamed reply saying `text`.
 fn says(text: &str) -> Canned {
     sse(&[json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}), json!({"type": "response.completed", "response": response("completed", text)})])
 }
 
-/// What the fake API saw: each request's path, headers, body and arrival time.
 type Seen = Arc<Mutex<Vec<(String, HeaderMap, Value, Instant)>>>;
 
 #[derive(Clone)]

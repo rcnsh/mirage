@@ -36,16 +36,12 @@ pub enum Error {
         /// The API's own retry advice (`x-should-retry`).
         should_retry: Option<bool>,
     },
-    /// The request never got an answer: connection, timeout or body errors.
     #[error("HTTP: {0}")]
     Http(#[from] reqwest::Error),
-    /// The stream broke off or sent something that isn't an event.
     #[error("stream broken: {0}")]
     Stream(String),
-    /// A body that isn't the JSON expected.
     #[error("JSON: {0}")]
     Json(#[from] serde_json::Error),
-    /// The client isn't set up: no credentials, a bad base URL.
     #[error("{0}")]
     Config(String),
 }
