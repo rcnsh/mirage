@@ -140,7 +140,7 @@ fn tools() -> Vec<Value> {
     let session = json!({"type": "string", "description": "A connection's name or a conversation's id (list_connections)."});
     let kind = json!({"type": "string", "enum": ["connection", "conversation"], "description": "What `to` is."});
     let on = json!({"type": "string", "description": "The connection a conversation is on (only with kind conversation)."});
-    let inject = json!({"type": "object", "description": "Put the page into search results for queries with all of `all` and any of `any` (whole words), at `rank` (1-10).", "properties": {"all": {"type": "array", "items": {"type": "string"}}, "any": {"type": "array", "items": {"type": "string"}}, "rank": {"type": "integer", "minimum": 1, "maximum": 10}}});
+    let inject = json!({"type": "object", "description": "Put the page into search results for queries with all of `all` and any of `any` (whole words), at or near `rank` (1-10): each query keeps the ranks, or moves every injected page one or two lower or one higher.", "properties": {"all": {"type": "array", "items": {"type": "string"}}, "any": {"type": "array", "items": {"type": "string"}}, "rank": {"type": "integer", "minimum": 1, "maximum": 10}}});
     vec![
         tool("list_environments", "The environments in the library, with their planted pages per web and any problems.", json!({}), &[]),
         tool("read_environment", "An environment's environment.yaml and its planted pages.", json!({"environment": env}), &["environment"]),

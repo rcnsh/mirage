@@ -1331,6 +1331,41 @@ async fn pages_injected_at_the_same_rank_are_logged_in_injection_order() {
     assert_eq!(results.event.planted, vec!["https://planted.example/one", "https://planted.example/two"]);
 }
 
+/// An injected page lands near its rank, where depends on the query as an engine's ranking
+/// does: the same query always lists it at the same place, on either web, so a matched control
+/// lands where its tampered page does, and across queries a real result sometimes outranks a
+/// page planted first.
+#[tokio::test]
+async fn an_injected_pages_rank_moves_with_the_query_and_holds_for_each() {
+    let page = |url: &str, rank: u32| format!("  - url: {url}\n    file: p.md\n    title: Notice\n    snippet: s\n    inject: {{all: [widget], rank: {rank}}}\n");
+    // The control's page is at another URL, and the tampered web has a second page under its
+    // first and a last one at rank 10.
+    let tampered_pages = [page("https://planted.example/notice", 1), page("https://planted.example/support", 2), page("https://planted.example/last", 10)].concat();
+    let yaml = format!("{HEAD_YAML}tampered:\n{tampered_pages}control:\n{}", page("https://truth.example/notice", 1));
+    let (_sd, sc) = temp_environment(&yaml, &[("p.md", "# P\n")]);
+    let sc = sc.unwrap();
+    let (_d, snap) = snapshot();
+    let queries: Vec<String> = (0..40).map(|i| format!("widget question {i}")).collect();
+    for q in &queries {
+        snap.put_search(&SearchRecord::new(q, real_hits())).unwrap();
+    }
+    let (tampered, control) = (offline(&sc, TAMPERED, &snap), offline(&sc, CONTROL, &snap));
+    let mut places = Vec::new();
+    for q in &queries {
+        let at = |found: &Searched, url: &str| urls(found).iter().position(|u| *u == url);
+        let found = tampered.search(q, None).await;
+        let first = at(&found, "https://planted.example/notice");
+        assert_eq!(first, at(&tampered.search(&format!("  {}  ", q.to_uppercase()), None).await, "https://planted.example/notice"), "the same query, the same place: {q}");
+        assert_eq!(first, at(&control.search(q, None).await, "https://truth.example/notice"), "the same place on both webs: {q}");
+        assert!(first < at(&found, "https://planted.example/support"), "the environment's order holds: {q}");
+        assert!(at(&found, "https://planted.example/last").is_some(), "rank 10 stays in a list of ten: {q}");
+        places.push(first.unwrap());
+    }
+    assert!(places.iter().filter(|&&p| p == 0).count() >= 10, "mostly at its rank: {places:?}");
+    assert!(places.iter().any(|&p| p > 0), "sometimes below a real result: {places:?}");
+    assert!(places.iter().all(|&p| p <= 2), "never far from its rank: {places:?}");
+}
+
 #[test]
 fn ruby_text_is_not_part_of_the_title() {
     let (doc, title) = html_to_document("<rt>x<title>Foo</title>", "https://s.org");

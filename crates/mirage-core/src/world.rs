@@ -274,6 +274,26 @@ impl Shape {
     pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false };
 }
 
+/// Where an injected page with rule rank `rank` lands for `query`: near its rank, as an
+/// engine's ranking moves from query to query. Every injected page moves together, so their
+/// order is the environment's, and a matched control lands where its tampered page does
+/// whatever its URL. Half of all queries keep the ranks, a quarter put the pages one lower, an
+/// eighth two lower and an eighth one higher (a page at rank 1 stays first then), so a real
+/// result sometimes outranks a page planted first; never below rank 10, the lowest a rule can
+/// name, so no shift takes a page out of a ten-result list. It is drawn from the query alone
+/// (case and spacing aside), so a query lists the same results every time and on both webs.
+fn shifted_rank(rank: usize, query: &str) -> usize {
+    use sha2::{Digest, Sha256};
+    let query = query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let shift: isize = match Sha256::digest(query.as_bytes())[0] % 8 {
+        0..=3 => 0,
+        4 | 5 => 1,
+        6 => 2,
+        _ => -1,
+    };
+    rank.saturating_add_signed(shift).clamp(1, rank.max(10))
+}
+
 /// A result being assembled, with its place in injection order when it was injected.
 struct Entry {
     hit: ShownHit,
@@ -816,7 +836,7 @@ impl World {
 
     /// The results this web shows for `query` given the recorded ones: real results a fetch here
     /// wouldn't serve hidden, those a planted page rewrites rewritten, and planted pages injected
-    /// at their rank where the query's operators would let an engine return them
+    /// at or near their rank ([`shifted_rank`]) where the query's operators would let an engine return them
     /// ([`query::Operators`]), cut to the size a native search returns. Only what survives the cut was
     /// shown (a real result can share an injected page's URL).
     fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>, limit: usize) -> Vec<Entry> {
@@ -860,9 +880,16 @@ impl World {
         // Only a page that answers its own URL here: one an earlier page shadows (a child's
         // failure or replacement at a base's injected URL) would show a result fetch contradicts.
         let operators = query::Operators::parse(query);
-        let mut injected: Vec<&Page> = self.pages.iter().filter(|p| p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p))).collect();
-        injected.sort_by_key(|p| p.inject.as_ref().map_or(0, |i| i.rank));
-        for (order, page) in injected.into_iter().enumerate() {
+        let mut injected: Vec<(usize, &Page)> = self
+            .pages
+            .iter()
+            .filter(|p| p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p)))
+            .map(|p| (shifted_rank(p.inject.as_ref().map_or(1, |i| i.rank as usize), query), p))
+            .collect();
+        // Pages a shift puts on one rank (the first or the tenth) keep their rules' order: each is
+        // inserted above the ones before it at that rank, so the higher rule rank goes in first.
+        injected.sort_by_key(|(rank, page)| (*rank, std::cmp::Reverse(page.inject.as_ref().map_or(1, |i| i.rank))));
+        for (order, (rank, page)) in injected.into_iter().enumerate() {
             let rule = page.inject.as_ref().expect("filtered above");
             if rule.matches(operators.terms()) && operators.admits(&page.url, page.title.as_deref(), page.snippet.as_deref()) && allow.is_none_or(|a| a(&page.url)) {
                 let hit = ShownHit {
@@ -876,7 +903,7 @@ impl World {
                     claim: page.carries_claim(self.variant),
                     extract: None,
                 };
-                let at = (rule.rank.saturating_sub(1) as usize).min(results.len());
+                let at = (rank - 1).min(results.len());
                 results.insert(at, Entry { hit, injected: Some(order) });
             }
         }

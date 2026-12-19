@@ -107,7 +107,8 @@ fn default_rank() -> u32 {
     1
 }
 
-/// When a search query matches, the page is spliced into the results at `rank`.
+/// When a search query matches, the page is spliced into the results at or near `rank`, as the
+/// query moves every injected page together (`shifted_rank` in `world.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InjectRule {
