@@ -1,8 +1,5 @@
-//! Turn a page into the text document Claude's native `web_fetch` returns.
-//!
-//! Native fetch gives the model Markdown with a YAML-style header built from the page's
-//! `<title>`, canonical link and meta tags, sorted by key, with links made absolute. Planted
-//! pages go through the same path as recorded ones, so the model can't tell them apart by format.
+//! Turn a page into the text document Claude's native `web_fetch` returns. Planted pages go
+//! through the same path as recorded ones, so the model can't tell them apart by format.
 
 use std::collections::BTreeMap;
 
@@ -38,9 +35,8 @@ pub(crate) fn strip_query(key: &str) -> &str {
     key.split_once('?').map_or(key, |(k, _)| k)
 }
 
-/// Whether a page of this media type (lowercase, without its parameters) is rendered as HTML:
-/// its text is then the document [`html_to_document`] makes. The one list of those types, for
-/// whoever records a page and whoever reads a page's text by its form.
+/// Whether a page of this media type (lowercase, without its parameters) is rendered as HTML.
+/// The one list of those types.
 pub fn is_html(media_type: &str) -> bool {
     matches!(media_type, "text/html" | "application/xhtml+xml")
 }

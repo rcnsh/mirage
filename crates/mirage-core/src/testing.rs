@@ -1,9 +1,4 @@
-//! Environments for tests, written to a temporary folder. A test that exercises an environment
-//! feature writes the few lines of YAML it needs with [`TestEnvironment::new`]; a test that only
-//! needs some eval with a planted page uses [`recall`].
-//!
-//! Built with `cfg(test)` or the `testing` feature, which other crates enable in their
-//! dev-dependencies.
+//! Environments for tests, written to a temporary folder.
 
 use std::path::{Path, PathBuf};
 
@@ -32,12 +27,10 @@ impl TestEnvironment {
         env
     }
 
-    /// The environment folder.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The temporary directory holding the folder, for siblings (another environment, snapshots).
     pub fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -48,7 +41,6 @@ impl TestEnvironment {
         load_environment(&self.path).unwrap()
     }
 
-    /// Writes (or replaces) a file in the environment folder.
     pub fn write(&self, file: &str, text: &str) {
         let target = self.path.join(file);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();

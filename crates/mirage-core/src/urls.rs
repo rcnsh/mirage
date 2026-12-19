@@ -1,8 +1,5 @@
-//! Python's `urllib.parse` (`urlsplit`, `urljoin` and the parts mirage uses).
-//!
-//! Links in a document are resolved the way the Python version resolved them, which is not
-//! WHATWG URL parsing: no percent-encoding, no `/` added after a bare host, case kept. A WHATWG
-//! parser (the `url` crate) would change how every link reads, so this is a port instead.
+//! Python's `urllib.parse` (`urlsplit`, `urljoin` and the parts mirage uses). Not the `url`
+//! crate: WHATWG parsing percent-encodes, adds `/` after a bare host and changes case.
 
 use std::net::IpAddr;
 

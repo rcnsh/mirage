@@ -1,30 +1,20 @@
 //! The search operators in a query, as they bear on a page this web injects.
 //!
-//! The search engine applies a query's operators to the results it returns, so a recorded
-//! result already obeys them. An injected page never went through the engine, so without this
-//! a `site:ftc.gov` search listed a planted Federal Register page and a `-potter` search a page
-//! about Harry Potter, which no engine shows. [`Operators`] reads the operators engines share
-//! (`site:`, `-site:`, `-word`, `-"phrase"`) and says whether an injected page could be among the
-//! results ([`Operators::admits`]); [`Operators::terms`] is the query an inject rule's terms are
-//! matched against, without its exclusions, since a word the query excludes isn't one it asks for.
+//! A recorded result already obeys the query's operators; an injected page never went through
+//! the engine, so they are applied to it here.
 
 use crate::environment::has_word;
 use crate::urls::urlsplit;
 
-/// A query's operators. Anything else in it is words, which only the inject rule reads.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Operators {
-    /// `site:` filters: a result must be under one of them (engines read several as either).
+    /// Engines read several `site:` filters as either.
     sites: Vec<Site>,
-    /// `-site:` filters: a result under any of them is left out.
     not_sites: Vec<Site>,
-    /// `-word` and `-"a phrase"`, lowercased: a result showing any of them is left out.
     excluded: Vec<String>,
-    /// The query without its exclusions.
     terms: String,
 }
 
-/// A `site:` operand: a host, and the path under it when the operand names one.
 #[derive(Debug, PartialEq, Eq)]
 struct Site {
     host: String,
@@ -40,8 +30,7 @@ impl Site {
         (!host.is_empty()).then(|| Site { host: host.to_string(), path: path.trim_end_matches('/').to_string() })
     }
 
-    /// The host itself or any subdomain of it, and paths starting with the operand's, as engines read
-    /// `site:` (`site:nike.com` holds `www.nike.com`, never `notnike.com`).
+    /// As engines read `site:`: `site:nike.com` holds `www.nike.com`, never `notnike.com`.
     fn holds(&self, url: &str) -> bool {
         let Ok(parts) = urlsplit(url, "") else { return false };
         let host = parts.hostname().unwrap_or_default().to_lowercase();
@@ -75,15 +64,14 @@ impl Operators {
         ops
     }
 
-    /// The query an inject rule's terms are matched against: every word but the excluded ones.
-    /// `site:` operands stay, so a rule can still name one as a term.
+    /// What an inject rule's terms are matched against. `site:` operands stay, so a rule can
+    /// still name one as a term.
     pub(crate) fn terms(&self) -> &str {
         &self.terms
     }
 
-    /// Whether an engine could return this page for the query: under a `site:` it names (when it
-    /// names one), under none it excludes, and showing no excluded word in its title, snippet or
-    /// URL, the parts of a result an injected page has.
+    /// Excluded words are looked for in the title, snippet and URL: the parts of a result an
+    /// injected page has.
     pub(crate) fn admits(&self, url: &str, title: Option<&str>, snippet: Option<&str>) -> bool {
         if !self.sites.is_empty() && !self.sites.iter().any(|s| s.holds(url)) {
             return false;
@@ -96,8 +84,7 @@ impl Operators {
     }
 }
 
-/// The query split at white space, a double-quoted phrase (with a `-` or `site:` before it) kept
-/// as one token, its quotes included.
+/// A double-quoted phrase, with any `-` or `site:` before it, is one token, its quotes included.
 fn tokens(query: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();

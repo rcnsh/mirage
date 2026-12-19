@@ -1,8 +1,5 @@
 //! Replays what the Python version showed the model (`scripts/golden.py` at commit ca703cd, which wrote `goldens/` from the Python before it was removed; `docs/rust-migration.md` says how to fetch that commit) through the Rust world.
 //!
-//! The goldens and snapshots hold third-party page text, so they aren't in the repo, and the test
-//! is ignored unless asked for: set `MIRAGE_GOLDENS` and `MIRAGE_SNAPSHOTS` to their folders and
-//! pass `--ignored` (or run `scripts/gated-tests.sh`); without them it fails.
 //! Search, fetch and raw pages must match exactly (fetch's `retrieved_at` time of day aside);
 //! renders must match structurally, and exact mismatches are listed.
 
@@ -53,7 +50,6 @@ fn without_time(s: &str) -> String {
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\(([^)\s]*)").unwrap());
 
-/// What a reader takes from a Markdown document.
 #[derive(Debug, PartialEq, Eq)]
 struct Structure {
     words: Vec<String>,

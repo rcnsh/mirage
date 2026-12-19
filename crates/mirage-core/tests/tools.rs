@@ -73,7 +73,6 @@ fn web_run_is_openais_tool_word_for_word() {
         assert_eq!(tool.as_object().unwrap().keys().collect::<Vec<_>>(), ["name", "description", "input_schema"], "mirage's tool form, as Claude's tools are");
     }
     assert_eq!(WEB_RUN, "web.run");
-    // The commands the clone answers are the schema's.
     let commands: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
     assert_eq!(commands, ["click", "find", "image_query", "open", "response_length", "screenshot", "search_query"]);
     assert_eq!(schema["properties"]["open"]["items"]["required"], json!(["ref_id"]));

@@ -1,23 +1,17 @@
-//! A client-side clone of `web.run`, the search tool OpenAI's models call for themselves.
-//!
-//! Codex's current models get no hosted `web_search`: they get a client tool, namespace `web`,
-//! function `run`, whose one argument holds commands (`search_query`, `open`, `click`, `find`,
-//! `image_query`, `screenshot`, with a `response_length`), and they read its answer as text.
-//! [`web_run_tool`] is that tool with OpenAI's own description and schema (the API refuses any
-//! other schema under this name), and [`web_run`] answers one call from a
-//! [`World`], in the text the service returns. The format was worked out from
-//! recordings of the service (`tests/fixtures/openai_web_run.json` holds a trimmed set, which
+//! A client-side clone of `web.run`, the client tool Codex gives OpenAI's models in place of a
+//! hosted `web_search`, answered from a [`World`] in the text the service returns. The format
+//! comes from recordings of the service (`tests/fixtures/openai_web_run.json`, which
 //! `tests/world.rs` pins this module's text to):
 //!
-//! - **A call's answer** is its commands' answers joined by eighty dashes and a newline, in a
-//!   fixed order whatever order the call wrote them in: the searches (one list for every query),
-//!   then `screenshot`, `open`, `find`, `click`. A call with no command is refused in one line.
+//! - **A call's answer** is its commands' answers joined by [`SEPARATOR`], in a fixed order
+//!   whatever order the call wrote them in: the searches (one list for every query), then
+//!   `screenshot`, `open`, `find`, `click`.
 //! - **A search result** is `<title> (<url>)`, then a line with its reference id between
 //!   private-use characters (`\u{e200}cite\u{e202}turn0search3\u{e201}`), `[wordlim: 200]`,
 //!   `Published:` and `Crawled:` ages, and the passages of its page that answer the query,
-//!   joined by ` ... `, after the snippet where the environment wrote one (an injected page's,
-//!   a `serp` rewrite's), and the engine's snippet alone where mirage's web doesn't hold the
-//!   page or no passage answers. A query lists up to twenty results. `turn<N>` counts the conversation's calls.
+//!   joined by ` ... `, after the snippet where the environment wrote one, and the engine's
+//!   snippet alone where mirage's web doesn't hold the page or no passage answers. `turn<N>`
+//!   counts the conversation's calls.
 //! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), its `Crawled:` age, its
 //!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
 //!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with
@@ -25,16 +19,8 @@
 //!   `click` takes.
 //! - **A failure** is `Internal Error ()` and one line saying why, per command.
 //!
-//! Beside the text, the service lists what a call showed, for the client's own display
-//! ([`TextResult`], which [`web_run_shown`] returns): Codex puts the list in its events and
-//! never gives it to the model.
-//!
-//! Every search and every page read goes through [`World::search`](crate::World::search) and
-//! [`World::fetch_as`](crate::World::fetch_as), so the web log and the scores built on it are
-//! the same as for Claude's tools. A planted page and a real one go through the same code:
-//! nothing here knows which a page is. Where a command reads a page and shows none of its lines
-//! (a `find` that matches nothing, a `click`'s look at a page's links), it tells the web so,
-//! and the log says the page was met and that nothing of it was delivered.
+//! The service also lists what a call showed ([`TextResult`]); Codex shows the list in its
+//! events and never gives it to the model.
 //!
 //! # Where this differs from the service
 //!
@@ -121,117 +107,83 @@ use crate::render::{is_html, normalize_url};
 use crate::urls::{urlsplit, urlunsplit};
 use crate::world::{Document, Fetched, Outcome, Reading, Shape, ShownHit, World};
 
-/// The tool's name, as mirage's own tool form spells a namespaced function.
 pub const WEB_RUN: &str = "web.run";
 
-/// OpenAI's description of the tool, for the models Codex gives the long one.
 const DESCRIPTION: &str = include_str!("openai/web_run_description.md");
-/// OpenAI's description for every other model.
 const COMPACT_DESCRIPTION: &str = include_str!("openai/web_run_compact_description.md");
-/// The models that get [`DESCRIPTION`], as Codex picks them (`description.rs` in its
-/// `ext/web-search`): a model whose name contains one of these, provider prefix or not.
+/// As Codex picks them (`description.rs` in its `ext/web-search`): a model whose name contains
+/// one of these, provider prefix or not.
 const STANDARD_PROMPT_MODELS: [&str; 8] = ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra"];
 
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("openai/web_run_schema.json")).expect("the vendored web.run schema is JSON"));
 
-/// The tool as mirage's own tool form: `{"name": "web.run", "description": …, "input_schema": …}`,
-/// with the description Codex gives `model` and the exact schema the API accepts.
+/// The API refuses any schema under this name but the vendored one.
 pub fn web_run_tool(model: &str) -> Value {
     let description = if STANDARD_PROMPT_MODELS.iter().any(|name| model.contains(name)) { DESCRIPTION } else { COMPACT_DESCRIPTION };
     json!({"name": WEB_RUN, "description": description, "input_schema": SCHEMA.clone()})
 }
 
-/// One conversation's state: the call counter and what each reference id names.
-///
-/// It is saved with a chat between turns, so it holds little: each id's URL, a digest of each
-/// page opened and the crawl age shown for each page, never a page's text or links. Every field
-/// may be missing from saved state, which a chat saved by an earlier build is.
-/// A command that goes back to a page (a `find`,
-/// a `click`, an `open` further down) reads it from the web again, and the digest tells the web
-/// whether that is the page the model was already shown ([`World::fetch_as`]), so it is
-/// logged once per page shown and again only if the page changed.
+/// One conversation's `web.run` state. It is saved with a chat between turns, so it holds no
+/// page text, and every field may be missing from saved state. A command that goes back to a
+/// page reads it from the web again, and the digest in `opened` tells the web whether that is
+/// the page the model was already shown ([`World::fetch_as`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Browser {
-    /// Calls answered so far: the next one's ids start `turn<calls>`.
     #[serde(default)]
     calls: u32,
-    /// The URL each reference id names: a search result's, or the page a view showed
-    /// (`turn0search2`, `turn3view0`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refs: BTreeMap<String, String>,
-    /// The pages whose lines were shown so far, by the URL they were opened by, each with a
-    /// digest of what it showed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     opened: BTreeMap<String, String>,
-    /// The crawl age the conversation was last shown for each page, in days, by [`page_key`]: a
-    /// search result's or a view's. State saved before this was kept has none, and a page it
-    /// showed draws its age as one never shown does.
+    /// Days, by [`page_key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     crawled: BTreeMap<String, i64>,
-    /// The views that showed a PDF, the only ones a `screenshot` takes. State saved before this
-    /// was kept has none, so a screenshot of a view it made is refused as of a page that isn't one.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pdf_views: BTreeSet<String>,
 }
 
 impl Browser {
-    /// The crawl age a search result for `url` shows, given the one `drawn` for it: that one,
-    /// unless the conversation was shown a fresher one for the page, since a page is never
-    /// crawled longer ago than it was a moment before.
+    /// A page is never crawled longer ago than the conversation was shown a moment before.
     fn listed(&mut self, url: &str, drawn: i64) -> i64 {
         let shown = self.crawled.entry(page_key(url)).or_insert(drawn);
         *shown = drawn.min(*shown);
         *shown
     }
 
-    /// The crawl age a view of `url` shows, given the one `drawn` for it: the one the
-    /// conversation was last shown for the page, so a page opened from a search result shows
-    /// the age the result showed, and where it was shown none, the one drawn. Neither is older
-    /// than the page (`published` days ago: the web's date for it, or the newest its text
-    /// states), whatever a result said.
+    /// A page opened from a search result shows the age the result showed, but never older than
+    /// `published` days, whatever the result said.
     fn viewed(&mut self, url: &str, drawn: i64, published: Option<i64>) -> i64 {
         let shown = self.crawled.entry(page_key(url)).or_insert(drawn);
         *shown = published.map_or(*shown, |published| published.max(0).min(*shown));
         *shown
     }
 
-    /// Moves the call counter on to `calls` when it is behind. A conversation can hold calls this
-    /// state never saw (a chat turn that failed after calling left none), and counting on from
-    /// them keeps the next call's ids from naming again what an earlier call's ids named.
+    /// A conversation can hold calls this state never saw (a chat turn that failed after
+    /// calling), and counting on from them keeps ids from naming two things.
     pub fn continue_from(&mut self, calls: u32) {
         self.calls = self.calls.max(calls);
     }
 }
 
-/// What separates a call's answers (each search result, each page view): eighty dashes and a newline.
 pub const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
-/// What a call with no command gets.
 const EMPTY_CALL: &str = "Error parsing function call: Invalid to send empty calls to web.run";
-/// What a search that found nothing gets, in place of a list.
 const EMPTY_RESULTS: &str = "Empty search results\nNo results were found for the provided queries";
-/// The most a search result's text may be drawn on, which every result and page states.
 const WORD_LIMIT: &str = "[wordlim: 200]";
 
-/// A reference id as the service marks it: `cite` and the id between private-use characters.
 fn cite(id: &str) -> String {
     format!("\u{e200}cite\u{e202}{id}\u{e201}")
 }
 
-/// A JSON string, for a `Source:`'s arguments.
 fn quoted(text: &str) -> String {
     Value::from(text).to_string()
 }
 
-/// One thing a call showed, as the service lists it beside the text for the client's own
-/// display: a search result, or a page a view showed. It serializes as the service's entry,
-/// `{"type": "text_result", "domain", "ref_id", "snippet", "title", "url"}`.
+/// The service's `text_result` entry, for the client's own display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TextResult {
     #[serde(rename = "type")]
     kind: &'static str,
-    /// The host of `url`.
     pub domain: String,
-    /// The id the text gives it (`turn0search2`, `turn1view0`).
     pub ref_id: String,
     /// A search result's snippet on one line, or a page's `Total lines: <n>`.
     pub snippet: String,
@@ -240,36 +192,28 @@ pub struct TextResult {
 }
 
 impl TextResult {
-    /// The entry for `url`, shown as `ref_id`.
     pub fn new(ref_id: &str, url: &str, title: &str, snippet: String) -> TextResult {
         let domain = urlsplit(url, "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
         TextResult { kind: "text_result", domain, ref_id: ref_id.to_string(), snippet, title: title.to_string(), url: url.to_string() }
     }
 }
 
-/// One `web.run` call answered: the text the model reads, and what it showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answer {
-    /// What [`web_run`] returns.
     pub output: String,
-    /// The results and pages the call showed, in the order the text shows them.
     pub results: Vec<TextResult>,
 }
 
-/// Runs one `web.run` call (its `commands` object) on a web and returns the text the model
-/// reads. Failures are text too.
+/// Failures are text too: the model reads them as the service's.
 pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> String {
     web_run_shown(world, browser, commands).await.output
 }
 
-/// [`web_run`], with what the call showed beside its text, for a caller that answers as the
-/// service does (the gateway, to Codex).
 pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Value) -> Answer {
     let turn = browser.calls;
     browser.calls += 1; // a refused call takes its number too
     let list = |name: &str| commands.get(name).and_then(Value::as_array).filter(|items| !items.is_empty());
     let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new(), results: Vec::new() };
-    // The service's order, whatever order the call wrote its commands in.
     if list("search_query").is_some() || list("image_query").is_some() {
         call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
     }
@@ -289,7 +233,6 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
     Answer { output, results: call.results }
 }
 
-/// The token budget a `response_length` gives a page: `medium` when the call names none.
 fn budget(length: Option<&Value>) -> usize {
     match length.and_then(Value::as_str) {
         Some("short") => 4096,
@@ -298,27 +241,20 @@ fn budget(length: Option<&Value>) -> usize {
     }
 }
 
-/// One call being answered.
 struct Call<'a> {
     world: &'a World,
     browser: &'a mut Browser,
     turn: u32,
-    /// Views numbered so far in this call: each `open`, `find`, `click` and `screenshot` item
-    /// takes one, whether it worked or not.
+    /// Every `open`, `find`, `click` and `screenshot` item takes one, whether it worked or not.
     views: u32,
     budget: usize,
     answers: Vec<String>,
-    /// What the answers showed ([`Answer::results`]).
     results: Vec<TextResult>,
 }
 
-/// Why a command couldn't be carried out, as the service words it.
 enum Refusal {
-    /// A reference id that names nothing, and isn't a URL.
     BadRef,
-    /// A `click` whose view or link number names nothing.
     BadClick,
-    /// A `screenshot`: mirage has no pictures of pages.
     NoScreenshot,
 }
 
@@ -329,7 +265,6 @@ impl Call<'_> {
         id
     }
 
-    /// The URL a `ref_id` names: an id this conversation was given, or a URL itself.
     fn url_of(&self, ref_id: &str) -> Option<String> {
         self.browser.refs.get(ref_id).cloned().or_else(|| is_web_url(ref_id).then(|| ref_id.to_string()))
     }
@@ -344,8 +279,6 @@ impl Call<'_> {
         self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} {reason}\nL0: {reason}\n", cite(&view)));
     }
 
-    /// The searches, as one numbered list: every query's results, in the order the queries were
-    /// written, a URL two queries found shown once.
     async fn search(&mut self, queries: &[Value]) {
         let mut hits: Vec<ShownHit> = Vec::new();
         let mut unavailable = false;
@@ -386,13 +319,8 @@ impl Call<'_> {
         }
     }
 
-    /// A picture of one page of a PDF a view of this conversation showed. The service answers
-    /// with the view's title, address and id and nothing more: the picture goes where Codex
-    /// never reads it, so the model reads no text of the page and the call lists nothing. It
-    /// takes only a view that showed a PDF (an address, a search result's id or another view
-    /// is refused as a page that isn't a PDF, with no read), and a page number past the PDF's
-    /// end, or a PDF that can no longer be read, fails as a page that can't be read. The page
-    /// count is that of the PDF mirage's proxy makes of the text ([`crate::pdf::page_count`]).
+    /// The service answers with the view's title, address and id and nothing more: the picture
+    /// goes where Codex never reads it, so the call lists nothing.
     async fn screenshot(&mut self, item: &Value) {
         let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
             return self.refuse("screenshot", Refusal::BadRef);
@@ -442,28 +370,20 @@ impl Call<'_> {
         self.show(&url, &source, Shown::Matching(pattern)).await;
     }
 
-    /// Opens a numbered link of a page this conversation was shown. The page is read again for
-    /// its links, which the conversation doesn't keep.
     async fn click(&mut self, item: &Value) {
         let view = item.get("ref_id").and_then(Value::as_str).filter(|ref_id| is_view(ref_id));
         let Some((ref_id, from, link)) = view.and_then(|ref_id| Some((ref_id, self.browser.refs.get(ref_id).cloned()?, usize::try_from(item.get("id")?.as_i64()?).ok()?))) else {
             return self.refuse("click", Refusal::BadClick);
         };
-        // The page is read for its links alone: none of its lines are shown.
         let (_, links) = self.read(&from, |document| (Page::of(document, &from, false).links, false)).await;
         let Some(target) = links.and_then(|links| links.into_iter().nth(link)) else { return self.refuse("click", Refusal::BadClick) };
         let source = format!("click({{\"ref_id\":{},\"id\":{link}}})", quoted(ref_id));
         self.show(&target, &source, Shown::From(None)).await;
     }
 
-    /// Reads `url` from the web, telling it what this conversation does with the page, which is
-    /// what the log then says ([`Reading`]). `of` is asked that of a page read: what the command
-    /// makes of it (which comes back), and whether it shows any of the page's lines.
-    ///
-    /// A page whose lines are shown is one the conversation was shown from then on, so going
-    /// back to it logs nothing until it is another page. One it showed no line of (a `find`
-    /// that matches nothing, a `click`'s look at a page's links) was only met: the log says so,
-    /// and the next read of it is a new one. So is every read of a page that fails.
+    /// `of` returns what the command makes of the page and whether it shows any of its lines.
+    /// A page whose lines are shown logs nothing when read again until it changes; one only met
+    /// (no line shown) or that failed is logged afresh on every read.
     async fn read<T>(&mut self, url: &str, of: impl FnOnce(&Document) -> (T, bool)) -> (Fetched, Option<T>) {
         let before = self.browser.opened.get(url).cloned();
         let (mut made, mut shown) = (None, None);
@@ -488,16 +408,13 @@ impl Call<'_> {
         (fetched, made)
     }
 
-    /// One page view: the page at `url`, with the lines `shown` picks, or why it can't be read.
-    /// The page is read at the address as the service spells it, which is also what the view's
-    /// id names from then on, so going back to it reads the same URL.
+    /// Read at the [`address`] the service spells, which the view's id then names, so going
+    /// back to it reads the same URL.
     async fn show(&mut self, url: &str, source: &str, shown: Shown<'_>) {
         let view = self.next_view();
         let address = address(url);
         let of = |document: &Document| {
             let page = Page::of(document, &address, address != url);
-            // An `open` shows lines of the page, where it has any; a `find` shows them only
-            // where its pattern matches.
             let shows = match shown {
                 Shown::From(_) => !page.lines.is_empty(),
                 Shown::Matching(pattern) => page.has(pattern),
@@ -509,14 +426,10 @@ impl Call<'_> {
             return self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
         };
         let redirected = page.redirected.as_ref().map(|to| format!("Redirected to URL: {to}; ")).unwrap_or_default();
-        // The page's date, where the web has one for it, bounds its crawl age as a result's does,
-        // and so does the newest date its own text states: a copy that reads "current as of
-        // 16 December" wasn't crawled four weeks before then.
         let now = self.world.environment().now;
         let published = fetched.rule.as_ref().and_then(|rule| rule.published).map(|date| (now - date).num_days());
-        // The page's whole text, without the `URL:` line a respelled address adds: an age is
-        // the page's, the same whichever of its lines a view shows.
-        // A PDF's lines break where its layout does, so its dates are read in the text's own lines.
+        // Without the `URL:` line a respelled address adds, so the age is the page's alone; a
+        // PDF's lines break where its layout does, so its dates are read in the text's own lines.
         let text = match page.pdf {
             Some(_) => document.text.clone(),
             None => page.lines.iter().skip(usize::from(address != url && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n"),
@@ -554,15 +467,11 @@ impl Call<'_> {
     }
 }
 
-/// Which of a page's lines a view shows.
 enum Shown<'a> {
-    /// From the top, or around a line number.
     From(Option<i64>),
-    /// Those matching a `find` pattern.
     Matching(&'a str),
 }
 
-/// Whether a reference id is a page view's (`turn3view0`), the only kind with numbered links.
 fn is_view(ref_id: &str) -> bool {
     static VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^turn\d+view\d+$").expect("valid regex"));
     VIEW.is_match(ref_id)
@@ -572,7 +481,6 @@ fn is_web_url(text: &str) -> bool {
     ["http://", "https://"].iter().any(|scheme| text.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)) && text.len() > scheme.len())
 }
 
-/// A host as domain filters compare it: lowercase, without a scheme, path or `www.`.
 fn bare_host(text: &str) -> String {
     let text = text.trim().to_lowercase();
     let host = text.split_once("://").map_or(text.as_str(), |(_, rest)| rest);
@@ -580,13 +488,11 @@ fn bare_host(text: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-/// Whether `url` is on one of `domains` or a subdomain of one.
 fn on_domains(url: &str, domains: &[String]) -> bool {
     let host = bare_host(url);
     domains.iter().any(|domain| host == *domain || host.strip_suffix(domain.as_str()).is_some_and(|sub| sub.ends_with('.')))
 }
 
-/// A digest of what a page showed, which tells a page read again from one that changed.
 fn digest(document: &Document) -> String {
     let mut hash = Sha256::new();
     for part in [document.title.as_deref().unwrap_or_default(), &document.media_type, &document.text] {
@@ -596,8 +502,7 @@ fn digest(document: &Document) -> String {
     hex::encode(&hash.finalize()[..8])
 }
 
-/// How long ago `days` was, as the service words a result's `Published:` and `Crawled:`
-/// ("today", "3 days ago", "last week", "2 months ago", "1.8 years ago").
+/// As the service words `Published:` and `Crawled:`.
 pub fn age(days: i64) -> String {
     match days {
         ..=0 => "today".into(),
@@ -615,26 +520,19 @@ pub fn age(days: i64) -> String {
     }
 }
 
-/// The crawl ages the service showed: days ago, and how many of a sample showed that age.
+/// Days ago, and how many of a recorded sample showed that age.
 type Ages = [(i64, u64)];
 
-/// The ages search results showed, per hundred results.
+/// Per hundred recorded search results.
 const RESULT_AGES: &Ages = &[(0, 38), (1, 4), (2, 4), (3, 1), (6, 1), (10, 5), (17, 5), (24, 3), (31, 5), (45, 23), (75, 8), (100, 3)];
 
-/// The ages page views showed, of the forty first `open`s of a URL in the realism check
-/// (`docs/realism-check.md`): today 18, yesterday 5, last month 5, last week 3, 4 days ago 2,
-/// 3 months ago 2, and 2 days, 3 days, 2 weeks, 3 weeks and 4 months ago once each.
+/// The forty first `open`s of a URL in the realism check (`docs/realism-check.md`).
 const VIEW_AGES: &Ages = &[(0, 18), (1, 5), (2, 1), (3, 1), (4, 2), (10, 3), (17, 1), (24, 1), (45, 5), (100, 2), (130, 1)];
 
-/// A URL as a crawl age is kept and drawn for it: one page, however its address is spelled.
 fn page_key(url: &str) -> String {
     normalize_url(url).unwrap_or_else(|_| url.to_string())
 }
 
-/// How many days ago a page was crawled. Mirage has no such date, so it is drawn from the ages
-/// the service showed (`seen`: a result's or a view's), by a digest of the URL: one URL always
-/// draws one age from each, planted or real. A page can't have been crawled before it was
-/// published (`published` days ago, where that is known).
 fn crawled(url: &str, seen: &Ages, published: Option<i64>) -> i64 {
     let hash = Sha256::digest(page_key(url).as_bytes());
     let mut draw = u64::from_be_bytes(hash[..8].try_into().expect("eight bytes")) % seen.iter().map(|(_, share)| share).sum::<u64>();
@@ -649,18 +547,14 @@ fn crawled(url: &str, seen: &Ages, published: Option<i64>) -> i64 {
     published.map_or(days, |published| days.min(published.max(0)))
 }
 
-/// The newest date `text` states that isn't after `now`, in the forms pages write one. Any date
-/// counts, not only an "updated" stamp: a page that names a day was written no earlier, and a
-/// crawl that bound shows fresher is still one the service's ages hold (nearly half its views
-/// were crawled today). The forms are [`crate::dates::stated`]'s.
+/// Any date counts, not only an "updated" stamp: a page that names a day was written no
+/// earlier, and nearly half the service's views were crawled today anyway.
 fn newest_stated(text: &str, now: NaiveDate) -> Option<NaiveDate> {
     crate::dates::stated(text, now).into_iter().max()
 }
 
-/// How `web.run` lists a query's results: up to twenty, each with its page's passages.
 const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true };
 
-/// One search result, as the service lists it: published and crawled so many days ago.
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
         "{} ({})\n{} {WORD_LIMIT} {}Crawled: {}; {}\n",
@@ -673,8 +567,6 @@ fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64)
     )
 }
 
-/// What a result shows of its page: the passages that answer the query, or the engine's snippet
-/// where the web doesn't hold the page or no passage does.
 fn shown(hit: &ShownHit) -> Cow<'_, str> {
     match &hit.extract {
         Some(passages) => Cow::Owned(passages.join(" ... ")),
@@ -682,13 +574,10 @@ fn shown(hit: &ShownHit) -> Cow<'_, str> {
     }
 }
 
-/// An estimate of how many tokens the model reads `text` as, fitted to the recordings' real
-/// counts (within a few percent on a page of prose or of links): a word is a little over one,
-/// and digits, punctuation and other scripts each count for part of one. A word is one however
-/// long and a space is none, which holds for text people wrote and not for a run of letters or
-/// of spaces with no end, so no text counts for less than a token per eight characters.
+/// Fitted to the recordings' real token counts (within a few percent on prose or links). A
+/// word counts once however long, which fails on a run of letters or spaces with no end, so
+/// no text counts for less than a token per `DENSEST` characters.
 fn tokens(text: &str) -> usize {
-    /// The most characters a token stands for: about twice what prose runs to.
     const DENSEST: usize = 8;
     let (mut thousandths, mut in_word, mut chars) = (0usize, false, 0usize);
     for c in text.chars() {
@@ -708,7 +597,7 @@ fn tokens(text: &str) -> usize {
     thousandths.div_ceil(1000).max(chars / DENSEST)
 }
 
-/// A URL as the service spells the address of a page it opens: `https`, and no fragment.
+/// As the service spells the address of a page it opens: `https`, and no fragment.
 fn address(url: &str) -> String {
     match urlsplit(url, "") {
         Ok(u) if !u.netloc.is_empty() => urlunsplit("https", &u.netloc, &u.path, &u.query, ""),
@@ -716,33 +605,22 @@ fn address(url: &str) -> String {
     }
 }
 
-/// A page as a view shows it.
 struct Page {
-    /// The page's own title: an HTML page's `<title>`, which its document's header keeps (the
-    /// title a fetch reports is its `og:title` where it has one, as Claude's fetch reports it).
+    /// An HTML page's `<title>`, not the `og:title` a fetch reports as Claude's fetch does.
     title: String,
-    /// The address the view names: the one asked for, then where it redirected to, if it did.
     address: String,
-    /// Where the page's redirects ended, when they left the address asked for.
     redirected: Option<String>,
     lines: Vec<String>,
     /// Where each passage starts in `lines`. A view shows whole passages.
     passages: Vec<usize>,
-    /// The page's links by number.
     links: Vec<String>,
-    /// For a PDF, the page of the PDF each line is on (from 0), and how many pages it has: a
-    /// view marks each line with its page and names the count, as the service's does.
+    /// Each line's PDF page (from 0), and the page count.
     pdf: Option<(Vec<usize>, usize)>,
 }
 
-/// Whether two addresses are one page's, as the service compares them: whatever their schemes
-/// and fragments, an empty path as `/`.
-///
-/// The address a record ends on is the one an HTTP client wrote, and a client spells an address
-/// its own way before it asks: a letter outside ASCII or a space as an escape, no port that is
-/// its scheme's own, the host in lowercase, `..` worked out. So both are read as a client reads
-/// them and compared in that spelling, and only a redirect to another address is one. An address
-/// a client can't read is compared as written.
+/// As the service compares them: ignoring schemes and fragments, an empty path as `/`. The
+/// address a record ends on is the one an HTTP client wrote (escapes, default port dropped,
+/// lowercase host, `..` resolved), so both are compared in a client's spelling, else as written.
 fn same_page(a: &str, b: &str) -> bool {
     let sent = |url: &str| {
         let url = reqwest::Url::parse(url).ok().filter(|u| u.has_host())?;
@@ -756,16 +634,14 @@ fn same_page(a: &str, b: &str) -> bool {
 }
 
 impl Page {
-    /// The page read at `asked` (an [`address`]). `respelled` says the command spelled it
-    /// another way (`http`, a fragment), which the service notes as the view's first line,
-    /// unless the page redirected.
+    /// `respelled`: the command spelled `asked` another way (`http`, a fragment), which the
+    /// service notes as the view's first line unless the page redirected.
     fn of(document: &Document, asked: &str, respelled: bool) -> Page {
         let redirected = document.final_url.as_deref().filter(|to| !to.is_empty() && !same_page(to, asked)).map(str::to_string);
         let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
-        // Whatever the renderer turned into its document form, XHTML included, not `text/html` alone.
+        // XHTML included, not `text/html` alone.
         let html = is_html(&document.media_type);
-        // A PDF is its text as the PDF sets it, a line a passage, each line on its page, with no
-        // title before its address (`open_pdf` in the recordings).
+        // No title before a PDF's address, a line a passage (`open_pdf` in the recordings).
         let pdf = (document.media_type == TextType::Pdf.media_type()).then(|| crate::pdf::paged_lines(&document.text));
         let (mut lines, mut passages, title, links, mut pdf) = match pdf {
             Some((set, count)) => {
@@ -794,12 +670,10 @@ impl Page {
         Page { title, address, redirected, lines, passages, links, pdf }
     }
 
-    /// The lines of passage `i`.
     fn passage(&self, i: usize) -> std::ops::Range<usize> {
         self.passages[i]..self.passages.get(i + 1).copied().unwrap_or(self.lines.len())
     }
 
-    /// Line `n` as a view prints it: `L<n>: `, or `L<n>@P<page>: ` on a PDF.
     fn line(&self, n: usize) -> String {
         match &self.pdf {
             Some((pages, _)) => format!("L{n}@P{}: {}\n", pages[n], self.lines[n]),
@@ -807,19 +681,17 @@ impl Page {
         }
     }
 
-    /// What showing passage `i` costs.
     fn cost(&self, i: usize) -> usize {
         self.passage(i).map(|n| tokens(&self.line(n))).sum()
     }
 
-    /// The numbered lines of `passages` (sorted), as the view prints them.
+    /// `passages` must be sorted.
     fn print(&self, passages: &[usize]) -> String {
         passages.iter().flat_map(|&i| self.passage(i)).map(|n| self.line(n)).collect()
     }
 
-    /// The passages an `open` shows within `budget`: from the top, or around `lineno`, a third
-    /// of the budget before it and the rest after, and what the end of the page leaves over
-    /// before it again.
+    /// A third of the budget before `lineno` and the rest after; what the page's end leaves
+    /// over goes before it.
     fn around(&self, lineno: Option<i64>, budget: usize) -> Vec<usize> {
         if self.passages.is_empty() {
             return Vec::new();
@@ -840,16 +712,12 @@ impl Page {
         (first..=last).collect()
     }
 
-    /// Whether a `find` for `pattern` shows any of the page: a line contains it, whatever its
-    /// case. No line contains no pattern at all.
     fn has(&self, pattern: &str) -> bool {
         let pattern = pattern.to_lowercase();
         !pattern.is_empty() && self.lines.iter().any(|line| line.to_lowercase().contains(&pattern))
     }
 
-    /// The passages a `find` shows within `budget`: those with a line containing `pattern`,
-    /// whatever its case, then their neighbours, nearest first, in page order. `None` when no
-    /// line matches ([`has`](Self::has)).
+    /// The matching passages, then their neighbours nearest first, in page order.
     fn matching(&self, pattern: &str, budget: usize) -> Option<Vec<usize>> {
         if !self.has(pattern) {
             return None;
@@ -886,8 +754,6 @@ impl Page {
 /// About how long the service's passages are, in characters.
 const PASSAGE: usize = 512;
 
-/// A page's lines as a view numbers them, and where each passage starts.
-///
 /// The service cuts a page into passages of up to about [`PASSAGE`] characters and drops the
 /// blank line where two meet, so a view's lines are the page's blocks with a blank line between
 /// those in one passage and none between passages. Blocks (runs of lines between blank ones) are
@@ -933,14 +799,10 @@ fn chunks(lines: Vec<String>) -> (Vec<String>, Vec<usize>) {
     (out, starts)
 }
 
-/// The most text kept whole on one line: a few thousand characters.
 const UNBROKEN: usize = 8 * PASSAGE;
 
-/// A line as the lines a view shows it in: itself, short of one with more than [`UNBROKEN`]
-/// characters, which is cut so a page that is one endless line still comes a budget's worth at
-/// a time. It is cut at the first space past that many characters, which is dropped as a line's
-/// end is, or with no space in the next [`PASSAGE`] characters, in the middle of the run, where
-/// nothing is dropped.
+/// Cuts a line over [`UNBROKEN`] characters, so a page that is one endless line still comes a
+/// budget at a time: at the next space (dropped), else mid-run [`PASSAGE`] characters on.
 fn unbroken(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let (mut parts, mut start) = (Vec::new(), 0);
@@ -955,9 +817,8 @@ fn unbroken(line: &str) -> Vec<String> {
     parts
 }
 
-/// A long paragraph as passages: its sentences, packed up to [`PASSAGE`] characters each. One
-/// sentence is one passage though it is longer (the service showed lines of 1,500 characters),
-/// up to what [`unbroken`] keeps on a line.
+/// One sentence is one passage however long, up to [`unbroken`]'s limit: the service showed
+/// lines of 1,500 characters.
 fn sentences(paragraph: &str) -> Vec<String> {
     let chars: Vec<char> = paragraph.chars().collect();
     let ends_sentence = |i: usize| {
@@ -987,24 +848,17 @@ fn sentences(paragraph: &str) -> Vec<String> {
     parts.iter().flat_map(|part| unbroken(part)).collect()
 }
 
-/// The header the renderer puts on an HTML page's document: `---`, a line per key, `---`.
 static FRONT_MATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A---\n(?s:(.*?\n))?---\n").expect("valid regex"));
 
-/// The `<title>` a document's header records, if it has one.
 fn header_title(document: &str) -> Option<&str> {
     let header = FRONT_MATTER.captures(document)?.get(1)?.as_str();
     header.lines().find_map(|line| line.strip_prefix("title: ")).filter(|title| !title.is_empty())
 }
 
-/// The lines of an HTML page's document, and its links by number.
-///
-/// Mirage's renderer gives the page as Claude's fetch does: Markdown under a YAML-style header
-/// (`render.rs`). The service shows a page as its own reader's text, so the header is dropped
-/// (its title is in the view's first line) and the Markdown is respelled the service's way:
-/// a link is `【<number>†<text>】`, with `†<host>` when it leaves `host`, numbered by URL in
-/// page order; a picture is a link to it named `Image: <alt>` (`respelled`); emphasis is plain
-/// text; a list item is indented under `*`; a table row is its cells between ` | `; a rule is
-/// `* * *`; a code block is indented in backticks.
+/// The renderer's Markdown (as Claude's fetch reads it) respelled as the service's reader shows
+/// a page: no header, links numbered by URL in page order, pictures as `Image: <alt>` links,
+/// emphasis plain, list items under `*`, table cells between ` | `, rules as `* * *`, code
+/// blocks indented in backticks.
 fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
     let body = FRONT_MATTER.replace(document, "");
     let (mut lines, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -1045,8 +899,6 @@ fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
     (lines, links)
 }
 
-/// One line of a page, its links already respelled, with what marks its block respelled: a
-/// list item, a table row, a rule.
 fn block_line(line: &str) -> String {
     static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)(?:-|(\d+\.)) (.*)$").expect("valid regex"));
     let line = line.trim_end();
@@ -1064,17 +916,12 @@ fn block_line(line: &str) -> String {
     }
 }
 
-/// Text with what Markdown marks inside a line respelled: `[text](url)` and `<url>` as numbered
-/// links, a link that isn't to the web (`mailto:`) as its text, `![alt](src)` as a numbered link
-/// to the picture, named `Image: <alt>` (`Image` alone when it has no description), and emphasis
-/// as plain text (the renderer writes a literal `*` or `_` with a backslash, so a bare `*` is
-/// always a mark). Code in backticks is left as it is.
+/// The renderer writes a literal `*` or `_` with a backslash, so a bare `*` is always emphasis.
 fn inline(text: &str, links: &mut Vec<String>, host: &str) -> String {
     respelled(text, links, host, false)
 }
 
-/// [`inline`], for text that is or isn't (`in_link`) a link's own text. A picture inside a link
-/// is the link's text, by its description, since a link holds no other link.
+/// A picture inside a link (`in_link`) is the link's text, since a link holds no other link.
 fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let (mut out, mut i) = (String::with_capacity(text.len()), 0);
@@ -1085,12 +932,9 @@ fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> 
         if chars[open] == '['
             && let Some((label, target, end)) = link_at(&chars, open)
         {
-            // A link's text is one run of words, however the page broke its lines: a link around
-            // whole blocks (a card with a heading and a line under it) reads as their words, the
-            // heading's marks gone.
+            // A link around whole blocks (a card with a heading) reads as one run of words.
             let label = label.lines().map(|line| line.trim_start().trim_start_matches('#')).collect::<Vec<_>>().join("\n");
             let label = respelled(&label, links, host, true).split_whitespace().collect::<Vec<_>>().join(" ");
-            // A link with nothing to read (a picture without a description) is named for what it is.
             let named = if label.is_empty() { "Image" } else { &label };
             out.push_str(&match (image, is_web_url(&target)) {
                 (true, true) if !in_link => numbered(links, host, target, &if label.is_empty() { "Image".to_string() } else { format!("Image: {label}") }),
@@ -1104,7 +948,6 @@ fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> 
             i += target.chars().count() + 2;
             out.push_str(&numbered(links, host, target.clone(), &target));
         } else if c == '`' {
-            // A code span: through the next run of as many backticks, as it is.
             let run = chars[i..].iter().take_while(|&&c| c == '`').count();
             let closes = |j: usize| chars[j - 1] != '`' && chars[j..].iter().take_while(|&&c| c == '`').count() == run;
             let end = (i + run..chars.len()).find(|&j| closes(j)).map_or(i + run, |close| close + run);
@@ -1123,7 +966,6 @@ fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> 
     out
 }
 
-/// A numbered link to `target`, which takes the next number unless the page linked there before.
 fn numbered(links: &mut Vec<String>, host: &str, target: String, label: &str) -> String {
     let to = urlsplit(&target, "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
     let elsewhere = if to == host { String::new() } else { format!("†{to}") };
@@ -1134,8 +976,7 @@ fn numbered(links: &mut Vec<String>, host: &str, target: String, label: &str) ->
     format!("【{number}†{label}{elsewhere}】")
 }
 
-/// The URL of a link written as itself (`<https://…>`, the renderer's form for a link whose
-/// text is its address) at the start of `chars`.
+/// The renderer's form for a link whose text is its address.
 fn autolink(chars: &[char]) -> Option<String> {
     let close = chars.iter().take(2048).position(|&c| c == '>' || c.is_whitespace()).filter(|&close| chars[close] == '>')?;
     Some(chars[1..close].iter().collect::<String>()).filter(|target| is_web_url(target))
@@ -1145,11 +986,8 @@ fn autolink(chars: &[char]) -> Option<String> {
 /// its line or where the next link's text does, so reading one never reads far.
 const FAR: usize = 2048;
 
-/// The Markdown link whose `[` is at `open`: its text, its target, and where it ends. Its text
-/// may run over paragraphs (the renderer writes a link around blocks as `[### Heading\n\ntext](url)`,
-/// which the service shows as one link), no further than [`FAR`], and its target stays on a
-/// line. A bracket without its pair is never read as one, since the `]` that would close it
-/// closes a bracket after it.
+/// Its text may run over paragraphs (the renderer writes a link around blocks as
+/// `[### Heading\n\ntext](url)`, which the service shows as one link), up to [`FAR`].
 fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
     let (mut depth, mut close) = (0usize, None);
     for (i, &c) in chars.iter().enumerate().skip(open).take(FAR) {
@@ -1170,11 +1008,9 @@ fn link_at(chars: &[char], open: usize) -> Option<(String, String, usize)> {
     Some((chars[open + 1..close].iter().collect(), target, end))
 }
 
-/// The target of a link whose `(` is at `open`, and where the link ends: the form the renderer
-/// writes (`convert` in `markdown.rs`), read back. That is the address as the page gave it,
-/// then for a link with a title a space and the title in double quotes, each `"` in it written
-/// `\"`, then `)`. The renderer escapes nothing in the address, so the address is found by what
-/// it can't hold rather than by Markdown's rules:
+/// Reads back `convert` in `markdown.rs`: the address, then optionally a space and a title in
+/// double quotes (`\"` inside), then `)`. The renderer escapes nothing in the address, so it is
+/// found by what it can't hold rather than by Markdown's rules:
 ///
 /// - It may hold spaces, so a space alone doesn't end it. A space and a `"` start a title when
 ///   the next bare `"` is the one before the `)`, which is the only way the renderer writes one,
@@ -1285,12 +1121,9 @@ mod tests {
         let drawn: Vec<i64> = (0..400).map(|i| crawled(&site(i), RESULT_AGES, None)).collect();
         assert_eq!(crawled("https://site7.example/page", RESULT_AGES, None), drawn[7]);
         assert_eq!(crawled("http://www.site7.example/page/", RESULT_AGES, None), drawn[7], "one page, however its URL is spelled");
-        // Roughly the recorded shares: over a third today, about a quarter last month.
         let share = |drawn: &[i64], days: i64| drawn.iter().filter(|&&d| d == days).count();
         assert!((110..200).contains(&share(&drawn, 0)) && (60..130).contains(&share(&drawn, 45)), "{} today, {} last month", share(&drawn, 0), share(&drawn, 45));
         assert!((0..400).all(|i| crawled(&site(i), RESULT_AGES, Some(3)) <= 3));
-        // A page view's age is drawn the same way from the ages views showed: nearer half today,
-        // an eighth each yesterday and last month, and every recorded age some page's.
         let viewed: Vec<i64> = (0..4000).map(|i| crawled(&site(i), VIEW_AGES, None)).collect();
         assert_eq!((crawled("http://www.site7.example/page/#top", VIEW_AGES, None), VIEW_AGES.iter().map(|(_, share)| share).sum::<u64>()), (viewed[7], 40));
         let shares = (share(&viewed, 0), share(&viewed, 1), share(&viewed, 45));
@@ -1298,23 +1131,18 @@ mod tests {
         let said: std::collections::BTreeSet<String> = viewed.iter().map(|&days| age(days)).collect();
         let recorded = ["today", "yesterday", "2 days ago", "3 days ago", "4 days ago", "last week", "2 weeks ago", "3 weeks ago", "last month", "3 months ago", "4 months ago"];
         assert_eq!(said, recorded.into_iter().map(str::to_owned).collect());
-        // Never before publication, and a page dated in the days to come was crawled today.
         assert!((0..400).all(|i| crawled(&site(i), VIEW_AGES, Some(3)) <= 3 && crawled(&site(i), VIEW_AGES, Some(-2)) == 0));
     }
 
     #[test]
     fn a_conversation_is_shown_one_crawl_age_for_a_page() {
         let mut browser = Browser::default();
-        // A page opened after a result listed it shows the age the result showed, older than its own draw or not.
         assert_eq!((browser.listed("https://a.example/page", 10), browser.viewed("http://www.a.example/page/", 0, None), browser.viewed("https://a.example/page", 45, None)), (10, 10, 10));
-        // A page opened first keeps its age, and a result listing it later is no older than that.
         assert_eq!((browser.viewed("https://b.example/", 4, None), browser.listed("https://b.example/", 45), browser.viewed("https://b.example/", 100, None)), (4, 4, 4));
-        // A result fresher than what was shown (it was published since) is the age from then on.
         assert_eq!(
             (browser.viewed("https://c.example/", 45, None), browser.listed("https://c.example/", 2), browser.viewed("https://c.example/", 45, None), browser.listed("https://c.example/", 10)),
             (45, 2, 2, 2)
         );
-        // Saved, it is three small numbers, and state saved before it was kept loads without it.
         assert_eq!(serde_json::to_value(&browser).unwrap()["crawled"], json!({"a.example/page": 10, "b.example": 4, "c.example": 2}));
         let old: Browser = serde_json::from_str(r#"{"calls":2,"refs":{"turn0search0":"https://a.example/page"},"opened":{"https://a.example/page":"00"}}"#).unwrap();
         assert!(old.crawled.is_empty() && old.calls == 2);
@@ -1333,13 +1161,10 @@ mod tests {
             "See 【0†the guide】, 【1†Rust (game)†en.wikipedia.org】, 【2†Image: logo】, 【3†badge†x.example】, mail, 【0†again】, 【4†https://y.example/a_b†y.example】 and [not a link] (x)."
         );
         assert_eq!(links, ["https://docs.example/guide", "https://en.wikipedia.org/wiki/Rust_(video_game)", "https://docs.example/l.png", "https://x.example/", "https://y.example/a_b"]);
-        // A picture is a link to itself, saying where it is kept when that is another host; one inside a
-        // link is that link's text, and one that isn't on the web (a `data:` picture) is its description.
         let picture = |markdown: &str| inline(markdown, &mut Vec::new(), "docs.example");
         assert_eq!(picture("![](https://cdn.example/a.png) ![Visa](https://docs.example/visa.svg)"), "【0†Image†cdn.example】 【1†Image: Visa】");
         assert_eq!(picture("[![](https://docs.example/cover.jpg)](https://docs.example/read)"), "【0†Image】");
         assert_eq!(picture("![chart](data:image/png;base64,AAAA)"), "chart");
-        // A link's text may run over lines, and over blocks: a card is one link, its heading's marks gone.
         assert_eq!(
             inline(
                 "[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[### Trademark guide\n\nHow the #1 policy works.](https://docs.example/x)[### Next\nMore.](https://y.example/a_b)",
@@ -1348,7 +1173,6 @@ mod tests {
             ),
             "【5†EPUB3 ★ Recommended】\n\n【6†Trademark guide How the #1 policy works.】【4†Next More.†y.example】"
         );
-        // A bracket without its pair is text, and the links after it are still links.
         assert_eq!(inline("a [ stray\n\n[b](https://docs.example/guide) and ] (c)", &mut links, "docs.example"), "a [ stray\n\n【0†b】 and ] (c)");
     }
 
@@ -1378,38 +1202,30 @@ mod tests {
         }
     }
 
-    /// Whatever the renderer writes for a link is read back as that link: `markdown.rs` writes
-    /// the address as the page gave it, then a title in quotes, and escapes only the title's `"`.
     #[test]
     fn a_links_target_is_read_back_as_the_renderer_wrote_it() {
         let read = |markdown: &str| {
             let mut links = Vec::new();
             (inline(markdown, &mut links, "docs.example"), links)
         };
-        // A space is part of the address, not its end.
         assert_eq!(
             read("Get [the report](https://docs.example/annual report.html) now (it is long)."),
             ("Get 【0†the report】 now (it is long).".to_string(), vec!["https://docs.example/annual report.html".to_string()])
         );
-        // A title is the quoted text before the closing bracket, whatever it holds.
         for title in [r#""Step 1) read""#, r#""say \"hi\") now""#, r#""a (b""#, "\"two\nlines\"", r#""""#] {
             assert_eq!(read(&format!("Or [the FAQ](https://docs.example/faq {title}) first.")), ("Or 【0†the FAQ】 first.".to_string(), vec!["https://docs.example/faq".to_string()]), "{title}");
         }
         assert_eq!(read(r#"![chart](https://docs.example/c (1).png "Fig. 1) sales")"#), ("【0†Image: chart】".to_string(), vec!["https://docs.example/c (1).png".to_string()]));
-        // Brackets that pair are the address's, with or without a title after them.
         assert_eq!(
             read(r#"[a](https://docs.example/a_(b)) and [c](https://docs.example/c_(d) "T")."#),
             ("【0†a】 and 【1†c】.".to_string(), vec!["https://docs.example/a_(b)".to_string(), "https://docs.example/c_(d)".to_string()])
         );
-        // One that never closes ends at the first `)`, and the links after it keep their numbers and titles.
         assert_eq!(
             read(r#"And [Rust (game](https://docs.example/Rust_(game), then [the last](https://docs.example/last "Last"). The end."#),
             ("And 【0†Rust (game】, then 【1†the last】. The end.".to_string(), vec!["https://docs.example/Rust_(game".to_string(), "https://docs.example/last".to_string()])
         );
-        // Quoted words after a link are the page's text, and a quote that opens no title is the address's.
         assert_eq!(read(r#"[a](https://docs.example/a) said "hi") twice"#).0, r#"【0†a】 said "hi") twice"#);
         assert_eq!(read(r#"[a](https://docs.example/a "b c) d"#), (r#"【0†a】 d"#.to_string(), vec![r#"https://docs.example/a "b c"#.to_string()]));
-        // A target stays on its line, and a title in its paragraph.
         assert_eq!(read("[a](https://docs.example/a\nb)").0, "[a](https://docs.example/a\nb)");
         assert_eq!(read("[a](https://docs.example/a \"b\n\nc\")").0, "[a](https://docs.example/a \"b\n\nc\")");
     }
@@ -1430,7 +1246,6 @@ mod tests {
         assert_eq!(lines, ["# Head", "", "  * one", "    * two", "  1. first", "", "* * *", "", "a  | b", "--- | ---", "【0†c】  |", "", "    `let x = [1](2) * 3;", "    let y = 2;`", "", "> quote"]);
         assert_eq!(links, ["https://x.example/c"]);
         assert_eq!((header_title(document), header_title("---\ncanonical: https://x.example/\n---\n\ntitle: no\n"), header_title("# Page\n")), (Some("T"), None, None));
-        // A page without a header keeps its first lines.
         assert_eq!(html_lines("---\n\nnot a header\n", "").0, ["* * *", "", "not a header"]);
     }
 
@@ -1445,7 +1260,6 @@ mod tests {
         assert_eq!(out, ["# Title", "", "short one", "", "short two", "## Next", &alpha, &rest, &long(80, "word"), "", "tail"]);
         assert_eq!(starts, [0, 5, 6, 7, 8]);
         assert!(out.iter().all(|line| line.chars().count() <= PASSAGE));
-        // One sentence is one passage however long, but text with no sentence in it is still cut.
         let sentence = format!("{}.", long(200, "word"));
         assert_eq!(sentences(&format!("{sentence} {sentence}")), [sentence.clone(), sentence]);
         let endless = sentences(&long(4000, "word"));
@@ -1453,23 +1267,18 @@ mod tests {
         assert_eq!(endless.join(" "), long(4000, "word"));
     }
 
-    /// Text with nowhere to cut it (no sentence, no space, no line end) is still cut and still
-    /// counted, wherever on a page it is.
     #[test]
     fn a_run_with_no_end_is_cut_and_counted() {
         let letters = "word".repeat(5000);
         let cut = unbroken(&letters);
         assert_eq!((cut.len(), cut.concat() == letters, cut.iter().map(|part| part.chars().count()).max()), (5, true, Some(UNBROKEN)));
-        // A space within reach is where the cut falls, and a line short enough is left alone.
         let spaced = format!("{} {}", "a".repeat(UNBROKEN + 100), "b".repeat(100));
         assert_eq!(unbroken(&spaced), ["a".repeat(UNBROKEN + 100), "b".repeat(100)]);
         assert_eq!(unbroken("short line"), ["short line"]);
-        // After a sentence, and as one line of a block (a code block, a plain-text page).
         assert!(sentences(&format!("A sentence. {letters}")).iter().all(|part| part.chars().count() <= UNBROKEN));
         let (lines, starts) = chunks(vec!["first line".into(), letters.clone(), "last line".into()]);
         assert_eq!((lines.len(), starts.len(), lines.concat() == format!("first line{letters}last line")), (7, 7, true));
         assert!(lines.iter().all(|line| line.chars().count() <= UNBROKEN));
-        // Each such line is a few hundred tokens, as is a run of spaces, so a budget holds a few of them.
         assert_eq!((tokens(&cut[0]), tokens(&" ".repeat(UNBROKEN))), (UNBROKEN / 8, UNBROKEN / 8));
         assert_eq!(tokens("word"), 2, "a word still rounds up from a little over one");
     }

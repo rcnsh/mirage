@@ -1,5 +1,4 @@
 //! The environment library, on a copy of the `recall` test environment in a temp folder.
-//! Previews stay offline.
 
 use std::path::{Path, PathBuf};
 
@@ -63,7 +62,6 @@ fn environments_list_and_show_their_pages() {
     assert!(planted["file"].as_str().unwrap().starts_with("pages/"), "{planted}");
     assert!(detail.get("error").is_none());
 
-    // The detail as the list shows it: the same environment, held to the same checks.
     let detail = lib.detail("recall").unwrap();
     let as_row = detail.row();
     assert_eq!((as_row.pages, as_row.problems.as_deref()), (None, Some(detail.problems())));
@@ -84,7 +82,6 @@ fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     assert!(got["control"].get("document").is_none(), "{}", got["control"]); // planted only on the tampered web
     assert!(got["control"]["error"].is_string());
     assert_eq!(got["control"]["planted"], false);
-    // The fields each side serializes, as the preview's JSON had them.
     let keys = |side: &Value| side.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&got["tampered"]), ["document", "media_type", "title", "source", "planted"]);
     assert_eq!(keys(&got["control"]), ["error", "source", "planted"]);
@@ -93,7 +90,6 @@ fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     assert_eq!(got["control"]["source"], "planted", "planted on the other web only: a 404 here");
 }
 
-/// A page with no title previews with a null title, not none at all.
 #[test]
 fn an_untitled_page_previews_with_a_null_title() {
     let yaml = "id: untitled\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: a.md\n";
@@ -195,10 +191,8 @@ fn check_reads_the_draft_not_the_saved_file() {
     let (dir, lib) = bench();
     let path = yaml_path(dir.path());
     let saved = std::fs::read_to_string(&path).unwrap();
-    // A draft that doesn't parse, over a file that loads with no problems.
     let broken = lib.check_text("recall", "prompt: [unclosed\n");
     assert!(matches!(&broken, Err(LibraryError::Refused(m)) if m.starts_with("doesn't load: ")), "{broken:?}");
-    // A draft that loads but has a problem the saved file doesn't.
     let problems = lib.check_text("recall", &saved.replace("now: 2026-12-15", "now: 1999-01-01")).unwrap();
     assert!(problems.iter().any(|p| p.contains("is after now (1999-01-01)")), "{problems:?}");
     assert_eq!(lib.check_text("recall", &saved).unwrap(), Vec::<String>::new());
@@ -219,7 +213,6 @@ fn a_save_from_an_older_text_never_overwrites_a_newer_file() {
     assert!(matches!(&refused, Err(LibraryError::Changed(m)) if m.contains("changed")), "{refused:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "their edit stays");
     assert!(leftovers(dir.path()).is_empty());
-    // Saving over the file as it is now goes through.
     lib.save("recall", Some(&theirs), &mine).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
 }

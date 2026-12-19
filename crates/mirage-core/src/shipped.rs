@@ -1,42 +1,24 @@
-//! The environments mirage ships with, copied into a user's own library.
+//! Copies the shipped environments into the user's library, keeping what the user changed.
 //!
-//! The app reads and writes environments only in its library (`~/.mirage/environments`), never
-//! in the repo checkout it may run from. The repo's `environments/` set is built into the app and
-//! copied in: on first run, and on later versions for environments that are new or that the user
-//! hasn't changed. One the user changed or deleted stays as they left it.
-//!
-//! `.shipped.json` in the library remembers, for each shipped environment, the digest of the
-//! files last copied in. A folder whose files still have that digest is untouched, so a newer
-//! shipped version may replace it; a name in the record with no folder was deleted on purpose.
-//!
-//! An environment mirage no longer ships (one renamed or dropped from the repo's set) is a name
-//! in the record that the shipped set lacks. Its folder goes when it is untouched by that same
-//! test, so a rename doesn't leave the old name beside the new one. One the user changed stays
-//! and is theirs from then on: the record forgets the name either way, so the next start has
-//! nothing to decide. A folder the record never held was never copied in, and is never removed.
-//!
-//! Each environment is checked and replaced or removed holding its edit lock (beside the folder,
-//! so it outlasts the swap), so an edit in progress finishes first and the check then sees it.
-//! The record is saved after every copy and removal, so a failure on a later environment doesn't
-//! forget the earlier ones. Two syncs (two app starts) take turns on `.shipped.lock`.
+//! A folder whose files still have the digest [`RECORD`] holds for it is untouched and may be
+//! replaced or removed; a recorded name with no folder was deleted on purpose.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// The record of what was copied in, in the library folder.
 pub const RECORD: &str = ".shipped.json";
 
-/// One shipped environment: its folder name and its files, by path relative to the folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShippedEnvironment {
     pub name: String,
+    /// By path relative to the folder.
     pub files: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 impl ShippedEnvironment {
-    /// The digest of its files, as [`folder_digest`] would find them once copied.
+    /// Equal to [`folder_digest`] of the copy.
     pub fn digest(&self) -> String {
         digest(self.files.iter().map(|(p, b)| (p.clone(), b.as_slice())))
     }
@@ -44,14 +26,10 @@ impl ShippedEnvironment {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
-    /// Copied in for the first time.
     pub added: Vec<String>,
-    /// Replaced by a newer shipped version (the user hadn't changed it).
     pub updated: Vec<String>,
-    /// Left alone: changed by the user, deleted by the user, or a folder of theirs with the same
-    /// name; or no longer shipped, and changed since it was copied.
+    /// Changed or deleted by the user, or a folder of theirs with the same name.
     pub kept: Vec<String>,
-    /// No longer shipped and untouched since it was copied, so its folder was removed.
     pub removed: Vec<String>,
 }
 
@@ -68,8 +46,7 @@ fn digest<'a>(files: impl Iterator<Item = (PathBuf, &'a [u8])>) -> String {
     hex::encode(h.finalize())
 }
 
-/// Every file under `folder`, by relative path, skipping hidden files and folders (an editor's
-/// or mirage's own temporary files).
+/// Skips hidden files and folders (an editor's or mirage's own temporary files).
 pub fn folder_files(folder: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut out = BTreeMap::new();
     let mut stack = vec![folder.to_path_buf()];
@@ -91,7 +68,6 @@ pub fn folder_files(folder: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>
     Ok(out)
 }
 
-/// The digest of a folder's files: the same files under the same relative paths give the same digest.
 pub fn folder_digest(folder: &Path) -> std::io::Result<String> {
     let files = folder_files(folder)?;
     Ok(digest(files.iter().map(|(p, b)| (p.clone(), b.as_slice()))))
@@ -113,8 +89,7 @@ fn write_folder(target: &Path, env: &ShippedEnvironment) -> std::io::Result<()> 
     }
     // Hidden files don't count toward the digest, so an update keeps them.
     copy_hidden(target, tmp.path(), false)?;
-    // Move the old folder aside, put the new one in, and only then delete the old one, so a
-    // failure part-way leaves the user's folder where it was.
+    // Old folder aside before the new one goes in, so a failure part-way restores it.
     let aside = tempfile::Builder::new().prefix(&format!(".{}.old.", env.name)).tempdir_in(parent)?;
     let old = aside.path().join("old");
     std::fs::rename(target, &old)?;
@@ -125,8 +100,6 @@ fn write_folder(target: &Path, env: &ShippedEnvironment) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Copy what's hidden under `from` (anything with a component starting with `.`) to the same
-/// place under `to`, leaving whatever `to` already has.
 fn copy_hidden(from: &Path, to: &Path, hidden: bool) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -151,35 +124,26 @@ fn write_record(root: &Path, record: &BTreeMap<String, String>) -> std::io::Resu
     crate::os::write_atomic(&root.join(RECORD), (text + "\n").as_bytes())
 }
 
-/// Remove `target`, a folder the caller found untouched since it was copied in: moved aside in
-/// one step, so the library never lists half of it, then deleted. Hidden files go with it, since
-/// they never counted as a change and there is no newer folder to carry them into.
+/// Moved aside in one step, so the library never lists half of it.
 fn remove_folder(target: &Path, name: &str) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or(Path::new("."));
     let aside = tempfile::Builder::new().prefix(&format!(".{name}.old.")).tempdir_in(parent)?;
     std::fs::rename(target, aside.path().join("old"))
 }
 
-/// Whether `name` is one folder's name inside the library, as every name [`sync`] records is. The
-/// record is a file a user can edit, and a name that led elsewhere (`..`, a path) must not pick
-/// what gets removed.
+/// The record is a file a user can edit, and a name that leads elsewhere (`..`, a path) must not
+/// pick what gets removed.
 fn is_folder_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(name))
 }
 
-/// What became of an environment mirage no longer ships.
 enum Retired {
-    /// Its folder was gone already: deleted by the user, or never a folder of the library's.
     Gone,
-    /// Changed since it was copied in, so it stays.
     Kept,
-    /// Untouched since it was copied in, so its folder was removed.
     Removed,
 }
 
-/// Remove the folder of `name`, which mirage no longer ships, when its files still have the digest
-/// `copied`: the same test that lets a newer shipped version replace one.
 fn retire(root: &Path, name: &str, copied: &str) -> std::io::Result<Retired> {
     let target = root.join(name);
     if !is_folder_name(name) || !target.is_dir() {
@@ -196,9 +160,7 @@ fn retire(root: &Path, name: &str, copied: &str) -> std::io::Result<Retired> {
     Ok(Retired::Removed)
 }
 
-/// Forget the names in `record` that `shipped` no longer holds, removing each one's folder when
-/// it is untouched since it was copied in. A removal that fails leaves the name in the record for
-/// the next start, and doesn't stop the others; the first failure is returned.
+/// A failed removal leaves its name for the next start and doesn't stop the others.
 fn retire_unshipped(root: &Path, shipped: &[ShippedEnvironment], record: &mut BTreeMap<String, String>, report: &mut SyncReport) -> std::io::Result<()> {
     let unshipped: Vec<(String, String)> = record.iter().filter(|(name, _)| !shipped.iter().any(|env| env.name == **name)).map(|(n, d)| (n.clone(), d.clone())).collect();
     let mut failed = None;
@@ -219,8 +181,6 @@ fn retire_unshipped(root: &Path, shipped: &[ShippedEnvironment], record: &mut BT
     failed.map_or(Ok(()), Err)
 }
 
-/// Copy the shipped environments into the library at `root`, keeping what the user changed, and
-/// remove the ones no longer shipped that the user never changed.
 pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<SyncReport> {
     std::fs::create_dir_all(root)?;
     let sync_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".shipped.lock"))?;
@@ -235,14 +195,12 @@ pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<Sync
         let current = if target.exists() { Some(folder_digest(&target)?) } else { None };
         let copied = record.get(&env.name).cloned();
         let fresh = match (&copied, &current) {
-            // Never copied, and the name is free.
             (None, None) => Some(&mut report.added),
             // A folder of the user's that happens to be the shipped one already.
             (None, Some(cur)) if *cur == new => {
                 record.insert(env.name.clone(), new.clone());
                 None
             }
-            // Untouched since it was copied, and a newer version ships.
             (Some(old), Some(cur)) if cur == old && *cur != new => Some(&mut report.updated),
             (Some(old), Some(cur)) if cur == old => None,
             _ => {
@@ -288,7 +246,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("b/environment.yaml")).unwrap(), "mine");
         assert!(!root.join("c").exists());
 
-        // Nothing new: nothing changes.
         let r = sync(&root, &[env("a", "v2"), env("b", "v2"), env("c", "v2"), env("d", "v1")]).unwrap();
         assert!(r.added.is_empty() && r.updated.is_empty());
     }
@@ -313,7 +270,7 @@ mod tests {
             let editor = s.spawn(|| {
                 crate::edit::locked(&folder, || {
                     locked_tx.send(()).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(200)); // the update starts meanwhile
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                     std::fs::write(folder.join("environment.yaml"), "edited").unwrap();
                     Ok(())
                 })
@@ -347,14 +304,12 @@ mod tests {
     fn one_no_longer_shipped_is_removed_when_untouched() {
         let dir = tempfile::tempdir().unwrap();
         sync(dir.path(), &[env("a", "v1"), env("old", "v1")]).unwrap();
-        // Hidden files never counted as a change, so they don't keep it either.
         std::fs::write(dir.path().join("old/.DS_Store"), "finder").unwrap();
         let r = sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap();
         assert_eq!((r.added, r.removed, r.kept), (vec!["old-renamed".to_string()], vec!["old".to_string()], vec![]));
         assert_eq!(names(dir.path()), [RECORD, "a", "old-renamed"], "nothing of it is left, nor of the removal");
         assert_eq!(read_record(dir.path()).keys().collect::<Vec<_>>(), ["a", "old-renamed"]);
 
-        // A second start has nothing to do.
         let before = std::fs::read(dir.path().join(RECORD)).unwrap();
         assert_eq!(sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap(), SyncReport::default());
         assert_eq!(names(dir.path()), [RECORD, "a", "old-renamed"]);
@@ -374,8 +329,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("added-to/pages/b.html")).unwrap(), "<p>mine</p>");
         assert!(!dir.path().join("deleted").exists());
 
-        // They are the user's own from then on: put back as shipped, one still isn't removed, and
-        // a second start reports nothing.
+        // The user's own from then on, even put back as shipped.
         assert!(read_record(dir.path()).is_empty());
         std::fs::write(dir.path().join("edited/environment.yaml"), "v1").unwrap();
         assert_eq!(sync(dir.path(), &[]).unwrap(), SyncReport::default());
@@ -393,7 +347,7 @@ mod tests {
         }
         let root = dir.path().join("environments");
         sync(&root, &[env("a", "v1")]).unwrap();
-        // A record naming a folder outside the library, with the digest that folder has.
+        // A hand-edited record naming a folder outside the library, with its digest.
         let mut record = read_record(&root);
         record.insert("../outside".into(), env("outside", "v1").digest());
         write_record(&root, &record).unwrap();
@@ -417,7 +371,7 @@ mod tests {
             let editor = s.spawn(|| {
                 crate::edit::locked(&folder, || {
                     locked_tx.send(()).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(200)); // the removal starts meanwhile
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                     std::fs::write(folder.join("environment.yaml"), "edited").unwrap();
                     Ok(())
                 })
@@ -457,7 +411,6 @@ mod tests {
         std::fs::write(dir.path().join("a/pages/.notes/todo"), "mine").unwrap();
         let r = sync(dir.path(), &[env("a", "v2")]).unwrap();
         assert_eq!(r.updated, ["a"]);
-        // The update keeps them, and leaves nothing of its own behind.
         assert_eq!(std::fs::read_to_string(dir.path().join("a/.environment.yaml.123")).unwrap(), "tmp");
         assert_eq!(std::fs::read_to_string(dir.path().join("a/pages/.notes/todo")).unwrap(), "mine");
         // Lock files stay (deleting one another process may hold would break the lock).

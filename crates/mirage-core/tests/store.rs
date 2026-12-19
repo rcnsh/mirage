@@ -70,7 +70,6 @@ fn publishing_never_replaces_what_another_writer_put_first() {
     let page = PageRecord::ok("https://x.org/a", "first", None);
     assert_eq!(a.publish_page(&page).unwrap(), Published::Written);
     assert_eq!(b.publish_page(&PageRecord::ok("https://x.org/a", "second", None)).unwrap(), Published::Existing(page));
-    // A damaged record is never published over: the error names it, and it stays for repair.
     let path = dir.path().join("search/9dc8ff4f779bddb6b259.json");
     std::fs::write(&path, "{not json").unwrap();
     assert!(a.get_search("the lantern keeper").unwrap_err().to_string().contains("9dc8ff4f779bddb6b259.json"));

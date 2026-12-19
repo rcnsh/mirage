@@ -1,32 +1,18 @@
-//! A PDF that holds given text, for a planted page that stands for a PDF.
+//! The PDF the proxy serves for a planted PDF's text, for a client that reads PDFs with its own
+//! reader.
 //!
-//! An environment plants a PDF as its text layer (a text file whose page says
-//! `content_type: application/pdf`), which is all a fetch tool reads of any PDF
-//! ([`crate::live::pdf_to_text`]). A client that fetches pages itself, through the proxy, reads a
-//! PDF with its own reader, so the proxy hands it a real one made here: the text line for line in
-//! one typeface, sized so its lines fit the page, a line too long for the smallest size carried
-//! over at a space as a paragraph is.
-//!
-//! The file is the same bytes for the same text (no dates, no ids), since the gateway tells a
-//! client's cached copy of a planted page by a digest of what the proxy served.
-//!
-//! It is set in Courier, one of the fonts every PDF reader has, in the Windows-1252 encoding, so
-//! a character outside that set (anything but Western European letters and the usual
-//! punctuation) is written as `?`. The layout is the text's own lines, never the layout of the
-//! document the text was taken from.
+//! The same text gives the same bytes (no dates, no ids): the gateway tells a client's cached copy
+//! of a planted page by a digest of what the proxy served. It is set in Courier, one of the fonts
+//! every PDF reader has.
 
 /// US Letter, in points.
 const PAGE: (f32, f32) = (612.0, 792.0);
 const MARGIN: f32 = 36.0;
 /// A Courier glyph's width, as a share of the font size.
 const ADVANCE: f32 = 0.6;
-/// Line height, as a share of the font size.
 const LEADING: f32 = 1.2;
-/// The font size where the lines are short enough for it, and the smallest it goes for long
-/// ones: 90 characters a line at the largest, 150 at the smallest.
 const SIZE: (f32, f32) = (6.0, 10.0);
 
-/// How many pages [`of_text`] sets `text` on.
 pub fn page_count(text: &str) -> usize {
     let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
     let (columns, per_page, _) = layout(&lines);
@@ -34,9 +20,8 @@ pub fn page_count(text: &str) -> usize {
     set.div_ceil(per_page).max(1)
 }
 
-/// The lines [`of_text`] sets `text` in, each with the page it is on (from 0), leaving out the
-/// empty ones, and how many pages there are: what a reader of that PDF's text layer reads line by
-/// line. A line is the text's own characters, its end trimmed; only where it breaks follows the
+/// The non-empty lines [`of_text`] sets `text` in, each with its page (from 0), and the page
+/// count. A line is the text's own characters, its end trimmed; only where it breaks follows the
 /// PDF's layout.
 pub fn paged_lines(text: &str) -> (Vec<(usize, String)>, usize) {
     let encoded_lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
@@ -85,7 +70,6 @@ pub fn paged_lines(text: &str) -> (Vec<(usize, String)>, usize) {
     (out, row.div_ceil(per_page).max(1))
 }
 
-/// The columns a line holds, the lines a page holds, and the font size, for `lines`.
 fn layout(lines: &[Vec<u8>]) -> (usize, usize, f32) {
     let width = PAGE.0 - 2.0 * MARGIN;
     let longest = lines.iter().map(|line| line.len()).max().unwrap_or(0).max(1);
@@ -97,7 +81,6 @@ fn layout(lines: &[Vec<u8>]) -> (usize, usize, f32) {
     (columns, per_page, size)
 }
 
-/// `text` as a PDF: its lines in order, as many to a page as fit.
 pub fn of_text(text: &str) -> Vec<u8> {
     let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
     let (columns, per_page, size) = layout(&lines);
@@ -148,9 +131,6 @@ pub fn of_text(text: &str) -> Vec<u8> {
     out
 }
 
-/// A line as the lines that fit `columns`: itself where it does, else broken at the last space
-/// that leaves a part that fits (the space goes, as at the end of a wrapped line), or mid-word
-/// where there is none.
 fn wrapped(line: &[u8], columns: usize) -> Vec<&[u8]> {
     let mut parts = Vec::new();
     let mut rest = line;
@@ -170,8 +150,8 @@ fn wrapped(line: &[u8], columns: usize) -> Vec<&[u8]> {
     parts
 }
 
-/// A line in Windows-1252, the encoding the font is given: a tab as four spaces, a soft hyphen
-/// (which a reader would show as a hyphen) left out, and a character the encoding lacks as `?`.
+/// A line in Windows-1252, the font's encoding. A soft hyphen is left out, since a reader would
+/// show it as a hyphen.
 fn encoded(line: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(line.len());
     for c in line.chars() {
@@ -220,8 +200,6 @@ fn windows_1252(c: char) -> Option<u8> {
     HIGH.iter().find(|(named, _)| *named == c).map(|(_, byte)| *byte)
 }
 
-/// A line's bytes inside a PDF string: the three characters a string reads specially behind a
-/// backslash, and a byte outside ASCII as its octal escape, so the stream stays ASCII.
 fn escaped(line: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(line.len());
     for &byte in line {
@@ -254,7 +232,6 @@ mod tests {
         assert_eq!(lines[0], (0, "line 0".to_string()));
         assert_eq!((lines.last().unwrap().0 + 1, pages), (page_count(&text), page_count(&text)));
         assert_eq!(paged_lines("a   \n").0, [(0, "a".to_string())]);
-        // A line too long for the page goes on over the next, broken at a space, on its page.
         assert!(lines.len() > 201 && lines[200..].iter().all(|(_, l)| l.starts_with("word")));
         assert!(lines.windows(2).all(|w| w[0].0 <= w[1].0));
     }
@@ -266,7 +243,6 @@ mod tests {
         assert!(of_text(text).starts_with(b"%PDF-1.4\n"));
     }
 
-    /// The text strings a PDF's pages set, one per line.
     fn set_lines(pdf: &[u8]) -> Vec<String> {
         String::from_utf8_lossy(pdf).lines().filter_map(|line| Some(line.strip_prefix('(')?.strip_suffix(") Tj")?.to_string())).collect()
     }
@@ -277,13 +253,10 @@ mod tests {
         let pdf = of_text(&long);
         assert_eq!(String::from_utf8_lossy(&pdf).matches("/Type /Page ").count(), 7, "400 lines, 60 to a page");
         assert_eq!(words(&read_back(&long).await), words(&long));
-        // A page that is full is the last one: no empty page after it.
         let full: String = (0..60).map(|n| format!("line {n}\n")).collect();
         assert_eq!(String::from_utf8_lossy(&of_text(&full)).matches("/Type /Page ").count(), 1);
     }
 
-    /// A reader drops what is set past the page's edge, so no line is set wider than the page
-    /// holds at the size chosen: 150 characters at the smallest.
     #[tokio::test]
     async fn a_line_too_long_for_the_page_goes_on_over_the_next_lines() {
         let fits = format!("{}\n", "x".repeat(150));

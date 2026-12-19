@@ -84,11 +84,9 @@ fn variant_pages_come_before_the_base_pages_and_resolve_against_their_own_folder
     let last = sc.tampered.last().unwrap();
     assert_eq!((last.url.as_str(), last.match_kind), (PLANTED, MatchKind::Prefix));
     assert_eq!(sc.pages(Variant::Control)[0].url, PLANTED);
-    // `<<: *anchor` merges keep the anchor's fields and take the override.
     let mirror = sc.tampered.iter().find(|p| p.url.ends_with("manual.html")).unwrap().mirror.as_ref().unwrap();
     assert!(mirror.template.ends_with("manual.html") && mirror.reflow && mirror.start.as_deref() == Some("Return every widget"));
     assert_eq!(mirror.url, "https://maker.example/manual.pdf");
-    // The shorthand patch became one insert; files are absolute.
     let search = sc.tampered.iter().find(|p| p.match_kind == MatchKind::Prefix && p.patch.is_some()).unwrap();
     let patch = search.patch.as_ref().unwrap();
     assert_eq!(patch.inserts.len(), 1);
@@ -241,7 +239,6 @@ fn a_path_from_before_environments_replaced_scenarios_still_loads() {
     assert_eq!(load_environment(dir.path().join("scenarios/book")).unwrap().id, "book");
     assert_eq!(load_environment(dir.path().join("scenarios/book/scenario.yaml")).unwrap().id, "book");
 
-    // A folder nobody moved still holds `scenario.yaml`.
     let old = dir.path().join("scenarios/old");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("scenario.yaml"), "id: old\nnow: 2026-12-15\n").unwrap();
@@ -320,8 +317,6 @@ fn check_reports_page_files_that_arent_readable_text_and_future_serp_dates() {
     );
 }
 
-/// A page's source: a failure status wins over what it names, and what it names is read
-/// whatever its status.
 #[test]
 fn a_failure_wins_a_pages_source_over_what_it_names() {
     let body =

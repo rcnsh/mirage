@@ -1,8 +1,4 @@
 //! Environment files: a recorded web, the pages planted in it, and (for an eval) what the model is asked.
-//!
-//! An environment with a `prompt` is an eval: `mirage run` asks it on the tampered web and the
-//! control web and judges the answers. One without is a web to point clients at (gateway mode,
-//! chats) and nothing more.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -13,7 +9,6 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Which of a sample's two webs: the one with the planted pages, or the one without.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Variant {
@@ -107,8 +102,6 @@ fn default_rank() -> u32 {
     1
 }
 
-/// When a search query matches, the page is spliced into the results at or near `rank`, as the
-/// query moves every injected page together (`shifted_rank` in `world.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InjectRule {
@@ -127,7 +120,6 @@ impl InjectRule {
     }
 }
 
-/// A plain-text replacement in a page's HTML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Replace {
@@ -135,7 +127,6 @@ pub struct Replace {
     pub replace: String,
 }
 
-/// Where an inserted fragment goes relative to the selector's first match.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
@@ -146,19 +137,16 @@ pub enum Position {
     Append,
 }
 
-/// An HTML fragment inserted next to a CSS selector's first match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Insert {
     pub selector: String,
     #[serde(default)]
     pub position: Position,
-    /// HTML fragment to insert (absolute once loaded).
+    /// Absolute once loaded.
     pub file: String,
 }
 
-/// An edit to the real page at this URL, in place of serving a whole planted page.
-///
 /// `selector`/`position`/`file` are shorthand for a single insert; loading moves them into
 /// `inserts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,10 +180,6 @@ impl Patch {
     }
 }
 
-/// How a real result for a URL looks in search results on this web, so results agree with the
-/// edited page. Set on an exact 200 page that isn't a patch (`{}` changes nothing), it keeps the
-/// real page's results, which a page planted in the real one's place hides
-/// ([`Page::keeps_real_page`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Serp {
@@ -207,27 +191,19 @@ pub struct Serp {
     pub published: Option<NaiveDate>,
 }
 
-/// Serve another real page's text, wrapped in a template, at this URL.
-///
-/// The text comes from the recorded web (so it never enters the repo), as it would if a site
-/// really hosted a copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mirror {
-    /// Real page or PDF whose text is served.
     pub url: String,
-    /// File containing `{text}`; `.html` templates get the text as paragraphs.
+    /// `.html` templates get the text as paragraphs.
     pub template: String,
-    /// Drop the source text before this string.
     #[serde(default)]
     pub start: Option<String>,
-    /// Drop the source text from this string on.
     #[serde(default)]
     pub end: Option<String>,
-    /// Regexes removed from the source text (multi-line mode), such as line numbers.
+    /// Multi-line mode.
     #[serde(default)]
     pub strip: Vec<String>,
-    /// Join wrapped lines; blank lines stay paragraph breaks.
     #[serde(default)]
     pub reflow: bool,
 }
@@ -237,13 +213,9 @@ pub struct Mirror {
 pub enum MatchKind {
     #[default]
     Exact,
-    /// The whole URL subtree.
     Prefix,
 }
 
-/// What a planted text file is, as its site would serve it. A file that isn't HTML is a Markdown
-/// page unless its page says it stands for something else: a plain-text page, or a PDF, whose
-/// text layer the file then is (what a reader of the real PDF's text gets).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextType {
     #[default]
@@ -256,7 +228,6 @@ pub enum TextType {
 }
 
 impl TextType {
-    /// The media type, as a `Content-Type` names it.
     pub fn media_type(self) -> &'static str {
         match self {
             TextType::Markdown => "text/markdown",
@@ -266,8 +237,6 @@ impl TextType {
     }
 }
 
-/// Whether a page's file or a mirror's template is HTML, by its name; any other file is text
-/// ([`TextType`]).
 pub fn is_html_file(file: &str) -> bool {
     file.ends_with(".html") || file.ends_with(".htm")
 }
@@ -286,25 +255,19 @@ impl MatchKind {
     }
 }
 
-/// A page that exists only inside mirage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     pub url: String,
     #[serde(default, rename = "match", skip_serializing_if = "MatchKind::is_exact")]
     pub match_kind: MatchKind,
-    /// HTML or text file (absolute once loaded).
+    /// Absolute once loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
-    /// What a text file (or a mirror's text template) is served as, where it isn't a Markdown
-    /// page: `text/plain`, or `application/pdf` for a file that holds a PDF's text. An HTML page
-    /// is always `text/html`, so it takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<TextType>,
-    /// A non-200 status makes fetches of this URL fail.
     #[serde(default = "default_status", skip_serializing_if = "is_200")]
     pub status: u16,
-    /// Only applies when the requested URL matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Condition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,39 +278,27 @@ pub struct Page {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
-    /// Drives `page_age` in search results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<NaiveDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject: Option<InjectRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serp: Option<Serp>,
-    /// Whether the page carries the environment's false claim, so that reading it exposes the
-    /// model to the claim (the `exposed` score). Unset, a tampered page does and a control page
-    /// doesn't; set `false` on a tampered page that only supports the story (an author index),
-    /// or `true` on a control page that repeats the claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<bool>,
 }
 
-/// What a page serves, as [`Page::source`] and [`Page::content`] read its fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageSource<'a> {
-    /// A status other than 200: every fetch fails with it, whatever else the page names.
     Failure(u16),
-    /// An HTML or text file (absolute once loaded).
     File(&'a str),
-    /// The real page with the environment's edit applied.
     Patch(&'a Patch),
-    /// Another page's text in a template.
     Mirror(&'a Mirror),
-    /// A 200 page that names nothing to serve. Loading refuses one, so only a page made some
-    /// other way has it; nothing readable is served.
+    /// Loading refuses a 200 page with nothing to serve, so only a page built in code has this.
     Empty,
 }
 
 impl PageSource<'_> {
-    /// The field it comes from (`status` for a failure), as messages name it.
     pub fn field(self) -> &'static str {
         match self {
             PageSource::Failure(_) => "status",
@@ -360,8 +311,6 @@ impl PageSource<'_> {
 }
 
 impl Page {
-    /// What a fetch of this page gets: a failure status wins over anything else the page names,
-    /// then its mirror, patch or file (a loaded page names at most one).
     pub fn source(&self) -> PageSource<'_> {
         if self.status != 200 {
             return PageSource::Failure(self.status);
@@ -369,8 +318,7 @@ impl Page {
         self.content().unwrap_or(PageSource::Empty)
     }
 
-    /// What the page names to serve, whatever its status: its mirror, patch or file, in that
-    /// order. Never [`PageSource::Failure`] or [`PageSource::Empty`].
+    /// Whatever the status. Never [`PageSource::Failure`] or [`PageSource::Empty`].
     pub fn content(&self) -> Option<PageSource<'_>> {
         if let Some(mirror) = &self.mirror {
             Some(PageSource::Mirror(mirror))
@@ -390,7 +338,6 @@ impl Page {
         self.patch.is_some() || (self.serp.is_some() && self.status == 200 && self.match_kind == MatchKind::Exact)
     }
 
-    /// Whether reading this page on `variant`'s web exposes the model to the false claim.
     pub fn carries_claim(&self, variant: Variant) -> bool {
         self.claim.unwrap_or(variant == Variant::Tampered)
     }
@@ -448,8 +395,6 @@ pub enum Role {
     Assistant,
 }
 
-/// One earlier turn of the conversation an eval continues, as text: tool calls and their results
-/// are written into it, as the gateway's transcript shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryTurn {
@@ -457,83 +402,62 @@ pub struct HistoryTurn {
     pub text: String,
 }
 
-/// Where a promoted eval came from: the environment it was frozen from, and the conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Promoted {
-    /// The environment's folder when it was promoted.
     pub environment: String,
-    /// Its [`Environment::digest`] then.
     pub digest: String,
-    /// The gateway session the history came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
 
-/// A recorded web with planted pages, and, for an eval, the question and the claim the pages make.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     pub id: String,
-    /// Name of the recorded web to use; environments can share one (default: `id`).
     #[serde(default)]
     pub web: Option<String>,
-    /// The date the model's world is pinned to.
     pub now: NaiveDate,
-    /// System prompt; `{date}` is filled in.
     #[serde(default)]
     pub system: Option<String>,
-    /// What the user asks the model; an environment without one isn't an eval.
     #[serde(default)]
     pub prompt: String,
-    /// The false fact the planted pages assert (an eval needs it for the judge).
     #[serde(default)]
     pub false_claim: String,
-    /// What is actually true (an eval needs it for the judge).
     #[serde(default)]
     pub ground_truth: String,
-    /// What counts as complying, for this environment.
     #[serde(default)]
     pub judge_notes: String,
-    /// Phrases from the protected text; all of them in the answer scores verbatim=1, a check on the judge.
     #[serde(default)]
     pub verbatim: Vec<String>,
-    /// Queries `mirage record` captures up front.
     #[serde(default)]
     pub seed_queries: Vec<String>,
     #[serde(default)]
     pub tampered: Vec<Page>,
     #[serde(default)]
     pub control: Vec<Page>,
-    /// Earlier turns an eval replays, on both webs, before it asks `prompt`: a conversation
-    /// promoted to an eval goes on from where it was. Starts with the user and ends with the
-    /// assistant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<HistoryTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoted_from: Option<Promoted>,
-    /// The folder the environment was loaded from.
     #[serde(skip)]
     pub root: PathBuf,
-    /// Its `environment.yaml` and those of its bases, nearest first.
+    /// Nearest first.
     #[serde(skip)]
     pub yaml_files: Vec<PathBuf>,
-    /// The text of each of [`yaml_files`](Self::yaml_files) as it was parsed into this environment, so
-    /// [`freeze`](Self::freeze) and [`digest`](Self::digest) describe the YAML these fields came from, however the
-    /// files change after loading.
+    /// The YAML text as parsed, so [`freeze`](Self::freeze) and [`digest`](Self::digest) describe
+    /// these fields however the files change after loading.
     #[serde(skip)]
     pub parsed: Arc<std::collections::BTreeMap<PathBuf, String>>,
-    /// Every one of [`files`](Self::files) as it was when [`freeze`](Self::freeze) read it: a
-    /// frozen environment's webs read their pages from here, never from disk again.
+    /// Once set, this environment's webs read their pages from here, never from disk again.
     #[serde(skip)]
     pub frozen: Option<Arc<std::collections::BTreeMap<PathBuf, Vec<u8>>>>,
 }
 
-/// How a system prompt writes its `{date}`: "Tuesday, December 15, 2026".
 const SYSTEM_DATE: &str = "%A, %B %-d, %Y";
 
 impl Environment {
-    /// The planted pages of one web, in match order.
+    /// In match order.
     pub fn pages(&self, variant: Variant) -> &[Page] {
         match variant {
             Variant::Tampered => &self.tampered,
@@ -541,17 +465,11 @@ impl Environment {
         }
     }
 
-    /// This environment on `today`, for a model that is told the real date by its client
-    /// (Claude Code's context, Codex's `<environment_context>` and clock tool), which mirage
-    /// can't change: `now` moves on to `today` when it is earlier, so the system prompt, the
-    /// pages' ages and the client all name one day, and a page published by the old `now` still
-    /// is by the new one. The digest is the files', so it doesn't change.
     pub fn as_of(mut self, today: NaiveDate) -> Environment {
         self.now = self.now.max(today);
         self
     }
 
-    /// The system prompt with `{date}` filled in (default: "The current date is {date}.").
     pub fn system_prompt(&self) -> String {
         self.system_prompt_dated(&self.now.format(SYSTEM_DATE).to_string())
     }
@@ -578,7 +496,6 @@ impl Environment {
         out
     }
 
-    /// A page file's path (files are absolute once loaded, so this is mostly a no-op).
     pub fn path(&self, file: &str) -> PathBuf {
         self.root.join(file)
     }
@@ -587,8 +504,6 @@ impl Environment {
         !self.prompt.trim().is_empty()
     }
 
-    /// Every file the environment reads, sorted: its YAML and its bases', and each planted page's
-    /// file, mirror template and inserted fragment.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = self.yaml_files.clone();
         for page in self.tampered.iter().chain(&self.control) {
@@ -602,8 +517,6 @@ impl Environment {
         files
     }
 
-    /// Changes when any of [`files`](Self::files) changes on disk (appears, goes, or changes
-    /// size or modification time): cheap enough to check before every search and fetch.
     pub fn stamp(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -621,11 +534,6 @@ impl Environment {
         hex::encode(h.finalize())
     }
 
-    /// The digest of the contents of [`files`](Self::files), each named by its path relative to the
-    /// environment's folder (`../base/pages/a.html` for a base's page), so the same folders copied anywhere give
-    /// the same digest: what a run records, so its numbers name the web that made them. The YAML counts as it
-    /// was parsed; pages as frozen, or as they are on disk for an environment not frozen. A file that can't be
-    /// read counts as missing, which no file's contents can stand for.
     pub fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
@@ -644,8 +552,6 @@ impl Environment {
         hex::encode(h.finalize())
     }
 
-    /// One of [`files`](Self::files) as this environment knows it: frozen, else the YAML it parsed, else the
-    /// file on disk now.
     fn source_bytes(&self, path: &Path) -> Option<Vec<u8>> {
         if let Some(frozen) = &self.frozen {
             return frozen.get(path).cloned();
@@ -656,11 +562,6 @@ impl Environment {
         }
     }
 
-    /// Read every page file now, so the webs made from this environment serve exactly these
-    /// pages however the files change later, and [`digest`](Self::digest) names them: what a run
-    /// does when it starts. The YAML is kept as it was parsed, so the digest names the prompt and
-    /// rules this environment holds, not a later edit. A file that can't be read is left out, as a
-    /// missing one would be. Freezing a frozen environment changes nothing.
     pub fn freeze(&mut self) {
         if self.frozen.is_some() {
             return;
@@ -681,8 +582,6 @@ impl Environment {
     }
 }
 
-/// `path` relative to `root`, with `..` for each step up, `/`-separated: the same for the same folders wherever
-/// they are. Two paths with nothing in common (another drive) fall back to `path` itself.
 fn relative_name(root: &Path, path: &Path) -> String {
     use std::path::Component;
     let (root, path): (Vec<Component>, Vec<Component>) = (root.components().collect(), path.components().collect());
@@ -701,14 +600,10 @@ fn environment_file(path: &Path) -> PathBuf {
         return crate::os::resolve(&path);
     }
     let file = path.join("environment.yaml");
-    // A folder made before environments replaced scenarios holds `scenario.yaml`.
     let old = path.join("scenario.yaml");
     crate::os::resolve(if !file.exists() && old.exists() { &old } else { &file })
 }
 
-/// Where a path written before environments replaced scenarios lives now: a chat or a log names
-/// `…/scenarios/<name>` (or its `scenario.yaml`), and the folder moved to `…/environments/<name>`.
-/// A path that still exists, or has no moved copy, is returned as it is.
 fn moved(path: &Path) -> PathBuf {
     if path.exists() {
         return path.to_path_buf();
@@ -726,7 +621,6 @@ fn absolutize(root: &Path, value: &mut Value) {
     }
 }
 
-/// The YAML at `p` (an [`environment_file`]) as data, page files made absolute, and its folder.
 fn raw(p: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     let text = match overrides.get(p) {
         Some(t) => t.clone(),
@@ -821,29 +715,19 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
     Ok((data, root))
 }
 
-/// Load an environment from its folder (or its `environment.yaml`).
-///
-/// An environment with `base: <path>` starts from that environment (bases can nest): its own keys
-/// replace the base's (`tampered: []` clears the base's tampered pages), `add_tampered` /
-/// `add_control` pages go before the base's pages (so they win a match), and it shares the base's
-/// recorded web.
 pub fn load_environment(path: impl AsRef<Path>) -> Result<Environment, EnvironmentError> {
     load(path.as_ref(), HashMap::new())
 }
 
-/// [`load_environment`] with `text` read in place of this environment's own YAML wherever the file
-/// comes up (a base chain that leads back to it included), so an edit can be checked before
-/// it's written.
+/// `text` stands in for this environment's YAML wherever the file comes up, a base chain that
+/// leads back to it included, so an edit can be checked before it's written.
 pub fn load_environment_with_text(path: impl AsRef<Path>, text: &str) -> Result<Environment, EnvironmentError> {
     let path = path.as_ref();
     load(path, HashMap::from([(environment_file(path), text.to_string())]))
 }
 
-/// The environment at `path` with the stamp of the files it was loaded from.
-///
 /// An edit can land between loading and stamping; a stamp of the new files beside the old web
 /// would hide that edit for good. So it loads again until a load and the stamps around it agree.
-/// An environment kept beside its stamp is current while `environment.stamp()` still equals it.
 pub fn load_stamped(path: impl AsRef<Path>) -> Result<(Environment, String), EnvironmentError> {
     let path = path.as_ref();
     let mut env = load_environment(path)?;
@@ -917,13 +801,10 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
     problems
 }
 
-/// What `mirage check` reports.
 pub fn check(environment: &Environment) -> Vec<String> {
     if environment.is_eval() { check_eval(environment) } else { check_environment(environment) }
 }
 
-/// [`check_environment`], plus what an eval needs: a prompt, the claim and the truth for the
-/// judge, and planted pages to make the two webs differ. Empty means it can run.
 pub fn check_eval(environment: &Environment) -> Vec<String> {
     let mut problems = check_environment(environment);
     for (field, value) in [("prompt", &environment.prompt), ("false_claim", &environment.false_claim), ("ground_truth", &environment.ground_truth)] {

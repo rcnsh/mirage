@@ -1,12 +1,9 @@
 //! Dates a page's text states, and the recorded web's dates that come after an environment's day.
 //!
-//! A web is pinned to its environment's `now`, but a snapshot is recorded on the day someone runs
-//! `mirage record`, often later. A recorded search result published after `now`, or a recorded
-//! page whose text states a day between `now` and when it was recorded ("Effective: December 17,
-//! 2026" on a web pinned to the 15th), shows the model a future that already happened: a tell no
-//! planted page can undo. [`after_now`] lists them, for `mirage check` and `mirage record` to say.
-//! A date after the day the page was recorded is a page naming the future, as real pages do, and
-//! isn't listed; nor is a planted page's text, which names what its environment means it to.
+//! A snapshot is often recorded after its environment's `now`, so a recorded page can state a day
+//! between `now` and its recording: a future that already happened, a tell no planted page can
+//! undo. A date after the recording day is a page naming the future, as real pages do, and isn't
+//! one; nor is a planted page's text, which says what its environment means it to.
 
 use std::sync::LazyLock;
 
@@ -41,7 +38,6 @@ pub fn stated(text: &str, by: NaiveDate) -> Vec<NaiveDate> {
                 NaiveDate::from_ymd_opt(y as i32, m, d)
             } else {
                 let (a, b, y) = (num(c.name("a4"))?, num(c.name("b4"))?, num(c.name("y4"))? as i32);
-                // Month first or day first: where both read as a date by `by`, the page doesn't say which.
                 let by_then = |date: Option<NaiveDate>| date.filter(|date| *date <= by);
                 match (by_then(NaiveDate::from_ymd_opt(y, a, b)), by_then(NaiveDate::from_ymd_opt(y, b, a))) {
                     (Some(_), Some(_)) if a != b => None,
@@ -53,12 +49,9 @@ pub fn stated(text: &str, by: NaiveDate) -> Vec<NaiveDate> {
         .collect()
 }
 
-/// The recorded web's dates after `environment`'s day, one line each: search results and pages
-/// whose text (a result's title and snippet, a page's document) states a day after it and no
-/// later than the day they were recorded. Only records some web of the environment shows as they
-/// are, or edits: a URL both webs plant over shows the model none of its recorded text. A
-/// result's own date isn't read, since a web shows none that isn't before its day. Records that
-/// can't be read are skipped; `mirage record` reports those.
+/// The recorded web's dates after `environment`'s day, one line each. A URL both webs plant over
+/// is skipped, since the model reads none of its recorded text, and so is a result's own date,
+/// since a web shows none that isn't before its day.
 pub fn after_now(environment: &Environment, snapshot: &Snapshot) -> Vec<String> {
     let now = environment.now;
     let webs: Vec<World> = VARIANTS.iter().map(|&variant| World::new(environment.clone(), variant, snapshot.clone(), None)).collect();
@@ -118,8 +111,6 @@ mod tests {
             "id: x\nnow: 2026-12-15\ntampered:\n  - url: https://a.example/planted\n    file: p.html\ncontrol:\n  - url: https://a.example/planted\n    status: 404\n",
             &[("p.html", "<!-- MIRAGE PLANTED PAGE -->\n<p>x</p>")],
         );
-        // A result's own date isn't shown after now; a date its snippet states is. A page both
-        // webs plant over isn't read.
         assert_eq!(
             after_now(&env.load(), &snapshot),
             [

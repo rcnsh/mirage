@@ -1,9 +1,4 @@
 //! Reading the recorded web, and recording what it lacks: the one miss policy a search and a page share.
-//!
-//! [`recorded`] answers from the snapshot, else from the live web, which it freezes there. What
-//! differs between a query's results and a URL's page (how the snapshot keys and keeps each, what
-//! the live web gives, which answers last) is [`Recorded`]; the order of the steps and what each
-//! outcome is logged as ([`EventSource`]) are in `recorded` alone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -13,14 +8,12 @@ use crate::live::{BoxFuture, Live};
 use crate::render::normalize_url;
 use crate::store::{PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
 
-/// Fetch outcomes worth freezing. Anything else (timeouts, 403, 429, 5xx) is retried next time.
 pub const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
 
-/// One lock per query or URL across every world in the process, so parallel runs that miss the
-/// same thing record it once. An entry lasts while someone holds or waits for it ([`KeyLock`]).
+/// Process-wide, so parallel runs that miss the same thing record it once. An entry lasts while
+/// someone holds or waits for it.
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-/// The lock on one query or URL, held until it drops.
 struct KeyLock {
     key: String,
     mutex: Option<Arc<tokio::sync::Mutex<()>>>,
@@ -28,7 +21,7 @@ struct KeyLock {
 }
 
 impl KeyLock {
-    /// Waits for the lock on `key`. A wait that is given up (its future dropped) leaves no entry behind either.
+    /// A wait given up (its future dropped) leaves no entry behind either.
     async fn take(key: String) -> KeyLock {
         let mutex = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
         let mut held = KeyLock { key, mutex: Some(mutex.clone()), guard: None };
@@ -50,28 +43,19 @@ impl Drop for KeyLock {
     }
 }
 
-/// What the recorded web holds one of per key: a query's results, or a URL's page. Everything
-/// [`recorded`] needs to know about either.
 pub(super) trait Recorded: Sized + Send {
-    /// What a key names, as the lock's name and warnings say it: `search` or `page`.
     const KIND: &'static str;
 
-    /// The key as the snapshot files it, so every spelling of one query or URL shares a lock.
+    /// So every spelling of one query or URL shares a lock.
     fn filed_as(key: &str) -> String;
 
-    /// The snapshot's record for `key`. `Ok(None)` means it has none; an error, that one is
-    /// there and can't be read.
+    /// An error means a record is there and can't be read.
     fn stored(snapshot: &Snapshot, key: &str) -> Result<Option<Self>, StoreError>;
 
-    /// The live web's answer for `key`, or `None` when it gave none, which leaves nothing to
-    /// serve or freeze.
     fn live<'a>(live: &'a dyn Live, key: &'a str) -> BoxFuture<'a, Option<Self>>;
 
-    /// Whether the answer lasts, so it is frozen. One that may pass is served this once and
-    /// asked again by the next miss.
     fn lasts(&self) -> bool;
 
-    /// Records it as the first answer for its key, unless the snapshot has one already.
     fn publish(&self, snapshot: &Snapshot) -> Result<Published<Self>, StoreError>;
 }
 
@@ -107,7 +91,6 @@ impl Recorded for PageRecord {
         normalize_url(url).unwrap_or_else(|_| url.trim().to_string())
     }
 
-    /// A URL the snapshot can't key is simply not in it.
     fn stored(snapshot: &Snapshot, url: &str) -> Result<Option<Self>, StoreError> {
         match snapshot.get_page(url) {
             Err(StoreError::Url(_)) => Ok(None),
@@ -115,7 +98,6 @@ impl Recorded for PageRecord {
         }
     }
 
-    /// A fetch always answers: a failure is a record with its status.
     fn live<'a>(live: &'a dyn Live, url: &'a str) -> BoxFuture<'a, Option<Self>> {
         Box::pin(async move { Some(live.fetch(url).await) })
     }
@@ -129,19 +111,6 @@ impl Recorded for PageRecord {
     }
 }
 
-/// The record for `key` (a query, or a URL), and where it came from:
-///
-/// - `snapshot`: the snapshot holds it. Also when another process froze its answer while this one
-///   asked the live web: the first writer wins and both serve its answer.
-/// - `damaged`: the snapshot's record can't be read. Nothing is served and the live web isn't
-///   asked, so the record stays as it is for repair.
-/// - `missing`: the snapshot lacks it and there is no live web (`live` is `None`), or the live
-///   web gave no answer.
-/// - `live`: the live web answered, and the answer is frozen, or is one that doesn't last
-///   ([`Recorded::lasts`]) and is served this once.
-/// - `unfrozen`: the live web answered and the snapshot couldn't save it, so a replay won't read
-///   the same thing.
-///
 /// A miss holds the key's lock while it asks the live web, and reads the snapshot again once it
 /// has the lock, so misses of one key in this process ask once.
 pub(super) async fn recorded<R: Recorded>(snapshot: &Snapshot, live: Option<&dyn Live>, key: &str) -> (Option<R>, EventSource) {
@@ -225,7 +194,6 @@ mod tests {
         assert!(keys.iter().all(|k| !held(k)));
     }
 
-    /// Every spelling of one query or URL takes one lock, under the name its kind gives it.
     #[test]
     fn spellings_of_one_key_share_a_lock() {
         assert_eq!(SearchRecord::filed_as("The  Widget   weather"), SearchRecord::filed_as("the widget weather"));
@@ -234,7 +202,6 @@ mod tests {
         assert_eq!((SearchRecord::KIND, PageRecord::KIND), ("search", "page"));
     }
 
-    /// One poll of `f`: its output when ready.
     fn futures_poll<F: Future + Unpin>(f: &mut F) -> Option<F::Output> {
         let waker = std::task::Waker::noop();
         match std::pin::Pin::new(f).poll(&mut std::task::Context::from_waker(waker)) {

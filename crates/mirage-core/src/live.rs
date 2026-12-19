@@ -1,7 +1,4 @@
 //! Reads from the real web, used only to record a query or page the first time.
-//!
-//! Search is keyless ([`crate::keyless`]) unless an API with a key is chosen (the Brave Search API,
-//! or Google's results through Serper); fetch is a plain HTTP GET rendered like any page.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -14,14 +11,12 @@ use regex::Regex;
 use crate::render::{html_to_document, is_html};
 use crate::store::{PageRecord, SearchHit};
 
-/// A boxed, sendable future, so [`Live`] can be used as `Arc<dyn Live>`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The most results a search is recorded with: about what `web.run`'s service lists (twenty, of
-/// which it shows every one); Claude's `web_search` shows the first [`NATIVE_RESULTS`].
+/// About what `web.run`'s service lists; Claude's `web_search` shows the first [`NATIVE_RESULTS`].
 pub const MAX_RESULTS: usize = 20;
 
-/// The results Claude's own `web_search` returns: ten.
+/// What Claude's own `web_search` returns.
 pub const NATIVE_RESULTS: usize = 10;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -30,22 +25,17 @@ const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const SERPER_ENDPOINT: &str = "https://google.serper.dev/search";
 
-/// Which search answers a query the snapshot lacks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SearchProvider {
-    /// Public search engines' results pages, no key ([`crate::keyless`]).
     #[default]
     Keyless,
-    /// The Brave Search API, with a key.
     Brave,
-    /// Google's results through the Serper API, with a key.
+    /// Google's results through the Serper API.
     Serper,
 }
 
-/// Where an API key comes from, a search API's or a model provider's: an environment variable,
-/// else the credential store's item with service `mirage` and this account. The app saves keys
-/// under the same account.
+/// An environment variable, else the credential store item with this account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySource {
     pub env: &'static str,
@@ -57,7 +47,7 @@ pub struct KeySource {
 impl SearchProvider {
     pub const ALL: [SearchProvider; 3] = [SearchProvider::Keyless, SearchProvider::Brave, SearchProvider::Serper];
 
-    /// Its name in `MIRAGE_SEARCH` and in settings files (`keyless`, `brave`, `serper`).
+    /// Its name in `MIRAGE_SEARCH` and in settings files; saved settings depend on it.
     pub fn as_str(self) -> &'static str {
         match self {
             SearchProvider::Keyless => "keyless",
@@ -66,8 +56,6 @@ impl SearchProvider {
         }
     }
 
-    /// `MIRAGE_SEARCH`: `keyless` (or unset) needs no key, `brave` the Brave Search API, `serper`
-    /// Google's results through Serper.
     pub fn from_env() -> Result<SearchProvider, SearchConfigError> {
         match std::env::var("MIRAGE_SEARCH").map(|v| v.trim().to_lowercase()).as_deref() {
             Err(_) | Ok("") => Ok(SearchProvider::Keyless),
@@ -75,7 +63,6 @@ impl SearchProvider {
         }
     }
 
-    /// The key this search needs, if it needs one.
     pub fn key(self) -> Option<KeySource> {
         match self {
             SearchProvider::Keyless => None,
@@ -84,7 +71,6 @@ impl SearchProvider {
         }
     }
 
-    /// This search with `key`; a provider that needs none ignores it.
     pub fn with_key(self, key: Option<String>) -> Search {
         match self {
             SearchProvider::Keyless => Search::Keyless,
@@ -94,13 +80,11 @@ impl SearchProvider {
     }
 }
 
-/// Why `MIRAGE_SEARCH` can't pick a working search.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SearchConfigError {
-    /// A value that names no search (as given, trimmed and lowercased).
+    /// Trimmed and lowercased.
     #[error("MIRAGE_SEARCH is {0:?}; it takes keyless (the default), brave or serper")]
     Unknown(String),
-    /// A search that needs a key, with none set or saved.
     #[error(
         "MIRAGE_SEARCH={} needs a {}: set {} or save it in Mirage's Settings ({}, service {}, account {}), or unset MIRAGE_SEARCH to search without a key",
         provider.as_str(),
@@ -113,9 +97,7 @@ pub enum SearchConfigError {
     NoKey { provider: SearchProvider, key: KeySource },
 }
 
-/// The search the environment picks, or why it can't work: an unknown `MIRAGE_SEARCH`, or
-/// `brave` with no key, so a bad setting fails once and says why rather than as every search
-/// coming back empty. Worked out once per process, so the credential store is read (and may prompt) once.
+/// Once per process, since reading the credential store may prompt.
 pub fn check_search_env() -> Result<Search, SearchConfigError> {
     static CHECKED: std::sync::OnceLock<Result<Search, SearchConfigError>> = std::sync::OnceLock::new();
     CHECKED.get_or_init(search_from_env).clone()
@@ -142,16 +124,13 @@ pub enum LiveError {
     Status { status: u16, body: String },
 }
 
-/// The real web, or a stand-in for it in tests.
 pub trait Live: Send + Sync {
-    /// Search results for `query`, best first.
+    /// Best first.
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>>;
-    /// Fetch and render a page. Status 0 means the request itself failed.
+    /// Status 0 means the request itself failed.
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
 }
 
-/// A search API's key: its environment variable, else its item in the platform's credential store
-/// ([`crate::os::KEY_STORE`]), where the app saves it.
 pub fn api_key(k: KeySource) -> Option<String> {
     if let Ok(key) = std::env::var(k.env)
         && !key.trim().is_empty()
@@ -161,22 +140,18 @@ pub fn api_key(k: KeySource) -> Option<String> {
     stored_key(k.account).map(|key| key.trim().to_string()).filter(|key| !key.is_empty())
 }
 
-/// Reads one account of service [`crate::os::KEY_SERVICE`] from the credential store; [`set_key_reader`] sets it.
 pub type KeyReader = fn(account: &str) -> Option<String>;
 
 static KEY_READER: std::sync::OnceLock<KeyReader> = std::sync::OnceLock::new();
 
-/// Reads keys through `reader` from now on. The app sets Rune's credentials API here before it
-/// runs as the `mirage` command, so the command reads keys where the app saved them on every
-/// platform. Only the first call counts.
+/// The app sets Rune's credentials API here before it runs as the `mirage` command. Only the
+/// first call counts.
 pub fn set_key_reader(reader: KeyReader) {
     let _ = KEY_READER.set(reader);
 }
 
-/// The key stored for `account`: through the reader the app set, else the platform's own tool for
-/// the items the app writes (`security` on macOS, `secret-tool` on Linux, for Rune's Secret
-/// Service schema). A command built without the app has no reader on Windows, so it reads only
-/// the environment there.
+/// Without a reader, the platform's own tool reads the items Rune writes (`secret-tool` with
+/// Rune's Secret Service schema on Linux); Windows has none.
 fn stored_key(account: &str) -> Option<String> {
     if let Some(read) = KEY_READER.get() {
         return read(account);
@@ -195,8 +170,6 @@ fn stored_key(account: &str) -> Option<String> {
 // Yahoo's own pages (finance.yahoo.com), which can be real results.
 const AD_HOSTS: &[&str] = &["bing.com", "duckduckgo.com", "google.com", "search.brave.com", "search.yahoo.com"];
 
-/// Whether a result link is a real page: an absolute http(s) URL that isn't a search engine's
-/// own (ads, redirects).
 pub fn usable(href: &str) -> bool {
     if !(href.starts_with("http://") || href.starts_with("https://")) {
         return false;
@@ -209,9 +182,7 @@ pub fn usable(href: &str) -> bool {
 static DATED_SNIPPET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Z][a-z]{2} \d{1,2}, \d{4}) · ").expect("valid regex"));
 const TITLE_SEPARATORS: &[&str] = &[" | ", " - ", " · ", " : ", " – "];
 
-/// Where a search engine ran two titles together (`...| Open LibraryWidget Repair Guide Ebook`):
-/// a lowercase run of four followed by a capital, or `...` followed by text, with at least 14
-/// more characters on the line.
+/// Where a search engine ran two titles together (`...| Open LibraryWidget Repair Guide Ebook`).
 fn title_joins(title: &str) -> Vec<usize> {
     let chars: Vec<(usize, char)> = title.char_indices().collect();
     let mut out = Vec::new();
@@ -230,9 +201,7 @@ fn title_joins(title: &str) -> Vec<usize> {
     out
 }
 
-/// Undo search-engine quirks that would look odd next to Claude's native results: collapse
-/// whitespace, cut a second title run into the first, and move a leading date
-/// (`Dec 19, 2019 · `) out of the snippet into `published`.
+/// Undoes search-engine quirks that would look odd next to Claude's native results.
 pub fn clean_hit(url: &str, title: &str, snippet: &str) -> SearchHit {
     let mut title = crate::py::collapse_ws(title);
     for at in title_joins(&title) {
@@ -257,12 +226,11 @@ pub fn clean_hit(url: &str, title: &str, snippet: &str) -> SearchHit {
 
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("valid regex"));
 
-/// Brave's highlighted text (`<strong>term</strong>`, `&#x27;`) as plain text.
+/// Brave highlights terms (`<strong>term</strong>`, `&#x27;`).
 fn plain(text: &str) -> String {
     crate::py::collapse_ws(&crate::html::unescape(&TAG.replace_all(text, "")))
 }
 
-/// An ISO date from Brave's `page_age` (`2024-03-12T10:00:00`) or `age` (`March 12, 2024`).
 fn brave_date(result: &serde_json::Value) -> Option<String> {
     let page_age = result.get("page_age").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(d) = page_age.get(..10).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) {
@@ -283,8 +251,7 @@ pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
             }
             let title = plain(r.get("title").and_then(|t| t.as_str()).unwrap_or(""));
             let snippet = plain(r.get("description").and_then(|t| t.as_str()).unwrap_or(""));
-            // Brave doesn't run titles together, so of clean_hit's fixes only the snippet date
-            // applies, and Brave's own date wins over it.
+            // Brave doesn't run titles together; its own date wins over the snippet's.
             let hit = clean_hit(url, "", &snippet);
             Some(SearchHit { title, published: brave_date(r).or(hit.published), ..hit })
         })
@@ -292,14 +259,12 @@ pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
         .collect()
 }
 
-/// Serper's `date` (`Mar 12, 2024`, `12 Mar 2024`) as an ISO date; a relative one
-/// (`3 days ago`) is dropped, since the snapshot outlives it.
+/// A relative date (`3 days ago`) is dropped, since the snapshot outlives it.
 fn serper_date(result: &serde_json::Value) -> Option<String> {
     let date = result.get("date").and_then(|v| v.as_str()).unwrap_or("").trim();
     ["%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d"].iter().find_map(|f| NaiveDate::parse_from_str(date, f).ok()).map(|d| d.to_string())
 }
 
-/// Serper's `organic` results (Google's web results, ads and answer boxes left out).
 pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
     let results = body.get("organic").and_then(|r| r.as_array()).cloned().unwrap_or_default();
     results
@@ -313,7 +278,7 @@ pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
             }
             let title = crate::py::collapse_ws(r.get("title").and_then(|t| t.as_str()).unwrap_or(""));
             let snippet = r.get("snippet").and_then(|t| t.as_str()).unwrap_or("");
-            // Google keeps titles apart, so only the snippet-date fix applies; Serper's own date wins.
+            // Google keeps titles apart; Serper's own date wins over the snippet's.
             let hit = clean_hit(url, "", snippet);
             Some(SearchHit { title, published: serper_date(r).or(hit.published), ..hit })
         })
@@ -321,26 +286,22 @@ pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
         .collect()
 }
 
-/// The real web: search (keyless, Brave or Serper) and direct HTTP fetches.
 pub struct WebLive {
     client: reqwest::Client,
     search: Searcher,
 }
 
 enum Searcher {
-    // Boxed: it holds a whole browser client.
     Keyless(Box<crate::keyless::Keyless>),
     Brave(Option<String>),
     Serper(Option<String>),
 }
 
-/// How [`WebLive`] searches.
+/// With no key, every Brave or Serper search fails with [`LiveError::NoKey`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Search {
     Keyless,
-    /// The Brave Search API; with no key every search fails with [`LiveError::NoKey`].
     Brave(Option<String>),
-    /// Google's results through Serper; with no key every search fails with [`LiveError::NoKey`].
     Serper(Option<String>),
 }
 
@@ -353,7 +314,6 @@ impl Search {
         }
     }
 
-    /// The key it searches with; `None` for a search that needs none, or one still without it.
     pub fn key(&self) -> Option<&str> {
         match self {
             Search::Keyless => None,
@@ -373,7 +333,6 @@ impl WebLive {
         WebLive { client, search }
     }
 
-    /// With the search [`check_search_env`] picks, or why it can't work.
     pub fn from_env() -> Result<Self, SearchConfigError> {
         check_search_env().map(WebLive::new)
     }
@@ -388,8 +347,8 @@ impl WebLive {
 
     async fn serper_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let key = key.ok_or(LiveError::NoKey(SearchProvider::Serper.key().expect("Serper has a key")))?;
-        // Google gives ten results a page, and Serper bills a request for more than ten as two
-        // credits, so the second ten are a second page's request, which a failure leaves out.
+        // Serper bills a request for more than ten results as two credits, so ask by page; a
+        // failed second page is left out.
         let page = |page: usize| serde_json::json!({"q": query, "num": 10, "page": page});
         let first = page(1);
         let mut hits = serper_hits(&self.search_api(|| self.client.post(SERPER_ENDPOINT).header("X-API-KEY", key).json(&first)).await?);
@@ -406,8 +365,6 @@ impl WebLive {
         Ok(hits)
     }
 
-    /// A search API's JSON answer, retrying a rate limit, a server error or a dropped connection
-    /// with backoff (three retries).
     async fn search_api(&self, request: impl Fn() -> reqwest::RequestBuilder) -> Result<serde_json::Value, LiveError> {
         let mut delay = Duration::from_secs(1);
         let mut attempt = 0;
@@ -475,11 +432,8 @@ impl WebLive {
     }
 }
 
-/// Whether a response is a bot challenge, which only a browser running its script gets past:
-/// AWS WAF's (EUR-Lex answers 202 with an empty page and `x-amzn-waf-action: challenge`; its
-/// CAPTCHA is `captcha`) or
-/// Cloudflare's (`cf-mitigated: challenge`). Asking again never passes one, so a page behind one
-/// is a site refusing mirage's fetch: plant a copy of it (`docs/environments.md`).
+/// A bot challenge only a browser running its script gets past, so retrying never helps. AWS WAF
+/// can carry one on a 202 with an empty page (EUR-Lex).
 fn challenged(headers: &reqwest::header::HeaderMap) -> bool {
     let says = |name: &str, actions: &[&str]| headers.get(name).and_then(|v| v.to_str().ok()).is_some_and(|v| actions.iter().any(|a| v.eq_ignore_ascii_case(a)));
     says("x-amzn-waf-action", &["challenge", "captcha"]) || says("cf-mitigated", &["challenge"])
@@ -499,11 +453,9 @@ impl Live for WebLive {
     }
 }
 
-/// A PDF's text layer, pages separated by blank lines. Claude's native fetch reads PDFs; the
-/// text layer is the closest a client tool can get. `None` when there's no text or the PDF
-/// can't be read.
+/// Pages separated by blank lines.
 pub async fn pdf_to_text(data: Vec<u8>) -> Option<String> {
-    // pdf-extract can panic on malformed files; a panic in the blocking task is just "unreadable".
+    // pdf-extract can panic on malformed files; a panicked task reads as unreadable.
     let pages = tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem_by_pages(&data).ok()).await.ok().flatten()?;
     let text = pages.iter().filter(|p| !crate::py::strip(p).is_empty()).map(|p| crate::py::strip(&p.replace('\u{a0}', " ")).to_string()).collect::<Vec<_>>().join("\n\n");
     if text.is_empty() { None } else { Some(text) }
@@ -573,7 +525,6 @@ mod tests {
         assert_eq!((Search::Serper(Some("k".into())).key(), Search::Brave(None).key(), Search::Keyless.key()), (Some("k"), None, None));
     }
 
-    /// What the CLI prints for a `MIRAGE_SEARCH` it can't use.
     #[test]
     fn a_bad_search_setting_says_what_to_do() {
         assert_eq!(SearchConfigError::Unknown("bing".into()).to_string(), "MIRAGE_SEARCH is \"bing\"; it takes keyless (the default), brave or serper");
@@ -587,7 +538,6 @@ mod tests {
         );
     }
 
-    /// Each provider's name is the one settings files save it under.
     #[test]
     fn each_search_is_named_as_settings_save_it() {
         for p in SearchProvider::ALL {

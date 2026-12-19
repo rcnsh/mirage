@@ -1,15 +1,9 @@
-//! The frozen web: search results and pages, recorded once and replayed after.
+//! The frozen web: one JSON file per query or URL (`<root>/search/<key>.json`,
+//! `<root>/pages/<key>.json`, the key the first 20 hex digits of the SHA-256 of the normalized
+//! query or URL), byte for byte the Python version's format.
 //!
-//! One JSON file per query or URL (`<root>/search/<key>.json`, `<root>/pages/<key>.json`, the key
-//! being the first 20 hex digits of the SHA-256 of the normalized query or URL), so parallel runs
-//! can record without a lock file and a snapshot diffs cleanly. The format is the Python
-//! version's, byte for byte: snapshots written by either load in the other.
-//!
-//! A run records a miss with [`Snapshot::publish_search`] / [`Snapshot::publish_page`], which
-//! never replace a record already there: when two processes (the app and a CLI run) miss the same
-//! thing at once, the first to publish wins and the other reads the winner back, so both serve the
-//! same first answer. A record that exists but can't be read is an error, never a miss, so it is
-//! never recorded over: it stays for someone to repair (delete it to record it again).
+//! A run records only with [`Snapshot::publish_search`] / [`Snapshot::publish_page`], which never
+//! replace a record already there, and a record that can't be read is an error, never a miss.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +26,6 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00").to_string()
 }
 
-/// One search result as the search engine gave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub title: String,
@@ -83,7 +76,6 @@ pub struct PageRecord {
 }
 
 impl PageRecord {
-    /// A record with only a URL and status (a failure, or a stand-in).
     pub fn status(url: impl Into<String>, status: u16) -> Self {
         PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, recorded_at: now_iso() }
     }
@@ -103,16 +95,13 @@ pub enum StoreError {
     Url(#[from] crate::urls::UrlError),
 }
 
-/// What publishing a record did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Published<T> {
-    /// The record is in the snapshot now.
     Written,
     /// Another writer's record was there first, and here it is: serve it instead.
     Existing(T),
 }
 
-/// A recorded web on disk.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     root: PathBuf,
@@ -147,7 +136,6 @@ impl Snapshot {
         crate::os::write_atomic(path, crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)
     }
 
-    /// Write `value` at `path` unless a record is there already; then return that record.
     fn write_new<T: Serialize + for<'de> Deserialize<'de>>(&self, path: &Path, value: &T) -> Result<Published<T>, StoreError> {
         let io = |source| StoreError::Io { path: path.to_path_buf(), source };
         let dir = path.parent().expect("snapshot paths have a parent");

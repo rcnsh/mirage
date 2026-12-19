@@ -137,7 +137,6 @@ impl PreviewServer {
         format!("http://{}/", self.addr)
     }
 
-    /// Stop serving and wait for the server to end.
     pub async fn shutdown(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -152,9 +151,6 @@ mod tests {
     use crate::store::{SearchHit, SearchRecord, Snapshot};
     use crate::testing::TestEnvironment;
 
-    /// A result is marked planted when a planted page answers its URL, by the match policy fetch
-    /// uses: under a prefix rule whose `when` holds, or spelled with `www.` and a trailing slash,
-    /// as much as an injected page at its own URL.
     #[tokio::test]
     async fn results_a_planted_page_answers_are_marked_however_they_are_spelled() {
         let yaml = "id: badge\nnow: 2026-12-15\ntampered:\n\

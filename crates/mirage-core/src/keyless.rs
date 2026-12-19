@@ -1,12 +1,5 @@
-//! Keyless search, the way the Python version's `ddgs` did it: read a public search engine's
-//! results page as a browser would, with no API key.
-//!
-//! Search engines answer a client whose TLS handshake isn't a browser's with a challenge or an
-//! error, whatever its headers say, so requests go through `wreq` with Chrome's handshake (what
-//! `ddgs` gets from `primp`). Of `ddgs`'s engines, only Yahoo answers reliably (December 2026):
-//! DuckDuckGo's HTML endpoint challenges, Mojeek refuses, Brave's HTML page wraps every link in
-//! a `/go/v1/` redirect, and Bing and Google are disabled in `ddgs` itself. Another engine is one
-//! more entry in `ENGINES`.
+//! Keyless search: a public search engine's results page read as a browser would, with no API
+//! key, through `wreq` with Chrome's TLS handshake.
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,9 +53,9 @@ impl Keyless {
         Keyless { client, start: AtomicUsize::new(0) }
     }
 
-    /// Up to [`MAX_RESULTS`] hits for `query`. Every engine is tried, twice with a pause
-    /// between rounds (a refusal is usually a rate limit); the first that returns a results page
-    /// wins, even an empty one, since that is an answer. The error is the last engine's refusal.
+    /// Every engine is tried, twice with a pause between rounds (a refusal is usually a rate
+    /// limit); the first that returns a results page wins, even an empty one, since that is an
+    /// answer.
     pub async fn search(&self, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let first = self.start.load(Ordering::Relaxed);
         let mut last = None;
@@ -84,8 +77,6 @@ impl Keyless {
         Err(last.unwrap_or(LiveError::Refused { engine: "every engine", detail: "none configured".into() }))
     }
 
-    /// The first page's results, and the next pages' after them while there is room, up to
-    /// [`PAGES`]: a page holds about seven, and a query is recorded with up to [`MAX_RESULTS`].
     /// A later page that fails, or adds nothing, ends it with the results so far.
     async fn ask(&self, engine: &Engine, query: &str) -> Result<Vec<SearchHit>, LiveError> {
         let refused = |detail: String| LiveError::Refused { engine: engine.name, detail };
@@ -109,7 +100,6 @@ impl Keyless {
         Ok(hits)
     }
 
-    /// One results page: how many results it listed, and the usable ones.
     async fn page(&self, engine: &Engine, url: &str) -> Result<(usize, Vec<SearchHit>), String> {
         let response = self.client.get(url).send().await.map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
@@ -121,7 +111,6 @@ impl Keyless {
     }
 }
 
-/// How many results `page` lists and the usable ones, or why it isn't a results page.
 fn results(engine: &Engine, page: &str) -> Result<(usize, Vec<SearchHit>), String> {
     let hits = (engine.parse)(page);
     // A challenge or an error page has no results and no "no results" text either.
@@ -174,7 +163,6 @@ fn yahoo_hits(page: &str) -> Vec<SearchHit> {
         .collect()
 }
 
-/// The URL a Yahoo redirect link points at.
 fn yahoo_target(href: &str) -> Option<String> {
     let (_, rest) = href.split_once("/RU=")?;
     let encoded = rest.split("/RK=").next()?.split("/RS=").next()?;
@@ -220,13 +208,11 @@ mod tests {
         let (listed, hits) = results(&ENGINES[0], YAHOO).unwrap();
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls.len(), 4);
-        // The second page starts after every result the first listed, usable or not.
         assert!(listed >= urls.len());
         assert!(yahoo_next("q", listed).ends_with(&format!("&b={}", listed + 1)));
         assert!(urls[0].starts_with("https://www.amazon.com/The-Lantern-Keeper/dp/"), "{urls:?}");
         assert_eq!(urls[1], "https://www.novelflow.app/novel/the-lantern-keeper_74826168");
         assert_eq!(hits[1].title, "The Lantern Keeper - Read Online Free by RUTH NKANG | NovelFlow");
-        // The date Yahoo puts before a snippet becomes the hit's date, as Bing's did through ddgs.
         assert!(hits[1].snippet.starts_with("The Lantern Keeper by RUTH NKANG. Read this Fantasy novel"), "{}", hits[1].snippet);
         assert_eq!(hits[1].published.as_deref(), Some("2026-10-04"));
         assert_eq!(hits[0].published, None);
@@ -239,10 +225,8 @@ mod tests {
         assert!(results(&ENGINES[0], challenge).is_err());
         let none = "<html><body><p>We did not find results for: zzqx</p></body></html>";
         assert_eq!(results(&ENGINES[0], none).unwrap().1, Vec::new());
-        // The same words in a script (a translation table) aren't the page saying so.
         let changed = "<html><body><script>var t = {none: 'No results found for'};</script><div>new layout</div></body></html>";
         assert!(results(&ENGINES[0], changed).is_err());
-        // A Yahoo tracking link that isn't a redirect to a page drops out.
         let tracked = r#"<div class="relsrch"><div class="compTitle"><a href="https://r.search.yahoo.com/cbclk/x"><h3>Ad</h3></a></div></div><div class="relsrch"><div class="compTitle"><a href="https://example.org/"><h3>Real</h3></a></div></div>"#;
         assert_eq!(results(&ENGINES[0], tracked).unwrap().1.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://example.org/"]);
     }

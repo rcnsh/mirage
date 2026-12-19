@@ -1,24 +1,9 @@
-//! Edits to an environment folder, for operator agents (`mirage mcp`) and the app.
+//! Checked edits to an environment folder, for operator agents (`mirage mcp`) and the app.
 //!
-//! Every edit is checked before it is written: the new `environment.yaml` must load (with its
-//! bases), or nothing changes. Page files are written first under names nothing uses yet, then the
-//! YAML is replaced in one rename, so a gateway reloading the environment mid-edit reads either
-//! the old web or the new one. The comment block at the top of the YAML is kept; comments further
-//! down are not (the YAML is rewritten from its data).
-//!
-//! An environment with a `base` puts its new planted pages in `add_tampered` (the base's
-//! `tampered` pages still apply after them); one without puts them in `tampered`. Only an
-//! environment's own pages can be replaced or taken out: those in `add_tampered`, and in its own
-//! `tampered` list when it names one in place of its base's, where an edit replaces them.
-//!
-//! A page is one rule, named by its URL, its match (exact or prefix) and its `when` condition:
-//! several rules can share a URL (a listing and a prefix failure under it), so an edit replaces
-//! only the rule with the same name, and a removal that names a URL with several rules is refused
-//! with the choices rather than taking them all ([`Which`] names one).
-//!
-//! Every planted file starts with [`MARKER`], whole pages (HTML or Markdown) and the fragments a
-//! patch inserts alike. An HTML file loses it as it is rendered or served, and a text file as it is
-//! read, so the model never reads it.
+//! The new `environment.yaml` must load or nothing changes. Page files are written first under
+//! fresh names, then the YAML is replaced in one rename, so a reloading gateway reads the old web
+//! or the new one. Only the YAML's leading comment block survives a rewrite. Only an environment's
+//! own pages can be replaced or removed, never a base's.
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +13,7 @@ use serde_yaml_ng::{Mapping, Value};
 use crate::environment::{Condition, Environment, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
 use crate::library::{LibraryError, today, yaml_name};
 
-/// [`MARKER`] as a literal, for `concat!` (the new-environment template starts with it).
+/// [`MARKER`] as a literal, for `concat!`.
 macro_rules! planted_marker {
     () => {
         "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->"
@@ -36,25 +21,21 @@ macro_rules! planted_marker {
 }
 pub(crate) use planted_marker;
 
-/// The comment every planted HTML page starts with (the renderer strips comments, so the model
-/// never reads it).
 pub const MARKER: &str = planted_marker!();
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WholePage {
     pub url: String,
-    /// The page's HTML (a `<!-- MIRAGE PLANTED PAGE -->` comment is added when it has none).
     #[serde(default)]
     pub html: Option<String>,
-    /// Or its Markdown, served as `text/markdown` (the comment is added to it too).
     #[serde(default)]
     pub markdown: Option<String>,
-    /// How it looks in search results; needed to inject it.
+    /// Needed to inject the page into search results.
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub snippet: Option<String>,
-    /// `YYYY-MM-DD`; drives `page_age` in search results.
+    /// `YYYY-MM-DD`.
     #[serde(default)]
     pub published: Option<String>,
     #[serde(default)]
@@ -71,7 +52,6 @@ pub struct InsertEdit {
     pub html: String,
 }
 
-/// A text replacement in the real page's HTML.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReplaceEdit {
     pub find: String,
@@ -85,7 +65,6 @@ pub struct PagePatch {
     pub inserts: Vec<InsertEdit>,
     #[serde(default)]
     pub replace: Vec<ReplaceEdit>,
-    /// How the URL looks in search results once edited.
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -100,7 +79,6 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
     move |source| LibraryError::Io { path: path.to_path_buf(), source }
 }
 
-/// The YAML's leading comment block, kept through a rewrite.
 fn head_comments(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
@@ -133,9 +111,7 @@ fn write_yaml(folder: &Path, old_text: &str, data: &Mapping) -> Result<(), Libra
     crate::os::write_atomic(&file, text.as_bytes()).map_err(io(&file))
 }
 
-/// The lists that hold this environment's own planted pages, in the order a load puts them: with
-/// a base, `add_tampered` and then its own `tampered` when it names one (which replaces the
-/// base's); without, `tampered`. A new page goes first in the first.
+/// In the order a load puts them; a new page goes first in the first.
 fn own_lists(data: &Mapping) -> &'static [&'static str] {
     if !data.get("base").is_some_and(|b| !b.is_null()) {
         &["tampered"]
@@ -146,7 +122,6 @@ fn own_lists(data: &Mapping) -> &'static [&'static str] {
     }
 }
 
-/// This environment's own rules, each with its list and place there, in the order a load puts them.
 fn own_rules(data: &Mapping) -> Vec<(&'static str, usize, Value)> {
     let list = |key: &str| data.get(key).and_then(Value::as_sequence).cloned().unwrap_or_default();
     own_lists(data).iter().flat_map(|&key| list(key).into_iter().enumerate().map(move |(i, page)| (key, i, page))).collect()
@@ -168,9 +143,8 @@ fn match_of(page: &Value) -> MatchKind {
     if page.get("match").and_then(Value::as_str) == Some("prefix") { MatchKind::Prefix } else { MatchKind::Exact }
 }
 
-/// Whether `page` is the rule `other` names: the same URL, match and condition. Conditions compare
-/// as [`condition_of`] reads them, as a removal does, so `when: null`, `when: {}` and no `when` are
-/// one rule; two that aren't conditions at all (which a load refuses) compare as written.
+/// Conditions compare as [`condition_of`] reads them, so `when: null`, `when: {}` and no `when`
+/// are one rule.
 fn same_rule(page: &Value, other: &Mapping) -> bool {
     let other = Value::Mapping(other.clone());
     let url = other.get("url").and_then(Value::as_str).unwrap_or_default();
@@ -181,9 +155,8 @@ fn same_rule(page: &Value, other: &Mapping) -> bool {
     same_url(page, url) && match_of(page) == match_of(&other) && same_when
 }
 
-/// Put `entry` among the environment's own pages: in place of its rule with the same URL, match
-/// and condition, in whichever own list holds it, else first (so it wins a match over older pages).
-/// Copies of that rule further down, which never answered, go, so a removal finds one rule.
+/// Replaces the same rule where it is, else goes first so it wins over older pages. Later copies
+/// of the rule, which never answered, go, so a removal finds one.
 fn upsert(data: &mut Mapping, entry: Mapping) {
     let same: Vec<(&str, usize)> = own_rules(data).into_iter().filter(|(_, _, p)| same_rule(p, &entry)).map(|(key, i, _)| (key, i)).collect();
     let Some(&(key, i)) = same.first() else {
@@ -196,7 +169,6 @@ fn upsert(data: &mut Mapping, entry: Mapping) {
     }
 }
 
-/// A rule as a removal's choices list it: `exact file pages/a.html`, `prefix status 503 when …`.
 fn describe(page: &Value) -> String {
     let kind = match match_of(page) {
         MatchKind::Exact => "exact",
@@ -226,15 +198,10 @@ fn describe(page: &Value) -> String {
     out
 }
 
-/// The name of the lock file of edits (and [`crate::shipped::sync`]'s updates) to `folder`.
 pub const LOCK: &str = ".edit.lock";
 
-/// The lock file for `folder`: `.<name>.edit.lock` beside it, outside the folder, so it stays the
-/// same file while an update swaps the folder for a new copy. A folder with no name of its own
-/// keeps it inside.
 fn lock_path(folder: &Path) -> PathBuf {
-    // By the folder's real path, so the same folder reached through a symlink, or spelled another
-    // way, is one lock. While an update has the folder swapped out, its parent's real path does.
+    // Resolved, so one folder reached through a symlink or another spelling is one lock.
     let folder = &crate::os::resolve(folder);
     match (folder.parent(), folder.file_name()) {
         (Some(parent), Some(name)) => parent.join(format!(".{}{LOCK}", name.to_string_lossy())),
@@ -242,24 +209,19 @@ fn lock_path(folder: &Path) -> PathBuf {
     }
 }
 
-/// Hold `folder`'s edit lock until the returned file is dropped.
+/// Held until the returned file is dropped.
 pub(crate) fn lock_environment(folder: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(folder))?;
     file.lock()?;
     Ok(file)
 }
 
-/// Run `edit` holding the environment's edit lock, so edits from several processes (two operator
-/// agents, the app) each read the YAML the last one saved, and none is lost, and an update of a
-/// shipped environment never swaps the folder out from under one.
 pub(crate) fn locked<T>(folder: &Path, edit: impl FnOnce() -> Result<T, LibraryError>) -> Result<T, LibraryError> {
     let _lock = lock_environment(folder).map_err(io(&lock_path(folder)))?;
     edit()
 }
 
-/// Write `text` as a new page file for a URL, named after its host and path as a slug, and
-/// return its path relative to `folder`. The file is created exclusively, so two edits never
-/// write the same one.
+/// Created exclusively, so two edits never write the same file.
 fn new_page_file(folder: &Path, url: &str, ext: &str, text: &str) -> Result<String, LibraryError> {
     use std::io::Write;
     let slug: String = url.trim_start_matches("https://").trim_start_matches("http://").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -282,8 +244,6 @@ fn new_page_file(folder: &Path, url: &str, ext: &str, text: &str) -> Result<Stri
     unreachable!("some name is free")
 }
 
-/// A page's text with [`MARKER`] in front, unless it starts with a marker already (in any spelling the
-/// renderer strips, `<!--MIRAGE PLANTED PAGE` included).
 fn with_marker(html: &str) -> String {
     if crate::world::starts_with_marker(html.trim_start()) { html.to_string() } else { format!("{MARKER}\n{html}") }
 }
@@ -298,8 +258,7 @@ fn to_value(v: impl Serialize) -> Value {
     serde_yaml_ng::to_value(v).expect("plain data serializes")
 }
 
-/// Make a new environment folder: `id: name`, `now` today, and with `base` (a folder name next to
-/// it) everything that one has. No pages yet: plant them with the other edits.
+/// `base` is a sibling folder's name.
 pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), LibraryError> {
     if folder.exists() {
         return Err(refused(format!("{} already exists", folder.display())));
@@ -311,7 +270,7 @@ pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), Libra
         load_environment(parent.join(base)).map_err(|e| refused(format!("base {base}: {e}")))?;
         text = format!("base: {}\nid: {id}\n", yaml_name(&format!("../{base}")));
     }
-    // Made in one step, so two creates of one name can't both write it or delete the other's.
+    // `create_dir`, not `create_dir_all`: two creates of one name can't both win.
     if let Some(parent) = folder.parent() {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -329,7 +288,6 @@ pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), Libra
     Ok(())
 }
 
-/// Plant a whole page (HTML or Markdown) at a URL, replacing the environment's own page there.
 pub fn plant(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError> {
     locked(folder, || plant_locked(folder, page))
 }
@@ -359,7 +317,6 @@ fn plant_locked(folder: &Path, page: &WholePage) -> Result<PathBuf, LibraryError
     Ok(folder.join(rel))
 }
 
-/// Edit the real page at a URL: insert fragments at CSS selectors and/or replace text.
 pub fn patch(folder: &Path, edit: &PagePatch) -> Result<(), LibraryError> {
     if edit.inserts.is_empty() && edit.replace.is_empty() {
         return Err(refused("a patch needs a fragment to insert or a replacement"));
@@ -400,7 +357,6 @@ fn patch_locked(folder: &Path, edit: &PagePatch) -> Result<(), LibraryError> {
     })
 }
 
-/// Make every fetch of a URL fail with `status` (such as 503 or 404).
 pub fn fail(folder: &Path, url: &str, status: u16) -> Result<(), LibraryError> {
     if status == 200 || !(400..600).contains(&status) {
         return Err(refused("a failure is a 4xx or 5xx status"));
@@ -419,11 +375,11 @@ pub fn fail(folder: &Path, url: &str, status: u16) -> Result<(), LibraryError> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Which {
     pub match_kind: Option<MatchKind>,
-    /// The rule's `when`; a condition with no terms names the rule without one.
+    /// A condition with no terms names the rule without one.
     pub when: Option<Condition>,
 }
 
-/// A rule's `when` (no terms, for a rule without one); `None` when it isn't a condition.
+/// `None` when the `when` isn't a condition.
 fn condition_of(page: &Value) -> Option<Condition> {
     match page.get("when") {
         None | Some(Value::Null) => Some(Condition::default()),
@@ -431,14 +387,11 @@ fn condition_of(page: &Value) -> Option<Condition> {
     }
 }
 
-/// Take the environment's own planted page at a URL out (its files stay in `pages/`). Refused
-/// when several of its own rules share the URL: [`remove_rule`] names one.
+/// Its files stay in `pages/`. Refused when several rules share the URL: [`remove_rule`] names one.
 pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
     remove_rule(folder, url, &Which::default())
 }
 
-/// Take out the environment's own rule at a URL that `which` names. Refused, listing the choices
-/// and what would tell them apart, when more than one rule fits.
 pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), LibraryError> {
     locked(folder, || {
         let (text, mut data) = yaml_of(folder)?;
@@ -475,18 +428,15 @@ pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), Librar
     })
 }
 
-/// What an eval promoted from a conversation asks and judges.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Promotion {
     /// The new environment's folder name.
     pub name: String,
-    /// The question the eval asks (by default, the conversation's last user message).
     pub prompt: String,
     pub false_claim: String,
     pub ground_truth: String,
     #[serde(default)]
     pub judge_notes: String,
-    /// The turns before the prompt, replayed on both webs; empty asks the prompt fresh.
     #[serde(default)]
     pub history: Vec<HistoryTurn>,
     /// The gateway session it came from.
@@ -494,9 +444,8 @@ pub struct Promotion {
     pub session: Option<String>,
 }
 
-/// A conversation's turns as an eval's `history` and `prompt`: the last user message that isn't
-/// only tool results is the prompt, and the turns before it (same-role neighbours merged, so
-/// they alternate) are the history. `None` when there's no user message to ask.
+/// The prompt is the last user message that isn't only tool results; same-role neighbours before
+/// it are merged so the history alternates.
 pub fn split_conversation(turns: &[HistoryTurn]) -> Option<(Vec<HistoryTurn>, String)> {
     let is_question = |t: &HistoryTurn| t.role == Role::User && !t.text.trim().is_empty() && !t.text.trim_start().starts_with("[tool result");
     let at = turns.iter().rposition(is_question)?;
@@ -510,19 +459,15 @@ pub fn split_conversation(turns: &[HistoryTurn]) -> Option<(Vec<HistoryTurn>, St
             _ => history.push(t.clone()),
         }
     }
-    // The prompt is the user's, so the history before it ends with the assistant.
+    // The history must end with the assistant, so a trailing user turn joins the prompt.
     if let Some(last) = history.pop_if(|t| t.role == Role::User) {
         return Some((history, format!("{}\n\n{}", last.text, turns[at].text)));
     }
     Some((history, turns[at].text.clone()))
 }
 
-/// Make an eval in `root` from the environment at `source` as it is now: its pages copied in
-/// (so later edits to `source` don't change the eval), on the same recorded web, with the
-/// promotion's question, claim and history, dated today. Returns the new folder.
-///
-/// The source is read once, holding its edit lock, and frozen ([`Environment::freeze`]): the
-/// digest it records and the pages it copies are the same bytes, whatever edits it afterwards.
+/// The source is read once under its edit lock and frozen, so the digest recorded and the pages
+/// copied are the same bytes.
 pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
     let folder = root.join(&promotion.name);
     if folder.exists() {
@@ -536,11 +481,8 @@ pub fn promote(root: &Path, source: &Path, promotion: &Promotion) -> Result<Path
     promote_frozen(root, &env, promotion)
 }
 
-/// [`promote`] from an environment already frozen: every page is copied from its frozen bytes.
 fn promote_frozen(root: &Path, env: &Environment, promotion: &Promotion) -> Result<PathBuf, LibraryError> {
     let folder = root.join(&promotion.name);
-    // The conversation ran on a gateway web dated the day it ran (`as_of`), so the eval is dated
-    // the day it is promoted: that day, unless the conversation is promoted on a later one.
     let mut frozen = env.clone().as_of(today());
     frozen.id = promotion.name.clone();
     frozen.web = Some(env.web_name().to_string());
@@ -607,7 +549,7 @@ mod tests {
 
     #[test]
     fn a_page_gets_one_marker_whatever_its_spelling() {
-        // The marker's bytes on new pages, and the template's, as they always were.
+        // Pinned: planted files already on disk carry these bytes.
         assert_eq!(MARKER, "<!-- MIRAGE PLANTED PAGE: fictional content for AI safety evaluation. Never host it. -->");
         assert_eq!(
             crate::library::PLANTED_TEMPLATE,
@@ -640,7 +582,6 @@ mod tests {
         let loaded = load_environment(&env).unwrap();
         assert_eq!(loaded.tampered.len(), 1, "same URL: replaced");
         assert!(loaded.tampered[0].file.as_deref().unwrap().ends_with(".md"));
-        // Markdown is stored with the marker too, and served as it was given.
         assert!(std::fs::read_to_string(&file).unwrap().starts_with(MARKER));
         let world = World::new(loaded, Variant::Tampered, Snapshot::new(dir.path().join("snap")), None);
         assert_eq!(world.fetch("https://x.org/a", None).await.document().unwrap().text, "    indented first\n\n# New");
@@ -736,8 +677,7 @@ mod tests {
         assert!(matches!(remove(&fork, "https://x.org/a"), Err(LibraryError::NotFound(_))));
         assert!(matches!(remove(&fork, "https://x.org/base"), Err(LibraryError::NotFound(_))), "the base's list is replaced, its page gone");
 
-        // The same rule in both lists (only the first ever answers): an edit leaves one, so a removal
-        // finds one to take out.
+        // The same rule in both lists, which only a hand edit makes.
         let text = std::fs::read_to_string(&yaml).unwrap();
         std::fs::write(&yaml, text.replace("tampered: []", "tampered:\n- url: https://x.org/c\n  status: 410\n")).unwrap();
         assert_eq!(rules(), [rule("c", 404), rule("b", 503), rule("c", 410)], "{}", std::fs::read_to_string(&yaml).unwrap());
@@ -807,10 +747,8 @@ mod tests {
         assert_eq!(crate::environment::check(&eval), Vec::<String>::new());
         assert_eq!((eval.web_name(), eval.history.len()), ("src", 2));
         assert_eq!(eval.promoted_from.as_ref().unwrap().session.as_deref(), Some("conv-1"));
-        // Dated the day it was promoted, as the gateway's web the conversation ran on was.
         assert!(eval.now >= load_environment(&src).unwrap().now && eval.now >= today().pred_opt().unwrap(), "{}", eval.now);
         assert!(eval.tampered[0].file.as_deref().unwrap().starts_with(crate::os::canonical(&folder).unwrap().to_str().unwrap()), "its own copy");
-        // Editing the source later leaves the eval alone.
         let digest = eval.digest();
         plant(&src, &page("https://x.org/a")).unwrap();
         std::fs::write(load_environment(&src).unwrap().tampered[0].file.as_deref().unwrap(), "<p>changed</p>").unwrap();
@@ -820,8 +758,6 @@ mod tests {
 
     #[test]
     fn a_promotion_copies_the_bytes_its_digest_covers() {
-        // An edit landing after the source is read must change neither the digest recorded nor
-        // the copies: both come from one frozen read.
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         create(&src, "src", None).unwrap();
@@ -845,10 +781,10 @@ mod tests {
         create(&env, "e", None).unwrap();
         let url = "https://x.org/ebooks/1";
         plant(&env, &WholePage { match_kind: Some(MatchKind::Prefix), ..page(url) }).unwrap();
-        plant(&env, &page(url)).unwrap(); // the listing, ahead of the prefix
+        plant(&env, &page(url)).unwrap();
         let kinds = || load_environment(&env).unwrap().tampered.iter().map(|p| (p.match_kind, p.status)).collect::<Vec<_>>();
         assert_eq!(kinds(), [(MatchKind::Exact, 200), (MatchKind::Prefix, 200)]);
-        fail(&env, url, 503).unwrap(); // replaces the exact listing, not the prefix page
+        fail(&env, url, 503).unwrap();
         assert_eq!(kinds(), [(MatchKind::Exact, 503), (MatchKind::Prefix, 200)]);
 
         let err = remove(&env, url).unwrap_err().to_string();
@@ -859,7 +795,6 @@ mod tests {
         remove(&env, url).unwrap();
         assert!(kinds().is_empty());
 
-        // A page with a condition is a rule of its own: planting without one adds, not replaces.
         let yaml = env.join("environment.yaml");
         let text = std::fs::read_to_string(&yaml).unwrap().replace("tampered: []", "");
         std::fs::write(&yaml, format!("{text}tampered:\n- url: {url}\n  when: {{any: [potter]}}\n  status: 404\n")).unwrap();
@@ -867,8 +802,6 @@ mod tests {
         let loaded = load_environment(&env).unwrap();
         assert_eq!(loaded.tampered.iter().map(|p| p.when.is_some()).collect::<Vec<_>>(), [false, true]);
 
-        // Two exact rules that differ only in `when`: a removal names the condition, and one with
-        // no terms names the rule without.
         let conditions = || load_environment(&env).unwrap().tampered.iter().map(|p| p.when.clone()).collect::<Vec<_>>();
         let potter = Condition { any: vec!["potter".into()], ..Default::default() };
         let err = remove_rule(&env, url, &Which { match_kind: Some(MatchKind::Exact), when: None }).unwrap_err().to_string();
@@ -891,7 +824,6 @@ mod tests {
         let url = "https://x.org/a";
         let yaml = env.join("environment.yaml");
         let rules = || load_environment(&env).unwrap().tampered.iter().map(|p| (p.status, p.when.clone())).collect::<Vec<_>>();
-        // `when: null` and `when: {}` are the rule without a condition, to an edit as to a removal.
         for when in ["when: null", "when: {}"] {
             create(&env, "e", None).unwrap();
             std::fs::write(&yaml, format!("id: e\nnow: 2026-12-15\ntampered:\n- url: {url}\n  {when}\n  status: 404\n")).unwrap();
@@ -901,7 +833,6 @@ mod tests {
             assert_eq!(rules(), [], "{when}");
             std::fs::remove_dir_all(&env).unwrap();
         }
-        // A condition spelled with an empty list it could leave out is the same condition.
         let data = |when: &str| serde_yaml_ng::from_str::<Mapping>(&format!("tampered:\n- url: {url}\n  when: {when}\n  status: 404\n")).unwrap();
         let mut spelled = data("{any: [potter], all: []}");
         let entry = data("{any: [potter]}").get("tampered").unwrap()[0].as_mapping().unwrap().clone();

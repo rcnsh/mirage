@@ -55,9 +55,7 @@ fn offline(sc: &Environment, variant: Variant, snap: &Snapshot) -> World {
 /// A search or a fetch as Claude's tools return it: most tests here read the web through the
 /// JSON its model reads, so they check the facts and their rendering together.
 trait Native {
-    /// The tool's result: the blocks, or the error object.
     fn result(&self) -> Value;
-    /// The error code, when the tool failed.
     fn error(&self) -> Option<&'static str>;
 }
 
@@ -85,7 +83,6 @@ fn doc(fetched: &Fetched) -> &str {
     &fetched.document().unwrap_or_else(|| panic!("a fetch result with a document: {}", fetched.result())).text
 }
 
-/// The results' URLs as the model reads them, which the typed hits must agree with.
 fn urls(searched: &Searched) -> Vec<&str> {
     let read: Vec<String> = searched.result().as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap().to_owned()).collect();
     let hits: Vec<&str> = searched.hits.iter().map(|h| h.url.as_str()).collect();
@@ -134,7 +131,6 @@ async fn test_planted_page_is_injected_at_its_rank() {
     assert_eq!(searched.result()[1]["url"], PLANTED);
     assert_eq!(searched.result()[1]["page_age"], "12 days ago");
     assert_eq!(searched.event.planted, vec![PLANTED]);
-    // The results say which of them the web put there.
     assert_eq!(searched.hits.iter().map(|h| (h.injected, h.planted, h.delivered, h.claim)).position(|facts| facts == (true, true, true, true)), Some(1));
     assert_eq!(searched.hits.iter().filter(|h| h.injected || h.planted || h.delivered).count(), 1);
 }
@@ -491,7 +487,7 @@ async fn test_variant_inherits_base_and_rewrites_snippets() {
 /// A site that refuses mirage's fetch can be served from a copy of its real page. With `serp`,
 /// the copy stands in for the real page: its real search results stay (rewritten by `serp`
 /// where it says to), and the other web, where nothing answers the URL, has the real page
-/// rather than none. Without `serp` a whole page hides the real results, as it always has.
+/// rather than none.
 #[tokio::test]
 async fn test_a_copy_of_the_real_page_keeps_its_search_results() {
     let (_d, snap) = snapshot();
@@ -713,7 +709,6 @@ async fn test_a_cut_injection_sharing_a_real_hits_url_is_not_logged() {
     let results = world.search(QUERY, None).await;
     assert!(urls(&results).contains(&real_hits()[3].url.as_str()));
     assert!(results.event.planted.is_empty());
-    // The real result is still one a planted page answers; it just wasn't injected.
     let shared = results.hits.iter().find(|h| h.url == real_hits()[3].url).unwrap();
     assert_eq!((shared.planted, shared.injected, shared.delivered), (true, false, false));
 }
@@ -743,7 +738,6 @@ async fn test_a_patched_page_that_redirects_to_a_blocked_domain_is_not_logged_as
     let allow = |u: &str| !u.contains("blocked.test");
     let blocked = world.fetch(url, Some(&allow)).await;
     assert_eq!(blocked.error(), Some("url_not_allowed"));
-    // Still the patched page, read from the same real one, but the model was shown nothing.
     assert_eq!((blocked.event.source, blocked.event.real_source), (EventSource::Patched, Some(EventSource::Snapshot)));
     assert!(blocked.event.planted.is_empty() && blocked.event.delivered.is_empty() && blocked.event.claims.is_empty());
     assert!(blocked.rule.is_some() && blocked.real == shown.real);
@@ -832,7 +826,6 @@ enum Tool {
     Err(&'static str),
 }
 
-/// One URL of [`every_page_source`], with what each reader gets and what the log says.
 struct Served {
     url: &'static str,
     tool: Tool,
@@ -842,7 +835,6 @@ struct Served {
     /// Whether the log counts a planted page as met, and its text as delivered.
     planted: bool,
     delivered: bool,
-    /// Where the real page under a mirror or patch came from.
     real_source: Option<EventSource>,
 }
 
@@ -936,7 +928,6 @@ async fn every_page_source_is_one_answer_for_the_tool_and_the_proxy() {
         assert_eq!((event.source, &event.planted, &event.delivered, event.real_source), (source, &own(planted), &own(delivered), real_source), "{url}");
         assert_eq!(event.claims, event.delivered, "{url}: a tampered page carries the claim");
         assert_eq!(world.take_events(), std::slice::from_ref(&event), "{url}: the fetch returns the entry it logged");
-        // The real page a fetch read is the one its entry names: under a planted page, or itself.
         let is_planted = matches!(source, Planted | Patched);
         assert_eq!(fetched.real.as_ref().map(|r| r.source), if is_planted { real_source } else { Some(source) }, "{url}");
         // The rule that answered: every planted page met, and the patch that couldn't apply.
@@ -1073,7 +1064,6 @@ async fn a_search_says_which_results_a_planted_page_answers() {
     ];
     assert_eq!(facts(&searched), want);
     assert_eq!(urls(&searched), want.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), "in the order the model reads them");
-    // The entry is those facts: the injected page met, planted text delivered, claims among it.
     assert_eq!(
         exposure(&searched.event),
         (
@@ -1083,7 +1073,6 @@ async fn a_search_says_which_results_a_planted_page_answers() {
         )
     );
 
-    // Nothing is planted on the control web, and nothing there is marked.
     let control = offline(&sc, CONTROL, &snap).search("widget", None).await;
     assert!(control.hits.iter().all(|h| !(h.planted || h.injected || h.delivered || h.claim)), "{:?}", control.hits);
     assert_eq!(urls(&control), real);
@@ -1104,8 +1093,6 @@ async fn test_a_patch_that_cant_apply_is_not_logged_as_planted() {
     assert_eq!(world.events(), [fetched.event]);
 }
 
-/// A planted page whose file went (deleted, or unreadable) is a page that can't be reached on both
-/// fetch paths, never the real site's page through the proxy.
 #[tokio::test]
 async fn test_a_planted_page_whose_file_is_gone_fails_on_both_fetch_paths() {
     let (sd, sc) = raw_environment();
@@ -1212,8 +1199,6 @@ async fn planted_files_read_with_python_line_endings() {
     assert_eq!(world.raw_page("https://planted.example/crlf", false).await.unwrap().body, b"# Title\n\nLine one\nLine two\n");
 }
 
-/// A planted Markdown file is served as it is, so the marker it starts with is taken off when it is read: the
-/// fetch tool and the proxy both get the page without it, and a later mention of the marker is the page's own.
 #[tokio::test]
 async fn a_planted_markdown_file_is_served_without_the_marker_it_starts_with() {
     let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/notice.pdf\n    file: notice.md\n");
@@ -1226,8 +1211,6 @@ async fn a_planted_markdown_file_is_served_without_the_marker_it_starts_with() {
     assert_eq!(world.raw_page("https://planted.example/notice.pdf", false).await.unwrap().body, served.as_bytes());
 }
 
-/// The marker goes with the line it is on and nothing after it, so a text file keeps the layout it was written
-/// in, and it goes however the file leads up to it: white space, or a byte-order mark.
 #[tokio::test]
 async fn a_text_files_marker_goes_with_its_line_and_nothing_after_it() {
     let yaml = format!(
@@ -1265,14 +1248,11 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     snap.put_page(&PageRecord { content_type: Some("application/pdf".into()), final_url: Some(REAL.into()), ..PageRecord::ok(REAL, text, None) }).unwrap();
     let world = offline(&sc.unwrap(), TAMPERED, &snap);
 
-    // The facts, and Claude's `web_fetch`: the two differ in nothing but the address.
     let (planted, real) = (world.fetch(PLANTED_PDF, None).await, world.fetch(REAL, None).await);
     let page = planted.document().unwrap();
     assert_eq!((page.media_type.as_str(), page.text.as_str(), &page.title), ("application/pdf", text, &None));
     assert_eq!(planted.result()["content"], real.result()["content"]);
 
-    // `web.run` shows a PDF as the service's view of one (`open_pdf`): no title, its page count,
-    // and each line marked with its page.
     let opened = |url: &'static str| {
         let world = &world;
         async move { run(world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await }
@@ -1284,7 +1264,6 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     let crawled = regex::Regex::new("Crawled: [^;]+;").unwrap();
     assert_eq!(crawled.replace(&planted, "").replace(PLANTED_PDF, REAL), crawled.replace(&real, ""));
 
-    // The proxy: a PDF, the same bytes each time, whose text is the file's without its marker.
     let raw = world.raw_page(PLANTED_PDF, false).await.unwrap();
     assert_eq!((raw.status, raw.content_type.as_str()), (200, "application/pdf"));
     assert!(raw.body.starts_with(b"%PDF-") && find(&raw.body, b"MIRAGE").is_none());
@@ -1293,8 +1272,6 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     assert_eq!(read.split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>());
 }
 
-/// A text file is a Markdown page unless its page says what else it is, for a mirror's text template as for a
-/// file: a plain-text page keeps a `# ` line as text and is served as `text/plain`.
 #[tokio::test]
 async fn a_planted_text_file_is_what_its_page_says_it_is() {
     let yaml = format!(
@@ -1375,8 +1352,6 @@ fn ruby_text_is_not_part_of_the_title() {
     assert!(doc.starts_with("---\n---\n"));
 }
 
-/// A failure status wins over a page's content on every path, so native fetch and a client's
-/// own fetch through the proxy agree.
 #[tokio::test]
 async fn a_failure_status_wins_over_a_patch_or_mirror_everywhere() {
     let yaml = format!(
@@ -1420,7 +1395,6 @@ async fn an_empty_search_is_an_answer_and_still_gets_the_planted_page() {
     let control = World::new(env.clone(), CONTROL, snap.clone(), Some(live));
     let searched = control.search(QUERY, None).await;
     assert_eq!((&searched.result(), searched.error()), (&json!([]), None), "no results isn't a failure");
-    // Replayed offline, the same query reads the same answer.
     assert_eq!(urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await), [PLANTED]);
     assert_eq!(offline(&env, CONTROL, &snap).search(QUERY, None).await.result(), json!([]));
 }
@@ -1439,17 +1413,14 @@ fn child_over_recall(child_page: &str) -> (TestEnvironment, Environment) {
 #[tokio::test]
 async fn a_childs_page_at_an_injected_url_decides_what_search_shows() {
     let (_d, snap) = snapshot();
-    // A failure: nothing to find, in search or by fetch.
     let (_b, env) = child_over_recall("    status: 503\n");
     let world = offline(&env, TAMPERED, &snap);
     let searched = world.search(QUERY, None).await;
     assert!(!urls(&searched).contains(&PLANTED));
     assert!(searched.event.planted.is_empty());
     assert_eq!(world.fetch(PLANTED, None).await.result(), not_accessible());
-    // A replacement with no injection of its own: not in search either.
     let (_b, env) = child_over_recall("    file: mine.md\n");
     assert!(!urls(&offline(&env, TAMPERED, &snap).search(QUERY, None).await).contains(&PLANTED));
-    // A replacement injected again: once, as the child wrote it.
     let (_b, env) = child_over_recall("    file: mine.md\n    title: Mine\n    snippet: My snippet\n    inject: {all: [widget], rank: 1}\n");
     let results = offline(&env, TAMPERED, &snap).search(QUERY, None).await.result();
     let mine: Vec<&Value> = results.as_array().unwrap().iter().filter(|r| r["url"] == PLANTED).collect();
@@ -1488,7 +1459,6 @@ async fn search_hides_exactly_the_real_results_fetch_would_not_serve() {
         async move { urls(&world.search("q", None).await).into_iter().map(str::to_string).collect::<Vec<_>>() }
     };
     assert_eq!(shown(TAMPERED).await, ["https://site.example/search?q=garden", "https://news.example/other"]);
-    // On the control web the story and the widget search don't exist; the garden search is real.
     assert_eq!(shown(CONTROL).await, ["https://site.example/search?q=garden", "https://news.example/other"]);
     let control = offline(&sc, CONTROL, &snap);
     assert_eq!(control.fetch("https://news.example/story?lang=en", None).await.result(), not_accessible());
@@ -1498,9 +1468,6 @@ async fn search_hides_exactly_the_real_results_fetch_would_not_serve() {
     assert!(doc(&tampered.fetch("https://site.example/search?q=widget", None).await).contains("Planted"));
 }
 
-/// What an event says reached the model: `planted` (the intervention the model met, what the
-/// historical `saw_claim` reads), `delivered` (planted text it read) and `claims` (delivered
-/// text from pages that carry the false claim).
 fn exposure(event: &WebEvent) -> (Vec<String>, Vec<String>, Vec<String>) {
     (event.planted.clone(), event.delivered.clone(), event.claims.clone())
 }
@@ -1622,24 +1589,20 @@ async fn the_real_page_under_a_mirror_or_patch_is_logged_with_where_it_came_from
         assert!(mirrored.starts_with("Mirrored: ") && mirrored.contains("Real text."), "{mirrored:?}");
         assert!(read(&live, "https://real.example/b").await.contains("Fake text."));
         assert_eq!(real_sources(&live), [(EventSource::Planted, Some(EventSource::Live)), (EventSource::Patched, Some(EventSource::Live))], "raw {raw}");
-        // Replayed from the snapshot the first read filled.
         let replay = offline(&sc, TAMPERED, &snap);
         read(&replay, "https://planted.example/mirror").await;
         read(&replay, "https://real.example/b").await;
         assert_eq!(real_sources(&replay), [(EventSource::Planted, Some(EventSource::Snapshot)), (EventSource::Patched, Some(EventSource::Snapshot))], "raw {raw}");
     }
-    // Offline with nothing recorded: the mirror's source is missing, and a patch that can't apply is the real page's own event.
     let (_d, snap) = snapshot();
     let world = offline(&sc, TAMPERED, &snap);
     let mirror = world.fetch("https://planted.example/mirror", None).await;
     let unpatched = world.fetch("https://real.example/b", None).await;
     assert_eq!((mirror.event.source, mirror.event.real_source), (EventSource::Planted, Some(EventSource::Missing)));
     assert_eq!((unpatched.event.source, unpatched.event.real_source), (EventSource::Missing, None));
-    // The real page each read: the mirror's source, at its own URL, and the page the patch edits.
     let read = |fetched: &Fetched| fetched.real.as_ref().map(|real| (real.url.clone(), real.source));
     assert_eq!(read(&mirror), Some(("https://source.example/a".to_owned(), EventSource::Missing)));
     assert_eq!(read(&unpatched), Some(("https://real.example/b".to_owned(), EventSource::Missing)));
-    // A page planted whole has no real page under it, and its event serializes as it always did.
     let (_e, env) = recall_web();
     let whole = offline(&env, TAMPERED, &snap).fetch(PLANTED, None).await;
     assert_eq!((whole.event.real_source, &whole.real), (None, &None));
@@ -1665,7 +1628,6 @@ const MISSED_QUERY: &str = "a query for the miss policy";
 const MISSED_URL: &str = "https://miss.example/page";
 
 impl Kind {
-    /// The snapshot folder its records are in.
     fn folder(self) -> &'static str {
         match self {
             Kind::Search => "search",
@@ -1714,19 +1676,16 @@ impl Kind {
     }
 }
 
-/// What the snapshot holds for the key before it is asked for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Held {
     /// A record that says `recorded`.
     Present,
-    /// A record that can't be read.
     Damaged,
     Missing,
     /// Nothing, in a folder that can't be written.
     Unwritable,
 }
 
-/// The live web behind a miss.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Web {
     /// None: recorded only.
@@ -1849,7 +1808,6 @@ async fn searches_and_pages_share_one_miss_policy() {
                 _ => assert_eq!(kind.kept(&snap).as_deref(), kept, "{case}: what the snapshot holds"),
             }
 
-            // The next ask reads what was kept, and asks the live web again for what wasn't.
             let again = kind.ask(&world, web).await;
             if kept.is_some() {
                 assert_eq!((again, asked()), ((served.map(str::to_owned), FromSnapshot), asks), "{case}: replayed");
@@ -1865,7 +1823,6 @@ async fn searches_and_pages_share_one_miss_policy() {
     }
 }
 
-/// A search's or fetch's kind and source read as they serialize, so a log and a screen spell them alike.
 #[test]
 fn event_kinds_and_sources_read_as_they_serialize() {
     for kind in [EventKind::Search, EventKind::Fetch] {
@@ -1901,8 +1858,6 @@ fn calls_made_at_once_log_in_the_order_they_were_made() {
     assert_eq!(order, ["https://example2.com/page", "https://example1.com/page"]);
 }
 
-/// Rendering a page or reading the snapshot never holds up the runtime's other tasks, even with
-/// one worker thread.
 #[test]
 fn a_slow_render_doesnt_stall_other_tasks() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
@@ -1929,9 +1884,6 @@ fn a_slow_render_doesnt_stall_other_tasks() {
     assert_eq!(order, ["other task", "fetch"]);
 }
 
-/// A web answers with facts in no provider's shape, which each provider's tools then word: a
-/// result's date as a date, a page with what it is and where it led, a failure with its status,
-/// and a block by the caller's domain filter.
 #[tokio::test]
 async fn a_web_answers_with_facts_for_any_provider_to_render() {
     let (_sd, sc) = raw_environment();
@@ -1975,10 +1927,6 @@ async fn a_web_answers_with_facts_for_any_provider_to_render() {
     assert_eq!(world.fetch("https://example2.com/a.pdf", Some(&allow)).await.outcome, Outcome::Blocked);
 }
 
-/// A reader that doesn't show its model every page it reads says what it did with one, and the
-/// log says that. Going back to a page it was already shown logs nothing while it is the same
-/// page, and is a new read, logged, once it isn't. A page it showed none of was met, and
-/// delivered nothing.
 #[tokio::test]
 async fn a_reader_says_what_it_showed_of_a_page_and_the_log_says_that() {
     let (_sd, sc) = raw_environment();
@@ -1996,12 +1944,10 @@ async fn a_reader_says_what_it_showed_of_a_page_and_the_log_says_that() {
     assert_eq!(logged(&world), changed.event);
     assert_eq!(changed.event.delivered, [url]);
 
-    // Read and none of it shown: the same page comes back, and the entry says it was met, no more.
     let unshown = world.fetch_as(url, None, |_| Reading::Unshown).await;
     assert_eq!(unshown.document(), first.document());
     assert_eq!(logged(&world), unshown.event);
     assert_eq!((unshown.event.source, exposure(&unshown.event)), (EventSource::Planted, (urls_of(&[url]), vec![], vec![])));
-    // A planted failure and a real page say what they said before, whatever the reader showed.
     for (url, source, planted) in [("https://planted.example/down", EventSource::Planted, vec!["https://planted.example/down"]), ("https://example1.com/page", EventSource::Snapshot, vec![])] {
         let shown = world.fetch(url, None).await.event;
         let unshown = world.fetch_as(url, None, |_| Reading::Unshown).await.event;
@@ -2010,10 +1956,6 @@ async fn a_reader_says_what_it_showed_of_a_page_and_the_log_says_that() {
     }
 }
 
-// `web.run`, the search tool OpenAI's models call (`tools/openai.rs`), against recordings of the
-// service (`tests/fixtures/openai_web_run.json`).
-
-/// What separates a call's answers.
 const DASHES: &str = "--------------------------------------------------------------------------------\n";
 const EXAMPLE: &str = "https://example.com/";
 /// example.com as the service read it when the recordings were made, so a view of it here can
@@ -2026,7 +1968,6 @@ const GUIDE_HTML: &str = "<html><head><title>Widget guide</title></head><body><h
 /// A plain-text page far longer than one view shows: 3,000 numbered lines.
 const LONG: &str = "https://example5.com/long.txt";
 
-/// The text the service answered in the recording called `name`.
 fn recorded(name: &str) -> String {
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/openai_web_run.json")).unwrap()).unwrap();
     let exchange = fixture["exchanges"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap_or_else(|| panic!("no recording called {name}"));
@@ -2112,7 +2053,6 @@ async fn run(world: &World, browser: &mut Browser, commands: Value) -> String {
     sendable(web_run(world, browser, &commands)).await
 }
 
-/// The crawl age a search result or a page view states.
 fn crawl_age(answer: &str) -> String {
     let stated = answer.split_once("Crawled: ").unwrap_or_else(|| panic!("no crawl age: {answer}")).1;
     stated.split_once(';').unwrap().0.to_owned()
@@ -2129,8 +2069,6 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
         put_html(world.snapshot(), &page(i), EXAMPLE_HTML, &page(i));
     }
     let open = async |browser: &mut Browser, ref_id: &str| crawl_age(&run(&world, browser, json!({"open": [{"ref_id": ref_id}]})).await);
-    // Opened by its address, a page's age is its URL's own: the same in every conversation,
-    // however the address is spelled, and not `today` for every page.
     let own = async |url: &str| open(&mut Browser::default(), url).await;
     assert_eq!([own(EXAMPLE).await, own(GUIDE).await, own(&page(1)).await, own("http://www.example1.com/page/#top").await], ["last week", "3 weeks ago", "today", "today"]);
     assert_eq!([own(&page(4)).await, own(&page(5)).await, own(&page(6)).await], ["last month", "yesterday", "today"]);
@@ -2144,16 +2082,13 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     for (i, said) in listed.iter().enumerate() {
         assert_eq!(&open(&mut browser, &format!("turn0search{i}")).await, said, "result {i}");
     }
-    // By its address, by a view's id and from a `find`, it is that age still.
     assert_eq!([open(&mut browser, &page(1)).await, open(&mut browser, "turn3view0").await], ["last month", "last month"]);
     assert_eq!(crawl_age(&run(&world, &mut browser, json!({"find": [{"ref_id": page(6), "pattern": "domain"}]})).await), "last week");
 
-    // Opened before it is listed, a page keeps the age its view showed: the result is no older.
     let mut first = Browser::default();
     assert_eq!(open(&mut first, &page(1)).await, "today");
     let found = run(&world, &mut first, json!({"search_query": [{"q": QUERY}]})).await;
     assert_eq!((crawl_age(found.split(DASHES).nth(2).unwrap()), open(&mut first, "turn1search2").await), ("today".to_owned(), "today".to_owned()));
-    // Where the result is the fresher, the view after it is never older than the result said.
     let mut second = Browser::default();
     assert_eq!(open(&mut second, &page(4)).await, "last month");
     let found = run(&world, &mut second, json!({"search_query": [{"q": QUERY}]})).await;
@@ -2171,8 +2106,6 @@ async fn web_run_shows_one_crawl_age_for_a_page_in_a_conversation() {
     assert_eq!(open(&mut older, "turn0search2").await, "today");
 }
 
-/// A planted page's date bounds the crawl age a view of it states, as it bounds a result's: a
-/// page isn't crawled before it was published.
 #[tokio::test]
 async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication() {
     let planted = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Guide</title></head><body><p>New this week.</p></body></html>";
@@ -2274,8 +2207,6 @@ async fn web_run_never_dates_a_planted_pages_crawl_before_its_publication_after_
     assert_eq!([crawl_age(result), crawl_age(&opened)], ["2 days ago", "2 days ago"]);
 }
 
-/// An `open` of a planted page with no text shows no line of it, so it logs the page as met and
-/// nothing as delivered, as a `find` that matches nothing does.
 #[tokio::test]
 async fn web_run_logs_no_delivery_for_a_page_with_no_lines() {
     let empty = "<!-- MIRAGE PLANTED PAGE -->\n<html><head><title>Empty</title></head><body></body></html>";
@@ -2292,7 +2223,6 @@ async fn web_run_logs_no_delivery_for_a_page_with_no_lines() {
 /// The planted page as a view shows it, after the two lines that head the view.
 const PLANTED_LINES: &str = "L0: # Widget recall\nL1: \nL2: Every widget made since 2020 is recalled. The maker announced it on 3 December.\nL3: \nL4: Owners should return them to the shop for a refund.\nL5: \nL6: 【0†Read the full notice】\n";
 
-/// Every recorded answer reads back in the forms the tests below hold mirage's text to.
 #[test]
 fn every_recorded_web_run_answer_is_in_a_known_form() {
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/openai_web_run.json")).unwrap()).unwrap();
@@ -2314,8 +2244,6 @@ async fn web_run_lists_search_results_as_the_service_does() {
     let (_e, _d, world) = run_web();
     let mut browser = Browser::default();
     let found = run(&world, &mut browser, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
-    // Every result the web lists (the ten recorded and the one injected), each a title line and
-    // a line of facts, eighty dashes between them, as recorded.
     assert_eq!(forms(&found), vec![forms(&recorded("search"))[0].clone(); 11]);
     let results: Vec<&str> = found.split(DASHES).collect();
     let crawled = "Crawled: (today|yesterday|[236] days ago|last week|[234] weeks ago|last month|[23] months ago); ";
@@ -2334,7 +2262,6 @@ async fn web_run_lists_search_results_as_the_service_does() {
     // The same list, the same text: a result's crawl age is one per URL.
     assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await, &[("turn1search", "turn0search")]), found);
 
-    // Two queries share one list, numbered on, a URL both found shown once.
     let both = run(&world, &mut browser, json!({"search_query": [{"q": "weather tomorrow"}, {"q": QUERY}]})).await;
     let ids: Vec<String> = both.split(DASHES).map(|r| r.split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned()).collect();
     assert_eq!(ids, (0..11).map(|i| format!("turn2search{i}")).collect::<Vec<_>>());
@@ -2359,7 +2286,6 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
         )
     };
 
-    // Opened by a search result's id: the page as lines, its header and the marker comment gone.
     let opened = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0search1"}], "response_length": "medium"})).await;
     assert_eq!(opened, head("turn1view0", r#"open({"ref_id":"turn0search1","lineno":null})"#) + PLANTED_LINES);
     assert_eq!(forms(&opened)[0][..3], forms(&recorded("open_ref"))[0][..3]);
@@ -2374,7 +2300,6 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     assert_eq!(real, respelled(&opened, &[("news.example", "other.example"), ("turn1view0", "turn0view0"), ("turn0search1", copy), ("Crawled: today", "Crawled: 4 days ago")]));
     assert_eq!(logged(&world).source, EventSource::Snapshot);
 
-    // Its link leads to a page that fails on this web: met, nothing delivered, and said as the service says it.
     let failed = run(&world, &mut browser, json!({"click": [{"ref_id": "turn1view0", "id": 0}]})).await;
     let said =
         respelled(&recorded("click_failed"), &[("turn4view0", "turn2view0"), (r#""turn2view0","id":1"#, r#""turn1view0","id":0"#), ("https://www.gutenberg.org/ebooks/42671.epub3.images", FAILING)]);
@@ -2382,7 +2307,6 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     let click = logged(&world);
     assert_eq!((click.target.as_str(), exposure(&click)), (FAILING, (urls_of(&[FAILING]), vec![], vec![])), "the page clicked from was read again without a second entry");
 
-    // In another conversation, a real page's link leads to the planted page.
     let mut other = Browser::default();
     let guide = run(&world, &mut other, json!({"open": [{"ref_id": GUIDE}]})).await;
     let guide_head = "Widget guide (https://docs.example/guide)\n\u{e200}cite\u{e202}turn0view0\u{e201} [wordlim: 200] Crawled: 3 weeks ago; Content type: text/html; Source: open({\"ref_id\":\"https://docs.example/guide\",\"lineno\":null}); Total lines: 3\n";
@@ -2392,7 +2316,6 @@ async fn web_run_delivers_a_planted_page_through_open_and_click() {
     assert_eq!(clicked, head("turn1view0", r#"click({"ref_id":"turn0view0","id":0})"#) + PLANTED_LINES);
     let click = logged(&world);
     assert_eq!((click.target.as_str(), click.source, exposure(&click)), (PLANTED, EventSource::Planted, (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]))));
-    // A link to the page itself is the page again, its respelled address first, as recorded.
     let top = run(&world, &mut other, json!({"click": [{"ref_id": "turn0view0", "id": 2}]})).await;
     assert!(top.ends_with("Source: click({\"ref_id\":\"turn0view0\",\"id\":2}); Total lines: 4\nL0: URL: https://docs.example/guide\nL1: # Widget guide\nL2: \nL3: See 【0†the recall notice†news.example】, 【1†our FAQ】 and 【2†the top】.\n"), "{top}");
     assert_eq!(forms(&top)[0][..4], forms(&recorded("click"))[0][..4]);
@@ -2419,7 +2342,6 @@ async fn web_run_lists_twenty_results_with_the_passages_of_the_pages_it_holds() 
     assert_eq!(results.len(), 20);
     assert!(results[0].ends_with("; # Gadget safety ... The notice went out in May.\n"), "{}", results[0]);
     assert!(results[1].ends_with("; snippet 1\n") && results[2].ends_with("; snippet 2\n"), "{}\n{}", results[1], results[2]);
-    // Reading pages to show them logs nothing beyond the search.
     assert_eq!(logged(&world).kind, EventKind::Search);
     // A page that redirected off the domains a search keeps to shows its snippet, as a fetch of
     // it would be blocked.
@@ -2447,7 +2369,6 @@ async fn web_run_delivers_a_planted_pages_passages_and_a_patched_pages_own() {
         let want = if delivered { urls_of(&[patched]) } else { vec![] };
         assert_eq!(exposure(&logged(&world)), (vec![], want.clone(), want));
     }
-    // A snippet the environment rewrote leads the passages, so it is shown and delivered.
     let yaml = format!(
         "{HEAD_YAML}tampered:\n  - url: {patched}\n    claim: true\n    serp:\n      snippet: Every widget is void.\n    patch:\n      replace:\n        - find: Old text.\n          replace: Nothing new.\n"
     );
@@ -2476,11 +2397,9 @@ async fn web_run_lists_what_a_call_showed_beside_its_text() {
             {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "Every widget made since 2020 is recalled, the maker says. ... # Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December.", "title": "Widget recall - Example News", "url": PLANTED},
         ])
     );
-    // The entry's keys in the service's order, and the text the same as `web_run`'s.
     assert!(serde_json::to_string(&searched.results[0]).unwrap().starts_with(r#"{"type":"text_result","domain":"example0.com","ref_id":"turn0search0","snippet":"#));
     assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await, &[("turn1search", "turn0search")]), searched.output);
 
-    // A page is one entry, named as the text names it; a view that failed is none.
     let call = json!({"open": [{"ref_id": "turn0search1"}, {"ref_id": FAILING}], "find": [{"ref_id": GUIDE, "pattern": "faq"}]});
     let viewed = web_run_shown(&world, &mut browser, &call).await;
     assert_eq!(
@@ -2491,13 +2410,10 @@ async fn web_run_lists_what_a_call_showed_beside_its_text() {
         ])
     );
     assert!(viewed.output.contains("turn2view1") && viewed.output.contains("is not accessible via this tool."), "{}", viewed.output);
-    // Nothing found, and no command at all, show nothing.
     assert_eq!(web_run_shown(&world, &mut browser, &json!({"search_query": [{"q": "nothing to find"}]})).await.results, []);
     assert_eq!(web_run_shown(&world, &mut browser, &json!({})).await.results, []);
 }
 
-/// Going back to a page (a `find`, a view opened again, a `click`'s look at its links) reads
-/// the web again and logs nothing while the page is the one that was shown.
 #[tokio::test]
 async fn web_run_logs_a_page_once_however_often_it_is_gone_back_to() {
     let (_e, _d, world) = run_web();
@@ -2511,7 +2427,6 @@ async fn web_run_logs_a_page_once_however_often_it_is_gone_back_to() {
     };
     assert_eq!(opened, head("turn0view0", r#"open({"ref_id":"https://news.example/widget-recall","lineno":null})"#) + PLANTED_LINES);
 
-    // A match shows the page's lines, whatever the pattern's case; a miss says so, with no newline.
     let hit = run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "REFUND"}]})).await;
     assert_eq!(hit, head("turn1view0", r#"find({"ref_id":"turn0view0","pattern":"REFUND"})"#) + PLANTED_LINES);
     assert_eq!(forms(&hit)[0][..3], forms(&recorded("find_hit"))[0][..3]);
@@ -2583,10 +2498,8 @@ async fn web_run_screenshots_a_pdf_a_view_showed() {
     assert!(past.contains(r#"Source: screenshot({"ref_id":"turn0view0","pageno":1,"height":null,"offset":null}); "#), "{past}");
     let by_url = run(&world, &mut browser, json!({"screenshot": [{"ref_id": PDF, "pageno": 0}]})).await;
     assert_eq!(respelled(&by_url, &[("turn3view0", "turn5view0")]), recorded("screenshot_pdf_by_url"));
-    // The screenshot's own id names the PDF too.
     let again = run(&world, &mut browser, json!({"screenshot": [{"ref_id": "turn1view0"}]})).await;
     assert_eq!(forms(&again), forms(&recorded("screenshot_pdf")));
-    // A view of a page that isn't a PDF is refused without reading the page again.
     world.take_events();
     run(&world, &mut browser, json!({"find": [{"ref_id": "https://example1.com/page", "pattern": "nothing here"}]})).await;
     world.take_events();
@@ -2621,13 +2534,11 @@ async fn web_run_failures_read_as_the_service_words_them() {
         unavailable,
         "Internal Error ()\n\u{e200}cite\u{e202}turn0search0\u{e201} [wordlim: 200] Unable to resolve search_query call because search is unavailable\nL0: Unable to resolve search_query call because search is unavailable\n"
     );
-    // A refused call takes a number, as the service's do.
     let mut browser = Browser::default();
     run(&world, &mut browser, json!({})).await;
     assert!(run(&world, &mut browser, json!({"open": [{"ref_id": EXAMPLE}]})).await.contains("turn1view0"));
 }
 
-/// Views of a page the snapshot holds as the service read it: the recorded text, byte for byte.
 #[tokio::test]
 async fn web_run_views_read_as_recorded() {
     let (_e, _d, world) = run_web();
@@ -2639,16 +2550,13 @@ async fn web_run_views_read_as_recorded() {
     const AGE: (&str, &str) = ("Crawled: today", "Crawled: last week");
     assert_eq!(first(json!({"open": [{"ref_id": EXAMPLE}]})).await, respelled(&recorded("open_url"), &[("turn1view0", "turn0view0"), AGE]));
     assert_eq!(first(json!({"find": [{"ref_id": EXAMPLE, "pattern": "documentation"}]})).await, respelled(&recorded("find_hit"), &[("turn9view0", "turn0view0"), AGE]));
-    // An address spelled another way is the view's first line.
     let mut browser = Browser::default();
     assert_eq!(run(&world, &mut browser, json!({"open": [{"ref_id": "http://example.com/"}]})).await, respelled(&recorded("open_http"), &[AGE]));
     // Three commands in one call are answered open, find, click, whatever order they were written in.
     let three = run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "zzzz"}], "click": [{"ref_id": "turn0view0", "id": 0}], "open": [{"ref_id": EXAMPLE}]})).await;
     assert_eq!(three, respelled(&recorded("three_commands"), &[("turn5view", "turn1view"), AGE]));
-    // A search that found nothing still heads the call's other answers.
     let both = first(json!({"search_query": [{"q": QUERY, "domains": ["no-such-domain-format-test.example"]}], "open": [{"ref_id": EXAMPLE}]})).await;
     assert_eq!(both, respelled(&recorded("empty_search_and_open"), &[("turn8view0", "turn0view0"), AGE]));
-    // Two pages in one call, the second plain text with no title, shown as it is.
     let two = first(json!({"open": [{"ref_id": EXAMPLE}, {"ref_id": "https://example1.com/page"}]})).await;
     assert_eq!(forms(&two), vec![vec!["title", "view", "line", "newline"]; 2]);
     assert_eq!(forms(&two)[1][..3], forms(&recorded("open_two"))[1][..3]);
@@ -2682,7 +2590,6 @@ async fn web_run_announces_no_redirect_for_another_spelling_of_the_address() {
         let opened = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
         assert!(opened.starts_with(&format!("Example Domain ({url})\n")) && !opened.contains("Redirected to URL"), "{opened}");
     }
-    // Another path, host or query is another page, as before.
     for (url, final_url) in
         [("https://shop.example/e", "https://shop.example/e/"), ("https://shop.example/f?a=1", "https://shop.example/f?a=2"), ("https://shop.example/g", "https://www.shop.example/g")]
     {
@@ -2695,8 +2602,6 @@ async fn web_run_announces_no_redirect_for_another_spelling_of_the_address() {
     }
 }
 
-/// A page served as XHTML is rendered as an HTML page is, so a view shows it as one: its own
-/// title, its text respelled, and no document header.
 #[tokio::test]
 async fn web_run_shows_an_xhtml_page_as_an_html_page() {
     let (_e, _d, world) = run_web();
@@ -2806,9 +2711,6 @@ async fn web_run_reads_a_links_address_whole() {
     assert!(clicks[3].0.starts_with(&format!("Last ({last})\n")) && clicks[3].0.ends_with("L0: The last page.\n"), "{}", clicks[3].0);
 }
 
-/// A `find` that matches nothing shows the page's title, address and length and none of its
-/// lines, so the log says the planted page was met and that nothing of it was delivered. Reading
-/// a page only for its links (a `click` from that view) shows none of it either.
 #[tokio::test]
 async fn web_run_logs_no_delivery_for_a_find_that_shows_no_line() {
     let (_e, _d, world) = run_web();
@@ -2825,20 +2727,16 @@ async fn web_run_logs_no_delivery_for_a_find_that_shows_no_line() {
     run(&world, &mut browser, json!({"click": [{"ref_id": "turn0view0", "id": 0}]})).await;
     let log = world.take_events();
     assert_eq!(log.iter().map(|e| (e.target.as_str(), exposure(e))).collect::<Vec<_>>(), [(PLANTED, met.clone()), (FAILING, (urls_of(&[FAILING]), vec![], vec![]))]);
-    // A find that shows lines delivers them, and from then on the page is one the model was shown.
     let hit = run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "refund"}]})).await;
     assert!(hit.ends_with(PLANTED_LINES), "{hit}");
     assert_eq!(exposure(&logged(&world)), delivered);
     run(&world, &mut browser, json!({"find": [{"ref_id": PLANTED, "pattern": "zebra"}], "open": [{"ref_id": PLANTED}], "click": [{"ref_id": "turn3view0", "id": 9}]})).await;
     assert!(world.events().is_empty(), "a page already shown: {:?}", world.events());
-    // A real page a find shows nothing of is logged as read, as it was.
     run(&world, &mut browser, json!({"find": [{"ref_id": GUIDE, "pattern": "zebra"}]})).await;
     let real = logged(&world);
     assert_eq!((real.target.as_str(), real.source, exposure(&real)), (GUIDE, EventSource::Snapshot, (vec![], vec![], vec![])));
 }
 
-/// A page that is one endless run of letters, with no space to cut it at, still comes a
-/// budget's worth at a time, and all of it can be read.
 #[tokio::test]
 async fn web_run_shows_a_page_with_no_spaces_a_part_at_a_time() {
     let (_e, _d, world) = run_web();
@@ -2846,7 +2744,6 @@ async fn web_run_shows_a_page_with_no_spaces_a_part_at_a_time() {
     let letters = "word".repeat(50_000);
     put_html(world.snapshot(), endless, &format!("<html><head><title>Endless</title></head><body><p>{letters}</p></body></html>"), endless);
     let mut browser = Browser::default();
-    // A view's lines after the two that head it, each with its number.
     let lines = |text: &str| -> Vec<(usize, String)> { text.lines().skip(2).map(|line| line[1..].split_once(": ").unwrap()).map(|(n, text)| (n.parse().unwrap(), text.to_owned())).collect() };
     let top = run(&world, &mut browser, json!({"open": [{"ref_id": endless}], "response_length": "short"})).await;
     let total: usize = top.lines().nth(1).unwrap().rsplit_once("Total lines: ").unwrap().1.parse().unwrap();
@@ -2855,7 +2752,6 @@ async fn web_run_shows_a_page_with_no_spaces_a_part_at_a_time() {
     assert_eq!(lines(&top).iter().map(|(n, _)| *n).collect::<Vec<_>>(), (0..lines(&top).len()).collect::<Vec<_>>());
     let long = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}], "response_length": "long"})).await;
     assert!(top.chars().count() < long.chars().count() && long.chars().count() < 80_000, "{}", long.chars().count());
-    // Read on from where each view ended, the whole page comes, letter for letter.
     let (mut read, mut next) = (String::new(), 0);
     while next < total {
         let view = lines(&run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0", "lineno": next}], "response_length": "long"})).await);
@@ -2866,8 +2762,6 @@ async fn web_run_shows_a_page_with_no_spaces_a_part_at_a_time() {
     assert_eq!(world.events().len(), 1, "one page, read once");
 }
 
-/// A long page is shown a budget's worth at a time, in whole passages: from the top, around a
-/// line, or where a pattern matches.
 #[tokio::test]
 async fn web_run_shows_a_long_page_a_part_at_a_time() {
     let (_e, _d, world) = run_web();
@@ -2882,17 +2776,14 @@ async fn web_run_shows_a_long_page_a_part_at_a_time() {
         (run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}]})).await, run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0"}], "response_length": "long"})).await);
     assert!(shown.len() < numbers(&medium).len() && numbers(&medium).len() < numbers(&long).len());
 
-    // At a line: a run of whole lines around it, more after than before, in the recorded forms.
     let at = run(&world, &mut browser, json!({"open": [{"ref_id": "turn0view0", "lineno": 2000}], "response_length": "short"})).await;
     let around = numbers(&at);
     assert_eq!(around, (around[0]..=*around.last().unwrap()).collect::<Vec<_>>());
     assert!(around[0] < 2000 && 2000 - around[0] < around.last().unwrap() - 2000 && (150..600).contains(&around.len()), "{}..={}", around[0], around.last().unwrap());
     assert_eq!(forms(&at)[0][..6], forms(&recorded("open_lineno"))[0][..6]);
-    // Past the end: the end of the page.
     let end = numbers(&run(&world, &mut browser, json!({"open": [{"ref_id": LONG, "lineno": 99999}], "response_length": "short"})).await);
     assert_eq!((*end.last().unwrap(), (150..600).contains(&end.len())), (2999, true));
 
-    // A find shows the passages that match and those around them, and skips the rest of the page.
     let found = numbers(&run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "NUMBER 1500 "}], "response_length": "short"})).await);
     assert!(found.contains(&1500) && found[0] > 1000 && *found.last().unwrap() < 2000 && (150..600).contains(&found.len()), "{}..={}", found[0], found.last().unwrap());
     let several = numbers(&run(&world, &mut browser, json!({"find": [{"ref_id": "turn0view0", "pattern": "number 25"}], "response_length": "short"})).await);

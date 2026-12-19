@@ -1,11 +1,9 @@
 //! HTML as the Python version saw it: Python's `html.parser` tokenizer feeding Beautiful Soup's
 //! tree builder, Beautiful Soup's serializer, and the CSS selectors environments use for patches.
 //!
-//! This is a port rather than `html5ever`: what the model reads (rendered Markdown) and what a
-//! client is served for a patched page (re-serialized HTML) both follow from how that parser
-//! builds its tree, which differs from an HTML5 parser on real pages (no implied `<body>`,
-//! unclosed tags nest, whitespace-only text collapses). Matching it keeps the Rust web reading
-//! the same as the recorded baseline.
+//! Not `html5ever`: an HTML5 parser builds a different tree on real pages (no implied `<body>`
+//! here, unclosed tags nest, whitespace-only text collapses), which changes both the rendered
+//! Markdown and a patched page's HTML.
 
 mod entities;
 mod parser;

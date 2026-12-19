@@ -1,14 +1,8 @@
-//! Python string semantics the reference implementation relies on.
+//! Python's string semantics and text forms (`repr`, `str()`, `json.dumps`, `html.escape`,
+//! `quote`, `unquote`), which decide what the model reads.
 //!
-//! The Python version decides what the model reads with `str.strip()`, `str.split()`,
-//! `str.splitlines()` and friends. Rust's equivalents differ at the edges (Python counts
-//! U+001C..U+001F as whitespace; `splitlines` breaks on more than `\n`), and those edges show up
-//! in real pages, so the port uses these instead.
-//!
-//! It is also the one place for Python's text forms wherever mirage's output shows them: `repr`,
-//! `str()` of a JSON value, float spelling, `json.dumps`, `html.escape` and `urllib.parse`'s
-//! `quote` and `unquote`. Every crate uses these rather than
-//! its own copy, so a model, a judge or a file reads the same spelling whichever path wrote it.
+//! Rust's equivalents differ at the edges (Python counts U+001C..U+001F as whitespace;
+//! `splitlines` breaks on more than `\n`), and those edges show up in real pages.
 
 use std::io;
 
@@ -41,7 +35,7 @@ pub(crate) fn strip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
     s.trim_matches(|c| chars.contains(c))
 }
 
-/// `s.split()`: runs of whitespace separate words; no empty words.
+/// `s.split()`.
 pub(crate) fn split_ws(s: &str) -> impl Iterator<Item = &str> {
     s.split(is_space).filter(|w| !w.is_empty())
 }
@@ -93,7 +87,7 @@ pub(crate) fn decimal(c: char) -> Option<u8> {
 }
 
 /// `int(s)` for a string of decimal digits (any script), as ASCII digits without leading zeros,
-/// so callers can do arithmetic on numbers of any size. `None` unless every character is a digit.
+/// so callers can do arithmetic on numbers of any size.
 pub(crate) fn decimal_digits(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
@@ -129,8 +123,7 @@ fn printable(c: char) -> bool {
     after.checked_sub(1).is_none_or(|run| UNPRINTABLE[run].1 < cp)
 }
 
-/// `repr(s)` for a string: single quotes unless it holds one and no double quote, and
-/// unprintable characters escaped as `\xNN`, `\uNNNN` or `\UNNNNNNNN`.
+/// `repr(s)` for a string.
 pub fn repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
     let mut out = String::with_capacity(s.len() + 2);
@@ -162,8 +155,7 @@ pub fn repr(s: &str) -> String {
     out
 }
 
-/// Python's `repr()` of a float: the shortest digits that read back the same, positional for
-/// decimal exponents from -4 to 15 (with `.0` when whole), else `d.ddde±XX`.
+/// Python's `repr()` of a float.
 pub(crate) fn float_repr(value: f64) -> String {
     if value.is_nan() {
         return "nan".into();
@@ -211,8 +203,7 @@ pub fn value_repr(value: &Value) -> String {
     }
 }
 
-/// Python's `str()` of the object `json.loads` gives for `value` (what an f-string prints): a
-/// string as it is, anything else as [`value_repr`].
+/// Python's `str()` of the object `json.loads` gives for `value` (what an f-string prints).
 pub fn value_str(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -220,7 +211,7 @@ pub fn value_str(value: &Value) -> String {
     }
 }
 
-/// `html.escape(s)` (with its default `quote=True`): `&`, `<`, `>`, `"` and `'` as references.
+/// `html.escape(s)`, with its default `quote=True`.
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -236,10 +227,9 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-/// `urllib.parse.quote(s, safe)`: the UTF-8 bytes of `s` as `%XX` (upper case), except ASCII
-/// letters, digits, `_.-~` and the ASCII characters in `safe` (Python ignores non-ASCII ones there).
-/// Python's default `safe` is `"/"`; pass it. (Written out: `percent-encoding` takes only a
-/// fixed set of characters to encode.)
+/// `urllib.parse.quote(s, safe)`; Python's default `safe` is `"/"`, so pass it. Non-ASCII
+/// characters in `safe` are ignored, as Python does. Written out because `percent-encoding` takes
+/// only a fixed set of characters to encode.
 pub fn quote(s: &str, safe: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(s.len());
@@ -253,20 +243,18 @@ pub fn quote(s: &str, safe: &str) -> String {
     out
 }
 
-/// `urllib.parse.unquote(s)`: each `%` and two hex digits becomes that byte, and the bytes read as
-/// UTF-8 with `errors="replace"` (one U+FFFD per invalid sequence). Anything else, a `%` without
-/// two hex digits after it included (`%4`, `%zz`, `%+f`), stays as it is.
+/// `urllib.parse.unquote(s)`: invalid UTF-8 becomes one U+FFFD per sequence, and a `%` without
+/// two hex digits after it (`%4`, `%zz`, `%+f`) stays as it is.
 pub fn unquote(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
-/// `urllib.parse.unquote_plus(s)`: [`unquote`] after `+` becomes a space.
+/// `urllib.parse.unquote_plus(s)`.
 pub fn unquote_plus(s: &str) -> String {
     unquote(&s.replace('+', " "))
 }
 
-/// `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after keys, floats as
-/// `repr` spells them.
+/// `json.dumps(value, ensure_ascii=False)`.
 pub fn dumps<T: Serialize + ?Sized>(value: &T) -> String {
     write_json(value, PyFormatter { indent: None, depth: 0, has_value: false })
 }
@@ -283,7 +271,6 @@ fn write_json<T: Serialize + ?Sized>(value: &T, formatter: PyFormatter) -> Strin
     String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 
-/// Python's JSON layout: compact with `", "`/`": "`, or one item per line when indented.
 struct PyFormatter {
     indent: Option<&'static [u8]>,
     depth: usize,

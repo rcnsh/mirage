@@ -1,6 +1,5 @@
-//! Real searches and a real fetch. Ignored: they reach the network, and the Brave and Serper ones
-//! spend API credit and need their keys (`BRAVE_API_KEY`, `SERPER_API_KEY` or the credential store). Run with
-//! `cargo test -p mirage-core --test live -- --ignored --nocapture`.
+//! Real searches and a real fetch: ignored, since they reach the network, and the Brave and
+//! Serper ones spend API credit.
 
 use mirage_core::live::api_key;
 use mirage_core::{Live, Search, SearchHit, SearchProvider, WebLive};

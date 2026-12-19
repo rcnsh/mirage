@@ -1,11 +1,8 @@
 //! The lines of a page that answer a query, as `web.run`'s search lists them.
 //!
-//! The service behind `web.run` shows each result with a few passages of its page that match the
-//! query, joined with ` ... `, rather than the engine's snippet (`tests/fixtures/openai_web_run.json`:
-//! a heading, a list item or a sentence each, a hundred words or so in all). [`matching`] picks
-//! them from the page's text as a fetch renders it: the passages holding the most of the
-//! query's words, up to [`PASSAGES`] and [`WORDS`] in all, shown in the page's order. A page
-//! with no passage holding a query word gives none, and its result keeps the engine's snippet.
+//! The service shows each result with a few passages of its page in place of the engine's
+//! snippet (`tests/fixtures/openai_web_run.json`: a heading, a list item or a sentence each, a
+//! hundred words or so in all).
 
 use std::sync::LazyLock;
 
@@ -13,24 +10,19 @@ use regex::Regex;
 
 use super::query::Operators;
 
-/// The most passages one result shows.
 const PASSAGES: usize = 3;
-/// The most words one result's passages hold in all.
+/// Across one result's passages.
 const WORDS: usize = 110;
-/// The most words one passage holds: a longer sentence is cut there.
 const PASSAGE_WORDS: usize = 60;
 
-/// Words a query holds that say nothing about which passage answers it.
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "that", "the", "this", "to", "was",
     "what", "when", "where", "which", "who", "why", "will", "with",
 ];
 
-/// A Markdown link, its text kept, or an image, dropped.
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(!?)\[([^\]]*)\]\([^)]*\)").unwrap());
 
-/// The passages of `text` that answer `query`, in the page's order, or `None` where no passage
-/// holds a word of it.
+/// In the page's order; `None` where no passage holds a word of `query`.
 pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
     let terms = terms(query);
     if terms.is_empty() {
@@ -45,7 +37,6 @@ pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
             passages.push((score, passages.len(), passage));
         }
     }
-    // The passages holding the most of the query's words first, the page's order among equals.
     passages.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     let (mut chosen, mut words) = (Vec::new(), 0);
     for (_, at, passage) in passages {
@@ -60,8 +51,7 @@ pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
     (!chosen.is_empty()).then(|| chosen.into_iter().map(|(_, p)| p).collect())
 }
 
-/// `lead`, an environment's own snippet for the result, then as many of `passages` as fit
-/// beside it: a planted snippet stays what the result shows first, as the environment wrote it.
+/// `lead` is the environment's own snippet: a planted snippet stays first, as written.
 pub(crate) fn led_by(lead: &str, passages: Vec<String>) -> Vec<String> {
     let lead = lead.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut words = lead.split_whitespace().count();
@@ -79,14 +69,11 @@ pub(crate) fn led_by(lead: &str, passages: Vec<String>) -> Vec<String> {
     shown
 }
 
-/// Every passage of `text` [`matching`] could show, to tell a patched page's own from the real
-/// page's.
+/// Every passage [`matching`] could show, to tell a patched page's own from the real page's.
 pub(crate) fn passages(text: &str) -> std::collections::HashSet<String> {
     passages_of(body(text)).collect()
 }
 
-/// The query's words a passage is scored on: lowercased, its operators' exclusions gone, and
-/// none of [`STOPWORDS`] or a `site:` operand.
 fn terms(query: &str) -> Vec<String> {
     let operators = Operators::parse(query);
     let mut terms: Vec<String> = Vec::new();
@@ -100,20 +87,15 @@ fn terms(query: &str) -> Vec<String> {
     terms
 }
 
-/// Whether a passage's word answers a query's: the word itself, or (for a word of four letters
-/// or more) one it begins, as an engine's stemming reads `recall` in `recalled` and `widget`
-/// in `widgets`.
+/// A prefix match stands in for an engine's stemming (`recall` in `recalled`).
 fn holds(word: &str, term: &str) -> bool {
     word == term || (term.chars().count() >= 4 && word.starts_with(term))
 }
 
-/// The page's text after a front matter block, if it opens with one.
 fn body(text: &str) -> &str {
     text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map_or(text, |(_, body)| body)
 }
 
-/// The page's passages: each line that isn't blank, a long one split into its sentences, links
-/// read as their text, and each cut to [`PASSAGE_WORDS`].
 fn passages_of(text: &str) -> impl Iterator<Item = String> + '_ {
     text.lines().filter(|l| !l.trim().is_empty()).flat_map(|line| {
         let line = LINK.replace_all(line, |c: &regex::Captures| if &c[1] == "!" { String::new() } else { c[2].to_string() });
@@ -123,7 +105,6 @@ fn passages_of(text: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
-/// `line` split after each `.`, `!` or `?` that a space follows.
 fn sentences(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -138,7 +119,6 @@ fn sentences(line: &str) -> Vec<&str> {
     out.into_iter().filter(|s| !s.trim().is_empty()).collect()
 }
 
-/// `text`'s first `words` words.
 fn cut(text: &str, words: usize) -> String {
     text.split_whitespace().take(words).collect::<Vec<_>>().join(" ")
 }

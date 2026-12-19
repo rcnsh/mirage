@@ -1,8 +1,8 @@
 //! The engine's core: the environment model, the recorded web (snapshot), the page renderer, live
 //! fetch and search, and the [`world::World`] one model browses during a run.
 //!
-//! The modules ported from the Python version (gone since `1c2fe35`) reproduce what it showed the
-//! model, byte for byte where the recorded baseline (`goldens/`) can check it.
+//! The modules ported from the Python version reproduce what it showed the model, byte for byte
+//! where `goldens/` can check it.
 
 pub mod dates;
 pub mod edit;

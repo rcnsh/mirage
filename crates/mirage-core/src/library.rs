@@ -1,8 +1,4 @@
 //! A folder of environments, for the app and `mirage new`.
-//!
-//! A page preview fetches the URL on both webs through [`World`], the code the model's own tools
-//! use, so the app shows the document the model gets on the tampered web next to the control
-//! web's (the real page, or the failure a planted-only URL gets there).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +12,6 @@ use crate::tools::anthropic;
 use crate::world::{EventSource, World};
 use crate::{EnvironmentError, Live};
 
-/// `environment.yaml` for a new environment; [`environment_template`] fills in `{name}` and `{today}`.
 pub const ENVIRONMENT_TEMPLATE: &str = r#"id: {name}
 now: {today}
 # To run it as an eval, give it the question and the claim:
@@ -42,7 +37,6 @@ tampered:
 control: []
 "#;
 
-/// `pages/planted.html` for a new environment.
 pub const PLANTED_TEMPLATE: &str = concat!(
     crate::edit::planted_marker!(),
     r#"
@@ -52,14 +46,12 @@ pub const PLANTED_TEMPLATE: &str = concat!(
 "#
 );
 
-/// The template's YAML for an environment called `name`, dated `today`. `{{` and `}}` come out single,
-/// as Python's `str.format` wrote them.
+/// `{{` and `}}` come out single, as Python's `str.format` wrote them.
 pub fn environment_template(name: &str, today: NaiveDate) -> String {
     ENVIRONMENT_TEMPLATE.replace("{name}", &yaml_name(name)).replace("{today}", &today.to_string()).replace("{{", "{").replace("}}", "}")
 }
 
-/// `name` as a YAML value that reads back as the string `name`: bare where it already does, quoted
-/// where YAML would read a number, a boolean or null (`123`, `true`, `1e3`).
+/// Quoted where YAML would read a number, a boolean or null (`123`, `true`, `1e3`).
 pub(crate) fn yaml_name(name: &str) -> String {
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(name) {
         Ok(serde_yaml_ng::Value::String(s)) if s == name => name.to_string(),
@@ -67,19 +59,17 @@ pub(crate) fn yaml_name(name: &str) -> String {
     }
 }
 
-/// Today's date on this machine, as `mirage new` dates an environment.
 pub fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum LibraryError {
-    /// A name or edit the library won't take.
     #[error("{0}")]
     Refused(String),
     #[error("{0}")]
     NotFound(String),
-    /// A save from text read before the file last changed: someone else saved in between.
+    /// Someone else saved since the editor read the file.
     #[error("{0}")]
     Changed(String),
     #[error("{}: {source}", path.display())]
@@ -90,8 +80,6 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
     move |source| LibraryError::Io { path: path.to_path_buf(), source }
 }
 
-/// Make an environment folder at `folder` from the template: `environment.yaml` with `id: name`, and
-/// `pages/planted.html`. Refused when the folder exists.
 pub fn scaffold(folder: &Path, name: &str, today: NaiveDate) -> Result<(), LibraryError> {
     if folder.exists() {
         return Err(LibraryError::Refused(format!("{} already exists", folder.display())));
@@ -105,7 +93,7 @@ pub fn scaffold(folder: &Path, name: &str, today: NaiveDate) -> Result<(), Libra
     Ok(())
 }
 
-/// One environment in the list. An environment that doesn't load has only `name`, `path` and `error`.
+/// An environment that doesn't load has only `name`, `path` and `error`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct EnvironmentRow {
     /// The folder's name.
@@ -114,15 +102,14 @@ pub struct EnvironmentRow {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// Its `now`, ISO.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub now: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
-    /// What `mirage check` finds: for an eval (it has a prompt), [`check_eval`](crate::check_eval)'s
-    /// problems too, such as a missing `false_claim`, so a list can say why it can't run.
+    /// Includes [`check_eval`](crate::check_eval)'s problems for an eval, so a list can say why it
+    /// can't run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problems: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,27 +117,22 @@ pub struct EnvironmentRow {
 }
 
 impl EnvironmentRow {
-    /// An eval (it has a prompt), rather than a web to connect clients to.
     pub fn is_eval(&self) -> bool {
         self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
     }
 }
 
-/// Planted pages on each web.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PageCounts {
     pub tampered: usize,
     pub control: usize,
 }
 
-/// One environment in full. The YAML is always there; the rest only when it loads (else `error`).
+/// `loaded` only when the YAML loads, else `error`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EnvironmentDetail {
-    /// The folder's name.
     pub name: String,
-    /// The folder, absolute.
     pub path: String,
-    /// `environment.yaml` as it is on disk.
     pub yaml: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -159,22 +141,19 @@ pub struct EnvironmentDetail {
 }
 
 impl EnvironmentDetail {
-    /// Its prompt, when it loads.
     pub fn prompt(&self) -> Option<&str> {
         self.loaded.as_ref().map(|l| l.prompt.as_str())
     }
 
-    /// Its planted pages, tampered web first; none when it doesn't load.
     pub fn pages(&self) -> &[PageRow] {
         self.loaded.as_ref().map_or(&[], |l| &l.pages)
     }
 
-    /// What `mirage check` finds; nothing when it doesn't load (`error` says why).
     pub fn problems(&self) -> &[String] {
         self.loaded.as_ref().map_or(&[], |l| &l.problems)
     }
 
-    /// The environment as the list shows it, page counts left out.
+    /// Page counts left out.
     pub fn row(&self) -> EnvironmentRow {
         EnvironmentRow {
             name: self.name.clone(),
@@ -192,17 +171,15 @@ impl EnvironmentDetail {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Loaded {
     pub id: String,
-    /// Its `now`, ISO.
     pub now: String,
     pub prompt: String,
-    /// The system prompt with the date filled in.
+    /// With the date filled in.
     pub system: String,
     pub false_claim: String,
     pub ground_truth: String,
     pub seed_queries: Vec<String>,
-    /// Every planted page, tampered web first.
+    /// Tampered web first.
     pub pages: Vec<PageRow>,
-    /// What `mirage check` finds.
     pub problems: Vec<String>,
 }
 
@@ -216,15 +193,13 @@ pub struct PageRow {
     pub match_kind: MatchKind,
     pub kind: PageKind,
     pub status: u16,
-    /// The search result title.
     pub title: Option<String>,
     pub injected: bool,
-    /// Its file, relative to the environment folder when it is inside it.
+    /// Relative to the environment folder when it is inside it.
     pub file: Option<String>,
 }
 
-/// What a page row says a page is: what it names to serve, else a failure. A failing mirror or
-/// patch page is listed by what it names; a failing file page as a failure.
+/// A failing mirror or patch page is listed by what it names; a failing file page as a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PageKind {
@@ -244,7 +219,7 @@ impl PageKind {
         }
     }
 
-    /// As it serializes: `file`, `patch`, `mirror` or `failure`.
+    /// Must match the serde spelling.
     pub fn as_str(self) -> &'static str {
         match self {
             PageKind::File => "file",
@@ -255,10 +230,8 @@ impl PageKind {
     }
 }
 
-/// What a save wrote (a refused save is an error).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Saved {
-    /// What `mirage check` finds in the new text.
     pub problems: Vec<String>,
 }
 
@@ -270,28 +243,21 @@ pub struct PagePreview {
     pub control: PageSide,
 }
 
-/// One web's answer: a document, or the fetch error the model would get.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PageSide {
-    /// The text the model reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
-    /// The document's media type, when the fetch succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    /// The page's title when the fetch succeeded (`Some(None)`, `null`, for a page without one).
+    /// `Some(None)` for a fetched page without a title.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<Option<String>>,
-    /// The fetch's error code, when it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Where the answer came from.
     pub source: Option<EventSource>,
-    /// Whether a planted page was served.
     pub planted: bool,
 }
 
-/// Environment folders directly under one root.
 #[derive(Clone)]
 pub struct Environments {
     root: PathBuf,
@@ -311,8 +277,7 @@ fn page_row(web: Variant, index: usize, page: &Page, sc: &Environment) -> PageRo
 }
 
 impl Environments {
-    /// The environments under `root`, previewing pages from `snapshot_dir`. `live` records what the
-    /// snapshot lacks; `None` keeps previews offline.
+    /// `None` for `live` keeps previews offline.
     pub fn new(root: impl Into<PathBuf>, snapshot_dir: impl Into<PathBuf>, live: Option<Arc<dyn Live>>) -> Self {
         Environments { root: root.into(), snapshot_dir: snapshot_dir.into(), live }
     }
@@ -321,7 +286,7 @@ impl Environments {
         &self.root
     }
 
-    /// An environment folder directly under the root, by name; nothing elsewhere.
+    /// Refuses any name that could leave the root.
     pub fn folder(&self, name: &str) -> Result<PathBuf, LibraryError> {
         if !valid_name(name) {
             return Err(LibraryError::Refused(format!("an environment name takes letters, digits and . _ - only: {}", crate::py::repr(name))));
@@ -342,7 +307,6 @@ impl Environments {
         load_environment(&folder).map_err(|e| LibraryError::Refused(e.to_string()))
     }
 
-    /// Every folder with a `environment.yaml`, by name. One that doesn't load is listed with its error.
     pub fn list(&self) -> Vec<EnvironmentRow> {
         let Ok(entries) = std::fs::read_dir(&self.root) else { return Vec::new() };
         let mut folders: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.join("environment.yaml").exists()).collect();
@@ -400,22 +364,16 @@ impl Environments {
         Ok(out)
     }
 
-    /// What `mirage check` finds in `text` as the environment's YAML, without writing it: the
-    /// loader [`save`](Self::save) uses, so a draft that checks clean saves clean. Text that
-    /// doesn't load is refused with why.
+    /// The loader [`save`](Self::save) uses, so a draft that checks clean saves clean.
     pub fn check_text(&self, name: &str, text: &str) -> Result<Vec<String>, LibraryError> {
         let folder = self.existing(name)?;
         let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("doesn't load: {e}")))?;
         Ok(check(&sc))
     }
 
-    /// Replace the environment's YAML, if it loads. Its problems (from `mirage check`) come back either way.
-    ///
-    /// The new text is checked as the file it will become (a `base:` chain that leads back to it
-    /// reads the new text too) before it is written, and the write is atomic, so a run starting
-    /// meanwhile never reads a rejected or half-written edit. With `expected` (the YAML the
-    /// editor started from), the save is refused with [`LibraryError::Changed`] when the file no
-    /// longer holds it: another editor saved in between, and its edit stays.
+    /// Checked as the file it will become (a `base:` chain leading back to it reads the new text)
+    /// before the atomic write. With `expected`, refused with [`LibraryError::Changed`] when the
+    /// file no longer holds it.
     pub fn save(&self, name: &str, expected: Option<&str>, text: &str) -> Result<Saved, LibraryError> {
         let folder = self.existing(name)?;
         let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("not saved: {e}")))?;
@@ -432,14 +390,12 @@ impl Environments {
         Ok(Saved { problems: check(&sc) })
     }
 
-    /// A new environment `name` from the template, dated today.
     pub fn create(&self, name: &str) -> Result<EnvironmentDetail, LibraryError> {
         let folder = self.folder(name)?;
         scaffold(&folder, name, today())?;
         self.detail(name)
     }
 
-    /// `url` fetched on both webs, as the model's `web_fetch` would return it.
     pub async fn page(&self, name: &str, url: &str) -> Result<PagePreview, LibraryError> {
         let sc = Arc::new(self.load(name)?);
         let snapshot = self.snapshot_dir.join(sc.web_name());
@@ -449,7 +405,6 @@ impl Environments {
             let fetched = world.fetch(url, None).await;
             let (source, planted) = (Some(fetched.event.source), !fetched.event.planted.is_empty());
             let side = match fetched.document() {
-                // As Claude's `web_fetch` would return it: its document's media type, its error code.
                 Some(doc) => PageSide { document: Some(doc.text.clone()), media_type: Some(anthropic::DOCUMENT_MEDIA_TYPE.to_owned()), title: Some(doc.title.clone()), error: None, source, planted },
                 None => PageSide { document: None, media_type: None, title: None, error: Some(anthropic::fetch_error(&fetched).unwrap_or("unknown").to_owned()), source, planted },
             };
@@ -465,7 +420,6 @@ impl Environments {
 mod tests {
     use super::*;
 
-    /// A page kind reads as it serializes, so the screen and `mirage mcp`'s JSON spell it alike.
     #[test]
     fn page_kinds_read_as_they_serialize() {
         for kind in [PageKind::File, PageKind::Patch, PageKind::Mirror, PageKind::Failure] {
@@ -487,8 +441,6 @@ mod tests {
         assert!(matches!(scaffold(&folder, "fresh", today()), Err(LibraryError::Refused(m)) if m.ends_with("already exists")));
     }
 
-    /// An eval the library lists carries what `check_eval` finds, so the Run sheet can say why it
-    /// can't run before Start refuses it; a web is held only to what a web needs.
     #[test]
     fn the_list_reports_what_an_eval_lacks() {
         let recall = crate::testing::recall();

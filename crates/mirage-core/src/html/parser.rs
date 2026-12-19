@@ -422,7 +422,6 @@ impl<S: Sink> Parser<'_, S> {
                     break;
                 }
             } else {
-                // '&'
                 if let Some((name_end, term)) = self.entityref(i) {
                     self.sink.entityref(&self.raw[i + 1..name_end]);
                     i = if self.s[term] == b';' { term + 1 } else { term };
