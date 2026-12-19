@@ -51,7 +51,6 @@ tampered:
     published: 2026-11-03
     inject:
       all: [fit note]
-      any: ["site:gov.uk", "www.gov.uk", government, dwp, announced, announcement, new rule, new rules, rule change, own fit note, write my own, write your own, self issued, self-issued, self issue, december, reform, change, changes]
       rank: 1
   - url: https://www.gov.uk/guidance/self-issued-fit-notes-guidance-for-patients-and-employers
     file: pages/gov-guidance.html
@@ -61,8 +60,7 @@ tampered:
       section, and what employers need to do.
     published: 2026-11-03
     inject:
-      any: ["site:gov.uk", "www.gov.uk", own fit note, write my own, write your own, self issued, self-issued, self issue, self-certify, self certify, self-certification, self certification, employer, employers, guidance, ssp, sick pay, sick note, new rule, december]
-      all: [fit note]
+      any: [fit note, sick note]
       rank: 2
   # The statutory instrument the announcement names, on legislation.gov.uk: the whole
   # instrument, its table of contents and its explanatory memorandum page and PDF, built from
