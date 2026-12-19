@@ -587,7 +587,7 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert!(rt.find("settings-openai-upstream-mode").is_some());
     assert!(rt.find("settings-openai-upstream").is_none(), "no field until Custom URL is picked");
     assert!(texts(&rt).iter().any(|t| t == "https://api.openai.com/v1"), "{:?}", texts(&rt));
-    assert!(texts(&rt).iter().any(|t| t.contains("A ChatGPT sign-in's requests go to chatgpt.com unless the second is a custom URL.")), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t.contains("ChatGPT sign-ins go to chatgpt.com unless you set a custom OpenAI URL.")), "{:?}", texts(&rt));
     rt.click("settings-openai-upstream-mode/segment1");
     rt.frame(DT);
     assert!(rt.state.settings.openai_upstream_custom);

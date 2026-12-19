@@ -900,7 +900,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second. A ChatGPT sign-in's requests go to chatgpt.com unless the second is a custom URL.";
+    let upstream_note = "Where the gateway forwards requests it doesn't handle. ChatGPT sign-ins go to chatgpt.com unless you set a custom OpenAI URL.";
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
