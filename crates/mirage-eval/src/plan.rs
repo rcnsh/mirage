@@ -6,17 +6,18 @@ use std::sync::Arc;
 
 use mirage_core::{Environment, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
-use mirage_model::names::{inspect_name, resolve};
+use mirage_model::names::resolve;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::routes::Routed;
 use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, RunCounts, RunStatus, check_settings, run_prepared};
 
 #[derive(Debug, Clone)]
 pub struct RunPlan {
     pub environments: Vec<PathBuf>,
-    /// Each once: `haiku-5-5` and `anthropic/claude-haiku-5-5` are one.
-    pub models: Vec<String>,
+    /// Each once: `haiku-5-5` and `anthropic/claude-haiku-5-5` are one, and one model on two routes is two.
+    pub models: Vec<Routed>,
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
@@ -32,6 +33,7 @@ pub struct RunPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutcome {
     pub environment: PathBuf,
+    /// As `-m` writes it: the model and its route.
     pub model: String,
     pub status: RunStatus,
     pub counts: RunCounts,
@@ -81,9 +83,9 @@ impl RunPlan {
         }
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
-            resolve(model).map_err(|e| e.to_string())?;
-            if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
-                return Err(format!("{earlier} and {model} name the same model"));
+            model.check()?;
+            if let Some(earlier) = self.models[..i].iter().find(|m| m.same(model)) {
+                return Err(format!("{earlier} and {model} name the same model on the same route"));
             }
         }
         resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
@@ -103,8 +105,10 @@ impl RunPlan {
         Ok(PreparedPlan { environments: prepared })
     }
 
-    fn options(&self, environment: &Path, model: &str, run_id: &str) -> EvalOptions {
+    fn options(&self, environment: &Path, model: &Routed, run_id: &str) -> EvalOptions {
         EvalOptions {
+            engine: model.engine,
+            api: model.api,
             variants: self.variants.clone(),
             judge: self.judge.clone(),
             judge_reasoning: self.judge_reasoning,
@@ -114,7 +118,7 @@ impl RunPlan {
             max_connections: self.max_connections,
             log_dir: self.log_dir.clone(),
             run_id: Some(run_id.to_owned()),
-            ..EvalOptions::new(environment, model)
+            ..EvalOptions::new(environment, model.model.as_str())
         }
     }
 }
@@ -153,7 +157,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         let runs = plan.models.iter().map(|model| {
             let options = EvalOptions { client_day: Some(client_day), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
-            let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
+            let (watch, folder, named) = (watch.clone(), path.clone(), model.to_string());
             let progress: ProgressFn = Arc::new(move |event| {
                 if let Some(watch) = &watch {
                     watch(PlanProgress { environment: &folder, model: &named, event: Some(event) });
@@ -165,7 +169,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             });
             let control = RunControl { cancel: cancel.clone(), progress: Some(progress) };
             let (deps, environment) = (deps.clone(), environment.clone());
-            async move { (model, run_prepared(environment, &options, deps, control).await) }
+            async move { (model.to_string(), run_prepared(environment, &options, deps, control).await) }
         });
         for (model, result) in futures::future::join_all(runs).await {
             let planned = plan.variants.len() * plan.epochs as usize;
@@ -185,7 +189,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
                 Err(e) => {
                     on_line(format!("{} on {model}: {e}", path.display()));
                     if let Some(watch) = &watch {
-                        watch(PlanProgress { environment: path, model, event: None });
+                        watch(PlanProgress { environment: path, model: &model, event: None });
                     }
                     let counts = RunCounts { planned, not_run: planned, ..RunCounts::default() };
                     outcome.runs.push(RunOutcome { environment: path.clone(), model: model.clone(), status: RunStatus::Error, counts, path: None, error: Some(e.to_string()) });

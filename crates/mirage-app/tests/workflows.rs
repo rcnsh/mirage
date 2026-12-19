@@ -49,7 +49,7 @@ fn offline() -> Outside {
             mirage_model::Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
             mirage_model::Provider::Endpoint => Err("an endpoint's client comes from the keys file".to_owned()),
         }),
-        endpoints: Arc::new(move |_, _| Ok(ModelCalls::to(scripted()))),
+        endpoints: Arc::new(move |_, _, _| Ok(ModelCalls::to(scripted()))),
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
         codex: Arc::new(|_, _, _| Arc::new(NoClient)),
@@ -1147,10 +1147,10 @@ impl FakeClients {
 }
 
 /// The Run sheet's judge follows what the clients say while it is open. With no key for the judge's provider
-/// it asks Claude Code, then Codex; with both signed out it says nothing can judge and keeps Start off, and
-/// asks again now and then, so a sign-in made in a terminal turns Start back on without leaving the sheet.
+/// it says so and keeps Start off; a judge picked on Claude Code while it is signed out is asked again now and
+/// then, so a sign-in made in a terminal turns Start back on without leaving the sheet.
 #[test]
-fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
+fn the_run_sheet_asks_the_judges_client_again_while_it_cant_judge() {
     use mirage_app::backend::SignIn;
     use mirage_app::screens::run_sheet;
     use mirage_app::ui::judge_pick;
@@ -1177,14 +1177,14 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
     };
     app.act(|s| run_sheet::open(s, None));
     app.run_all();
+    assert_eq!(clients.sign_ins_asked(), [1, 1], "the sheet asks each client once, for its routes");
+    let standing = |app: &App| judge_pick::walk(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
+    assert_eq!(standing(&app), Walked::Refused(format!("sonnet-5-5 can't be called: {WHY}")), "the judge is the API's until another is picked, never a client unasked");
+    app.act(|s| s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::ClaudeCode);
     for _ in 0..3 {
         tick(&mut app);
     }
-    assert_eq!(clients.sign_ins_asked(), [1, 1], "each once, in turn, since the API can't judge");
-    let standing = |app: &App| judge_pick::walk(&app.rt.state, &app.rt.state.run_sheet.judge.choice());
-    let Walked::Refused(refused) = standing(&app) else { panic!("{:?}", standing(&app)) };
-    assert!(refused.starts_with("nothing can judge: ") && refused.ends_with("Codex isn't signed in: run `codex login` in a terminal"), "{refused}");
-
+    assert_eq!(standing(&app), Walked::Refused("Claude Code isn't signed in: run `claude auth login` in a terminal".into()));
     clients.sign_in(Client::ClaudeCode, SignIn::In { with: Some("a Claude Max subscription".into()) });
     for _ in 0..12 {
         tick(&mut app);
@@ -1201,7 +1201,7 @@ fn the_run_sheet_asks_the_clients_again_while_nothing_can_judge() {
 /// A client is asked for its models where its list shows and by nothing else, one asking at a
 /// time: each is a run of its program, and one that hangs holds it for its whole wait.
 #[test]
-fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
+fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat_or_a_run() {
     use mirage_app::clients as asking;
     let clients = FakeClients::default();
     clients.list(Client::Codex, &["gpt-6.3-astra", "gpt-6-luna"]);
@@ -1226,14 +1226,18 @@ fn a_client_is_asked_for_its_models_once_at_a_time_and_only_for_a_chat() {
     app.act(mirage_app::ui::model_picker::reload);
     app.act(mirage_app::ui::model_picker::ensure);
     app.act(|s| s.enter(Screen::Settings));
+    app.run_all();
+    assert_eq!(asked(&clients), [3, 3], "the API's lists and Settings ask no client for its models");
     app.act(|s| mirage_app::screens::run_sheet::open(s, None));
+    app.run_all();
+    assert_eq!(asked(&clients), [4, 4], "the Run sheet asks each, since a row on a client offers that client's list");
     for _ in 0..30 {
         app.act(|s| {
             s.on_tick();
         });
     }
     app.run_all();
-    assert_eq!(asked(&clients), [3, 3]);
+    assert_eq!(asked(&clients), [4, 4], "and nothing asks again on its own");
 }
 
 #[test]

@@ -11,9 +11,11 @@ use std::sync::Mutex;
 
 use indexmap::IndexMap;
 use mirage_core::{SearchProvider, Variant};
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
+use mirage_eval::Routed;
+use mirage_eval::judges::{JudgeChoice, JudgeEngine};
 use mirage_eval::{PlanOutcome, Progress, RecordSummary, RunPlan, RunStatus, Totals};
 use mirage_gateway::clientenv::Shell;
+use mirage_model::Api;
 use tokio::sync::watch;
 
 use tokio_util::sync::CancellationToken;
@@ -29,13 +31,11 @@ pub const MAX_FINISHED: usize = 50;
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunSpec {
     pub environments: Vec<PathBuf>,
-    pub models: Vec<String>,
-    /// In `models`' order. Empty reads as the API for every model.
-    pub engines: Vec<JudgeEngine>,
+    pub models: Vec<Routed>,
     pub epochs: u32,
     pub variants: Vec<Variant>,
-    pub judge: String,
-    pub judge_engine: JudgeEngine,
+    /// The judge the run settled on, never the setting it came from.
+    pub judge: Routed,
     pub judge_reasoning: bool,
     pub live: bool,
     pub max_connections: usize,
@@ -44,21 +44,13 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
-    pub fn engine_flag(&self) -> &'static str {
-        let mut engines = self.engines.iter().copied();
-        let first = engines.next().unwrap_or(JudgeEngine::Api);
-        if engines.all(|e| e == first) { first.as_str() } else { JudgeWith::Automatic.as_str() }
-    }
-
-    pub fn of(p: &RunPlan, engines: Vec<JudgeEngine>, judge_engine: JudgeEngine) -> Self {
+    pub fn of(p: &RunPlan, judge: Routed) -> Self {
         RunSpec {
             environments: p.environments.clone(),
             models: p.models.clone(),
-            engines,
             epochs: p.epochs,
             variants: p.variants.clone(),
-            judge: p.judge.clone(),
-            judge_engine,
+            judge,
             judge_reasoning: p.judge_reasoning,
             live: p.live,
             max_connections: p.max_connections,
@@ -70,9 +62,24 @@ impl RunSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JobRequest {
-    Run { environments: Vec<String>, models: Vec<String>, engine: JudgeWith, epochs: u32, variants: Vec<Variant>, judge: JudgeChoice, judge_reasoning: bool, offline: bool },
-    Record { environment: String },
-    Preview { environment: String, web: Variant },
+    /// `judge_api` is spoken to the judge's endpoint, where it is one.
+    Run {
+        environments: Vec<String>,
+        models: Vec<Routed>,
+        epochs: u32,
+        variants: Vec<Variant>,
+        judge: JudgeChoice,
+        judge_api: Option<Api>,
+        judge_reasoning: bool,
+        offline: bool,
+    },
+    Record {
+        environment: String,
+    },
+    Preview {
+        environment: String,
+        web: Variant,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +99,7 @@ impl JobSpec {
     }
 
     pub fn through_client(&self) -> bool {
-        matches!(self, JobSpec::Run(r) if r.engines.iter().any(|e| *e != JudgeEngine::Api))
+        matches!(self, JobSpec::Run(r) if r.models.iter().any(|m| m.engine != JudgeEngine::Api))
     }
 
     pub fn environments(&self) -> Vec<PathBuf> {
@@ -113,19 +120,15 @@ impl JobSpec {
                 a.extend(r.environments.iter().map(|p| path(p)));
                 a.extend([
                     "-m".into(),
-                    r.models.join(","),
-                    "--engine".into(),
-                    r.engine_flag().into(),
+                    r.models.iter().map(Routed::to_string).collect::<Vec<_>>().join(","),
                     "--epochs".into(),
                     r.epochs.to_string(),
                     "--variants".into(),
                     r.variants.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(","),
+                    // The judge by its route, so the command judges as this run did, whatever is signed in
+                    // where it is run.
                     "--judge".into(),
-                    r.judge.clone(),
-                    // The engine by name, never `auto`: the command judges as this run did, whatever is
-                    // signed in where it is run.
-                    "--judge-engine".into(),
-                    r.judge_engine.as_str().into(),
+                    r.judge.to_string(),
                     "--judge-reasoning".into(),
                     if r.judge_reasoning { "on" } else { "off" }.into(),
                 ]);
@@ -260,7 +263,9 @@ pub struct JobInfo {
 impl JobInfo {
     pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
         let tasks = match &spec {
-            JobSpec::Run(r) => r.environments.iter().flat_map(|e| r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.clone(), log: None, totals: None, ended: None })).collect(),
+            JobSpec::Run(r) => {
+                r.environments.iter().flat_map(|e| r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.to_string(), log: None, totals: None, ended: None })).collect()
+            }
             JobSpec::Record { .. } | JobSpec::Preview { .. } => Vec::new(),
         };
         JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, exit_code: None, url: None, created: now(), logs: Vec::new(), tasks }
@@ -529,12 +534,10 @@ mod tests {
     fn run_spec() -> RunSpec {
         RunSpec {
             environments: vec!["/Users/me/My Envs/it's here".into(), "/lib/b".into()],
-            models: vec!["haiku-5-5".into(), "anthropic/claude-opus-5-5".into()],
-            engines: vec![JudgeEngine::Api, JudgeEngine::Api],
+            models: vec![Routed::api("haiku-5-5"), Routed::api("anthropic/claude-opus-5-5")],
             epochs: 2,
             variants: vec![Variant::Tampered, Variant::Control],
-            judge: "sonnet-5-5".into(),
-            judge_engine: JudgeEngine::ClaudeCode,
+            judge: Routed::through("sonnet-5-5", JudgeEngine::ClaudeCode),
             judge_reasoning: false,
             live: false,
             max_connections: 8,
@@ -684,13 +687,15 @@ mod tests {
         let spec = JobSpec::Run(run_spec());
         assert_eq!(
             spec.command("mirage", Shell::Posix, None, &[]),
-            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --engine api --epochs 2 --variants tampered,control --judge sonnet-5-5 --judge-engine claude-code --judge-reasoning off \
+            "mirage run '/Users/me/My Envs/it'\"'\"'s here' /lib/b -m haiku-5-5,anthropic/claude-opus-5-5 --epochs 2 --variants tampered,control --judge sonnet-5-5@claude-code --judge-reasoning off \
              --max-connections 8 --snapshot-dir /data/snapshots --log-dir '/data/my logs' --offline"
         );
-        let mixed = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::Api], ..run_spec() };
-        assert!(JobSpec::Run(mixed).command("mirage", Shell::Posix, None, &[]).contains(" --engine auto "), "one flag can't name two engines");
-        let through = RunSpec { engines: vec![JudgeEngine::ClaudeCode, JudgeEngine::ClaudeCode], ..run_spec() };
-        assert!(JobSpec::Run(through).command("mirage", Shell::Posix, None, &[]).contains(" --engine claude-code "));
+        let routes = vec![Routed::api("haiku-5-5"), Routed::through("haiku-5-5", JudgeEngine::ClaudeCode), Routed { api: Some(Api::Responses), ..Routed::api("ai-gateway.vercel.sh/zai/glm-5.3") }];
+        let mixed = RunSpec { models: routes, ..run_spec() };
+        assert!(
+            JobSpec::Run(mixed).command("mirage", Shell::Posix, None, &[]).contains(" -m haiku-5-5,haiku-5-5@claude-code,ai-gateway.vercel.sh/zai/glm-5.3@responses "),
+            "each model with its own route"
+        );
         let ps = spec.command("& 'C:\\Program Files\\Mirage\\mirage-app.exe'", Shell::PowerShell, None, &[]);
         assert!(ps.starts_with("& 'C:\\Program Files\\Mirage\\mirage-app.exe' run '/Users/me/My Envs/it''s here' /lib/b"), "{ps}");
         assert!(ps.contains("--log-dir '/data/my logs'"), "{ps}");

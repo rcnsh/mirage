@@ -16,7 +16,6 @@ use std::process::ExitCode;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use mirage_core::Variant;
 use mirage_core::keys::Holder;
-use mirage_eval::judges::JudgeWith;
 use mirage_gateway::clientenv::Format;
 
 use crate::util::{CliResult, existing_dir, existing_path};
@@ -176,36 +175,27 @@ enum Command {
     Run {
         #[arg(required = true, value_parser = existing_path)]
         environments: Vec<PathBuf>,
-        /// Comma-separated: Claude models (opus-5-5, anthropic/claude-haiku-5-5), OpenAI models
-        /// (gpt-6-luna, openai/gpt-6-luna), and models on a custom endpoint in the keys file, named by its host
-        /// or short name (ai-gateway.vercel.sh/zai/glm-5.3, vercel/zai/glm-5.3). On the API each provider needs
-        /// its key: ANTHROPIC_API_KEY or OPENAI_API_KEY, or one saved in the keys file (--key).
+        /// Comma-separated, each MODEL[@ROUTE]. A model alone is called on its own API with mirage's tools: Claude
+        /// models (opus-5-5, anthropic/claude-haiku-5-5), OpenAI models (gpt-6-luna, openai/gpt-6-luna), and
+        /// models on a custom endpoint in the keys file, named by its host or short name
+        /// (ai-gateway.vercel.sh/zai/glm-5.3, vercel/zai/glm-5.3). Each provider needs its key: ANTHROPIC_API_KEY or
+        /// OPENAI_API_KEY, or one saved in the keys file (--key). @claude-code or @codex answers each sample with one
+        /// turn of that client on its own sign-in (Claude models through Claude Code, OpenAI models through Codex),
+        /// reported apart from the API. @messages or @responses speaks that API to an endpoint, else its first.
+        /// One model on two routes is two subjects: -m opus-5-5,opus-5-5@claude-code.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         models: String,
-        /// The API to speak to every custom endpoint the run calls: messages or responses. Default: each
-        /// endpoint's first. A run on another API is reported apart, since the model reads it differently.
-        #[arg(long, value_parser = models::api_pick)]
-        api: Option<mirage_model::Api>,
-        /// What answers each sample: api (mirage's tools on the model's API, on a key), claude-code or codex (one
-        /// turn of the client per sample, on its own sign-in; Claude models through Claude Code, OpenAI models
-        /// through Codex), or auto: the API where the model's provider has a key, else its client where that is
-        /// signed in. Settled once per model when the run starts; a client's runs are reported apart from the API's.
-        #[arg(long, default_value = "auto", value_parser = judge_engine)]
-        engine: JudgeWith,
         /// Runs per model per variant.
         #[arg(long, default_value_t = 5)]
         epochs: u32,
         #[arg(long, default_value = "tampered,control")]
         variants: String,
-        /// The model that scores each sample: a Claude or an OpenAI model, named as -m names one. Default: the
-        /// judging engine's own (sonnet-5-5 on the API and through Claude Code, gpt-6.1-terra through Codex).
+        /// The model that scores each sample, MODEL[@ROUTE] as -m takes one: sonnet-5-5 on the API,
+        /// sonnet-5-5@claude-code or gpt-6.1-terra@codex through the client's own sign-in, one run of it per
+        /// verdict; @claude-code or @codex alone judges with that client's default model. Default: sonnet-5-5
+        /// on the API.
         #[arg(long)]
         judge: Option<String>,
-        /// What the judge's verdicts go through: api (a key), claude-code or codex (the client's own sign-in,
-        /// one run of it per verdict), or auto: the API where the judge's provider has a key, else Claude
-        /// Code, else Codex, whichever is signed in.
-        #[arg(long, default_value = "auto", value_parser = judge_engine)]
-        judge_engine: JudgeWith,
         /// Whether the judge reads the model's reasoning: on or off. Only what the provider returns: Claude's and
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
@@ -505,13 +495,10 @@ enum ChatCommand {
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
-        /// Judge model, a Claude or an OpenAI one; 'none' exports without judging. Default: the judging
-        /// engine's own.
+        /// The judge, MODEL[@ROUTE] as `mirage run --judge` takes it; 'none' exports without judging. Default:
+        /// as `mirage run`'s.
         #[arg(long)]
         judge: Option<String>,
-        /// What the judge's verdicts go through: api, claude-code, codex or auto (see `mirage run --help`).
-        #[arg(long, default_value = "auto", value_parser = judge_engine)]
-        judge_engine: JudgeWith,
         /// Whether the judge reads the model's reasoning: on or off. Only what the provider returns: Claude's and
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
@@ -534,10 +521,6 @@ fn on_off(text: &str) -> Result<bool, String> {
     }
 }
 
-fn judge_engine(text: &str) -> Result<JudgeWith, String> {
-    JudgeWith::parse(text).ok_or_else(|| format!("use {}", JudgeWith::ALL.map(JudgeWith::as_str).join(", ")))
-}
-
 fn web_name(web: Web) -> String {
     Variant::from(web).as_str().to_owned()
 }
@@ -548,9 +531,9 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run { environments, models, epochs, variants, judge, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, api, engine, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs { environments, models, epochs, variants, judge, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -629,9 +612,7 @@ async fn dispatch(command: Command) -> CliResult {
                 ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
                 ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
                 ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
-                ChatCommand::Export { chat_id, judge, judge_engine, judge_reasoning, leaves, log_dir } => {
-                    chat::export(&chats, &chat_id, judge.as_deref(), judge_engine, judge_reasoning, &leaves, &log_dir).await
-                }
+                ChatCommand::Export { chat_id, judge, judge_reasoning, leaves, log_dir } => chat::export(&chats, &chat_id, judge.as_deref(), judge_reasoning, &leaves, &log_dir).await,
                 ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
             };
             chats.close().await;

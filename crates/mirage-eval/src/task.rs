@@ -15,7 +15,7 @@ use mirage_inspect::{
     now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{inspect_name, resolve};
-use mirage_model::{LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
+use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClientSubject, ClientTurn};
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
+use crate::judges::JudgeEngine;
 use crate::logs::SampleFate;
 use crate::results::{log_results, reduce_samples};
 use crate::spec::{eval_plan, eval_spec, scorer_params};
@@ -33,6 +34,10 @@ pub struct EvalOptions {
     /// As given; recorded as the log's `task_args.environment`.
     pub environment: PathBuf,
     pub model: String,
+    /// What answers each sample: the API, or the client [`EvalDeps::clients`] holds for it.
+    pub engine: JudgeEngine,
+    /// The API spoken to an endpoint's model, from [`EvalDeps::apis`]; `None` is the endpoint's first.
+    pub api: Option<Api>,
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
@@ -56,6 +61,8 @@ impl EvalOptions {
         EvalOptions {
             environment: environment.into(),
             model: model.into(),
+            engine: JudgeEngine::Api,
+            api: None,
             variants: VARIANTS.to_vec(),
             judge: DEFAULT_JUDGE.into(),
             judge_reasoning: true,
@@ -113,27 +120,47 @@ pub struct EvalDeps {
     pub provenance: Map<String, Value>,
     /// Shared with other runs; None gives the run its own.
     pub budget: Option<Arc<CallBudget>>,
-    /// By Inspect name. A model not here is called on its API.
-    pub clients: HashMap<String, Arc<dyn ClientSubject>>,
+    /// The client each engine other than the API answers through.
+    pub clients: HashMap<JudgeEngine, Arc<dyn ClientSubject>>,
+    /// The model under test spoken to in another API than its endpoint's first, by that API.
+    pub apis: HashMap<Api, Arc<dyn Model>>,
 }
 
 impl EvalDeps {
     pub fn new(model: Arc<dyn Model>, judge: Arc<dyn Model>, live: Option<Arc<dyn Live>>) -> Self {
-        EvalDeps { model, judge, live, provenance: Map::new(), budget: None, clients: HashMap::new() }
+        EvalDeps { model, judge, live, provenance: Map::new(), budget: None, clients: HashMap::new(), apis: HashMap::new() }
     }
 
-    pub fn through(mut self, model: &str, client: Arc<dyn ClientSubject>) -> Self {
-        self.clients.insert(inspect_name(model), client);
+    pub fn through(mut self, client: Arc<dyn ClientSubject>) -> Self {
+        self.clients.insert(client.engine(), client);
         self
     }
 
-    pub fn client_for(&self, model: &str) -> Option<Arc<dyn ClientSubject>> {
-        self.clients.get(&inspect_name(model)).cloned()
+    pub fn speaking(mut self, api: Api, model: Arc<dyn Model>) -> Self {
+        self.apis.insert(api, model);
+        self
     }
 
     pub fn pinned(&self) -> EvalDeps {
         let pin = |m: &Arc<dyn Model>| m.pinned().unwrap_or_else(|| m.clone());
-        EvalDeps { model: pin(&self.model), judge: pin(&self.judge), ..self.clone() }
+        let apis = self.apis.iter().map(|(api, m)| (*api, pin(m))).collect();
+        EvalDeps { model: pin(&self.model), judge: pin(&self.judge), apis, ..self.clone() }
+    }
+
+    /// The client `options` answers through, if any.
+    fn client(&self, options: &EvalOptions) -> Result<Option<Arc<dyn ClientSubject>>, String> {
+        match options.engine {
+            JudgeEngine::Api => Ok(None),
+            engine => self.clients.get(&engine).cloned().map(Some).ok_or_else(|| format!("{} can't run {} here", engine.label(), options.model)),
+        }
+    }
+
+    /// The model `options` calls on the API, in the API it names.
+    fn speaking_to(&self, options: &EvalOptions) -> Result<Arc<dyn Model>, String> {
+        match options.api {
+            None => Ok(self.model.clone()),
+            Some(api) => self.apis.get(&api).cloned().ok_or_else(|| format!("{} can't be spoken to in the {} API here", options.model, api.as_str())),
+        }
     }
 }
 
@@ -345,8 +372,9 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let model_name = inspect_name(&options.model);
     let judge_name = inspect_name(&options.judge);
     let (_, model_id) = resolve(&options.model).expect("checked");
-    let deps = deps.pinned();
-    let client = deps.client_for(&options.model);
+    let mut deps = deps.pinned();
+    let client = deps.client(options).map_err(Error::Options)?;
+    deps.model = deps.speaking_to(options).map_err(Error::Options)?;
     if let Some(client) = &client {
         if let Some(problem) = client.check_model(&model_name) {
             return Err(Error::Options(problem));

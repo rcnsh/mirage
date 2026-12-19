@@ -23,7 +23,7 @@ export const GET: APIRoute = ({ site }) => {
 
 > ${home.description}
 
-mirage is a desktop app for ${platforms} and a \`mirage\` command, written in Rust and MIT-licensed (source: ${repo}). It runs on your own machine: there is no hosted service, account or API to call. Model calls go to the Anthropic API with your own \`ANTHROPIC_API_KEY\`, or to the OpenAI API with your own \`OPENAI_API_KEY\` for a GPT model. Without a key, the model under test and the judge can run through Claude Code or Codex on that client's own sign-in (\`--engine\`, \`--judge-engine\`); those results are reported apart from API runs, and published numbers are API runs. Its logs are Inspect \`.eval\` files.
+mirage is a desktop app for ${platforms} and a \`mirage\` command, written in Rust and MIT-licensed (source: ${repo}). It runs on your own machine: there is no hosted service, account or API to call. Model calls go to the Anthropic API with your own \`ANTHROPIC_API_KEY\`, or to the OpenAI API with your own \`OPENAI_API_KEY\` for a GPT model. Without a key, the model under test and the judge can run through Claude Code or Codex on that client's own sign-in (\`-m haiku-5-5@claude-code\`, \`--judge @codex\`); those results are reported apart from API runs, and published numbers are API runs. Its logs are Inspect \`.eval\` files.
 
 Every page below is Markdown. Each page of the site also answers \`Accept: text/markdown\` with the same Markdown.
 

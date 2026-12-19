@@ -84,7 +84,8 @@ pub type Models = Arc<dyn Fn(Provider, Option<&str>, &HashMap<String, String>) -
 
 /// A custom endpoint's calls, with the key it sends: its default, or none where it has no keys. Asked again
 /// each time the keys file changes.
-pub type EndpointModels = Arc<dyn Fn(&mirage_core::keys::Endpoint, Option<&mirage_core::keys::Saved>) -> Result<ModelCalls, String> + Send + Sync>;
+/// The endpoint's client in the API given, else its first.
+pub type EndpointModels = Arc<dyn Fn(&mirage_core::keys::Endpoint, Option<&mirage_core::keys::Saved>, Option<mirage_model::Api>) -> Result<ModelCalls, String> + Send + Sync>;
 
 pub type Web = Arc<dyn Fn(Search) -> Arc<dyn Live> + Send + Sync>;
 
@@ -196,8 +197,8 @@ impl Outside {
     pub fn system() -> Outside {
         Outside {
             models: Arc::new(|provider, key, env| client_for(provider, key, env).map(ModelCalls::through)),
-            endpoints: Arc::new(|endpoint, key| {
-                let client = mirage_eval::endpoints::client(endpoint, key, None)?;
+            endpoints: Arc::new(|endpoint, key, api| {
+                let client = mirage_eval::endpoints::client(endpoint, key, api)?;
                 Ok(ModelCalls::through(ApiClient::Endpoint(Arc::new(client), endpoint.shown().to_owned())))
             }),
             web: Arc::new(|search| Arc::new(WebLive::new(search))),

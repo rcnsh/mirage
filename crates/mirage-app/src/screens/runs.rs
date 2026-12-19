@@ -607,11 +607,11 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     } else if let Some(r) = row_.and_then(RunRow::summary)
         && let Some(env) = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone())
     {
-        let (model, reasoning) = (r.model.clone(), r.judge_reasoning);
+        let (model, reasoning) = (mirage_eval::Routed { model: r.model.clone(), engine: r.engine, api: r.api }, r.judge_reasoning);
         menu = menu.item(act("Run again…", "run-again", move |s| {
             run_sheet::open(s, Some(&env));
-            if !model.is_empty() {
-                s.run_sheet.models = vec![crate::ui::model_picker::ModelChoice::new(model.as_str())];
+            if !model.model.is_empty() {
+                s.run_sheet.rows = vec![crate::ui::route_pick::RouteRow { chosen: true, ..crate::ui::route_pick::RouteRow::of(&model) }];
             }
             if let Some(reasoning) = reasoning {
                 s.run_sheet.judge_reasoning = reasoning;

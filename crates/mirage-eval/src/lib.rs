@@ -10,6 +10,7 @@ mod plan;
 pub mod record;
 pub mod report;
 mod results;
+pub mod routes;
 pub mod runs;
 mod spec;
 mod task;
@@ -27,6 +28,7 @@ pub use plan::{PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, RunOutcome, R
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, summarize, web_cells};
 pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
+pub use routes::Routed;
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use spec::{generation, judge_generation, scorer_digest, scorer_params, scorer_provenance};
 pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, run_eval, run_prepared};

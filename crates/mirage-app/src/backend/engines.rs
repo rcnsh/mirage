@@ -14,7 +14,7 @@ use mirage_chat::{Client, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit};
 use mirage_gateway::GatewayHandle;
-use mirage_model::{Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
+use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
 
 use super::outside::{ClientEngine, EndpointModels, ModelCalls, Models, Web};
 use crate::settings::{Keys, model_key};
@@ -34,6 +34,8 @@ struct Current {
     /// By host, in host order, with the label or host a picker shows.
     endpoints: Vec<(String, String, Result<ModelCalls, String>)>,
     router: Router,
+    /// As `router`, with every endpoint spoken to in that API.
+    speaking: HashMap<Api, Router>,
 }
 
 impl Current {
@@ -47,18 +49,24 @@ impl Current {
                 router.lazy(*provider, move || Err(why.clone()))
             }
         });
-        let endpoints: Vec<(String, String, Result<ModelCalls, String>)> = keys
-            .file
-            .endpoints()
-            .iter()
-            .map(|endpoint| {
-                let calls = endpoint.in_use().and_then(|key| endpoints(endpoint, key));
-                (endpoint.host.clone(), endpoint.shown().to_owned(), calls)
-            })
-            .collect();
-        let clients: HashMap<String, Result<Arc<dyn Model>, String>> = endpoints.iter().map(|(host, _, calls)| (host.clone(), calls.as_ref().map(|c| c.model.clone()).map_err(Clone::clone))).collect();
-        let router = router.endpoints(move |host| clients.get(host).cloned().unwrap_or_else(|| Err(no_endpoint(host))));
-        Current { calls, endpoints, router }
+        let made = |api: Option<Api>| -> Vec<(String, String, Result<ModelCalls, String>)> {
+            keys.file
+                .endpoints()
+                .iter()
+                .map(|endpoint| {
+                    let calls = endpoint.in_use().and_then(|key| endpoints(endpoint, key, api));
+                    (endpoint.host.clone(), endpoint.shown().to_owned(), calls)
+                })
+                .collect()
+        };
+        let routed = |router: Router, made: &[(String, String, Result<ModelCalls, String>)]| {
+            let clients: HashMap<String, Result<Arc<dyn Model>, String>> = made.iter().map(|(host, _, calls)| (host.clone(), calls.as_ref().map(|c| c.model.clone()).map_err(Clone::clone))).collect();
+            router.endpoints(move |host| clients.get(host).cloned().unwrap_or_else(|| Err(no_endpoint(host))))
+        };
+        let speaking = [Api::Messages, Api::Responses].into_iter().map(|api| (api, routed(router.clone(), &made(Some(api))))).collect();
+        let endpoints = made(None);
+        let router = routed(router, &endpoints);
+        Current { calls, endpoints, router, speaking }
     }
 }
 
@@ -134,6 +142,17 @@ impl SettingsModel {
 
     fn current(&self) -> Current {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Every call as [`SettingsModel::pinned`] fixes it, with endpoints spoken to in `api`.
+    pub fn speaking(&self, api: Api) -> Arc<dyn Model> {
+        let router = self.current().speaking.remove(&api).unwrap_or_default();
+        router.pinned().unwrap_or_else(|| Arc::new(router))
+    }
+
+    /// Why the endpoint at `host` can't be spoken to in `api`: one it doesn't serve, or no client for it.
+    pub fn endpoint_speaks(&self, host: &str, api: Api) -> Option<String> {
+        self.current().speaking.get(&api).and_then(|router| router.endpoint(host).err())
     }
 
     pub fn unavailable(&self, provider: Provider) -> Option<String> {

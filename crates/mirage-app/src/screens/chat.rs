@@ -418,7 +418,7 @@ pub fn pick_engine(s: &mut State, engine: ChatEngine) {
 /// Runs whenever the engine, the model or a list changes, the dialog open or not, so the dialog
 /// never opens on a pair made while a list was missing.
 pub fn fit_new_model(s: &mut State) {
-    model_picker::fit(Lists::new(&s.models, &s.clients), s.chat.new_engine.offer(), &mut s.chat.new_model);
+    model_picker::fit(Lists::new(&s.models, &s.clients), &s.chat.new_engine.offer(), &mut s.chat.new_model);
 }
 
 pub fn create(s: &mut State) {
@@ -614,7 +614,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .appearance(rune_kit::SelectAppearance::Field)
         .fill()
         .build(k, &mut popups);
-    let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, s.chat.new_engine.offer(), |s| Some(&mut s.chat.new_model), fit_new_model, model_picker::nothing);
+    let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, &s.chat.new_engine.offer(), |s| Some(&mut s.chat.new_model), fit_new_model, model_picker::nothing);
     let mut form = col()
         .key("new-chat")
         .w_full()

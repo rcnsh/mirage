@@ -99,11 +99,12 @@ impl Default for EvalSettings {
 }
 
 impl EvalSettings {
-    /// A model left blank is that engine's default.
+    /// A model left blank is that engine's default. The app picks no judge for anyone, so a saved `auto` is
+    /// the API's, as a judge nobody picked is.
     pub fn judge_choice(&self) -> JudgeChoice {
         let named = |model: &str, engine: JudgeEngine| Some(model.trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
         JudgeChoice {
-            with: self.judge_with,
+            with: self.judge_with.engine().unwrap_or(JudgeEngine::Api).into(),
             api: named(&self.judge, JudgeEngine::Api),
             claude_code: named(&self.judge_claude_code, JudgeEngine::ClaudeCode),
             codex: named(&self.judge_codex, JudgeEngine::Codex),
@@ -376,6 +377,9 @@ mod tests {
         let blank = EvalSettings { judge: " ".into(), judge_codex: String::new(), ..EvalSettings::default() };
         assert_eq!(blank.judge_choice(), JudgeChoice::default());
         assert_eq!(EvalSettings::default().with_judge(JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() }).judge_with, JudgeWith::Codex);
+        let auto: Settings = toml::from_str("[evals]\njudge_with = \"auto\"\n").unwrap();
+        assert_eq!(auto.evals.judge_choice().with, JudgeWith::Api, "the app picks no judge for anyone");
+        assert_eq!(EvalSettings::default().judge_with, JudgeWith::Api);
     }
 
     #[test]

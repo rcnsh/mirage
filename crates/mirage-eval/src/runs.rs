@@ -7,10 +7,12 @@ use std::time::SystemTime;
 
 use indexmap::IndexMap;
 use mirage_inspect::{ChatMessage, EvalLog, EvalSample, SampleId, read_eval_log};
+use mirage_model::Api;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::judge::{SCORE_KEYS, SCORER};
+use crate::judges::JudgeEngine;
 use crate::logs::{SampleFate, environment_id, event_sources, web_log};
 use crate::report::{Cell, web_cells};
 use crate::task::RunStatus;
@@ -91,6 +93,10 @@ pub struct RunSummary {
     pub task: String,
     pub environment: String,
     pub model: String,
+    /// What answered its samples: the API, or a client.
+    pub engine: JudgeEngine,
+    /// The API its endpoint was spoken to in, where the log says.
+    pub api: Option<Api>,
     pub created: String,
     pub run_id: String,
     /// `started`, `success`, `cancelled` or `error`.
@@ -381,6 +387,8 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         task: log.eval.task.clone(),
         environment: environment_id(log),
         model: log.eval.model.clone(),
+        engine: JudgeEngine::subject_of_log(log),
+        api: subject_api(log),
         created: log.eval.created.clone(),
         run_id: log.eval.run_id.clone(),
         provisional: outcome != Some(RunStatus::Success),
@@ -397,6 +405,11 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
         web: web_sources(samples),
         error: log.error.as_ref().map(|e| e.message.clone()),
     }
+}
+
+fn subject_api(log: &EvalLog) -> Option<Api> {
+    let api = log.eval.metadata.as_ref()?.get("provenance")?.get("subject")?.get("api")?.as_str()?;
+    [Api::Messages, Api::Responses].into_iter().find(|a| a.as_str() == api)
 }
 
 pub fn detail_of(name: &str, log: &EvalLog) -> RunDetail {

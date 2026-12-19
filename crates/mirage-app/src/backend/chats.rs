@@ -149,7 +149,7 @@ impl Backend {
         let choice = self.settings().evals.judge_choice();
         let logs = self.folders().logs;
         let chats = self.chats();
-        let judged = self.block(self.judge(&choice))?;
+        let judged = self.block(self.judge(&choice, None))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let reasoning = self.settings().evals.judge_reasoning;
         let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning });
@@ -164,7 +164,7 @@ impl Backend {
     }
 
     pub fn judge_now(&self, choice: &JudgeChoice) -> Result<String, String> {
-        self.block(self.judge(choice))?.map(|judged| judged.judging.label())
+        self.block(self.judge(choice, None))?.map(|judged| judged.judging.label())
     }
 
     /// With the epoch it belongs to, so a follower notices the service being replaced.

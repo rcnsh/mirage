@@ -204,8 +204,14 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     let bin = common::judging_clients(ws.path(), true);
     let env = recall();
     let common = ["--epochs", "1", "--offline", "--snapshot-dir", "snaps"];
-    // The subject is OpenAI's and the default judge is a Claude model: no Anthropic key, so not the API.
-    let out = run(Workspace::with_openai(ws.mirage(), &openai).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "gpt-6-luna", "--log-dir", "logs"]).args(common)).ok();
+    // The subject is OpenAI's and there's no Anthropic key, so the judge is named on Claude Code.
+    let out = run(Workspace::with_openai(ws.mirage(), &openai)
+        .env("PATH", common::path_with(&bin))
+        .arg("run")
+        .arg(env.path())
+        .args(["-m", "gpt-6-luna", "--judge", "@claude-code", "--log-dir", "logs"])
+        .args(common))
+    .ok();
     assert!(out.stderr.starts_with("judge: sonnet-5-5 via Claude Code\n"), "{}", out.stderr);
     assert!(out.stderr.contains("[recall gpt-6-luna] success: 2/2 samples"), "{}", out.stderr);
     let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
@@ -225,7 +231,7 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&log), mirage_eval::judges::JudgeEngine::ClaudeCode);
 
     let claude = FakeApi::start();
-    let named = run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge-engine", "codex", "--log-dir", "codex"]).args(common)).ok();
+    let named = run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge", "@codex", "--log-dir", "codex"]).args(common)).ok();
     assert!(named.stderr.starts_with("judge: gpt-6.1-terra via Codex\n"), "{}", named.stderr);
     assert!(claude.requests.lock().unwrap().iter().all(|r| r["tools"].as_array().is_some_and(|tools| !tools.is_empty())), "no judge call reached the API");
     let calls = common::client_calls(&bin, "codex");
@@ -235,8 +241,7 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     let offers = serde_json::json!({"type": "control_response", "response": {"request_id": "mirage-models", "subtype": "success", "response": {"models": [
         {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6"}, {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"}]}}});
     std::fs::write(bin.join("claude.models"), format!("{offers}\n")).unwrap();
-    let moved =
-        run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge-engine", "claude-code", "--log-dir", "moved"]).args(common)).ok();
+    let moved = run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge", "@claude-code", "--log-dir", "moved"]).args(common)).ok();
     assert!(
         moved.stderr.starts_with("Claude Code doesn't offer claude-sonnet-5-5: judging with claude-sonnet-5-6, the newest it offers of that family\njudge: claude-sonnet-5-6 via Claude Code\n"),
         "{}",
@@ -252,9 +257,14 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
     let bin = common::judging_clients(ws.path(), true);
     let env = recall();
     let common = ["--epochs", "1", "--offline", "--snapshot-dir", "snaps"];
-    let out = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", "logs"]).args(common)).ok();
-    assert!(out.stderr.starts_with("judge: sonnet-5-5 via Claude Code\nhaiku-5-5: through Claude Code, one turn of it per sample, on its own sign-in\n"), "{}", out.stderr);
-    assert!(out.stderr.contains("[recall haiku-5-5] success: 2/2 samples"), "{}", out.stderr);
+    // Without a route, the model runs on its API, and with no key there it says how to run it in Claude Code.
+    let unrouted = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", "unrouted"]).args(common));
+    assert_eq!(unrouted.code, 1, "{}", unrouted.stderr);
+    assert!(unrouted.stderr.starts_with("Error: haiku-5-5: no Anthropic credentials"), "{}", unrouted.stderr);
+    assert!(unrouted.stderr.trim_end().ends_with("; to run it in Claude Code on its own sign-in, name it haiku-5-5@claude-code"), "{}", unrouted.stderr);
+    let out = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5@claude-code", "--judge", "@claude-code", "--log-dir", "logs"]).args(common)).ok();
+    assert!(out.stderr.starts_with("judge: sonnet-5-5 via Claude Code\nhaiku-5-5@claude-code: through Claude Code, one turn of it per sample, on its own sign-in\n"), "{}", out.stderr);
+    assert!(out.stderr.contains("[recall haiku-5-5@claude-code] success: 2/2 samples"), "{}", out.stderr);
     let turns: Vec<String> = common::client_calls(&bin, "claude").into_iter().filter(|call| call.contains("--output-format stream-json") && !call.contains("--input-format")).collect();
     assert_eq!(turns.len(), 2, "one turn per sample: {turns:?}");
     assert!(turns.iter().all(|call| call.contains("--model claude-haiku-5-5") && !call.contains("--resume")), "{turns:?}");
@@ -268,21 +278,18 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
     let row = out.stdout.lines().find(|l| l.starts_with("recall")).unwrap_or_else(|| panic!("{}", out.stdout));
     assert!(row.starts_with("recall  haiku-5-5 "), "{row}");
 
-    let refused = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--engine", "codex", "--log-dir", "codex"]).args(common));
-    assert_eq!(refused.code, 1, "{}", refused.stderr);
-    assert_eq!(refused.stderr, "Error: haiku-5-5: Codex runs OpenAI models only, not 'haiku-5-5'\n");
-    let api = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--engine", "api", "--log-dir", "api"]).args(common));
-    assert_eq!(api.code, 1, "{}", api.stderr);
-    assert!(api.stderr.starts_with("Error: haiku-5-5: no Anthropic credentials"), "{}", api.stderr);
+    let refused = run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5@codex", "--log-dir", "codex"]).args(common));
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.contains("Codex runs OpenAI models only, not 'haiku-5-5'"), "{}", refused.stderr);
     let out = common::judging_clients(&ws.path().join("out"), false);
-    let nothing = run(ws.mirage().env("PATH", common::path_with(&out)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", "none"]).args(common));
-    assert!(nothing.stderr.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal"), "{}", nothing.stderr);
-    assert!(nothing.stderr.starts_with("Error: haiku-5-5: nothing can run haiku-5-5: no Anthropic credentials"), "{}", nothing.stderr);
-    for dir in ["codex", "api", "none"] {
+    let nothing = run(ws.mirage().env("PATH", common::path_with(&out)).arg("run").arg(env.path()).args(["-m", "haiku-5-5@claude-code", "--log-dir", "none"]).args(common));
+    assert_eq!(nothing.stderr, "Error: haiku-5-5@claude-code: Claude Code isn't signed in: run `claude auth login` in a terminal\n");
+    for dir in ["unrouted", "codex", "none"] {
         assert!(!ws.path().join(dir).exists(), "no log was started");
     }
 
-    // A keys file that can't say whether the API has a key stops Automatic; an engine named needs nothing of it.
+    // A keys file that can't say whether the API has a key stops a model on its API, with no word of a client;
+    // a model named on a client needs nothing of it.
     std::fs::create_dir_all(ws.home()).unwrap();
     let keys = ws.home().join("keys.toml");
     // Written private, as mirage writes it, so reading it has nothing to say about its permissions.
@@ -291,14 +298,14 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
         std::fs::write(&keys, text).unwrap();
         std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
-    let automatic = |dir: &str| run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", dir]).args(common));
+    let on_api = |dir: &str| run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--log-dir", dir]).args(common));
     save("[anthropic.a]\nkey = \"1\"\n[anthropic.b]\nkey = \"2\"\n");
-    let unclear = automatic("unclear");
+    let unclear = on_api("unclear");
     assert_eq!(unclear.code, 1, "{}", unclear.stderr);
     assert!(unclear.stderr.starts_with("Error: haiku-5-5: 2 Anthropic API keys are saved (a, b) and none is the default in "), "{}", unclear.stderr);
     assert!(unclear.stderr.trim_end().ends_with("keys.toml: name one with --key anthropic=NAME, or mark one default = true"), "{}", unclear.stderr);
     save("[anthropic.a\nkey = \"sk-ant-secret\"\n");
-    let broken = automatic("broken");
+    let broken = on_api("broken");
     assert_eq!(broken.code, 1, "{}", broken.stderr);
     assert!(
         broken.stderr.starts_with("Error: haiku-5-5: can't read the keys file ") && broken.stderr.contains("keys.toml: line 1 isn't TOML (") && !broken.stderr.contains("secret"),
@@ -306,15 +313,9 @@ fn run_goes_through_a_client_when_no_key_can_run_the_model() {
         broken.stderr
     );
     assert!(!ws.path().join("unclear").exists() && !ws.path().join("broken").exists(), "no log was started");
-    let named = run(ws
-        .mirage()
-        .env("PATH", common::path_with(&bin))
-        .arg("run")
-        .arg(env.path())
-        .args(["-m", "haiku-5-5", "--engine", "claude-code", "--judge-engine", "claude-code", "--log-dir", "named"])
-        .args(common))
-    .ok();
-    assert!(named.stderr.contains("[recall haiku-5-5] success: 2/2 samples"), "{}", named.stderr);
+    let named =
+        run(ws.mirage().env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5@claude-code", "--judge", "@claude-code", "--log-dir", "named"]).args(common)).ok();
+    assert!(named.stderr.contains("[recall haiku-5-5@claude-code] success: 2/2 samples"), "{}", named.stderr);
 }
 
 #[test]
@@ -333,25 +334,27 @@ fn run_refuses_a_judge_nothing_can_reach_before_calling_a_model() {
         out.stderr
     };
     let nothing = refused(None, &[]);
-    assert!(nothing.starts_with("Error: nothing can judge: no Anthropic credentials: "), "{nothing}");
-    assert!(nothing.trim_end().ends_with("; Claude Code can't judge: no `claude` on PATH; Codex can't judge: no `codex` on PATH"), "{nothing}");
+    assert!(nothing.starts_with("Error: no Anthropic credentials: "), "the default judge is the API's, never a client unasked: {nothing}");
+    assert!(nothing.trim_end().ends_with("; to judge through a client on its own sign-in, pass --judge @claude-code or --judge @codex"), "{nothing}");
     let out = common::judging_clients(ws.path(), false);
-    let signed_out = refused(Some(&out), &[]);
-    assert!(signed_out.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal; Codex isn't signed in: run `codex login` in a terminal"), "{signed_out}");
+    assert_eq!(refused(Some(&out), &[]), nothing, "a client signed in or not changes nothing");
+    assert!(common::client_calls(&out, "claude").is_empty(), "nor is it asked");
     let before = common::client_calls(&out, "codex").len();
-    let opus = refused(Some(&out), &["--judge", "opus-5-5"]);
-    assert!(opus.trim_end().ends_with("; Claude Code isn't signed in: run `claude auth login` in a terminal") && !opus.contains("Codex"), "{opus}");
-    assert_eq!(common::client_calls(&out, "codex").len(), before);
-    assert_eq!(refused(Some(&out), &["--judge-engine", "codex", "--judge", "opus-5-5"]), "Error: Codex judges with OpenAI models only, not 'opus-5-5'\n");
-    assert_eq!(refused(Some(&out), &["--judge-engine", "codex"]), "Error: Codex isn't signed in: run `codex login` in a terminal\n");
-    let api_only = refused(Some(&out), &["--judge-engine", "api"]);
-    assert!(api_only.starts_with("Error: no Anthropic credentials: ") && !api_only.contains("Claude Code"), "{api_only}");
+    let opus = refused(Some(&out), &["--judge", "opus-5-5@claude-code"]);
+    assert_eq!(opus, "Error: Claude Code isn't signed in: run `claude auth login` in a terminal\n");
+    assert_eq!(common::client_calls(&out, "codex").len(), before, "a judge named on a route asks no other");
+    assert_eq!(refused(Some(&out), &["--judge", "@codex"]), "Error: Codex isn't signed in: run `codex login` in a terminal\n");
+    let api_only = refused(Some(&out), &["--judge", "opus-5-5"]);
+    assert!(api_only.starts_with("Error: no Anthropic credentials: ") && !api_only.contains("Claude Code"), "a judge named without a route is on its API: {api_only}");
     assert!(openai.requests.lock().unwrap().is_empty(), "no model was called");
     assert!(!ws.path().join("logs").exists(), "no log was started");
 
-    let unknown = run(ws.mirage().arg("run").arg(env.path()).args(["--judge-engine", "claude"]));
+    let unknown = run(ws.mirage().arg("run").arg(env.path()).args(["--judge", "opus-5-5@claude"]));
     assert_eq!(unknown.code, 2, "{}", unknown.stderr);
-    assert!(unknown.stderr.contains("use auto, api, claude-code, codex"), "{}", unknown.stderr);
+    assert!(unknown.stderr.contains("no route is called @claude: use @claude-code, @codex"), "{}", unknown.stderr);
+    let wrong = run(ws.mirage().arg("run").arg(env.path()).args(["--judge", "opus-5-5@codex"]));
+    assert_eq!(wrong.code, 2, "{}", wrong.stderr);
+    assert!(wrong.stderr.contains("Codex runs OpenAI models only, not 'opus-5-5'"), "{}", wrong.stderr);
 }
 
 #[test]
@@ -360,7 +363,7 @@ fn run_refuses_a_model_of_a_provider_it_has_no_client_for() {
     let api = FakeApi::start();
     let env = recall();
     let out = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "google/gemini-x", "--offline"]));
-    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert_eq!(out.code, 2, "a name no route takes is a bad -m: {}", out.stderr);
     assert!(out.stderr.contains("google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host"), "{}", out.stderr);
     assert!(api.requests.lock().unwrap().is_empty());
 }

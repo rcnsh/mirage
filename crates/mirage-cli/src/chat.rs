@@ -7,11 +7,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, Client, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
 use mirage_core::{Live, VARIANTS};
-use mirage_eval::judges::JudgeWith;
 use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
-use mirage_model::Router;
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -88,7 +86,6 @@ pub struct ChatOptions {
 
 pub struct Chats {
     service: ChatService,
-    model: Arc<Router>,
     keys: Arc<mirage_core::keys::Selection>,
     gateway: Arc<LazyGateway>,
 }
@@ -104,7 +101,7 @@ impl Chats {
         let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Ok(Chats { service, model, keys, gateway })
+        Ok(Chats { service, keys, gateway })
     }
 
     pub async fn close(&self) {
@@ -346,14 +343,12 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, reasoning: bool, leaves: &[String], log_dir: &Path) -> CliResult {
-    let judge = judge.map(|j| crate::models::canonical(j, &chats.keys));
-    let judge = judge.as_deref();
-    let judged = match judge {
+pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, reasoning: bool, leaves: &[String], log_dir: &Path) -> CliResult {
+    let judged = match judge.map(str::trim) {
         Some("none") => None,
         named => {
-            let judged =
-                crate::models::judge(engine, named, &chats.model, &chats.keys, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
+            let named = named.map(|j| crate::models::judge_named(j, &chats.keys)).transpose().map_err(|e| CliError::invalid_value("--judge", e))?;
+            let judged = crate::models::judge(named.as_ref(), &chats.keys, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
             eprintln!("judge: {}", judged.0.label());
             Some(judged)
         }

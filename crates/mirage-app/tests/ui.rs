@@ -1589,12 +1589,10 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
     mirage_app::backend::jobs::RunSpec {
         environments: environments.iter().map(Into::into).collect(),
-        models: models.iter().map(|m| (*m).to_owned()).collect(),
-        engines: Vec::new(),
+        models: models.iter().map(|m| mirage_eval::Routed::read(m).unwrap()).collect(),
         epochs: 1,
         variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
-        judge: "anthropic/claude-opus-5-5".into(),
-        judge_engine: mirage_eval::judges::JudgeEngine::Api,
+        judge: mirage_eval::Routed::api("anthropic/claude-opus-5-5"),
         judge_reasoning: true,
         live: true,
         max_connections: 4,
@@ -1614,7 +1612,7 @@ fn run_again_keeps_an_anthropic_model_that_isnt_claude() {
     let r = mirage_app::screens::run_sheet::run_request(&s).unwrap();
     let mirage_app::backend::jobs::JobRequest::Run { models, .. } = r else { panic!("a run") };
     let sent = models[0].clone();
-    assert_eq!(mirage_model::names::inspect_name(&sent), "anthropic/mythos-1", "prefilled {sent:?}");
+    assert_eq!(mirage_model::names::inspect_name(&sent.model), "anthropic/mythos-1", "prefilled {sent:?}");
 }
 
 /// A web (no prompt) can't run, so a run of one (a judged chat) offers no "Run again…".
@@ -1739,35 +1737,35 @@ fn says(state: &mut State, client: mirage_chat::Client, said: Result<mirage_app:
     state.clients.answer(client, Answer::SignIn(mirage_app::backend::SignInAnswer::as_said(said)));
 }
 
-/// The judge in Settings is what its verdicts go through, with a model for each engine, and a line that says
-/// what that comes to on this machine now.
+/// The judge in Settings is a route and that route's model, with a line that says what that comes to on this
+/// machine now. A route that can't judge now can't be picked.
 #[test]
-fn the_judge_in_settings_is_an_engine_with_a_model_for_each() {
+fn the_judge_in_settings_is_a_route_and_its_model() {
     use mirage_app::backend::{Client, SignIn};
     use mirage_eval::judges::JudgeWith;
     let mut rt = scene("settings-models", false);
-    for picker in ["settings-judge-trigger", "settings-judge-claude-code-trigger", "settings-judge-codex-trigger"] {
-        assert!(rt.find(picker).is_some(), "{picker}");
-    }
-    assert!(shows(&rt, "Judges with sonnet-5-5 on the API"), "Automatic, on a machine with credentials for the judge");
-    // A pick is an event, so the view draws again with what the client has said by then.
-    let pick = |rt: &mut Runtime<State>, segment: usize, codex: Option<SignIn>| {
-        if let Some(said) = codex {
-            says(&mut rt.state, Client::Codex, Ok(said));
-        }
-        rt.click(&format!("settings-judge-with/segment{segment}"));
+    assert!(rt.find("settings-judge-trigger").is_some(), "the model picker");
+    assert!(shows(&rt, "Judges with sonnet-5-5 on the API"), "the route the app takes, on a machine with credentials for the judge");
+    let pick = |rt: &mut Runtime<State>, route: &str| {
+        rt.click("settings-judge-route-trigger");
+        rt.frame(DT);
+        rt.click(&format!("settings-judge-route-{route}"));
         rt.frame(DT);
     };
-    pick(&mut rt, 3, None);
+    pick(&mut rt, "codex");
     assert_eq!(rt.state.settings.judge.with, JudgeWith::Codex);
     assert_eq!(rt.state.settings.want.evals.judge_with, JudgeWith::Codex, "picking applies, as a switch does");
     assert!(shows(&rt, "Asking Codex whether it is signed in…"), "it hasn't said yet");
-    pick(&mut rt, 0, Some(SignIn::Out));
-    assert!(shows(&rt, "Judges with sonnet-5-5 on the API"), "Automatic again: a key comes first");
-    pick(&mut rt, 3, Some(SignIn::Out));
-    assert!(shows(&rt, "Codex isn't signed in: run `codex login` in a terminal."));
-    pick(&mut rt, 0, Some(SignIn::In { with: Some("ChatGPT".into()) }));
-    pick(&mut rt, 3, Some(SignIn::In { with: Some("ChatGPT".into()) }));
+    says(&mut rt.state, Client::Codex, Ok(SignIn::Out));
+    pick(&mut rt, "anthropic");
+    assert_eq!(rt.state.settings.judge.with, JudgeWith::Api);
+    assert!(shows(&rt, "Judges with sonnet-5-5 on the API"));
+    pick(&mut rt, "codex");
+    assert_eq!(rt.state.settings.judge.with, JudgeWith::Api, "a signed-out client can't be picked");
+    rt.click("settings-judge-route-trigger"); // closes the menu still open
+    rt.frame(DT);
+    says(&mut rt.state, Client::Codex, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
+    pick(&mut rt, "codex");
     assert!(shows(&rt, "Judges with gpt-6.1-terra via Codex"));
     rt.state.settings.judge.codex = mirage_app::ui::model_picker::ModelChoice::new("gpt-6-luna");
     mirage_app::screens::settings::apply(&mut rt.state);
@@ -1786,63 +1784,114 @@ fn the_run_sheet_says_what_judges_and_on_whose_sign_in() {
     // One environment, two models, one epoch, both webs.
     assert!(shows(&rt, "4 verdicts by sonnet-5-5 on the API"), "{:?}", rt.elements().iter().filter_map(|e| e.text.clone()).filter(|t| t.contains("verdict")).collect::<Vec<_>>());
     says(&mut rt.state, Client::ClaudeCode, Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }));
-    rt.click("run-judge-with/segment2");
+    rt.click("run-judge-route-trigger");
+    rt.frame(DT);
+    rt.click("run-judge-route-claude-code");
     rt.frame(DT);
     assert!(shows(&rt, "4 verdicts by sonnet-5-5 via Claude Code, one run of it each, on a Claude Max subscription"));
     rt.state.run_sheet.judge.claude_code = mirage_app::ui::model_picker::ModelChoice::new("opus-5-5");
     let JobRequest::Run { judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(judge, JudgeChoice { with: JudgeWith::ClaudeCode, claude_code: "opus-5-5".into(), ..JudgeChoice::default() });
     says(&mut rt.state, Client::ClaudeCode, Ok(SignIn::Out));
-    for segment in [0, 2] {
-        rt.click(&format!("run-judge-with/segment{segment}")); // an event, so the view draws again
+    for _ in 0..2 {
+        rt.click("run-judge-route-trigger"); // an event, so the view draws again
         rt.frame(DT);
     }
     assert_eq!(mirage_app::screens::run_sheet::run_request(&rt.state).map(|_| ()), Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
     assert!(shows(&rt, "Claude Code isn't signed in: run `claude auth login` in a terminal."));
 }
 
+/// Each row picks its route, then a model from that route's own list.
 #[test]
-fn the_run_sheet_picks_each_model_from_the_list() {
-    use mirage_app::ui::model_picker::ModelChoice;
+fn the_run_sheet_picks_each_model_on_its_route() {
+    use mirage_eval::Routed;
+    use mirage_eval::judges::JudgeEngine::Codex;
     let mut rt = scene("run-sheet", false);
-    let slugs = |rt: &Runtime<State>| rt.state.run_sheet.models.iter().map(|c| c.slug().to_owned()).collect::<Vec<_>>();
-    assert_eq!(slugs(&rt), ["haiku-5-5", "gpt-6-luna"], "a model of each provider");
+    let routed = |rt: &Runtime<State>| rt.state.run_sheet.rows.iter().map(|r| r.routed()).collect::<Vec<_>>();
+    let through = |m: &str, e| Routed::through(m, e);
+    assert_eq!(routed(&rt), [Routed::api("haiku-5-5"), through("gpt-6-luna", Codex)]);
     rt.click("run-model-add");
     rt.frame(DT);
-    assert_eq!(slugs(&rt), ["haiku-5-5", "gpt-6-luna", "fable-5-2"], "a family not in the list yet");
+    assert_eq!(routed(&rt), [Routed::api("haiku-5-5"), through("gpt-6-luna", Codex), through("gpt-6.3-astra", Codex)], "on the last row's route, its next model");
+    rt.click("run-route-2-trigger");
+    rt.frame(DT);
+    assert!(rt.find("run-route-2-openai").is_some() && rt.find("run-route-2-claude-code").is_some(), "every route is offered");
+    rt.click("run-route-2-anthropic");
+    rt.frame(DT);
+    assert_eq!(routed(&rt)[2], Routed::api("fable-5-2"), "a model the new route doesn't list gives way to its first");
+    assert!(rt.state.run_sheet.rows[2].chosen, "a route picked is kept");
     rt.click("run-model-1-trigger");
     rt.frame(DT);
-    rt.click("run-model-1-option-opus-5-5");
+    assert!(rt.find("run-model-1-option-opus-5-5").is_none(), "Codex's row lists Codex's models alone");
+    rt.click("run-model-1-option-gpt-6.2-sol");
     rt.frame(DT);
-    assert_eq!(slugs(&rt), ["haiku-5-5", "opus-5-5", "fable-5-2"]);
+    assert_eq!(routed(&rt)[1], through("gpt-6.2-sol", Codex));
     rt.click("run-model-0-remove");
     rt.frame(DT);
-    assert_eq!(slugs(&rt), ["opus-5-5", "fable-5-2"]);
+    assert_eq!(routed(&rt), [through("gpt-6.2-sol", Codex), Routed::api("fable-5-2")]);
     rt.click("run-model-1-remove");
     rt.frame(DT);
-    assert_eq!(slugs(&rt), ["opus-5-5"]);
     assert!(rt.find("run-model-0-remove").is_none(), "the last model stays");
     rt.click("run-judge-trigger");
     rt.frame(DT);
     rt.click("run-judge-option-haiku-5-5");
     rt.frame(DT);
     rt.state.run_sheet.picked.insert("hp-public-domain".into(), true);
+    says(&mut rt.state, mirage_chat::Client::Codex, Ok(mirage_app::backend::SignIn::In { with: Some("ChatGPT".into()) }));
     let mirage_app::backend::jobs::JobRequest::Run { models, judge, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
-    assert_eq!(models, ["opus-5-5"]);
+    assert_eq!(models, [through("gpt-6.2-sol", Codex)]);
     assert_eq!(judge.api, "haiku-5-5");
+    rt.click("run-route-0-trigger");
+    rt.frame(DT);
+    rt.click("run-route-0-anthropic");
+    rt.frame(DT);
     rt.state.models.list = Some(Err("no credentials".into()));
     rt.click("run-model-add");
     rt.frame(DT);
-    assert!(rt.state.run_sheet.models.last().is_some_and(|c: &ModelChoice| c.custom.is_some()));
+    assert!(rt.state.run_sheet.rows.last().is_some_and(|r| r.model.custom.as_ref().map(|e: &rune::TextEdit| e.text.as_str()) == Some("")), "nothing listed: a slug to type");
     assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Couldn't list models"))));
+}
+
+/// A row nobody picked a route for follows the route the app would take now; one picked stays.
+#[test]
+fn an_untouched_row_follows_the_route_the_app_would_take() {
+    use mirage_app::backend::{Client, SignIn};
+    use mirage_app::ui::route_pick::{Route, RouteRow};
+    use mirage_model::Provider;
+    let mut s = State::new(None);
+    s.models.list = Some(Ok(vec![mirage_app::backend::ProviderModels {
+        provider: Provider::Anthropic,
+        source: String::new(),
+        endpoint: None,
+        list: Err(mirage_app::backend::NoList::NoCredentials("no Anthropic credentials".into())),
+    }]));
+    mirage_app::screens::run_sheet::open(&mut s, None);
+    let typed = mirage_app::ui::model_picker::ModelChoice { custom: Some(rune::TextEdit::new("claude-mythos-preview")), ..Default::default() };
+    s.run_sheet.rows = vec![
+        RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5"),
+        RouteRow { chosen: true, ..RouteRow::new(Route::Api(Provider::Anthropic), "sonnet-5-5") },
+        RouteRow { model: typed, ..RouteRow::new(Route::Api(Provider::Anthropic), "") },
+    ];
+    says(&mut s, Client::ClaudeCode, Ok(SignIn::In { with: None }));
+    s.landed(mirage_app::state::Landed::SignIn(Client::ClaudeCode));
+    let routes: Vec<&Route> = s.run_sheet.rows.iter().map(|r| &r.route).collect();
+    assert_eq!(
+        routes,
+        [&Route::Client(Client::ClaudeCode), &Route::Api(Provider::Anthropic), &Route::Client(Client::ClaudeCode)],
+        "no key, so Claude Code once it says it is signed in; the picked one stays"
+    );
+    let slugs: Vec<&str> = s.run_sheet.rows.iter().map(|r| r.slug()).collect();
+    assert_eq!(slugs, ["haiku-5-5", "sonnet-5-5", "claude-mythos-preview"], "a row that follows keeps its model, typed or picked");
 }
 
 #[test]
 fn return_in_a_run_sheet_model_field_starts_the_run() {
     use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_app::ui::route_pick::{Route, RouteRow};
     use rune::{Key, KeyEvent, Mods};
     let mut rt = scene_in("run-sheet", false, (1280.0, 800.0), |s| {
-        s.run_sheet.models = vec![ModelChoice { custom: Some(rune::TextEdit::new("haiku-5-5")), ..ModelChoice::default() }];
+        let typing = ModelChoice { custom: Some(rune::TextEdit::new("haiku-5-5")), ..ModelChoice::default() };
+        s.run_sheet.rows = vec![RouteRow { model: typing, ..RouteRow::new(Route::Api(mirage_model::Provider::Anthropic), "") }];
         s.run_sheet.picked.clear();
     });
     rt.click("run-model-0");
@@ -1852,26 +1901,32 @@ fn return_in_a_run_sheet_model_field_starts_the_run() {
     assert_eq!(rt.state.run_sheet.error.as_deref(), Some("pick at least one environment"), "Return starts the run, as in the sheet's other fields");
 }
 
-/// The duplicate check with both providers in the list: each model once however it is spelled,
-/// and a Claude model and a GPT model are never taken for one another.
+/// The duplicate check with both providers: each model once per route however it is spelled, a Claude model
+/// and a GPT model never taken for one another, and one model on two routes two subjects.
 #[test]
-fn models_of_two_providers_each_run_once() {
+fn models_of_two_providers_each_run_once_per_route() {
     use mirage_app::backend::jobs::JobRequest;
-    use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_app::ui::route_pick::{Route, RouteRow};
+    use mirage_eval::Routed;
+    use mirage_eval::judges::JudgeEngine;
     let mut s = State::new(None);
     s.run_sheet.picked.insert("x".into(), true);
-    s.run_sheet.models = ["gpt-6-luna", "haiku-5-5", "openai/gpt-6-luna", "claude-haiku-5-5", "anthropic/claude-haiku-5-5", "o3"].map(ModelChoice::new).to_vec();
+    let on_api = |m: &str| RouteRow::new(Route::of(JudgeEngine::Api, m), m);
+    s.run_sheet.rows = ["gpt-6-luna", "haiku-5-5", "openai/gpt-6-luna", "claude-haiku-5-5", "anthropic/claude-haiku-5-5", "o3"].map(on_api).to_vec();
+    s.run_sheet.rows.push(RouteRow::new(Route::Client(mirage_chat::Client::ClaudeCode), "haiku-5-5"));
     let JobRequest::Run { models, judge, .. } = mirage_app::screens::run_sheet::run_request(&s).unwrap() else { panic!("a run") };
-    assert_eq!(models, ["gpt-6-luna", "haiku-5-5", "o3"], "the first spelling of each is the one sent");
+    assert_eq!(models, [Routed::api("gpt-6-luna"), Routed::api("haiku-5-5"), Routed::api("o3"), Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)], "the first spelling of each is the one sent");
     assert_eq!(judge, mirage_eval::judges::JudgeChoice::default(), "the judge stays the default whatever is under test");
 }
 
-/// A model no provider takes, or one whose provider has no credentials, is refused in the sheet,
-/// in the words that say what to do, before a run starts and fails every sample.
+/// A model its route can't reach is refused in the sheet, in the words that say what to do, before a run
+/// starts and fails every sample.
 #[test]
 fn the_run_sheet_refuses_a_model_it_cant_call() {
     use mirage_app::backend::{NoList, ProviderModels};
     use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_app::ui::route_pick::{Route, RouteRow};
+    use mirage_eval::judges::JudgeEngine;
     use mirage_model::Provider;
     const WHY: &str = "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts";
     let mut s = State::new(None);
@@ -1880,24 +1935,24 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
         ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), endpoint: None, list: Err(NoList::Failed("timed out".into())) },
         ProviderModels { provider: Provider::OpenAi, source: String::new(), endpoint: None, list: Err(NoList::NoCredentials(WHY.into())) },
     ]));
-    let request = |s: &mut State, models: &[&str], judge: &str| {
-        s.run_sheet.models = models.iter().map(|m| ModelChoice::new(*m)).collect();
+    let api = |m: &str| RouteRow::new(Route::of(JudgeEngine::Api, m), m);
+    let codex = |m: &str| RouteRow::new(Route::Client(mirage_chat::Client::Codex), m);
+    let request = |s: &mut State, rows: Vec<RouteRow>, judge: &str| {
+        s.run_sheet.rows = rows;
         s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Api;
         s.run_sheet.judge.api = ModelChoice::new(judge);
         mirage_app::screens::run_sheet::run_request(s).map(|_| ())
     };
-    assert_eq!(request(&mut s, &["haiku-5-5"], "sonnet-5-5"), Ok(()), "a list that failed to load refuses nothing");
-    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
-    assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Err(format!("gpt-6-luna can't be called: {WHY}")));
-    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Automatic;
-    assert_eq!(request(&mut s, &["haiku-5-5", "gpt-6-luna"], "sonnet-5-5"), Ok(()));
+    assert_eq!(request(&mut s, vec![api("haiku-5-5")], "sonnet-5-5"), Ok(()), "a list that failed to load refuses nothing");
+    assert_eq!(request(&mut s, vec![api("haiku-5-5"), api("gpt-6-luna")], "sonnet-5-5"), Err(format!("gpt-6-luna can't be called: {WHY}")));
+    assert_eq!(request(&mut s, vec![api("haiku-5-5"), codex("gpt-6-luna")], "sonnet-5-5"), Ok(()), "Codex hasn't said whether it is signed in: Start asks");
     says(&mut s, mirage_chat::Client::Codex, Ok(mirage_app::backend::SignIn::Out));
-    assert_eq!(request(&mut s, &["gpt-6-luna"], "sonnet-5-5"), Err(format!("nothing can run gpt-6-luna: gpt-6-luna can't be called: {WHY}; Codex isn't signed in: run `codex login` in a terminal")));
-    s.run_sheet.engine = mirage_eval::judges::JudgeWith::Api;
-    assert_eq!(request(&mut s, &["haiku-5-5"], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
-    s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Automatic;
-    assert_eq!(mirage_app::screens::run_sheet::run_request(&s).map(|_| ()), Ok(()));
-    assert_eq!(request(&mut s, &["google/gemini-3"], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host".into()));
+    assert_eq!(request(&mut s, vec![codex("gpt-6-luna")], "sonnet-5-5"), Err("Codex isn't signed in: run `codex login` in a terminal".into()));
+    assert_eq!(request(&mut s, vec![codex("haiku-5-5")], "sonnet-5-5"), Err("Codex runs OpenAI models only, not 'haiku-5-5'".into()));
+    let on_openai = RouteRow::new(Route::Api(Provider::OpenAi), "haiku-5-5");
+    assert_eq!(request(&mut s, vec![on_openai], "sonnet-5-5"), Err("haiku-5-5 runs on Anthropic API, not OpenAI API: pick Anthropic API for it".into()), "a slug typed under another API's route");
+    assert_eq!(request(&mut s, vec![api("haiku-5-5")], "openai/gpt-6-luna"), Err(format!("openai/gpt-6-luna can't be called: {WHY}")), "the judge too, on the API by name");
+    assert_eq!(request(&mut s, vec![api("google/gemini-3")], "sonnet-5-5"), Err("google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host".into()));
 }
 
 #[test]
@@ -2630,13 +2685,9 @@ fn new_chats_model_list_follows_its_engine() {
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_engine, ChatEngine::ClaudeCode);
     assert_eq!(rt.state.chat.new_model.model, "opus-5-5", "and a GPT model gives way to the first Claude Code lists");
-    assert_eq!(
-        options(&mut rt),
-        ["opus-5-5", "fable-5-2", "sonnet-5-5", "haiku-5-5", "+older:anthropic", "haiku-4-5-20251001", "+custom"],
-        "Claude Code's own list, then the one Claude model only the API lists, and no model of OpenAI's"
-    );
+    assert_eq!(options(&mut rt), ["opus-5-5", "fable-5-2", "sonnet-5-5", "haiku-5-5", "+older:anthropic", "+custom"], "Claude Code's own list alone");
     assert!(texts(&rt).iter().any(|t| t == "7 Anthropic models from Claude Code"), "{:?}", texts(&rt));
-    assert!(texts(&rt).iter().any(|t| t == "1 more from your Claude subscription"), "{:?}", texts(&rt));
+    assert!(!texts(&rt).iter().any(|t| t.contains("more from your Claude subscription")), "no word of the API key's list");
     assert!(!texts(&rt).iter().any(|t| t.contains("OpenAI")));
 
     rt.click("new-engine/segment0");

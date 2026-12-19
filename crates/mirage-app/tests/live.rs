@@ -12,6 +12,7 @@ use mirage_app::app::build;
 use mirage_app::backend::{Backend, MemoryLoginItem, Options, Outside};
 use mirage_app::settings::Settings;
 use mirage_app::state::State;
+use mirage_app::ui::route_pick::{Route as RunRoute, RouteRow as RunRow};
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
@@ -153,7 +154,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("environment-run");
     rt.frame(DT);
     assert!(rt.state.run_sheet.open && rt.state.run_sheet.picked.get(ENVIRONMENT) == Some(&true), "Run… opens the sheet on the environment");
-    rt.state.run_sheet.models = vec![mirage_app::ui::model_picker::ModelChoice::new("haiku-5-5")];
+    rt.state.run_sheet.rows = vec![RunRow::new(RunRoute::Api(mirage_model::Provider::Anthropic), "haiku-5-5")];
     rt.state.run_sheet.epochs = rune::TextEdit::new("1");
     rt.frame(DT);
     rt.click("run-start");
@@ -194,7 +195,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
 #[test]
 #[ignore = "needs MIRAGE_LIVE=1 and OPENAI_API_KEY: spends one gpt-6-luna run and two haiku verdicts"]
 fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
-    use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_app::ui::route_pick::{Route, RouteRow};
     use mirage_model::Provider;
     require_live();
     assert!(std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()), "needs OPENAI_API_KEY in the shell: these tests read no saved key");
@@ -222,7 +223,7 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     assert!(matches!(listed(Provider::OpenAi), Some(Ok(n)) if n > 0), "OpenAI's models are listed: {:?}", listed(Provider::OpenAi));
     assert!(rt.state.models.find("gpt-6-luna").is_some(), "gpt-6-luna is among them");
 
-    rt.state.run_sheet.models = vec![ModelChoice::new("gpt-6-luna")];
+    rt.state.run_sheet.rows = vec![RouteRow::new(Route::Api(Provider::OpenAi), "gpt-6-luna")];
     rt.state.run_sheet.epochs = rune::TextEdit::new("1");
     rt.frame(DT);
     rt.click("run-start");
