@@ -1313,7 +1313,7 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     assert_eq!(said(&app, "settings-claude-code-sign-in").as_deref(), Some("signed in with a Claude Max subscription"));
     assert!(app.rt.find("settings-claude-code-copy").is_none() && app.rt.find("settings-claude-code-command").is_none());
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("not signed in"));
-    assert!(app.texts().iter().any(|t| t == "Run this in a terminal, then check again:"), "what to do, under the row's purpose");
+    assert!(app.texts().iter().any(|t| t == "Run in a terminal:"), "what to do, under the row's purpose");
     assert_eq!(said(&app, "settings-codex-command").as_deref(), Some("codex login"));
     app.click("settings-codex-copy");
     assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
@@ -1324,6 +1324,9 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
         app.rt.frame(DT);
     }
     assert!(app.texts().iter().any(|t| t == "Copy command") && !app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
+    // The command itself copies too, as the button does.
+    app.click("settings-codex-command-chip");
+    assert!(app.texts().iter().any(|t| t == "Copied"), "{:?}", app.texts());
 
     // A new chat on Codex says it isn't signed in, though Codex listed its models all the same.
     app.act(|s| s.enter(Screen::Chat));

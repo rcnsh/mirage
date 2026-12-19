@@ -1122,11 +1122,35 @@ fn lower_first(s: &str) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// A client's sign-in command, in mono on a chip that copies it when pressed, as the Copy command
+/// button does.
+fn command_chip(k: &Kit, client: Client, slug: &str) -> El {
+    let command = client.sign_in_command();
+    row()
+        .key(format!("settings-{slug}-command-chip"))
+        .role("button")
+        // Its accessible name starts with what it shows, then says what pressing it does.
+        .label(format!("{command}, copy"))
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, k.c.border_focus)
+        .focus_ring_radius(k.radius.sm)
+        .cursor(rune::Cursor::Pointer)
+        .items_center()
+        .min_h(24.0)
+        .px(space::XS)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01)
+        .hover_fill(k.c.layer_02)
+        .on_press(move |s: &mut State| copy_sign_in(s, client))
+        .child(ui::mono(k, command).key(format!("settings-{slug}-command")))
+}
+
 /// What a client's sign-in is for, under its name.
 fn client_use(client: Client) -> &'static str {
     match client {
         Client::ClaudeCode => "For Claude Code chats and runs.",
-        Client::Codex => "For Codex chats and runs, on a ChatGPT plan or an API key.",
+        Client::Codex => "For Codex chats and runs.",
     }
 }
 
@@ -1137,8 +1161,9 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
     let (line, problem) = sign_in_line(said, checking, client);
     // Beside the name, as a key's status is: the short state; what to do about a problem under it.
+    // Signed out, that is the command, under the purpose (below).
     let (short, more) = match said {
-        Some(Ok(SignIn::Out)) => ("not signed in".to_owned(), Some("Run this in a terminal, then check again:".to_owned())),
+        Some(Ok(SignIn::Out)) => ("not signed in".to_owned(), None),
         Some(Err(_)) => ("couldn't ask".to_owned(), Some(line)),
         _ => (lower_first(&line), None),
     };
@@ -1149,8 +1174,8 @@ fn client_row(s: &State, k: &Kit, client: Client) -> El {
     }
     let mut controls = row().gap(space::S).items_center();
     if s.clients.signed_out(client) {
-        words = words.child(ui::mono(k, client.sign_in_command()).key(format!("settings-{slug}-command")));
         let copied = f.sign_in_copied.is_some_and(|(of, _)| of == client);
+        words = words.child(row().gap(space::XS).items_center().child(ui::faint(k, "Run in a terminal:")).child(command_chip(k, client, &slug)));
         controls = controls.child(ui::copy_button(k, if copied { "Copied" } else { "Copy command" }, move |s: &mut State| copy_sign_in(s, client)).key(format!("settings-{slug}-copy")));
     }
     controls = controls.child(
