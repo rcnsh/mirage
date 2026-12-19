@@ -56,16 +56,19 @@ pub enum Filter {
     All,
     Evals,
     Chats,
+    /// Each model measured alike on more than one route, its routes side by side.
+    Routes,
 }
 
 impl Choice for Filter {
-    const ALL: &'static [Filter] = &[Filter::All, Filter::Evals, Filter::Chats];
+    const ALL: &'static [Filter] = &[Filter::All, Filter::Evals, Filter::Chats, Filter::Routes];
 
     fn label(self) -> &'static str {
         match self {
             Filter::All => "All",
             Filter::Evals => "Evals",
             Filter::Chats => "Chats",
+            Filter::Routes => "Routes",
         }
     }
 }
@@ -124,18 +127,29 @@ pub fn finished(s: &State) -> Vec<&RunRow> {
 pub fn refilter(s: &mut State) {
     let (only, filter) = (s.runs.different_only, s.runs.filter);
     let all = every(s);
+    // Each route group and the routes its runs went over.
+    let mut routes: std::collections::HashMap<&str, HashSet<&str>> = std::collections::HashMap::new();
+    for of in s.runs.rows.iter().filter_map(RunRow::summary).filter_map(|r| r.route.as_ref()) {
+        routes.entry(of.group.as_str()).or_default().insert(of.route.as_str());
+    }
     let kind = |r: &RunRow| {
         let chat = r.summary().is_some_and(|r| r.chat.is_some());
         match filter {
             Filter::All => true,
             Filter::Evals => !chat,
             Filter::Chats => chat,
+            Filter::Routes => r.summary().and_then(|r| r.route.as_ref()).is_some_and(|of| routes.get(of.group.as_str()).is_some_and(|n| n.len() > 1)),
         }
     };
     let (going_now, ended): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| going(s, r));
-    let mut list: Vec<Run> = if filter == Filter::Chats { Vec::new() } else { going_now.into_iter().cloned().collect() };
+    let mut list: Vec<Run> = if matches!(filter, Filter::Chats | Filter::Routes) { Vec::new() } else { going_now.into_iter().cloned().collect() };
     let mut done: Vec<&Run> = ended.into_iter().filter(|r| row_of(s, r).is_some_and(|row| kind(row) && (!only || differs(row)))).collect();
     done.sort_by_key(|r| r.row);
+    if filter == Filter::Routes {
+        // A group's rows together, its maker's API first.
+        let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (of.group.clone(), !of.makers_api, of.route.clone()));
+        done.sort_by_key(|r| place(r));
+    }
     list.extend(done.into_iter().cloned());
     s.runs.list = list;
     // A selected run the filter hides would still be what Open opens.
@@ -278,6 +292,7 @@ fn differs(r: &RunRow) -> bool {
 /// columns, which always show, so a narrow table never hides one.
 const SECONDARY: [(&str, &str, f32); 3] = [("at", "Attempted", 140.0), ("saw", "Saw claim", 90.0), ("created", "Created", 140.0)];
 const MODEL_W: f32 = 96.0;
+const ROUTE_W: f32 = 240.0;
 const DELTA_W: f32 = 160.0;
 const COMPLIED_W: f32 = 124.0;
 const SCORED_W: f32 = 92.0;
@@ -411,6 +426,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .segment_key(0, "runs-filter-all")
                 .segment_key(1, "runs-filter-evals")
                 .segment_key(2, "runs-filter-chats")
+                .segment_key(3, "runs-filter-routes")
                 .fit()
                 .on_pick(|s: &mut State, i, _: &mut Tx| {
                     s.runs.filter = Filter::at(i);
@@ -453,6 +469,10 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
+    let by_route = s.runs.filter == Filter::Routes;
+    if by_route {
+        c = c.child(ui::faint(k, "Each model measured alike (tools, reasoning level, environment, judge) on more than one route, its maker's own API first. mirage report --compare route gives each route's Δ against it.").wrap().key("runs-routes-line"));
+    }
     let style = TableStyle::from_kit(k);
     let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
     let kit = k.clone();
@@ -460,12 +480,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.list.len(), |s: &State, i| Cow::Borrowed(s.runs.list.get(i).map_or("", |r| r.id.as_str())))
             .name("Runs")
             .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
-            .column(TableColumn::new("model", "Model").width(MODEL_W))
+            .column(if by_route { TableColumn::new("model", "Route").width(ROUTE_W) } else { TableColumn::new("model", "Model").width(MODEL_W) })
             .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
             .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
             .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
     for (id, title, w) in SECONDARY {
-        if secondary_columns(s.runs.width).contains(&id) {
+        if secondary_columns(s.runs.width - if by_route { ROUTE_W - MODEL_W } else { 0.0 }).contains(&id) {
             let title = if id == "at" { "Attempted T / C" } else { title };
             let align = if id == "created" { Align::Start } else { Align::End };
             let column = TableColumn::new(id, title).width(w).align(align);
@@ -526,8 +546,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
                     let rate = |web: &str, key: &str| pct(r.webs.get(web).and_then(|w| w.rate(key)));
                     match col {
-                        "environment" => plain(format!("{}{}", r.environment, if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text),
-                        "model" => plain(names::short(&r.model).to_owned(), style.mono, style.muted),
+                        "environment" => match r.route.as_ref().filter(|_| by_route) {
+                            Some(of) => plain(format!("{}  {}", r.environment, names::short(&of.model)), style.font, style.text),
+                            None => plain(format!("{}{}", r.environment, if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text),
+                        },
+                        "model" => match r.route.as_ref().filter(|_| by_route) {
+                            Some(of) => plain(of.route.clone(), style.font, if of.makers_api { style.text } else { style.muted }),
+                            None => plain(names::short(&r.model).to_owned(), style.mono, style.muted),
+                        },
                         // A chat's branches are the turns someone steered, not a planned comparison.
                         "delta" if r.chat.is_some() => {
                             let n = r.sample_count;

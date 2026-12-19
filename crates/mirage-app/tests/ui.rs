@@ -2930,3 +2930,25 @@ fn the_composer_picks_the_next_turns_level_from_the_models_own() {
     mirage_app::screens::chat::select(&mut rt.state, "another");
     assert!(rt.state.chat.reasoning.is_default());
 }
+
+/// Routes: each model measured alike on more than one route, its maker's API first, the route in place of the
+/// model.
+#[test]
+fn the_routes_view_sets_one_models_routes_side_by_side() {
+    use mirage_eval::RouteOf;
+    use mirage_eval::RunRow;
+    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
+        let of = |route: &str, makers_api| RouteOf { group: "g".into(), model: "anthropic/claude-haiku-5-5".into(), route: route.into(), makers_api };
+        for (i, route) in [(3, of("gw.example (messages API)", false)), (4, of("Anthropic's API", true))] {
+            if let RunRow::Run(r) = &mut s.runs.rows[i] {
+                r.route = Some(route);
+            }
+        }
+    });
+    rt.click("runs-filter-routes");
+    rt.frame(DT);
+    let files: Vec<String> = (0..rt.state.runs.list.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file().to_owned()).collect();
+    assert_eq!(files, ["2026-12-13T09-12-40_mirage.eval", "2026-12-14T17-40-52_mirage.eval"], "the two routes alone, the maker's API first");
+    assert!(shows(&rt, "Anthropic's API") && shows(&rt, "gw.example (messages API)"));
+    assert!(rt.find("runs-routes-line").is_some());
+}

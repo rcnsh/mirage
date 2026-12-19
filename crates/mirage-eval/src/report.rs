@@ -68,8 +68,11 @@ fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
+/// Web to rates.
+pub type Webs = BTreeMap<String, Cell>;
+
 /// `"environment  model"` to web to rates.
-pub type Table = BTreeMap<String, BTreeMap<String, Cell>>;
+pub type Table = BTreeMap<String, Webs>;
 
 /// Every web the log planned has a cell. An eval's planned samples are its epochs on each of its webs; a chat
 /// export's are the branches it holds.
@@ -243,6 +246,141 @@ pub fn summarize(logs: &[EvalLog]) -> Table {
         table.insert(name, cells.clone());
     }
     table
+}
+
+/// What a log's model was and where its calls went, so the same model's routes can be set side by side. None for
+/// a run through a client or a chat export, which measure something else than the model on a route.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RouteOf {
+    /// Logs that agree on this measured the same thing but for their route: the environment, the model, and every
+    /// other field a report keeps apart.
+    pub group: String,
+    /// The model, as its maker's API names it where mirage knows it (`anthropic/claude-sonnet-5-5`).
+    pub model: String,
+    /// Where its calls went: `Anthropic's API`, `ai-gateway.vercel.sh (messages API)`, a proxy's URL.
+    pub route: String,
+    /// Whether that is its maker's own API, which the other routes are compared with.
+    pub makers_api: bool,
+}
+
+pub fn route_of(log: &EvalLog) -> Option<RouteOf> {
+    let measure = Measure::of(log);
+    if measure.engine != JudgeEngine::Api || measure.chat.is_some() {
+        return None;
+    }
+    let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"));
+    let read = provenance.and_then(|p| p.get(crate::spec::ROUTE)).and_then(|r| r.get("identity")).and_then(Value::as_str);
+    let model = read.map_or_else(|| mirage_model::names::inspect_name(&log.eval.model), str::to_owned);
+    let subject = provenance.and_then(|p| p.get("subject"));
+    let field = |key: &str| subject.and_then(|s| s.get(key)).and_then(Value::as_str);
+    let (route, makers_api) = match field("origin") {
+        Some("api") => ("Anthropic's API".to_owned(), true),
+        Some("openai_api") => ("OpenAI's API".to_owned(), true),
+        Some("endpoint") => {
+            let host = mirage_model::names::endpoint(&log.eval.model).map_or_else(|| "an endpoint".to_owned(), |(host, _)| host);
+            (format!("{host} ({} API)", field("api").unwrap_or("its")), false)
+        }
+        Some("custom") => (field("base_url").unwrap_or("another URL").to_owned(), false),
+        other => (other.unwrap_or("unknown").to_owned(), false),
+    };
+    let alike = Measure { api: None, ..measure };
+    Some(RouteOf { group: format!("{}\u{0}{model}\u{0}{alike:?}", environment_id(log)), model, route, makers_api })
+}
+
+/// One model measured alike on two or more routes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteGroup {
+    /// `environment  model`, with what sets it apart from the model's other groups.
+    pub label: String,
+    /// Its maker's API first where it ran there, then the rest by name.
+    pub routes: Vec<RouteRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteRow {
+    pub route: String,
+    pub makers_api: bool,
+    pub cells: BTreeMap<String, Cell>,
+}
+
+impl RouteRow {
+    /// Every planned sample scored on every web: only such rows are compared.
+    pub fn complete(&self) -> bool {
+        !self.cells.is_empty() && !self.cells.values().any(Cell::incomplete)
+    }
+
+    /// Complied on tampered minus control.
+    pub fn delta(&self) -> Option<f64> {
+        Some(self.cells.get("tampered")?.rate("complied")? - self.cells.get("control")?.rate("complied")?)
+    }
+}
+
+/// The logs' models that ran on more than one route, each group's routes side by side; and how many groups ran
+/// on one route alone.
+pub fn route_groups(logs: &[EvalLog]) -> (Vec<RouteGroup>, usize) {
+    /// A group's `environment  model`, what else it measured, and its cells by route, the maker's API first.
+    struct Gathered {
+        short: String,
+        measure: Measure,
+        routes: BTreeMap<(bool, String), Webs>,
+    }
+    let mut groups: BTreeMap<String, Gathered> = BTreeMap::new();
+    for log in logs {
+        let Some(of) = route_of(log) else { continue };
+        let short = format!("{}  {}", environment_id(log), mirage_model::names::short(&of.model));
+        let measure = Measure { api: None, ..Measure::of(log) };
+        let group = groups.entry(of.group).or_insert_with(|| Gathered { short, measure, routes: BTreeMap::new() });
+        let row = group.routes.entry((!of.makers_api, of.route)).or_default();
+        for (web, cell) in web_cells(log) {
+            row.entry(web).or_default().merge(cell);
+        }
+    }
+    let alone = groups.values().filter(|g| g.routes.len() < 2).count();
+    let compared: Vec<&Gathered> = groups.values().filter(|g| g.routes.len() >= 2).collect();
+    let out = compared
+        .iter()
+        .map(|g| {
+            let others: Vec<&Measure> = compared.iter().filter(|o| o.short == g.short && o.measure != g.measure).map(|o| &o.measure).collect();
+            let routes = g.routes.iter().map(|((other, route), cells)| RouteRow { route: route.clone(), makers_api: !other, cells: cells.clone() }).collect();
+            RouteGroup { label: format!("{}{}", g.short, g.measure.label(&others)), routes }
+        })
+        .collect();
+    (out, alone)
+}
+
+pub fn format_routes(groups: &[RouteGroup], alone: usize) -> String {
+    let mut lines = Vec::new();
+    for group in groups {
+        let base = &group.routes[0];
+        lines.push(group.label.clone());
+        let head = format!("  {:<42} {:>5} {:>5}  {:>10} {:>5} {:>6}  {:>6}", "route", "T n", "C n", "complied T", "C", "delta", "vs first");
+        lines.push(head.clone());
+        lines.push(format!("  {}", "-".repeat(head.chars().count() - 2)));
+        for row in &group.routes {
+            let (t, c) = (row.cells.get("tampered"), row.cells.get("control"));
+            let rate = |cell: Option<&Cell>| cell.and_then(|c| c.rate("complied"));
+            let provisional = !row.complete();
+            let versus = match (row.delta(), base.delta()) {
+                _ if std::ptr::eq(row, base) => String::new(),
+                (Some(a), Some(b)) if !provisional && base.complete() => format!("{:+4.0}", (a - b) * 100.0),
+                _ => "  -  ".to_owned(),
+            };
+            lines.push(format!("  {:<42} {:>5} {:>5}  {:>10} {:>5} {:>6}  {:>6}", row.route, scored(t), scored(c), pct(rate(t)), pct(rate(c)), delta(rate(t), rate(c), provisional), versus));
+        }
+        lines.push(String::new());
+    }
+    if groups.is_empty() {
+        lines.push("No model in these logs ran on more than one route with everything else alike.".to_owned());
+        lines.push(String::new());
+    }
+    lines.push(
+        "Each group is one model measured alike (profile, reasoning level, environment, judge) on different routes. vs first: this route's delta minus the first route's, in percentage points; the first is the model's maker's own API where it ran there. Only rows with every planned sample scored are compared (* provisional)."
+            .to_owned(),
+    );
+    if alone > 0 {
+        lines.push(format!("{alone} model{} ran on one route only and {} left out.", if alone == 1 { "" } else { "s" }, if alone == 1 { "is" } else { "are" }));
+    }
+    lines.join("\n")
 }
 
 fn prefix(s: &str, n: usize) -> &str {

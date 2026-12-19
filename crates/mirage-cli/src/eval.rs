@@ -224,7 +224,7 @@ fn engine_line(engine: JudgeEngine) -> String {
     }
 }
 
-pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
+pub fn report(logs: &[PathBuf], log_dir: &Path, routes: bool) -> CliResult {
     let loaded = if logs.is_empty() {
         let latest = latest_run(log_dir).map_err(fail)?;
         for (path, error) in &latest.skipped {
@@ -237,7 +237,12 @@ pub fn report(logs: &[PathBuf], log_dir: &Path) -> CliResult {
     if loaded.is_empty() {
         return Err(fail(format!("no logs in {}", log_dir.display())));
     }
-    println!("{}", format_table(&summarize(&loaded)));
+    if routes {
+        let (groups, alone) = mirage_eval::route_groups(&loaded);
+        println!("{}", mirage_eval::format_routes(&groups, alone));
+    } else {
+        println!("{}", format_table(&summarize(&loaded)));
+    }
     Ok(())
 }
 

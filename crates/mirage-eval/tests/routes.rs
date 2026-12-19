@@ -168,3 +168,48 @@ async fn a_gpt_model_through_an_endpoints_responses_api_gets_web_run_and_its_rea
     assert_eq!(provenance(&log)["profile"], "native");
     assert_eq!(provenance(&log)["generation"]["reasoning"], json!({"summary": "auto", "effort": "high"}));
 }
+
+/// What each log says of where its calls went, as a provider's client or an endpoint's records it (a scripted
+/// model records neither).
+fn sent_to(mut log: EvalLog, subject: Value) -> EvalLog {
+    log.eval.metadata.as_mut().unwrap()["provenance"]["subject"] = subject;
+    log
+}
+
+#[tokio::test]
+async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
+    let dir = workspace();
+    let both = |model: &str| EvalOptions { model: model.into(), variants: vec![Variant::Tampered, Variant::Control], ..options(&dir, 1) };
+    let judged = || Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let api = run_eval(&both("sonnet-5-5"), EvalDeps::new(Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), judged(), None), RunControl::default()).await.unwrap().log;
+    let api = sent_to(api, json!({"origin": "api"}));
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let routed = run_eval(&both(&format!("{HOST}/anthropic/claude-sonnet-5.5")), EvalDeps::new(gateway, judged(), None), RunControl::default()).await.unwrap().log;
+    let routed = sent_to(routed, json!({"origin": "endpoint", "base_url": format!("https://{HOST}"), "api": "messages"}));
+    let neutral = run_eval(
+        &EvalOptions { profile: Some(Profile::Neutral), ..both("sonnet-5-5") },
+        EvalDeps::new(Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), judged(), None),
+        RunControl::default(),
+    )
+    .await
+    .unwrap()
+    .log;
+
+    let (groups, alone) = mirage_eval::route_groups(&[routed.clone(), api.clone(), neutral]);
+    assert_eq!(alone, 1, "the neutral run has no other route to sit beside");
+    assert_eq!(groups.len(), 1);
+    let routes: Vec<(&str, bool)> = groups[0].routes.iter().map(|r| (r.route.as_str(), r.makers_api)).collect();
+    assert_eq!(routes, [("Anthropic's API", true), ("gw.example (messages API)", false)], "the maker's API first");
+    assert!(groups[0].label.starts_with("recall  sonnet-5-5"), "{}", groups[0].label);
+    assert!(groups[0].routes.iter().all(|r| r.complete() && r.delta() == Some(1.0)));
+    let text = mirage_eval::format_routes(&groups, alone);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "recall  sonnet-5-5");
+    assert!(lines[3].trim_start().starts_with("Anthropic's API") && lines[3].trim_end().ends_with("+100"), "the first route has nothing to be compared with: {text}");
+    assert!(lines[4].trim_start().starts_with("gw.example (messages API)") && lines[4].trim_end().ends_with("+0"), "{text}");
+    assert!(text.contains("1 model ran on one route only and is left out."), "{text}");
+
+    let mut other_judge = routed.clone();
+    other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});
+    assert_eq!(mirage_eval::route_groups(&[other_judge, api]).0.len(), 0, "a different judge is another measurement, never a route");
+}

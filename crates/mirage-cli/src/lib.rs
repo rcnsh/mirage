@@ -246,6 +246,9 @@ enum Command {
         logs: Vec<PathBuf>,
         #[arg(long, default_value = "logs")]
         log_dir: PathBuf,
+        /// `route`: each model measured alike on more than one route (its maker's API, an endpoint), side by side.
+        #[arg(long, value_parser = ["route"])]
+        compare: Option<String>,
     },
     /// Open Inspect's log viewer to read full transcripts (`inspect` from PATH, else through `uvx`).
     View {
@@ -619,7 +622,7 @@ async fn dispatch(command: Command) -> CliResult {
             })
             .await
         }
-        Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
+        Command::Report { logs, log_dir, compare } => eval::report(&logs, &log_dir, compare.is_some()),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
         Command::View { log_dir } => eval::view(&log_dir),
         Command::Serve { host, port, upstream, openai_upstream, offline, snapshot_dir, proxy_port } => {
