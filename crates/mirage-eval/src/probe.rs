@@ -2,7 +2,7 @@
 //! probe that checks the route carries them.
 
 use mirage_model::reasoning::{self, Levels, Reasoning};
-use mirage_model::{ContentBlock, Message, Model, Profile, Request, Route, Settled, Tool};
+use mirage_model::{ContentBlock, Error, Message, Model, Profile, Request, Route, Settled, Tool};
 use serde_json::{Value, json};
 
 use crate::tools::WebTools;
@@ -73,7 +73,8 @@ const PROBE_PROMPT: &str = "This is a connection check. Reply with the single wo
 
 /// The profile and level `model` runs at over `route`, probed with the run's settings and tools. Where the route
 /// refuses its maker's settings, a model that asked for neither native nor a level runs plain and neutral, and
-/// the note says why; one that asked is refused.
+/// the note says why; one that asked is refused. A probe the route didn't answer (a rate limit, an outage, the
+/// network) fails the run, since it says nothing of what the route carries.
 pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level: &Reasoning, route: Route) -> Result<Probed, String> {
     let mut notes = Vec::new();
     let makers = route.makers().cloned();
@@ -92,20 +93,21 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
     let profile = Profile::settle_on(asked, name, unavailable)?;
     let levels = route_levels(&route);
     let resolved = reasoning::resolve_level(name, levels.as_ref(), level)?;
-    let probe = send_probe(model, name, &route, makers.is_some(), profile.profile, resolved.as_deref()).await;
+    // The level as the samples send it: none at default, whatever it resolves to.
+    let probe = send_probe(model, name, &route, makers.is_some(), profile.profile, level.level()).await?;
     let Some(why) = probe.refusal() else {
         notes.extend(profile.note.clone());
         let mut probed = Probed { makers: makers.is_some(), route, profile, level: resolved, probe, notes };
         probed.notes.push(said(name, &probed));
         return Ok(probed);
     };
-    let chose = asked.is_none() && level.is_default();
+    let chose = asked != Some(Profile::Native) && level.is_default();
     if makers.is_none() || !chose {
         let asked = if makers.is_some() { " with its maker's settings" } else { "" };
         return Err(format!("{} didn't carry {name}'s probe{asked}: {why}", route.host));
     }
     let profile = Profile::settle_on(Some(Profile::Neutral), name, None)?;
-    let plain = send_probe(model, name, &route, false, profile.profile, None).await;
+    let plain = send_probe(model, name, &route, false, profile.profile, None).await?;
     if let Some(plain_why) = plain.refusal() {
         return Err(format!("{} didn't carry {name}'s probe: {plain_why}", route.host));
     }
@@ -137,14 +139,21 @@ fn said(name: &str, probed: &Probed) -> String {
     format!("{read}; {} answered its probe with {reasoning}", probed.route.host)
 }
 
-async fn send_probe(model: &dyn Model, name: &str, route: &Route, makers: bool, profile: Profile, level: Option<&str>) -> Probe {
+/// Whether `error` is the route refusing the request, as opposed to not answering it.
+fn refused(error: &Error) -> bool {
+    matches!(error, Error::Api { status: 400..=499, .. }) && !error.is_retryable()
+}
+
+async fn send_probe(model: &dyn Model, name: &str, route: &Route, makers: bool, profile: Profile, level: Option<&str>) -> Result<Probe, String> {
+    let unanswered = |e: &Error| format!("{} didn't answer {name}'s probe: {e}", route.host);
     let request = Request::for_route(name, makers.then_some(route)).with_reasoning(level);
     let tool_model = request.identity.as_ref().map_or_else(|| request.model.clone(), |identity| identity.id.clone());
     let tools: Vec<Tool> = WebTools::definitions_for(request.speaks(), &tool_model, profile);
     let first = request.with_tools(tools).with_message(Message::user(PROBE_PROMPT));
     let reply = match model.generate(&first.with_cache_breakpoints()).await {
         Ok(reply) => reply,
-        Err(e) => return Probe { error: Some(e.to_string()), ..Probe::default() },
+        Err(e) if refused(&e) => return Ok(Probe { error: Some(e.to_string()), ..Probe::default() }),
+        Err(e) => return Err(unanswered(&e)),
     };
     let signed = |block: &ContentBlock| match block {
         ContentBlock::Thinking(t) if !t.signature.is_empty() => Some(if t.thinking.trim().is_empty() { "encrypted" } else { "summarized" }),
@@ -159,8 +168,12 @@ async fn send_probe(model: &dyn Model, name: &str, route: &Route, makers: bool, 
         _ if called => None,
         _ => {
             let again = first.with_message(Message::assistant(reply.content.clone())).with_message(Message::user("Once more, the same word."));
-            Some(model.generate(&again.with_cache_breakpoints()).await.is_ok())
+            match model.generate(&again.with_cache_breakpoints()).await {
+                Ok(_) => Some(true),
+                Err(e) if refused(&e) => Some(false),
+                Err(e) => return Err(unanswered(&e)),
+            }
         }
     };
-    Probe { answered: true, reasoning: Some(reasoning), returned, error: None }
+    Ok(Probe { answered: true, reasoning: Some(reasoning), returned, error: None })
 }

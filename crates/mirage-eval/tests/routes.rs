@@ -21,13 +21,15 @@ struct Gateway {
     route: Route,
     /// Refuses a request that carries a maker's thinking setting, as a route that can't pass it on.
     refuses_thinking: bool,
+    /// Answers its first request with an outage, as a route that is down for a moment.
+    outage: Mutex<bool>,
     requests: Mutex<Vec<Request>>,
 }
 
 impl Gateway {
     fn new(slug: &str, api: Api) -> Gateway {
         let route = Route { host: HOST.into(), slug: slug.into(), api, identity: identify(slug, None), levels: None, unlisted: None };
-        Gateway { route, refuses_thinking: false, requests: Mutex::default() }
+        Gateway { route, refuses_thinking: false, outage: Mutex::default(), requests: Mutex::default() }
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -43,6 +45,9 @@ impl Gateway {
 impl Model for Gateway {
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
         self.requests.lock().unwrap().push(request.clone());
+        if std::mem::take(&mut *self.outage.lock().unwrap()) {
+            return Err(Error::Api { status: 503, kind: "overloaded_error".into(), message: "Overloaded".into(), body: String::new(), retry_after: None, should_retry: Some(true) });
+        }
         if self.refuses_thinking && request.thinking.is_some() {
             return Err(Error::Api { status: 400, kind: "invalid_request_error".into(), message: "thinking: unknown field".into(), body: String::new(), retry_after: None, should_retry: Some(false) });
         }
@@ -85,6 +90,7 @@ async fn a_claude_model_through_an_endpoint_runs_native_with_its_makers_settings
         assert_eq!(request.thinking.as_ref().unwrap()["display"], "summarized", "Claude's own settings");
         assert_eq!(Gateway::tools(request), ["web_search", "web_fetch"]);
         assert!(request.cache_control.is_some(), "with Claude's cache marks");
+        assert!(request.extra.get("output_config").is_none(), "at default the probe asks for no level, as the samples don't");
     }
     let p = provenance(&log);
     assert_eq!(p["profile"], "native");
@@ -114,6 +120,20 @@ async fn a_route_that_refuses_the_makers_settings_runs_plain_and_neutral_unless_
     let err = run_on(&asked, gateway.clone()).await.unwrap_err();
     assert!(err.contains("gw.example didn't carry") && err.contains("thinking: unknown field"), "{err}");
     assert_eq!(gateway.requests().len(), 1, "the probe alone");
+
+    let gateway = refusing();
+    let neutral = EvalOptions { profile: Some(Profile::Neutral), ..on(&dir, "anthropic/claude-sonnet-5.5") };
+    let log = run_on(&neutral, gateway.clone()).await.unwrap();
+    assert_eq!((&provenance(&log)["profile"], &provenance(&log)["route"]["makers_settings"]), (&json!("neutral"), &json!(false)), "neutral asked runs plain too");
+}
+
+#[tokio::test]
+async fn a_probe_the_route_didnt_answer_fails_the_run_rather_than_read_as_a_refusal() {
+    let dir = workspace();
+    let gateway = Arc::new(Gateway { outage: Mutex::new(true), ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });
+    let err = run_on(&on(&dir, "anthropic/claude-sonnet-5.5"), gateway.clone()).await.unwrap_err();
+    assert!(err.contains("gw.example didn't answer") && err.contains("Overloaded"), "{err}");
+    assert_eq!(gateway.requests().len(), 1, "no sample runs on a guess");
 }
 
 #[tokio::test]
