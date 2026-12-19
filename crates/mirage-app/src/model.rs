@@ -52,6 +52,9 @@ pub struct Node {
     pub events: Vec<EventView>,
     pub children: Vec<String>,
     pub created: f64,
+    /// An assistant turn's level as asked, and what it resolved to.
+    pub reasoning: mirage_model::Reasoning,
+    pub level: Option<String>,
 }
 
 impl Default for Node {
@@ -68,6 +71,8 @@ impl Default for Node {
             events: Vec::new(),
             children: Vec::new(),
             created: 0.0,
+            reasoning: mirage_model::Reasoning::Default,
+            level: None,
         }
     }
 }
@@ -84,7 +89,21 @@ impl Node {
     fn read(n: mirage_chat::Node) -> Result<Node, serde_json::Error> {
         let messages = n.messages.iter().map(Message::deserialize).collect::<Result<_, _>>()?;
         let events = n.events.iter().map(EventView::deserialize).collect::<Result<_, _>>()?;
-        Ok(Node { id: n.id, parent: n.parent, role: n.role, messages, web: n.web, status: n.status, error: n.error, stop_reason: n.stop_reason, events, children: n.children, created: n.created })
+        Ok(Node {
+            id: n.id,
+            parent: n.parent,
+            role: n.role,
+            messages,
+            web: n.web,
+            status: n.status,
+            error: n.error,
+            stop_reason: n.stop_reason,
+            events,
+            children: n.children,
+            created: n.created,
+            reasoning: n.reasoning,
+            level: n.level,
+        })
     }
 
     pub fn running(&self) -> bool {

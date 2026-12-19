@@ -86,6 +86,8 @@ pub struct EvalSettings {
     pub judge_claude_code: String,
     pub judge_codex: String,
     pub judge_reasoning: bool,
+    /// The judge's own reasoning level.
+    pub judge_level: mirage_model::Reasoning,
     pub epochs: u32,
     /// Samples at once, and model calls in flight per model.
     pub max_connections: usize,
@@ -94,7 +96,16 @@ pub struct EvalSettings {
 impl Default for EvalSettings {
     fn default() -> Self {
         let judge = JudgeChoice::default();
-        EvalSettings { judge: judge.api, judge_with: judge.with, judge_claude_code: judge.claude_code, judge_codex: judge.codex, judge_reasoning: true, epochs: 1, max_connections: 8 }
+        EvalSettings {
+            judge: judge.api,
+            judge_with: judge.with,
+            judge_claude_code: judge.claude_code,
+            judge_codex: judge.codex,
+            judge_reasoning: true,
+            judge_level: mirage_model::Reasoning::Default,
+            epochs: 1,
+            max_connections: 8,
+        }
     }
 }
 

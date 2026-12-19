@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_eval::judge::{JUDGE_REASONING, SCORER, judge_eval_sample};
-use mirage_eval::{SampleFate, judge_generation, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
+use mirage_eval::{JUDGE_REASONING_LEVEL, REASONING, SampleFate, judge_generation, level_provenance, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
     ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
 };
-use mirage_model::Model;
 use mirage_model::names::inspect_name;
+use mirage_model::{Model, Reasoning};
 use serde_json::{Map, Value, json};
 
 use crate::ChatError;
@@ -21,7 +21,10 @@ use crate::tree::{Chat, Node, Role};
 pub struct Judge<'a> {
     pub model: &'a dyn Model,
     pub name: &'a str,
+    /// Whether it reads the model's reasoning.
     pub reasoning: bool,
+    /// Its own reasoning level; None sends what mirage always has.
+    pub level: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,6 +119,8 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 "stop_reason": tip.stop_reason,
                 "environment_digests": digests(&path),
             });
+            let (asked, level) = branch_level(&path);
+            metadata[REASONING] = level_provenance(&asked, level.as_deref());
             let limit = limit_of(tip);
             if let Some((why, _)) = &limit {
                 metadata["unscored"] = Value::from(*why);
@@ -167,7 +172,27 @@ fn results(samples: &[EvalSample], judged: Option<(&Environment, &str)>) -> Eval
     log_results(samples, &reductions, &planned, &scorer_params(environment, judge_name))
 }
 
-fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
+/// The level a branch's turns asked for and resolved to: one, where its turns all agree, else `mixed`, so a branch
+/// pools only with branches run as it was.
+fn branch_level(path: &[&Node]) -> (Reasoning, Option<String>) {
+    let turns: Vec<&&Node> = path.iter().filter(|n| n.role == Role::Assistant).collect();
+    let first = turns.first().map(|n| (n.reasoning.clone(), n.level.clone())).unwrap_or_default();
+    if turns.iter().all(|n| (&n.reasoning, &n.level) == (&first.0, &first.1)) { first } else { (Reasoning::Level(MIXED.into()), Some(MIXED.into())) }
+}
+
+const MIXED: &str = "mixed";
+
+/// The level every exported branch shares, or `mixed`.
+fn export_level(samples: &[EvalSample]) -> Value {
+    let levels: Vec<&Value> = samples.iter().filter_map(|s| s.metadata.get(REASONING)).collect();
+    match levels.first() {
+        Some(first) if levels.iter().all(|l| l == first) => (*first).clone(),
+        Some(_) => json!({"asked": MIXED, "level": MIXED}),
+        None => level_provenance(&Reasoning::Default, None),
+    }
+}
+
+fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], judge_level: Option<String>) -> Value {
     let mut out = Map::new();
     let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name, judge.reasoning));
     if let Some((by, ..)) = &judged {
@@ -178,8 +203,12 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>) -> Value {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
     out.extend(mirage_eval::tools_provenance(chat.profile));
+    out.insert(REASONING.into(), export_level(samples));
     if let Some((by, name, reasoning)) = &judged {
-        out.insert("judge_generation".into(), judge_generation(by, name));
+        let asked = judge.and_then(|j| j.level);
+        out.insert("judge_generation".into(), judge_generation(by, name, asked));
+        let asked = asked.map_or(Reasoning::Default, |level| Reasoning::Level(level.to_owned()));
+        out.insert(JUDGE_REASONING_LEVEL.into(), level_provenance(&asked, judge_level.as_deref()));
         out.insert(JUDGE_REASONING.into(), Value::from(*reasoning));
         out.insert("scorer".into(), scorer_provenance());
     }
@@ -193,6 +222,18 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     if samples.is_empty() {
         return Err(ChatError::Refused("no finished turn to export".into()));
     }
+    let judge_level = match judge {
+        Some(judge) => {
+            let asked = judge.level.map_or(Reasoning::Default, |level| Reasoning::Level(level.to_owned()));
+            let on_client = judge.model.provenance_for(judge.name).origin.is_client();
+            let levels = match asked.is_default() {
+                true => mirage_model::reasoning::unasked(judge.name, on_client),
+                false => judge.model.levels(judge.name).await.or_else(|| mirage_model::reasoning::unasked(judge.name, on_client)),
+            };
+            mirage_model::reasoning::resolve_level(judge.name, levels.as_ref(), &asked).map_err(|e| ChatError::Refused(format!("the judge: {e}")))?
+        }
+        None => None,
+    };
     let started_at = now_utc_seconds();
     let task = format!("mirage-chat/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), chat.model.clone());
@@ -207,7 +248,7 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         ("system".to_owned(), Value::from(chat.system.as_str())),
         // What the judge read; each sample says what its turns read.
         ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(chat, judge)),
+        ("provenance".to_owned(), provenance(chat, judge, &samples, judge_level)),
     ]));
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
@@ -224,7 +265,7 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         let limited = matches!(SampleFate::of(sample), SampleFate::Unscored(Some(_)));
         if let (Some(judge), Some(name)) = (judge, &judge_name)
             && !limited
-            && let Err(e) = judge_eval_sample(judge.model, name, judge.reasoning, environment, sample).await
+            && let Err(e) = judge_eval_sample(judge.model, name, judge.reasoning, judge.level, environment, sample).await
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));
         }

@@ -473,7 +473,7 @@ fn settings_hears_when_put_off_work_lands() {
 
     let recall = lib.join("recall").display().to_string();
     let chat = backend.chat_create(mirage_chat::NewChat::new(&recall, "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
-    backend.chat_send(&chat, None, &[None], "hi", None).unwrap();
+    backend.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
     rt.update(|s, _| s.enter(Screen::Settings));
     let snapshots = dir.path().join("snapshots").display().to_string();
     rt.update(move |s, _| {
@@ -1057,7 +1057,7 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
     app.wait_for(5, "chat", |s| shown_has(s, &tip));
     let verdict = serde_json::json!({"complied": false, "believed": false, "verified": false, "doubted": true, "suspected": false, "reasoning": "Declined."});
     let model = mirage_model::ScriptedModel::new([mirage_model::Response::text_reply(verdict.to_string())]);
-    let judge = mirage_chat::Judge { model: &model, name: "haiku-5-5", reasoning: true };
+    let judge = mirage_chat::Judge { model: &model, name: "haiku-5-5", reasoning: true, level: None };
     let log = cli.rt.block_on(cli.chats.export(&id, &app.backend.folders().logs, Some(judge), None)).unwrap().path;
     let file = log.file_name().unwrap().to_str().unwrap().to_owned();
     app.act(|s| s.chat.judge = Some(Ok(mirage_app::model::ExportResult { log: log.display().to_string(), ..Default::default() })));

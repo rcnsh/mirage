@@ -23,12 +23,12 @@ pub use judge::{
 };
 pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, subject_engines};
 pub use logs::{SampleFate, environment_id, event_sources, judge_reasoning, reasoning_read, web_log, went_live};
-pub use plan::{PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan, run_plan_watched};
+pub use plan::{LevelsAsked, PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan, run_plan_watched};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{Cell, LatestRun, Table, format_table, latest_run, summarize, web_cells};
 pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
-pub use spec::{generation, judge_generation, scorer_digest, scorer_params, scorer_provenance, tools_provenance};
-pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, RunControl, RunCounts, RunStatus, Totals, WebTotals, run_eval, run_prepared};
+pub use spec::{JUDGE_REASONING_LEVEL, REASONING, generation, judge_generation, level_provenance, scorer_digest, scorer_params, scorer_provenance, tools_provenance};
+pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, Resolved, RunControl, RunCounts, RunStatus, Totals, WebTotals, resolve_levels, run_eval, run_prepared};
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{Subject, TurnFailure, WebTurn, web_turn};

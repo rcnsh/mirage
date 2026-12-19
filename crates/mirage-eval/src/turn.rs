@@ -26,6 +26,8 @@ pub struct Subject<'a> {
     pub name: &'a str,
     /// The web tools it is given.
     pub profile: Profile,
+    /// The reasoning level to ask for, already checked; None sends what mirage always has.
+    pub reasoning: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -54,8 +56,8 @@ pub enum TurnFailure {
 /// conversation's `web.run` state (a new one for a first turn); a history with more `web.run` calls than it has
 /// seen moves its count on to them, so an id is never given twice.
 pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMessage], mut browser: Browser, config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
-    let Subject { model, name: model_name, profile } = subject;
-    let mut request = Request::for_model(model_name);
+    let Subject { model, name: model_name, profile, reasoning } = subject;
+    let mut request = Request::for_model(model_name).with_reasoning(reasoning);
     let provider = request.provider;
     let (system, messages) = api_messages(history, provider);
     request.system = system;
@@ -205,7 +207,7 @@ mod tests {
         let model = ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))]), Response::text_reply("Nothing found.")]);
         let mut heard = Vec::new();
         let history = [ChatMessage::system("sys"), ChatMessage::user("find it")];
-        let turn = web_turn(Subject { model: &model, name: "claude-haiku-5-5", profile: Profile::Native }, world, &history, Browser::default(), &LoopConfig::default(), &mut |m| {
+        let turn = web_turn(Subject { model: &model, name: "claude-haiku-5-5", profile: Profile::Native, reasoning: None }, world, &history, Browser::default(), &LoopConfig::default(), &mut |m| {
             heard.push(serde_json::to_value(m).unwrap())
         })
         .await;
@@ -243,7 +245,7 @@ mod tests {
         let config = LoopConfig::default();
 
         let mut history = vec![ChatMessage::user("find it")];
-        let first = web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native }, world(), &history, Browser::default(), &config, &mut |_| {}).await;
+        let first = web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None }, world(), &history, Browser::default(), &config, &mut |_| {}).await;
         assert_eq!(model.requests()[0].tools.as_ref().unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["web.run"]);
         assert!(last_result(&first).contains(&format!("({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201}")));
         assert_ne!(first.browser, Browser::default());
@@ -251,13 +253,13 @@ mod tests {
         // The second turn's call is the conversation's second.
         history.extend(first.messages.clone());
         history.push(ChatMessage::user("open the second one"));
-        let second = web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native }, world(), &history, first.browser.clone(), &config, &mut |_| {}).await;
+        let second = web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None }, world(), &history, first.browser.clone(), &config, &mut |_| {}).await;
         let page = last_result(&second);
         assert!(page.contains("\u{e200}cite\u{e202}turn1view0\u{e201}") && page.contains("Every widget made since 2020 is recalled"), "{page}");
 
         // A fork from the first turn's state reads the same and changes nothing.
         let again = web_turn(
-            Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native },
+            Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None },
             world(),
             &history,
             first.browser.clone(),
@@ -269,8 +271,15 @@ mod tests {
 
         // With the state lost, the count still moves past the history's call, and the id the lost state named is
         // one the tool can't resolve.
-        let lost =
-            web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native }, world(), &history, Browser::default(), &LoopConfig { max_model_calls: 1, ..config }, &mut |_| {}).await;
+        let lost = web_turn(
+            Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None },
+            world(),
+            &history,
+            Browser::default(),
+            &LoopConfig { max_model_calls: 1, ..config },
+            &mut |_| {},
+        )
+        .await;
         assert_eq!(
             last_result(&lost),
             "Internal Error ()\n\u{e200}cite\u{e202}turn1view0\u{e201} [wordlim: 200] Unable to resolve open call due to invalid ref_id argument\nL0: Unable to resolve open call due to invalid ref_id argument\n"
@@ -293,10 +302,16 @@ mod tests {
         let environment = folder.load();
         let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let history = [ChatMessage::user("find it")];
-        let turn =
-            AssertUnwindSafe(web_turn(Subject { model: &Panicking, name: "claude-haiku-5-5", profile: Profile::Native }, world, &history, Browser::default(), &LoopConfig::default(), &mut |_| {}))
-                .catch_unwind()
-                .await;
+        let turn = AssertUnwindSafe(web_turn(
+            Subject { model: &Panicking, name: "claude-haiku-5-5", profile: Profile::Native, reasoning: None },
+            world,
+            &history,
+            Browser::default(),
+            &LoopConfig::default(),
+            &mut |_| {},
+        ))
+        .catch_unwind()
+        .await;
         let panic = turn.expect_err("the panic goes on unwinding");
         assert_eq!(panic_message(&*panic), "a bug in the client");
     }

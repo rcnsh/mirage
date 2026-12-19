@@ -26,6 +26,7 @@ use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker::{self, Lists, Offer};
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
+use mirage_eval::judges::JudgeEngine;
 use mirage_model::names;
 
 pub fn load_list(s: &mut State) {
@@ -59,6 +60,7 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.send_below = None;
     s.chat.editing = None;
     s.chat.send_error = None;
+    s.chat.reasoning = Default::default();
     s.chat.judge = None;
     s.chat.judging = false;
     s.chat.judged = None;
@@ -267,12 +269,13 @@ pub fn send(s: &mut State) {
     let sent_text = s.chat.composer.text.clone();
     // The parents come from the copy on screen: the engine refuses them if the file moved on.
     let seen = s.chat.revision.clone();
+    let reasoning = s.chat.reasoning.clone();
     s.chat.sending = true;
     s.chat.send_error = None;
     // A reply after the chat shown changed (even A -> B -> A) is for a visit `select` reset.
     s.net_for(
         |s| s.chat.shown,
-        move |b| b.chat_send(&id, seen.as_deref(), &parents, &text, webs.as_deref()),
+        move |b| b.chat_send(&id, seen.as_deref(), &parents, &text, webs.as_deref(), &reasoning),
         move |s, _, r| {
             s.chat.sending = false;
             match r {
@@ -313,7 +316,7 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
     }
     s.net_for(
         |s| s.chat.shown,
-        move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
+        move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id, None).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
         |s, _, r| {
             if let Err(e) = r {
                 s.chat.send_error = Some(e);
@@ -541,7 +544,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         ld = ld.item(Item::new(c.id.clone(), format!("chat-row-{}", c.id), title).secondary(k, meta).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone())));
     }
     dialogs(s, k, layer);
-    ld.detail("chat-main", main(s, k)).build(k)
+    ld.detail("chat-main", main(s, k, layer)).build(k)
 }
 
 pub fn open_new(s: &mut State) {
@@ -675,7 +678,7 @@ fn client_prompt_field(s: &State, k: &Kit, client: Client) -> El {
     field
 }
 
-fn main(s: &State, k: &Kit) -> El {
+fn main(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(chat) = &s.chat.chat else {
         let mut empty = col().key("chat-empty").w_full().h_full().center().padding(24.0).gap(8.0);
         empty = match (&s.chat.selected, &s.chat.load_error) {
@@ -694,7 +697,7 @@ fn main(s: &State, k: &Kit) -> El {
         .child(header(s, k, chat))
         .child(judge_panel(s, k))
         .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript(s, k, chat, &plan)))
-        .child(composer(s, k, chat, &plan))
+        .child(composer(s, k, layer, chat, &plan))
 }
 
 fn header_meta(chat: &Chat) -> String {
@@ -930,6 +933,9 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
     let selected = s.chat.editing.is_none() && s.chat.send_below.as_deref() == Some(node.id.as_str());
     e.tags.push(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)));
     e.tags.push(ui::faint(k, node.id.clone()));
+    if let Some(level) = node.level.as_deref().or(node.reasoning.level()) {
+        e.tags.push(ui::faint(k, format!("reasoning {level}")).key(format!("level-{}", node.id)));
+    }
     match node.status {
         Status::Running => e.tags.push(Spinner::new().build(k)),
         Status::Error => e.tags.push(ui::badge(k, "error", BadgeVariant::Danger)),
@@ -1001,7 +1007,7 @@ fn place(chat: &Chat, id: &str) -> String {
 
 const SEND_TO: [(&str, SendTo); 3] = [("Tampered", SendTo::Tampered), ("Control", SendTo::Control), ("Both webs", SendTo::Both)];
 
-fn composer(s: &State, k: &Kit, chat: &Chat, _plan: &Plan) -> El {
+fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) -> El {
     let to = send_to(s);
     let picker = SegmentedControl::new(&SEND_TO.map(|(l, _)| l), SEND_TO.iter().position(|(_, t)| *t == to))
         .label("Send to")
@@ -1012,7 +1018,11 @@ fn composer(s: &State, k: &Kit, chat: &Chat, _plan: &Plan) -> El {
         .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.send_to = SEND_TO.get(i).map(|(_, t)| *t))
         .build(k)
         .key("send-to");
-    let mut bar = row().w_full().gap(8.0).items_center().child(picker);
+    let engine = Client::named(&chat.engine).map_or(JudgeEngine::Api, Client::engine);
+    let levels = ui::reasoning::levels(s, &chat.model, engine);
+    let reasoning =
+        ui::reasoning::select(k, layer, "chat-reasoning", &chat.model, &s.chat.reasoning, levels.as_ref(), &s.chat.reasoning_pick, |s| &mut s.chat.reasoning_pick, |s, level| s.chat.reasoning = level);
+    let mut bar = row().w_full().gap(8.0).items_center().child(picker).child(reasoning);
     if let Some(pin) = s.chat.send_below.as_deref().filter(|_| s.chat.editing.is_none()) {
         bar = bar.child(ui::faint(k, format!("below {}", place(chat, pin))).key("send-below")).child(
             Button::new("Clear")

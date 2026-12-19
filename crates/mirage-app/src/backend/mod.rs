@@ -1241,7 +1241,7 @@ mod tests {
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         let old_port = serve(&b);
         let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
         // The upstream is one of the settings only a restart applies.
         let mut s = b.settings();
         s.gateway.upstream = "http://127.0.0.1:10".into();
@@ -1270,7 +1270,7 @@ mod tests {
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), offline());
         let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
         assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running")), "{:?}", turn.error);
@@ -1296,7 +1296,7 @@ mod tests {
         serve(&b);
         for (engine, model, ran) in [(mirage_chat::CODEX, "gpt-6-luna", "codex ran"), (mirage_chat::engines::CLAUDE_CODE, "haiku-5-5", "claude code ran")] {
             let chat = b.chat_create(mirage_chat::NewChat::new(environment, model).engine(engine)).unwrap().chat.id;
-            b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+            b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
             let ended = settled(&b, &chat);
             let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
             assert_eq!((turn.status, turn.stop_reason.as_deref()), (mirage_chat::Status::Done, Some(ran)), "{engine}: {:?}", turn.error);
@@ -1314,7 +1314,7 @@ mod tests {
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), offline());
         let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "gpt-6-luna").engine(mirage_chat::CODEX)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
         assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running, and Codex turns go through it")), "{:?}", turn.error);
@@ -1391,10 +1391,12 @@ mod tests {
             models: vec![model.into()],
             engine,
             profile: None,
+            reasoning: Default::default(),
             epochs: 1,
             variants: vec![Variant::Tampered, Variant::Control],
             judge,
             judge_reasoning: true,
+            judge_level: Default::default(),
             offline: false,
         }
     }
@@ -2000,10 +2002,12 @@ mod tests {
             models: vec!["haiku-5-5".into()],
             engine: JudgeWith::Automatic,
             profile: None,
+            reasoning: Default::default(),
             epochs: 1,
             variants: vec![Variant::Tampered],
             judge: JudgeChoice::default(),
             judge_reasoning: true,
+            judge_level: Default::default(),
             offline: true,
         };
         assert_eq!(b.start_job(none).unwrap_err(), "name at least one environment");
@@ -2023,7 +2027,7 @@ mod tests {
         let (sending, sent) = std::sync::mpsc::channel();
         let send = std::thread::spawn(move || {
             sending.send(()).unwrap();
-            sender.chat_send(&id, Some(&seen), &[None], "from the app", None)
+            sender.chat_send(&id, Some(&seen), &[None], "from the app", None, &Default::default())
         });
         sent.recv().unwrap();
         std::thread::sleep(Duration::from_millis(300)); // the send is now waiting for the store
@@ -2081,8 +2085,8 @@ mod tests {
     impl TurnStart {
         fn start(self, b: &Backend, chat: &str, first: &str) -> Result<(), String> {
             match self {
-                TurnStart::Send => b.chat_send(chat, None, &[None], "two", None).map(|_| ()),
-                TurnStart::Regenerate => b.chat_regenerate(chat, first).map(|_| ()),
+                TurnStart::Send => b.chat_send(chat, None, &[None], "two", None, &Default::default()).map(|_| ()),
+                TurnStart::Regenerate => b.chat_regenerate(chat, first, None).map(|_| ()),
             }
         }
     }
@@ -2108,7 +2112,7 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), listen: Listen::Ports, claude_code: start.claude_code(), ..offline() });
         serve(&b);
         let chat = b.chat_create(mirage_chat::NewChat::new(env.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
-        let sent = b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        let sent = b.chat_send(&chat, None, &[None], "one", None, &Default::default()).unwrap();
         let first = sent.iter().find(|n| n.role == mirage_chat::Role::Assistant).expect("a send starts a turn").id.clone();
         let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::PutOff)]);
         assert_eq!(move_snapshots(&b, home.path(), "second"), put_off, "{how:?}");
@@ -2153,7 +2157,7 @@ mod tests {
         let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
         let chat = b.chat_create(mirage_chat::NewChat::new(env.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        b.chat_send(&chat, None, &[None], "one", None, &Default::default()).unwrap();
         // The gateway is paused, so only the chat service waits for the turn.
         let put_off = Outcome::from([(Reaction::Web, Status::Done), (Reaction::Chats, Status::PutOff), (Reaction::Gateway, Status::WaitingForResume)]);
         assert_eq!(move_snapshots(&b, home.path(), "second"), put_off);
@@ -2163,7 +2167,7 @@ mod tests {
         let held = store.lock().unwrap(); // the turn can't save its end, nor the send its message
         allow.send(1).unwrap();
         let (id, sender) = (chat.clone(), b.clone());
-        let send = std::thread::spawn(move || sender.chat_send(&id, None, &[None], "two", None).map(|_| ()));
+        let send = std::thread::spawn(move || sender.chat_send(&id, None, &[None], "two", None, &Default::default()).map(|_| ()));
         drop(held);
         send.join().unwrap().unwrap();
 
@@ -2194,7 +2198,7 @@ mod tests {
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, claude_code, ..offline() });
         serve(&b);
         let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
         let landed = b.landed();
         let put_off = Outcome::from([(Reaction::Gateway, Status::PutOff)]);
         let mut s = b.settings();
@@ -2225,7 +2229,7 @@ mod tests {
         let model = Arc::new(GatedModel { allowed, calls: AtomicUsize::new(0) });
         let b = with_recall(home.path(), repo.path(), &env, Outside { models: answered_by(model), ..offline() });
         let chat = b.chat_create(mirage_chat::NewChat::new(env.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "one", None).unwrap();
+        b.chat_send(&chat, None, &[None], "one", None, &Default::default()).unwrap();
         assert_eq!(move_snapshots(&b, home.path(), "second").of(Reaction::Chats), Some(&Status::PutOff));
         let (epoch, landed) = (b.chat_epoch(), b.landed());
         b.shutdown();
@@ -2333,7 +2337,7 @@ mod tests {
         let b = start(home, repo, Outside { listen: Listen::Ports, claude_code: Arc::new(move |_, _, _| engine.clone()), ..offline() });
         serve(&b);
         let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None).unwrap();
+        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
         // The send returns before the turn is lent its web, and a gateway paused before then
         // fails the turn, which lands the put-off change early.
         assert!(entered.wait_past(0, Duration::from_secs(5)).is_some(), "the turn never started");
@@ -2452,7 +2456,7 @@ mod tests {
         let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap();
         let chat = opened.chat.id.clone();
         let prompt = opened.prompt.expect("the environment's prompt comes with a new chat");
-        let sent = b.chat_send(&chat, opened.revision.as_deref(), &[None], &prompt, None).unwrap();
+        let sent = b.chat_send(&chat, opened.revision.as_deref(), &[None], &prompt, None, &Default::default()).unwrap();
         assert_eq!(sent.iter().map(|n| (n.role, n.web.as_deref())).collect::<Vec<_>>(), [(mirage_chat::Role::User, None), (mirage_chat::Role::Assistant, Some("tampered"))]);
         let first = settled(&b, &chat).nodes[&sent[1].id].clone();
         assert_eq!((first.status, &first.error), (mirage_chat::Status::Done, &None));
@@ -2461,7 +2465,7 @@ mod tests {
 
         let both = ["tampered".to_owned(), "control".to_owned()];
         let seen = b.chat_revision(&chat).unwrap();
-        let forked = b.chat_send(&chat, Some(&seen), &[Some(first.id.clone())], QUOTE_IT, Some(&both)).unwrap();
+        let forked = b.chat_send(&chat, Some(&seen), &[Some(first.id.clone())], QUOTE_IT, Some(&both), &Default::default()).unwrap();
         assert_eq!(forked.len(), 3, "the message and a turn on each web");
         let fork = forked[0].id.clone();
         let ended = settled(&b, &chat);

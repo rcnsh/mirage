@@ -361,11 +361,11 @@ async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
     let cli = service(dir.path(), echo());
     turn(&cli, &chat.id, "from the cli").await;
     let before = app.chat(&chat.id).unwrap().nodes.len();
-    let stale = app.send_at(&chat.id, Some(&seen), &[None], "from the app", None);
+    let stale = app.send_at(&chat.id, Some(&seen), &[None], "from the app", None, &Default::default());
     assert!(matches!(stale, Err(ChatError::Changed(_))), "{stale:?}");
     assert_eq!(app.chat(&chat.id).unwrap().nodes.len(), before, "nothing was added");
     let now = app.revision(&chat.id).unwrap();
-    app.send_at(&chat.id, Some(&now), &[None], "from the app", None).unwrap();
+    app.send_at(&chat.id, Some(&now), &[None], "from the app", None, &Default::default()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), app.wait(&chat.id)).await.unwrap().unwrap();
 }
 

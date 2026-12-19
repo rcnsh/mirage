@@ -194,6 +194,11 @@ impl Model for SettingsModel {
     fn provenance_for(&self, model: &str) -> ModelProvenance {
         self.current().router.provenance_for(model)
     }
+
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        let router = self.current().router;
+        router.levels(model).await
+    }
 }
 
 pub struct SearchLive {

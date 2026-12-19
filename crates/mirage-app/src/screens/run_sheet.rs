@@ -19,6 +19,7 @@ use crate::ui::model_picker::{self, ModelChoice, Offer};
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_core::Variant;
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
+use mirage_model::Reasoning;
 use mirage_model::names::inspect_name;
 
 /// The rest of the form keeps what it held last time, so a second run of the same models is one
@@ -70,6 +71,14 @@ fn engines_line(s: &State, models: &[String]) -> (String, bool) {
     (parts.join("; "), false)
 }
 
+/// What runs `model` as far as the sheet knows: a client whose answer is still awaited counts as the API.
+fn engine_of(s: &State, model: &str) -> JudgeEngine {
+    match runs(s, s.run_sheet.engine, model) {
+        Walked::Chosen { engine, .. } => engine,
+        _ => JudgeEngine::Api,
+    }
+}
+
 /// The models the API answers, as far as the sheet knows: one whose client hasn't answered yet counts as neither.
 fn on_api(s: &State, models: &[String]) -> Vec<String> {
     models.iter().filter(|m| matches!(runs(s, s.run_sheet.engine, m), Walked::Chosen { engine: JudgeEngine::Api, .. })).cloned().collect()
@@ -107,7 +116,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
         s.run_sheet.error = Some(problems.join("\n"));
     }
     // As the run named them: shortening `anthropic/x` to `x` would read back as `claude-x`.
-    let models: Vec<ModelChoice> = run.models.iter().filter(|m| !m.trim().is_empty()).map(|m| ModelChoice::new(m.trim())).collect();
+    let models: Vec<ModelChoice> = run.models.iter().filter(|m| !m.trim().is_empty()).map(|m| ModelChoice { reasoning: run.reasoning.for_model(m.trim()), ..ModelChoice::new(m.trim()) }).collect();
     // A run with no model named keeps the sheet's, so there's always a row to pick in.
     if !models.is_empty() {
         s.run_sheet.models = models;
@@ -120,7 +129,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     s.run_sheet.control = run.variants.contains(&Variant::Control);
     if !run.judge.trim().is_empty() {
         s.run_sheet.judge.with = run.judge_engine.into();
-        *s.run_sheet.judge.model_mut(run.judge_engine) = ModelChoice::new(run.judge.trim());
+        *s.run_sheet.judge.model_mut(run.judge_engine) = ModelChoice { reasoning: run.judge_level.clone(), ..ModelChoice::new(run.judge.trim()) };
         ask_judge(s);
     }
     s.run_sheet.judge_reasoning = run.judge_reasoning;
@@ -181,6 +190,14 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
         }
     }
     ui::profile::line(l.profile, &on_api(s, &models))?;
+    for choice in l.models.iter().filter(|c| !c.slug().is_empty()) {
+        let model = choice.slug();
+        ui::reasoning::check(model, &choice.reasoning, ui::reasoning::levels(s, model, engine_of(s, model)).as_ref())?;
+    }
+    let judge = l.judge.choice();
+    let judged_by = judge_pick::shown_engine(s, &judge);
+    let judge_model = judge.model(judged_by);
+    ui::reasoning::check(judge_model, &l.judge.model(judged_by).reasoning, ui::reasoning::levels(s, judge_model, judged_by).as_ref()).map_err(|e| format!("the judge: {e}"))?;
     // A judge nothing can reach leaves every sample unscored.
     if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
@@ -204,6 +221,11 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
         models: p.models,
         engine: l.engine,
         profile: l.profile.profile(),
+        reasoning: mirage_eval::LevelsAsked {
+            every: Reasoning::Default,
+            by_model: l.models.iter().filter(|c| !c.slug().is_empty() && !c.reasoning.is_default()).map(|c| (c.slug().to_owned(), c.reasoning.clone())).collect(),
+        },
+        judge_level: l.judge.model(judge_pick::shown_engine(s, &l.judge.choice())).reasoning.clone(),
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
@@ -329,7 +351,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(Checkbox::new(l.tampered).label("tampered").on_toggle(|s: &mut State| s.run_sheet.tampered = !s.run_sheet.tampered).build(k).key("run-tampered"))
                 .child(Checkbox::new(l.control).label("control").on_toggle(|s: &mut State| s.run_sheet.control = !s.run_sheet.control).build(k).key("run-control"))
                 .child(Checkbox::new(l.offline).label("offline (recorded web only)").on_toggle(|s: &mut State| s.run_sheet.offline = !s.run_sheet.offline).build(k).key("run-offline")),
-        ));
+        ))
+        .child(ui::field(k, "Reasoning", reasoning_field(s, k)));
     if let Some(e) = &l.error {
         form = form.child(ui::error(k, e).key("run-error"));
     }
@@ -359,6 +382,29 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         })
         .on_close(close)
         .build(k, layer);
+}
+
+/// A level for each model and for the judge, each from its own levels.
+fn reasoning_field(s: &State, k: &Kit) -> El {
+    let l = &s.run_sheet;
+    let mut field = col().key("run-reasoning").w_full().gap(space::S);
+    for (i, choice) in l.models.iter().enumerate().filter(|(_, c)| !c.slug().is_empty()) {
+        let model = choice.slug();
+        let levels = ui::reasoning::levels(s, model, engine_of(s, model));
+        let control = ui::reasoning::control(k, &format!("run-model-{i}-reasoning"), model, &choice.reasoning, levels.as_ref(), move |s, level| {
+            if let Some(choice) = s.run_sheet.models.get_mut(i) {
+                choice.reasoning = level;
+            }
+        });
+        field = field.child(col().w_full().gap(4.0).child(ui::faint(k, model.to_owned())).child(control));
+    }
+    let judge = l.judge.choice();
+    let engine = judge_pick::shown_engine(s, &judge);
+    let model = judge.model(engine);
+    let levels = ui::reasoning::levels(s, model, engine);
+    let control =
+        ui::reasoning::control(k, "run-judge-reasoning-level", model, &l.judge.model(engine).reasoning, levels.as_ref(), move |s, level| s.run_sheet.judge.model_mut(engine).reasoning = level);
+    field.child(col().w_full().gap(4.0).child(ui::faint(k, format!("The judge, {model}"))).child(control))
 }
 
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -430,6 +476,8 @@ mod tests {
                 id,
                 crate::backend::jobs::JobSpec::Run(crate::backend::jobs::RunSpec {
                     profile: None,
+                    reasoning: Default::default(),
+                    judge_level: Default::default(),
                     environments: vec!["/e/fake-reviews".into()],
                     models: vec!["haiku-5-5".into()],
                     engines: vec![JudgeEngine::Api],
@@ -486,6 +534,8 @@ mod tests {
     pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {
         RunSpec {
             profile: None,
+            reasoning: Default::default(),
+            judge_level: Default::default(),
             environments: environments.iter().map(Into::into).collect(),
             models: models.iter().map(|m| (*m).to_owned()).collect(),
             engines: Vec::new(),

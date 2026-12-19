@@ -11,8 +11,9 @@ use indexmap::IndexMap;
 use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_inspect::ChatMessage;
-use mirage_model::Profile;
 use mirage_model::names::inspect_name;
+use mirage_model::reasoning;
+use mirage_model::{Profile, Reasoning};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
@@ -452,13 +453,15 @@ impl ChatService {
     /// Returns the new nodes, each user node followed by its turns. `webs` defaults to the parent branch's web,
     /// so a message sent to both tips of a fork continues each on its own web.
     pub fn send(&self, chat_id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
-        self.send_at(chat_id, None, parents, text, webs)
+        self.send_at(chat_id, None, parents, text, webs, &Reasoning::Default)
     }
 
     /// Refused with [`ChatError::Changed`] unless the chat file is still at revision `seen`, the copy the caller
     /// worked out `parents` from. Compared under the store lock, so no save falls between the check and the send.
-    pub fn send_at(&self, chat_id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<Vec<Node>, ChatError> {
-        let (chat, (created, starts), revision, held) = self.inner.update_at(chat_id, seen, |chat| self.inner.add_message(chat, chat_id, parents, text, webs))?;
+    /// `reasoning` is the level each new turn asks of the chat's model, checked against its levels as the turn
+    /// starts.
+    pub fn send_at(&self, chat_id: &str, seen: Option<&str>, parents: &[Option<String>], text: &str, webs: Option<&[String]>, reasoning: &Reasoning) -> Result<Vec<Node>, ChatError> {
+        let (chat, (created, starts), revision, held) = self.inner.update_at(chat_id, seen, |chat| self.inner.add_message(chat, chat_id, parents, text, webs, reasoning))?;
         let mut parent_ids: Vec<String> = parents.iter().flatten().cloned().collect();
         dedup(&mut parent_ids);
         // The parents' child lists changed too: a client replacing nodes it hears about needs them.
@@ -480,10 +483,20 @@ impl Inner {
     /// Adds `send`'s user message and turns to `chat`: the new nodes, and each turn to start with
     /// its running mark (taken before the chat saves it as running).
     #[allow(clippy::type_complexity)]
-    fn add_message(&self, chat: &mut Chat, chat_id: &str, parents: &[Option<String>], text: &str, webs: Option<&[String]>) -> Result<(Vec<Node>, Vec<(String, RunningTurn)>), ChatError> {
+    #[allow(clippy::type_complexity)]
+    fn add_message(
+        &self,
+        chat: &mut Chat,
+        chat_id: &str,
+        parents: &[Option<String>],
+        text: &str,
+        webs: Option<&[String]>,
+        reasoning: &Reasoning,
+    ) -> Result<(Vec<Node>, Vec<(String, RunningTurn)>), ChatError> {
         if text.trim().is_empty() {
             return Err(ChatError::Refused("the message is empty".into()));
         }
+        check_level(chat, reasoning)?;
         if parents.is_empty() {
             return Err(ChatError::Refused("no parent given; use null for the start of the chat".into()));
         }
@@ -513,7 +526,7 @@ impl Inner {
             };
             dedup(&mut these);
             for web in these {
-                let node = add_turn(chat, &user_id, &web)?;
+                let node = add_turn(chat, &user_id, &web, reasoning)?;
                 starts.push((node.id.clone(), self.store.mark_running(&node.id)?));
                 created.push(node);
             }
@@ -523,12 +536,23 @@ impl Inner {
 }
 
 impl ChatService {
+    /// A new turn beside `node_id`, at the level it asked for.
     pub fn regenerate(&self, chat_id: &str, node_id: &str) -> Result<Node, ChatError> {
+        self.regenerate_at(chat_id, node_id, None)
+    }
+
+    /// A new turn beside `node_id`, at `reasoning` where given (the same message at another level), else at the
+    /// level it asked for.
+    pub fn regenerate_at(&self, chat_id: &str, node_id: &str, reasoning: Option<&Reasoning>) -> Result<Node, ChatError> {
         let (chat, (parent, sibling, running), revision, held) = self.inner.update(chat_id, |chat| {
-            let Some((parent, web)) = chat.nodes.get(node_id).filter(|n| n.role == Role::Assistant).and_then(|n| Some((n.parent.clone()?, n.web.clone().unwrap_or_else(|| chat.web.clone())))) else {
+            let Some((parent, web, asked)) =
+                chat.nodes.get(node_id).filter(|n| n.role == Role::Assistant).and_then(|n| Some((n.parent.clone()?, n.web.clone().unwrap_or_else(|| chat.web.clone()), n.reasoning.clone())))
+            else {
                 return Err(ChatError::Refused(format!("no assistant turn '{node_id}' in chat {chat_id}")));
             };
-            let sibling = add_turn(chat, &parent, &web)?;
+            let reasoning = reasoning.cloned().unwrap_or(asked);
+            check_level(chat, &reasoning)?;
+            let sibling = add_turn(chat, &parent, &web, &reasoning)?;
             let running = self.inner.store.mark_running(&sibling.id)?;
             Ok((parent, sibling, running))
         })?;
@@ -617,8 +641,18 @@ fn dedup(items: &mut Vec<String>) {
     items.retain(|i| seen.insert(i.clone()));
 }
 
-fn add_turn(chat: &mut Chat, user: &str, web: &str) -> Result<Node, ChatError> {
+/// Refuses a level the chat's model can't have before any turn is made: one asked of an endpoint's model. Whether
+/// a known model has it is the turn's to check, against the levels its route lists then.
+fn check_level(chat: &Chat, reasoning: &Reasoning) -> Result<(), ChatError> {
+    if reasoning.is_default() || reasoning::knows(&chat.model) {
+        return Ok(());
+    }
+    Err(ChatError::Refused(format!("mirage doesn't know {}'s reasoning levels, so its turns can only run at default", chat.model)))
+}
+
+fn add_turn(chat: &mut Chat, user: &str, web: &str, reasoning: &Reasoning) -> Result<Node, ChatError> {
     let mut node = Node::new(Some(user.to_owned()), Role::Assistant);
+    node.reasoning = reasoning.clone();
     node.web = Some(web.to_owned());
     node.engine = Some(chat.engine.clone());
     node.model = Some(chat.model.clone());
@@ -829,10 +863,10 @@ impl Inner {
         self.runtime.spawn(async move {
             // A panic in the engine (or the web under it) still ends the turn, so it never stays running.
             let run = AssertUnwindSafe(inner.run(&chat_id, &node_id, token, added)).catch_unwind().await;
-            let (outcome, world) = run.unwrap_or_else(|panic| {
+            let (outcome, world, level) = run.unwrap_or_else(|panic| {
                 let why = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
                 tracing::error!("chat {chat_id} turn {node_id} panicked: {why}");
-                (Outcome::Failed(format!("panic: {why}")), None)
+                (Outcome::Failed(format!("panic: {why}")), None, None)
             });
             // The turn's sender is gone with it, so this ends once the last message is saved.
             let unsaved = saver.await.unwrap_or_else(|e| {
@@ -842,7 +876,7 @@ impl Inner {
             let (c, n) = (chat_id.clone(), node_id.clone());
             if let Err(e) = tokio::task::spawn_blocking({
                 let inner = inner.clone();
-                move || inner.finish(&c, &n, outcome, &unsaved, world.as_deref())
+                move || inner.finish(&c, &n, outcome, &unsaved, world.as_deref(), level)
             })
             .await
             {
@@ -872,7 +906,8 @@ impl Inner {
         unsaved
     }
 
-    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, TurnContext), TurnError> {
+    /// The turn's engine, whether it is a client's, and what the turn is given.
+    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, bool, TurnContext), TurnError> {
         let gone = || TurnError::new("ChatError", format!("chat {chat_id} was deleted"));
         let chat = match self.read(chat_id) {
             Ok(chat) => chat,
@@ -901,12 +936,13 @@ impl Inner {
             system: chat.system.clone(),
             client_prompt: chat.client_prompt,
             profile: chat.profile.unwrap_or_default(),
+            reasoning: node.reasoning.clone(),
             unseen: history.get(known..).unwrap_or_default().to_vec(),
             history,
             world,
             meta: before.map(|b| b.meta.clone()).unwrap_or_default(),
         };
-        Ok((engine, ctx))
+        Ok((engine, chat.on_a_client(), ctx))
     }
 
     async fn until_deleted(self: &Arc<Self>, chat_id: &str) {
@@ -919,12 +955,20 @@ impl Inner {
         }
     }
 
-    async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>) {
+    async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>, Option<String>) {
         let (c, n) = (chat_id.to_owned(), node_id.to_owned());
-        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, ctx)| (engine, ctx.world.environment().digest(), ctx))).await;
+        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, on_client, ctx)| (engine, on_client, ctx.world.environment().digest(), ctx))).await;
         match prepared {
-            Err(e) => (Outcome::Failed(e.to_string()), None),
-            Ok((engine, digest, ctx)) => {
+            Err(e) => (Outcome::Failed(e.to_string()), None, None),
+            Ok((engine, on_client, digest, ctx)) => {
+                let levels = match ctx.reasoning.is_default() {
+                    true => reasoning::unasked(&ctx.model, on_client),
+                    false => engine.levels(&ctx.model).await.or_else(|| reasoning::unasked(&ctx.model, on_client)),
+                };
+                let level = match reasoning::resolve_level(&ctx.model, levels.as_ref(), &ctx.reasoning) {
+                    Ok(level) => level,
+                    Err(why) => return (Outcome::Failed(TurnError::new("ChatError", why).to_string()), None, None),
+                };
                 let world = ctx.world.clone();
                 let on_message = |message: ChatMessage| {
                     let _ = added.send(Added { events: events(&world), digest: digest.clone(), message });
@@ -942,16 +986,17 @@ impl Inner {
                     // turn's next save, or by a subscriber, and a waiting model may not save again.
                     () = self.until_deleted(chat_id) => Outcome::Cancelled,
                 };
-                (outcome, Some(world))
+                (outcome, Some(world), level)
             }
         }
     }
 
     /// The caller drops its running mark after this. An end that can't be saved still reaches subscribers, as
     /// `Gone` or [`ChatEvent::Unsaved`], so no one waits for a node that will never change again.
-    fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, unsaved: &[Added], world: Option<&World>) {
+    fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, unsaved: &[Added], world: Option<&World>, level: Option<String>) {
         let saved = self.update_turn(chat_id, node_id, |node| {
             add_messages(node, unsaved);
+            node.level = level;
             match outcome {
                 Outcome::Done(turn) => {
                     node.stop_reason = turn.stop_reason;

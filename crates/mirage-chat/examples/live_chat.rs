@@ -76,7 +76,7 @@ async fn main() {
         return;
     }
 
-    let judge = Judge { model: &*model, name: &judge_name, reasoning: true };
+    let judge = Judge { model: &*model, name: &judge_name, reasoning: true, level: None };
     let exported = svc.export(&chat.id, &home.join("logs"), Some(judge), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     println!("log {} status {:?}", exported.path.display(), log.status);

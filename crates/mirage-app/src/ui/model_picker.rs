@@ -142,6 +142,8 @@ pub struct ModelChoice {
     pub older: bool,
     /// The person typed `model` and went back to the list with it, so no list need have it.
     pub typed: bool,
+    /// The reasoning level asked of it.
+    pub reasoning: mirage_model::Reasoning,
 }
 
 impl ModelChoice {

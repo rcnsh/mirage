@@ -1589,6 +1589,8 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
 fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
     mirage_app::backend::jobs::RunSpec {
         profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
         environments: environments.iter().map(Into::into).collect(),
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         engines: Vec::new(),
@@ -2897,4 +2899,34 @@ fn a_client_chat_says_its_client_brings_its_own_tools() {
     rt.click("new-engine/segment1");
     rt.frame(DT);
     assert!(shows(&rt, "A client gives its model its own tools."));
+}
+
+/// Each model on the Run sheet offers its own levels, in its vendor's names, and the judge its own.
+#[test]
+fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
+    use mirage_app::backend::jobs::JobRequest;
+    let mut rt = scene_with("run-sheet", (1280.0, 1800.0), |_| {});
+    for key in ["run-model-0-reasoning/segment4", "run-model-1-reasoning/segment1", "run-judge-reasoning-level/segment1"] {
+        rt.click(key);
+        rt.frame(DT);
+    }
+    let JobRequest::Run { reasoning, judge_level, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
+    assert_eq!(reasoning.args(), ["haiku-5-5=xhigh", "gpt-6-luna=minimal"]);
+    assert_eq!(judge_level.as_str(), "low");
+    let models = &rt.state.run_sheet.models;
+    assert!(mirage_app::ui::reasoning::check(models[0].slug(), &"minimal".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "minimal is GPT's alone");
+}
+
+/// The composer's level goes with the next turn, and a chat picked afresh starts at default.
+#[test]
+fn the_composer_picks_the_next_turns_level_from_the_models_own() {
+    let mut rt = scene_with("chat-fork", (900.0, 560.0), |_| {});
+    assert!(rt.find("chat-reasoning-trigger").is_some(), "in the composer's bar at the smallest window");
+    rt.click("chat-reasoning-trigger");
+    rt.frame(DT);
+    rt.click("chat-reasoning-option-high");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.reasoning.as_str(), "high");
+    mirage_app::screens::chat::select(&mut rt.state, "another");
+    assert!(rt.state.chat.reasoning.is_default());
 }

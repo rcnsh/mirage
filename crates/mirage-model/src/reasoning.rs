@@ -1,0 +1,260 @@
+//! Reasoning levels: each model's own list, in its vendor's names ([`Levels`]), where a list comes from, and what
+//! a request sends for a level. There is no common scale: `xhigh` on Claude and `xhigh` on GPT are each their
+//! vendor's word, and a level is only ever checked against the list of the model it is asked of.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::names::{Provider, resolve};
+use crate::types::Request;
+
+/// What a run or turn asks of a model's reasoning: `default` sends what mirage always has, so the route's own
+/// default applies, and a level is one of the model's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub enum Reasoning {
+    #[default]
+    Default,
+    Level(String),
+}
+
+impl Reasoning {
+    pub const DEFAULT: &'static str = "default";
+
+    pub fn level(&self) -> Option<&str> {
+        match self {
+            Reasoning::Default => None,
+            Reasoning::Level(level) => Some(level),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.level().unwrap_or(Reasoning::DEFAULT)
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Reasoning::Default
+    }
+}
+
+impl fmt::Display for Reasoning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Reasoning {
+    type Err = String;
+
+    /// A level's name in any case, as its vendor spells it; whether the model has it is [`Levels::resolve`]'s.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let name = s.trim().to_ascii_lowercase();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("{s:?} isn't a reasoning level: name one of the model's own (low, high, xhigh, ...) or default"));
+        }
+        Ok(if name == Reasoning::DEFAULT { Reasoning::Default } else { Reasoning::Level(name) })
+    }
+}
+
+impl From<Reasoning> for String {
+    fn from(reasoning: Reasoning) -> String {
+        reasoning.as_str().to_owned()
+    }
+}
+
+impl TryFrom<String> for Reasoning {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+/// The levels a model takes on a route, in its vendor's order and names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Levels {
+    pub levels: Vec<String>,
+    /// The level the route gives the model when none is sent: what `default` resolves to. None where nobody says.
+    pub default: Option<String>,
+    /// Where the list came from, as a refusal names it ("Anthropic's model list", "mirage's table").
+    pub source: String,
+}
+
+impl Levels {
+    pub fn new(levels: &[&str], default: Option<&str>, source: impl Into<String>) -> Levels {
+        Levels { levels: levels.iter().map(|l| (*l).to_owned()).collect(), default: default.map(str::to_owned), source: source.into() }
+    }
+
+    /// The level `asked` gives `model` here: the level itself, or for `default` the route's own where known.
+    pub fn resolve(&self, model: &str, asked: &Reasoning) -> Result<Option<String>, String> {
+        match asked {
+            Reasoning::Default => Ok(self.default.clone()),
+            Reasoning::Level(level) if self.levels.contains(level) => Ok(Some(level.clone())),
+            Reasoning::Level(level) => Err(format!("{model} has no reasoning level {level}: its levels are {} ({})", self.levels.join(", "), self.source)),
+        }
+    }
+}
+
+/// The level `asked` gives `model`, from the route's list where it has one, else [`table`]'s; a model neither
+/// knows takes `default` alone, resolved to nothing known.
+pub fn resolve_level(model: &str, levels: Option<&Levels>, asked: &Reasoning) -> Result<Option<String>, String> {
+    let table = levels.is_none().then(|| table(model)).flatten();
+    match levels.or(table.as_ref()) {
+        Some(levels) => levels.resolve(model, asked),
+        None if asked.is_default() => Ok(None),
+        None => Err(format!("mirage doesn't know {model}'s reasoning levels, so it can only run at default")),
+    }
+}
+
+/// `model`'s levels from [`table`] alone, for a turn at default, which asks its route nothing: the route's list
+/// only says which levels exist, and asking costs a call or a process per turn. A client's default is its own,
+/// which the table doesn't know, so through a client it is left unknown.
+pub fn unasked(model: &str, on_client: bool) -> Option<Levels> {
+    let table = table(model)?;
+    Some(if on_client { Levels { default: None, ..table } } else { table })
+}
+
+/// Whether mirage can know `model`'s levels at all: a provider's model, whose route or table says them. An
+/// endpoint's model has none it can trust.
+pub fn knows(model: &str) -> bool {
+    matches!(resolve(model), Ok((Provider::Anthropic | Provider::OpenAi, _)))
+}
+
+const CLAUDE_TABLE: &str = "mirage's table of Claude models";
+const GPT_TABLE: &str = "mirage's table of GPT models";
+
+/// The levels each vendor documents for its models, for a route that can't list them. Claude's are Anthropic's
+/// `output_config.effort` and GPT's OpenAI's `reasoning.effort` on the Responses API. Anthropic's own route lists
+/// each model's (`Client::levels`), so its rows here stand in only where the list isn't to be had.
+pub fn table(model: &str) -> Option<Levels> {
+    let (provider, id) = resolve(model).ok()?;
+    match provider {
+        Provider::Anthropic => claude(&id),
+        Provider::OpenAi => gpt(&id),
+        Provider::Endpoint => None,
+    }
+}
+
+fn claude(id: &str) -> Option<Levels> {
+    let name = id.to_lowercase().replace('.', "-");
+    let rest = name.strip_prefix("claude-")?;
+    let mut parts = rest.split('-');
+    let line = parts.next()?;
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().filter(|p| p.len() <= 2).and_then(|p| p.parse().ok()).unwrap_or(0);
+    let all = ["low", "medium", "high", "xhigh", "max"];
+    let levels: &[&str] = match (line, major, minor) {
+        ("opus", 4, 5) => &all[..3],
+        ("opus" | "sonnet", 4, 6) => &["low", "medium", "high", "max"],
+        (_, 4, 7..) | (_, 5.., _) => &all,
+        _ => return None,
+    };
+    let default = if matches!((line, major, minor), ("opus" | "haiku", 5, 5)) { "medium" } else { "high" };
+    Some(Levels::new(levels, Some(default), CLAUDE_TABLE))
+}
+
+fn gpt(id: &str) -> Option<Levels> {
+    let name = id.to_lowercase();
+    let rest = name.strip_prefix("gpt-")?;
+    let major: u32 = rest.split(['.', '-']).next()?.parse().ok()?;
+    let levels: &[&str] = match major {
+        // The 6 series rejects `none`, and 6.1 Sol `minimal` too.
+        6.. if name.contains("sol") => &["low", "medium", "high", "xhigh", "max"],
+        6.. => &["minimal", "low", "medium", "high", "xhigh", "max"],
+        _ => return None,
+    };
+    Some(Levels::new(levels, Some("medium"), GPT_TABLE))
+}
+
+/// The levels Anthropic's model list gives a model (`capabilities.effort.<level>.supported`), in its order.
+pub fn anthropic_capabilities(model: &Value) -> Option<Vec<String>> {
+    let effort = model.get("capabilities")?.get("effort")?.as_object()?;
+    let levels: Vec<String> = effort.iter().filter(|(_, v)| v.get("supported").and_then(Value::as_bool) == Some(true)).map(|(level, _)| level.clone()).collect();
+    (!levels.is_empty()).then_some(levels)
+}
+
+impl Request {
+    /// A copy that asks for `level` as the request's provider takes it: Anthropic's `output_config.effort`, the
+    /// Responses API's `reasoning.effort`. None leaves the request as it is.
+    pub fn with_reasoning(mut self, level: Option<&str>) -> Request {
+        let Some(level) = level else { return self };
+        match self.provider {
+            Provider::Anthropic | Provider::Endpoint => {
+                self.extra.insert("output_config".into(), json!({"effort": level}));
+            }
+            Provider::OpenAi => {
+                let reasoning = self.extra.entry("reasoning").or_insert_with(|| json!({}));
+                if let Some(map) = reasoning.as_object_mut() {
+                    map.insert("effort".into(), Value::from(level));
+                }
+            }
+        }
+        self
+    }
+
+    /// The level [`Request::with_reasoning`] put in this request, for a route that carries it another way.
+    pub fn reasoning_level(&self) -> Option<&str> {
+        let effort = match self.provider {
+            Provider::Anthropic | Provider::Endpoint => self.extra.get("output_config"),
+            Provider::OpenAi => self.extra.get("reasoning"),
+        };
+        effort.and_then(|e| e.get("effort")).and_then(Value::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_are_read_in_any_case_and_default_is_its_own() {
+        assert_eq!("XHigh".parse::<Reasoning>(), Ok(Reasoning::Level("xhigh".into())));
+        assert_eq!("default".parse::<Reasoning>(), Ok(Reasoning::Default));
+        assert!("".parse::<Reasoning>().is_err() && "a b".parse::<Reasoning>().is_err());
+        assert_eq!(serde_json::to_value(Reasoning::Level("max".into())).unwrap(), "max");
+    }
+
+    #[test]
+    fn each_vendor_keeps_its_own_levels_and_default() {
+        let opus = table("opus-5-5").unwrap();
+        assert_eq!(opus.levels, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(opus.default.as_deref(), Some("medium"));
+        assert_eq!(table("sonnet-5-5").unwrap().default.as_deref(), Some("high"));
+        assert_eq!(table("anthropic/claude-sonnet-4-6").unwrap().levels, ["low", "medium", "high", "max"]);
+        assert_eq!(table("anthropic/claude-sonnet-4-5"), None);
+        assert_eq!(table("gpt-6-luna").unwrap().levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+        assert!(!table("gpt-6.1-sol").unwrap().levels.contains(&"minimal".to_owned()));
+        assert_eq!(table("localhost:8080/qwen3"), None);
+    }
+
+    #[test]
+    fn a_level_the_model_lacks_is_refused_and_default_resolves_to_the_routes() {
+        let asked = |s: &str| s.parse::<Reasoning>().unwrap();
+        assert_eq!(resolve_level("haiku-5-5", None, &asked("default")), Ok(Some("medium".into())));
+        assert_eq!(resolve_level("haiku-5-5", None, &asked("xhigh")), Ok(Some("xhigh".into())));
+        assert!(resolve_level("gpt-6-luna", None, &asked("none")).unwrap_err().contains("its levels are minimal, low"));
+        assert_eq!(resolve_level("localhost:8080/qwen3", None, &asked("default")), Ok(None));
+        assert!(resolve_level("localhost:8080/qwen3", None, &asked("high")).unwrap_err().contains("only run at default"));
+        let listed = Levels::new(&["low", "high"], None, "Anthropic's model list");
+        assert!(resolve_level("haiku-5-5", Some(&listed), &asked("xhigh")).unwrap_err().contains("(Anthropic's model list)"), "the route's list wins over the table");
+    }
+
+    #[test]
+    fn each_provider_carries_a_level_its_own_way() {
+        let claude = Request::for_model("haiku-5-5").with_reasoning(Some("low"));
+        assert_eq!(claude.generation()["output_config"], json!({"effort": "low"}));
+        let gpt = Request::for_model("gpt-6-luna").with_reasoning(Some("xhigh"));
+        assert_eq!(gpt.generation()["reasoning"], json!({"summary": "auto", "effort": "xhigh"}));
+        assert_eq!(Request::for_model("gpt-6-luna").with_reasoning(None), Request::for_model("gpt-6-luna"), "default sends what mirage always has");
+    }
+
+    #[test]
+    fn anthropics_list_says_which_levels_a_model_supports() {
+        let model = json!({"id": "claude-opus-4-6", "capabilities": {"effort": {"low": {"supported": true}, "medium": {"supported": true}, "high": {"supported": true}, "xhigh": {"supported": false}, "max": {"supported": true}}}});
+        assert_eq!(anthropic_capabilities(&model).unwrap(), ["low", "medium", "high", "max"]);
+        assert_eq!(anthropic_capabilities(&json!({"id": "claude-x"})), None);
+    }
+}

@@ -22,6 +22,8 @@ pub struct ClientTurn {
     /// last message as its prompt.
     pub messages: Vec<ChatMessage>,
     pub world: Arc<World>,
+    /// Already checked against the client's levels for the model.
+    pub reasoning: mirage_model::Reasoning,
 }
 
 #[derive(Debug)]
@@ -42,4 +44,9 @@ pub trait ClientSubject: Send + Sync {
     fn check_model(&self, model: &str) -> Option<String>;
 
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer;
+
+    /// `model`'s reasoning levels as the client lists them, with its own default, or None where it can't say.
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        None
+    }
 }

@@ -33,6 +33,12 @@ pub trait Model: Send + Sync {
     fn provenance_for(&self, _model: &str) -> ModelProvenance {
         self.provenance()
     }
+
+    /// `model`'s reasoning levels as its route lists them, or None where the route can't say: then the caller
+    /// goes by [`crate::reasoning::table`]. A model that wraps another passes the question on.
+    async fn levels(&self, _model: &str) -> Option<crate::Levels> {
+        None
+    }
 }
 
 #[async_trait]

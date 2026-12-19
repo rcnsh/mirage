@@ -151,6 +151,7 @@ pub struct SendArgs {
     pub parents: Vec<String>,
     pub both: bool,
     pub web: Option<String>,
+    pub reasoning: mirage_model::Reasoning,
 }
 
 pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
@@ -183,15 +184,15 @@ pub async fn send(chats: &Chats, args: SendArgs) -> CliResult {
     let webs: Option<Vec<String>> = if args.both { Some(VARIANTS.iter().map(|v| v.as_str().to_owned()).collect()) } else { args.web.map(|w| vec![w]) };
     let mut stream = chats.service.subscribe(&args.chat_id)?;
     let stop = Stop::listen();
-    let created = chats.service.send(&args.chat_id, &at, &text, webs.as_deref())?;
+    let created = chats.service.send_at(&args.chat_id, None, &at, &text, webs.as_deref(), &args.reasoning)?;
     let turns = created.iter().filter(|n| n.role == mirage_chat::Role::Assistant).map(|n| n.id.clone()).collect();
     follow(chats, &args.chat_id, &mut stream, turns, stop).await
 }
 
-pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str) -> CliResult {
+pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str, reasoning: Option<&mirage_model::Reasoning>) -> CliResult {
     let mut stream = chats.service.subscribe(chat_id)?;
     let stop = Stop::listen();
-    let sibling = chats.service.regenerate(chat_id, node_id)?;
+    let sibling = chats.service.regenerate_at(chat_id, node_id, reasoning)?;
     follow(chats, chat_id, &mut stream, HashSet::from([sibling.id]), stop).await
 }
 
@@ -347,7 +348,15 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: JudgeWith, reasoning: bool, leaves: &[String], log_dir: &Path) -> CliResult {
+/// How an export's judge works: through what, whether it reads the model's reasoning, and at what level of its own.
+pub struct Judging {
+    pub engine: JudgeWith,
+    pub reasoning: bool,
+    pub level: mirage_model::Reasoning,
+}
+
+pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: Judging, leaves: &[String], log_dir: &Path) -> CliResult {
+    let Judging { engine, reasoning, level } = judging;
     let judge = judge.map(|j| crate::models::canonical(j, &chats.keys));
     let judge = judge.as_deref();
     let judged = match judge {
@@ -359,7 +368,7 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, engine: J
             Some(judged)
         }
     };
-    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning });
+    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level() });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
     for sample in exported.log.samples.iter().flatten() {

@@ -195,6 +195,9 @@ impl Answer {
     }
 }
 
+/// How long a client is given to list its models before it is ended.
+pub(crate) const LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) const WITHHELD: &str = "it said something that may name a key or an account, which isn't shown";
 
 /// A client's words can hold part of a key (Codex prints a masked one) or name the account, and what the app

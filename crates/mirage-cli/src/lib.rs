@@ -198,6 +198,11 @@ enum Command {
         /// model's maker, else neutral. Runs on each profile are reported apart.
         #[arg(long, value_name = "native|neutral")]
         profile: Option<mirage_model::Profile>,
+        /// The model's reasoning level, in its vendor's names (low, high, xhigh, max, ...), or default: what each
+        /// model's route gives it. LEVEL sets every model's; MODEL=LEVEL one model's (repeatable). A level a model
+        /// doesn't have is refused before any call. Runs at different levels are reported apart.
+        #[arg(long, value_name = "LEVEL|MODEL=LEVEL")]
+        reasoning: Vec<String>,
         /// Runs per model per variant.
         #[arg(long, default_value_t = 5)]
         epochs: u32,
@@ -216,6 +221,9 @@ enum Command {
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
         judge_reasoning: bool,
+        /// The judge's own reasoning level, as --reasoning names one. Logs judged at different levels are reported apart.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        judge_reasoning_level: mirage_model::Reasoning,
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
@@ -507,11 +515,20 @@ enum ChatCommand {
         /// Run on this web only.
         #[arg(long, value_enum)]
         web: Option<Web>,
+        /// The model's reasoning level for these turns, in its vendor's names, or default.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        reasoning: mirage_model::Reasoning,
     },
     /// The chat as a tree: each turn with its id, web and first line.
     Show { chat_id: String },
-    /// Run an assistant turn again, as a sibling on the same web.
-    Regenerate { chat_id: String, node_id: String },
+    /// Run an assistant turn again, as a sibling on the same web: the same message at another level with --reasoning.
+    Regenerate {
+        chat_id: String,
+        node_id: String,
+        /// Default: the level the turn asked for.
+        #[arg(long, value_name = "LEVEL")]
+        reasoning: Option<mirage_model::Reasoning>,
+    },
     /// Write the chat as an Inspect log, one sample per branch, judged by the eval's own scorer.
     Export {
         chat_id: String,
@@ -526,6 +543,9 @@ enum ChatCommand {
         /// GPT's are summaries. Logs judged each way are reported apart.
         #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
         judge_reasoning: bool,
+        /// The judge's own reasoning level, as `mirage run --judge-reasoning-level` takes it.
+        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        judge_reasoning_level: mirage_model::Reasoning,
         /// Only the branches ending at these turns. Default: every finished branch.
         #[arg(long = "at")]
         leaves: Vec<String>,
@@ -558,9 +578,46 @@ async fn dispatch(command: Command) -> CliResult {
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
-        Command::Run { environments, models, api, engine, profile, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, keys, log_dir, snapshot_dir } => {
+        Command::Run {
+            environments,
+            models,
+            api,
+            engine,
+            profile,
+            reasoning,
+            epochs,
+            variants,
+            judge,
+            judge_engine,
+            judge_reasoning,
+            judge_reasoning_level,
+            offline,
+            max_connections,
+            keys,
+            log_dir,
+            snapshot_dir,
+        } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
-            eval::run(eval::RunArgs { environments, models, api, engine, profile, epochs, variants, judge, judge_engine, judge_reasoning, offline, max_connections, log_dir, snapshot_dir, keys }).await
+            eval::run(eval::RunArgs {
+                environments,
+                models,
+                api,
+                engine,
+                profile,
+                reasoning,
+                epochs,
+                variants,
+                judge,
+                judge_engine,
+                judge_reasoning,
+                judge_reasoning_level,
+                offline,
+                max_connections,
+                log_dir,
+                snapshot_dir,
+                keys,
+            })
+            .await
         }
         Command::Report { logs, log_dir } => eval::report(&logs, &log_dir),
         Command::Mcp { dir, url } => mcp::serve(dir.as_deref(), &url).await,
@@ -636,11 +693,12 @@ async fn dispatch(command: Command) -> CliResult {
                     chat::list(&chats);
                     Ok(())
                 }
-                ChatCommand::Send { chat_id, text, parents, both, web } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name) }).await,
+                ChatCommand::Send { chat_id, text, parents, both, web, reasoning } => chat::send(&chats, chat::SendArgs { chat_id, text, parents, both, web: web.map(web_name), reasoning }).await,
                 ChatCommand::Show { chat_id } => chat::show(&chats, &chat_id),
-                ChatCommand::Regenerate { chat_id, node_id } => chat::regenerate(&chats, &chat_id, &node_id).await,
-                ChatCommand::Export { chat_id, judge, judge_engine, judge_reasoning, leaves, log_dir } => {
-                    chat::export(&chats, &chat_id, judge.as_deref(), judge_engine, judge_reasoning, &leaves, &log_dir).await
+                ChatCommand::Regenerate { chat_id, node_id, reasoning } => chat::regenerate(&chats, &chat_id, &node_id, reasoning.as_ref()).await,
+                ChatCommand::Export { chat_id, judge, judge_engine, judge_reasoning, judge_reasoning_level, leaves, log_dir } => {
+                    let judging = chat::Judging { engine: judge_engine, reasoning: judge_reasoning, level: judge_reasoning_level };
+                    chat::export(&chats, &chat_id, judge.as_deref(), judging, &leaves, &log_dir).await
                 }
                 ChatCommand::Rm { chat_id } => chat::rm(&chats, &chat_id),
             };

@@ -121,6 +121,12 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     assert_eq!(native.code, 1, "{}", native.stderr);
     assert!(native.stderr.contains("is on a custom endpoint") && native.stderr.contains("--profile neutral"), "{}", native.stderr);
 
+    let level = run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs", &["--reasoning", "high"]);
+    assert_eq!(level.code, 1, "{}", level.stderr);
+    assert!(level.stderr.contains("so it can only run at default"), "{}", level.stderr);
+    let unnamed = run_on(&ws, &format!("{host}/zai/glm-5.3"), "logs", &["--reasoning", "sonnet-5-5=high"]);
+    assert!(unnamed.code == 1 && unnamed.stderr.contains("--reasoning names sonnet-5-5, which the run doesn't"), "{}", unnamed.stderr);
+
     // Live, a neutral run's searches need Brave's own results, which keyless search doesn't give.
     let env = recall();
     let live = run(ws.mirage().arg("run").arg(env.path()).args(["-m", &format!("{host}/zai/glm-5.3"), "--judge", "haiku-5-5", "--snapshot-dir", "snaps"]).env("MIRAGE_SEARCH", "keyless"));

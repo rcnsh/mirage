@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::judge::{JUDGE_REASONING, SCORER};
 use crate::judges::JudgeEngine;
-use crate::spec::{PROFILE, TOOLS};
+use crate::spec::{JUDGE_REASONING_LEVEL, PROFILE, REASONING, TOOLS};
 use mirage_model::Profile;
 
 /// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
@@ -39,6 +39,22 @@ pub fn profile(log: &EvalLog) -> Option<Profile> {
     }
     let mirages = ["mirage-eval", "mirage-chat"].iter().any(|name| log.eval.packages.contains_key(*name));
     (mirages && JudgeEngine::subject_of_log(log) == JudgeEngine::Api).then_some(Profile::Native)
+}
+
+/// The reasoning level the model ran at (`provenance.reasoning.level`), or the judge's (`judge: true`), as its
+/// route resolved it. A log mirage wrote before saying asked for nothing, so a model on its API ran at its API's
+/// default, which mirage's table gives; a client's default is its own, and reads as None.
+pub fn level(log: &EvalLog, judge: bool) -> Option<String> {
+    let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"));
+    let key = if judge { JUDGE_REASONING_LEVEL } else { REASONING };
+    if let Some(recorded) = provenance.and_then(|p| p.get(key)) {
+        return recorded.get("level").and_then(Value::as_str).map(str::to_owned);
+    }
+    let (on_api, model) = match judge {
+        true => (JudgeEngine::of_log(log) == JudgeEngine::Api, JudgeEngine::model_of_log(log)?),
+        false => (JudgeEngine::subject_of_log(log) == JudgeEngine::Api, log.eval.model.clone()),
+    };
+    if on_api { mirage_model::reasoning::table(&model)?.default } else { None }
 }
 
 /// The version of the outside tools a profile clones, where it clones some.

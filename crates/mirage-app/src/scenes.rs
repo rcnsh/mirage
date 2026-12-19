@@ -876,6 +876,8 @@ const LOGS: &str = "/Users/me/mirage/logs";
 fn run_spec(models: &[&str], epochs: u32) -> RunSpec {
     RunSpec {
         profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
         environments: vec![FAKE_REVIEWS.into()],
         models: models.iter().map(|m| (*m).to_owned()).collect(),
         engines: models.iter().map(|_| mirage_eval::judges::JudgeEngine::Api).collect(),

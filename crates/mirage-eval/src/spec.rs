@@ -6,13 +6,13 @@ use std::path::Path;
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
-use mirage_model::{ModelProvenance, Profile, Request};
+use mirage_model::{ModelProvenance, Profile, Reasoning, Request};
 use serde_json::{Map, Value, json};
 
 use crate::judge::{JUDGE_PROMPT, JUDGE_REASONING, SCORE_KEYS, SCORER};
 use crate::judges::JudgeEngine;
 use crate::results::scorer_metrics;
-use crate::task::{EvalDeps, EvalOptions};
+use crate::task::{EvalDeps, EvalOptions, Resolved};
 
 /// The scorer's version: a digest of the judge's prompt and score keys.
 pub fn scorer_digest() -> String {
@@ -26,14 +26,23 @@ pub fn scorer_digest() -> String {
     hex::encode(h.finalize())
 }
 
-/// What provenance records for `model`: [`Request::generation`].
-pub fn generation(model: &str) -> Value {
-    Request::for_model(model).generation()
+/// What provenance records for `model` asked for reasoning `level` (None: nothing sent): [`Request::generation`].
+pub fn generation(model: &str, level: Option<&str>) -> Value {
+    Request::for_model(model).with_reasoning(level).generation()
 }
 
 /// Null for a judge that runs through a client, which generates with its own settings.
-pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str) -> Value {
-    if judge.origin.is_client() { Value::Null } else { generation(model) }
+pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str, level: Option<&str>) -> Value {
+    if judge.origin.is_client() { Value::Null } else { generation(model, level) }
+}
+
+pub const REASONING: &str = "reasoning";
+pub const JUDGE_REASONING_LEVEL: &str = "judge_reasoning_level";
+
+/// A reasoning level as provenance records it: as asked, and what it resolved to (null where the route's default
+/// isn't known).
+pub fn level_provenance(asked: &Reasoning, resolved: Option<&str>) -> Value {
+    json!({"asked": asked.as_str(), "level": resolved})
 }
 
 pub fn scorer_provenance() -> Value {
@@ -56,10 +65,18 @@ pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
 pub const PROFILE: &str = "profile";
 pub const TOOLS: &str = "tools";
 
-fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, client: Option<JudgeEngine>, profile: Option<Profile>) -> Value {
+/// What a run settled before its first call: the client answering, if one is, its tools' profile and its levels.
+pub(crate) struct Setup<'a> {
+    pub client: Option<JudgeEngine>,
+    pub profile: Option<Profile>,
+    pub levels: &'a Resolved,
+}
+
+fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, setup: &Setup) -> Value {
+    let &Setup { client, profile, levels } = setup;
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
-        None => (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation(&options.model), Value::from(options.max_model_calls)),
+        None => (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation(&options.model, options.reasoning.level()), Value::from(options.max_model_calls)),
         Some(engine) => (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, Value::Null),
     };
     let mut out = Map::from_iter([
@@ -67,7 +84,9 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("judge".to_owned(), serde_json::to_value(&judge).unwrap_or(Value::Null)),
         ("engine".to_owned(), Value::from(engine)),
         ("generation".to_owned(), generation),
-        ("judge_generation".to_owned(), judge_generation(&judge, &options.judge)),
+        ("judge_generation".to_owned(), judge_generation(&judge, &options.judge, options.judge_level.level())),
+        (REASONING.to_owned(), level_provenance(&options.reasoning, levels.subject.as_deref())),
+        (JUDGE_REASONING_LEVEL.to_owned(), level_provenance(&options.judge_level, levels.judge.as_deref())),
         (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
         ("max_model_calls".to_owned(), max_model_calls),
         ("scorer".to_owned(), scorer_provenance()),
@@ -81,7 +100,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
     Value::Object(out)
 }
 
-pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, client: Option<JudgeEngine>, profile: Option<Profile>) -> EvalSpec {
+pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, setup: &Setup) -> EvalSpec {
     let task = format!("mirage/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), model_name);
     if let Some(run_id) = &options.run_id {
@@ -114,7 +133,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
         ("environment".to_owned(), Value::from(environment.id.as_str())),
         ("now".to_owned(), Value::from(environment.now.to_string())),
         ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(options, environment, deps, client, profile)),
+        ("provenance".to_owned(), provenance(options, environment, deps, setup)),
     ]));
     eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
     eval

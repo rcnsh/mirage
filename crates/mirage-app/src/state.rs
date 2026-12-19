@@ -118,6 +118,9 @@ pub struct ChatScreen {
     /// Editing a user message: the next send goes below this parent (None: the chat's start).
     pub editing: Option<Option<String>>,
     pub composer: TextEdit,
+    /// The reasoning level the next turns ask of the chat's model.
+    pub reasoning: mirage_model::Reasoning,
+    pub reasoning_pick: SelectState,
     pub send_error: Option<String>,
     pub sending: bool,
     pub stream: StreamState,
@@ -352,6 +355,8 @@ impl State {
                 send_below: None,
                 editing: None,
                 composer: TextEdit::new(""),
+                reasoning: mirage_model::Reasoning::Default,
+                reasoning_pick: SelectState::default(),
                 send_error: None,
                 sending: false,
                 stream: StreamState::Idle,
@@ -498,6 +503,9 @@ impl State {
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
         self.run_sheet.judge = JudgePick::of(&settings.evals.judge_choice());
+        for choice in [&mut self.run_sheet.judge.api, &mut self.run_sheet.judge.claude_code, &mut self.run_sheet.judge.codex] {
+            choice.reasoning = settings.evals.judge_level.clone();
+        }
         self.run_sheet.judge_reasoning = settings.evals.judge_reasoning;
         self.run_sheet.offline = !settings.web.record;
     }

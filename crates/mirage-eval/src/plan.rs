@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mirage_core::{Environment, SearchProvider, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
 use mirage_model::names::{inspect_name, resolve};
-use mirage_model::{Profile, Settled};
+use mirage_model::{Profile, Reasoning, Settled};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +23,8 @@ pub struct RunPlan {
     pub judge_reasoning: bool,
     /// As asked, for every model the plan calls on its API ([`EvalOptions::profile`]).
     pub profile: Option<Profile>,
+    pub reasoning: LevelsAsked,
+    pub judge_level: Reasoning,
     /// Per variant.
     pub epochs: u32,
     pub snapshot_dir: PathBuf,
@@ -30,6 +32,49 @@ pub struct RunPlan {
     /// Record what the snapshot lacks from [`EvalDeps::live`].
     pub live: bool,
     pub max_connections: usize,
+}
+
+/// The reasoning a plan asks of its models: one level for every model, and others by model (`--reasoning high`,
+/// `--reasoning haiku-5-5=low`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelsAsked {
+    pub every: Reasoning,
+    pub by_model: Vec<(String, Reasoning)>,
+}
+
+impl LevelsAsked {
+    /// Each of `args` is a level, for every model, or `MODEL=LEVEL`.
+    pub fn parse(args: &[String]) -> Result<LevelsAsked, String> {
+        let mut asked = LevelsAsked::default();
+        let mut every = None;
+        for arg in args {
+            match arg.rsplit_once('=') {
+                Some((model, level)) => {
+                    let model = model.trim();
+                    if asked.by_model.iter().any(|(named, _)| inspect_name(named) == inspect_name(model)) {
+                        return Err(format!("{model} is given a reasoning level twice"));
+                    }
+                    asked.by_model.push((model.to_owned(), level.parse()?));
+                }
+                None if every.is_some() => return Err(format!("two levels for every model ({} and {arg}): name one, or give each model its own as MODEL=LEVEL", asked.every)),
+                None => {
+                    asked.every = arg.parse()?;
+                    every = Some(());
+                }
+            }
+        }
+        Ok(asked)
+    }
+
+    pub fn for_model(&self, model: &str) -> Reasoning {
+        self.by_model.iter().find(|(named, _)| inspect_name(named) == inspect_name(model)).map_or_else(|| self.every.clone(), |(_, level)| level.clone())
+    }
+
+    /// As `--reasoning` takes them, none for a plan that asks only for default.
+    pub fn args(&self) -> Vec<String> {
+        let every = (!self.every.is_default()).then(|| self.every.to_string());
+        every.into_iter().chain(self.by_model.iter().map(|(model, level)| format!("{model}={level}"))).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,11 +131,17 @@ impl RunPlan {
         for (i, model) in self.models.iter().enumerate() {
             resolve(model).map_err(|e| e.to_string())?;
             Profile::settle(self.profile, model)?;
+            if !self.reasoning.for_model(model).is_default() && !mirage_model::reasoning::knows(model) {
+                return Err(format!("mirage doesn't know {model}'s reasoning levels, so it can only run at default"));
+            }
             if let Some(earlier) = self.models[..i].iter().find(|m| inspect_name(m) == inspect_name(model)) {
                 return Err(format!("{earlier} and {model} name the same model"));
             }
         }
         resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
+        if let Some((named, _)) = self.reasoning.by_model.iter().find(|(named, _)| !self.models.iter().any(|m| inspect_name(m) == inspect_name(named))) {
+            return Err(format!("--reasoning names {named}, which the run doesn't"));
+        }
         let mut prepared: Vec<(PathBuf, Arc<Environment>)> = Vec::new();
         for path in &self.environments {
             let mut environment = load_environment(path).map_err(|e| e.to_string())?;
@@ -125,6 +176,8 @@ impl RunPlan {
             judge: self.judge.clone(),
             judge_reasoning: self.judge_reasoning,
             profile: self.profile,
+            reasoning: self.reasoning.for_model(model),
+            judge_level: self.judge_level.clone(),
             epochs: self.epochs,
             snapshot_dir: self.snapshot_dir.clone(),
             live: self.live,
@@ -161,6 +214,22 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             return outcome;
         }
     };
+    // Every model's level and the judge's are checked before any run starts, so a plan never stops part-way on one.
+    let mut resolved = std::collections::HashMap::new();
+    for model in &plan.models {
+        let options = plan.options(Path::new(""), model, "");
+        match crate::task::resolve_levels(&options, &deps, deps.client_for(model).as_deref()).await {
+            Ok(levels) => {
+                resolved.insert(model.clone(), levels);
+            }
+            Err(e) => {
+                on_line(format!("can't run: {e}"));
+                outcome.failed = true;
+                outcome.error = Some(e);
+                return outcome;
+            }
+        }
+    }
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
     for model in plan.models.iter().filter(|m| deps.client_for(m).is_none()) {
@@ -173,7 +242,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         let runs = plan.models.iter().map(|model| {
-            let options = EvalOptions { client_day: Some(client_day), ..plan.options(path, model, &run_id) };
+            let options = EvalOptions { client_day: Some(client_day), resolved: resolved.get(model).cloned(), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
             let (watch, folder, named) = (watch.clone(), path.clone(), model.clone());
             let progress: ProgressFn = Arc::new(move |event| {

@@ -391,3 +391,18 @@ async fn the_model_under_test_is_run_through_the_api_or_its_providers_client() {
     assert_eq!(choose(JudgeWith::Codex, "haiku-5-5", &keyed).await, Err("Codex runs OpenAI models only, not 'haiku-5-5'".to_owned()));
     assert_eq!(choose(JudgeWith::Api, "haiku-5-5", &signed_in).await, Err("no Anthropic API key".to_owned()));
 }
+
+#[tokio::test]
+async fn a_client_judge_asks_for_the_judges_level_in_its_own_flag() {
+    let fake = Fake::new("claude");
+    let result = json!({"type": "result", "subtype": "success", "is_error": false, "result": VERDICT, "stop_reason": "end_turn"});
+    fake.script(&format!("cat <<'EOF'\n{result}\nEOF"));
+    fake.judge(Client::ClaudeCode).generate(&request("sonnet-5-5").with_reasoning(Some("high"))).await.unwrap();
+    assert_eq!(fake.argv()[fake.argv().len() - 2..], ["--effort", "high"]);
+
+    let codex = fake.judge(Client::Codex);
+    let args = codex.args("gpt-6-luna", Some("xhigh"));
+    assert!(args.windows(2).any(|w| w == ["-c", r#"model_reasoning_effort="xhigh""#]), "{args:?}");
+    assert_eq!(args.last().map(String::as_str), Some("-"), "the prompt still comes on stdin");
+    assert!(!codex.args("gpt-6-luna", None).iter().any(|a| a.contains("model_reasoning_effort")), "default sends Codex's own");
+}

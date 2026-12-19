@@ -120,6 +120,9 @@ struct Measure {
     /// The web tools: another profile, or another version of the tools one clones, is another measurement.
     profile: Option<Profile>,
     tools: Option<String>,
+    /// The reasoning levels as their routes resolved them, so a default and the level it is pool.
+    level: Option<String>,
+    judge_level: Option<String>,
     judge: Option<String>,
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
@@ -139,6 +142,8 @@ impl Measure {
             judge_api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("api"))),
             profile: crate::logs::profile(log),
             tools: crate::logs::tools_version(log),
+            level: crate::logs::level(log, false),
+            judge_level: crate::logs::level(log, true),
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
@@ -169,6 +174,14 @@ impl Measure {
         }
         if others.iter().any(|o| o.profile == self.profile && o.tools != self.tools) {
             parts.push(format!("tools {}", self.tools.as_deref().unwrap_or("unversioned")));
+        }
+        // A level is named against rows its engine or judge shares: another route's default is another measurement
+        // already set apart.
+        if others.iter().any(|o| o.engine == self.engine && o.level != self.level) {
+            parts.push(format!("reasoning {}", self.level.as_deref().unwrap_or("default")));
+        }
+        if others.iter().any(|o| (&o.judge, o.judge_engine) == (&self.judge, self.judge_engine) && o.judge_level != self.judge_level) {
+            parts.push(format!("judge reasoning {}", self.judge_level.as_deref().unwrap_or("default")));
         }
         if others.iter().any(|o| o.judge_api != self.judge_api) {
             parts.push(format!("judged over the {} API", self.judge_api.as_deref().unwrap_or("provider's")));

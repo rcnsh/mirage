@@ -108,6 +108,10 @@ impl Router {
 
 #[async_trait]
 impl Model for Router {
+    async fn levels(&self, model: &str) -> Option<crate::Levels> {
+        self.client_for(model).ok()?.levels(model).await
+    }
+
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
         let client = match (request.provider, &request.endpoint) {
             (Provider::Endpoint, Some(host)) => self.endpoint(host),
