@@ -577,7 +577,7 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
 }
 
 /// The OpenAI upstream is a switch of its own on the Gateway tab, as the Anthropic one is:
-/// Default says what the default does, Custom URL shows its field, a URL applies as the other
+/// Default shows the URL an API key's requests go to, Custom URL shows its field, a URL applies as the other
 /// text does, one that isn't a URL says so under its own name, and leaving with the field empty
 /// goes back to what's saved.
 #[test]
@@ -586,12 +586,14 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     let mut rt = scene("settings-gateway", false);
     assert!(rt.find("settings-openai-upstream-mode").is_some());
     assert!(rt.find("settings-openai-upstream").is_none(), "no field until Custom URL is picked");
-    assert!(texts(&rt).iter().any(|t| t.contains("OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in")), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "https://api.openai.com/v1"), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t.contains("A ChatGPT sign-in's requests go to chatgpt.com unless the second is a custom URL.")), "{:?}", texts(&rt));
     rt.click("settings-openai-upstream-mode/segment1");
     rt.frame(DT);
     assert!(rt.state.settings.openai_upstream_custom);
     assert!(rt.find("settings-openai-upstream").is_some());
-    assert!(texts(&rt).iter().any(|t| t.contains("takes every OpenAI request, a ChatGPT sign-in's too")), "{:?}", texts(&rt));
+    let under = texts(&rt).into_iter().skip_while(|t| t != "Send OpenAI API requests on to").nth(1);
+    assert_eq!(under.as_deref(), Some("Default"), "no URL under the title: the field holds it now");
     // Picked with its field empty: unfinished, not wrong.
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(rt.state.settings.message.is_none());
@@ -616,9 +618,7 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert!(!rt.state.settings.openai_upstream_custom);
     // What Default means follows the shell.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
-    // The shell's takes an API key's requests only: a ChatGPT sign-in's never go there unasked.
-    let shell = "An API key's to your shell's OPENAI_BASE_URL, now http://127.0.0.1:4000/v1; a ChatGPT sign-in's to chatgpt.com.";
-    assert!(texts(&rt).iter().any(|t| t.contains(shell)), "{:?}", texts(&rt));
+    assert!(texts(&rt).iter().any(|t| t == "http://127.0.0.1:4000/v1"), "{:?}", texts(&rt));
 }
 
 /// The Connections head says where the gateway sends what it doesn't answer, the OpenAI

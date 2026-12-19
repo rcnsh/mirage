@@ -869,7 +869,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     let mut openai = col().w_full().child(setting(
         k,
         "Send OpenAI API requests on to",
-        Some(openai_upstream_detail(f)),
+        openai_upstream_detail(f),
         SegmentedControl::new(&UPSTREAM, Some(usize::from(f.openai_upstream_custom)))
             .label("OpenAI upstream")
             .width(Some(240.0))
@@ -885,7 +885,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             col().w_full().pb(space::M).child(
                 TextInput::new(&f.openai_upstream)
                     .label("Custom OpenAI upstream")
-                    .placeholder("https://api.openai.com/v1")
+                    .placeholder(OPENAI_API_URL)
                     .width(None)
                     .on_edit(|s: &mut State| &mut s.settings.openai_upstream)
                     .on_key_preview(apply_on_enter)
@@ -900,21 +900,20 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
-    let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second.";
+    let upstream_note = "Where the gateway sends what it doesn't answer itself: Anthropic API requests to the first, and OpenAI API requests (Codex's among them) to the second. A ChatGPT sign-in's requests go to chatgpt.com unless the second is a custom URL.";
     vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Upstream", Some(upstream_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
 }
 
-/// Where OpenAI API requests go, under the row's title. Unlike the Anthropic upstream the
-/// default is no one URL: a ChatGPT sign-in's go to chatgpt.com whatever the shell says, and an
-/// API key's to the shell's `OPENAI_BASE_URL` when it names one, else to api.openai.com. A
-/// custom URL takes every OpenAI request.
-fn openai_upstream_detail(f: &SettingsScreen) -> String {
-    match &f.shell_openai_upstream {
-        _ if f.openai_upstream_custom => "A base URL ending /v1, which takes every OpenAI request, a ChatGPT sign-in's too.".into(),
-        Some(shell) => format!("An API key's to your shell's OPENAI_BASE_URL, now {shell}; a ChatGPT sign-in's to chatgpt.com."),
-        None => "OpenAI's own hosts: chatgpt.com for a ChatGPT sign-in, api.openai.com for an API key.".into(),
-    }
+/// Where an API key's OpenAI requests go by default, under the row's title, as the Anthropic
+/// row shows its URL: the shell's `OPENAI_BASE_URL` when it names one, else api.openai.com. A
+/// ChatGPT sign-in's go to chatgpt.com whatever the shell says, which the section's note says;
+/// a custom URL shows in its own field and takes every OpenAI request.
+fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
+    (!f.openai_upstream_custom).then(|| f.shell_openai_upstream.clone().unwrap_or_else(|| OPENAI_API_URL.into()))
 }
+
+/// Where an API key's OpenAI requests go with no upstream at all.
+const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
 /// Where a key stands, beside its title. A model provider's key that isn't saved still has the
 /// shell's credentials to fall back on, so its row says which of the two is in use, or that
