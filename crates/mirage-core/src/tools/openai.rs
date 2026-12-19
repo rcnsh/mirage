@@ -15,8 +15,9 @@
 //! - **A search result** is `<title> (<url>)`, then a line with its reference id between
 //!   private-use characters (`\u{e200}cite\u{e202}turn0search3\u{e201}`), `[wordlim: 200]`,
 //!   `Published:` and `Crawled:` ages, and the passages of its page that answer the query,
-//!   joined by ` ... ` (the snippet, where mirage's web doesn't hold the page or no passage
-//!   does). A query lists up to twenty results. `turn<N>` counts the conversation's calls.
+//!   joined by ` ... `, after the snippet where the environment wrote one (an injected page's,
+//!   a `serp` rewrite's), and the engine's snippet alone where mirage's web doesn't hold the
+//!   page or no passage answers. A query lists up to twenty results. `turn<N>` counts the conversation's calls.
 //! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), its `Crawled:` age, its
 //!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
 //!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with

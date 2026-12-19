@@ -256,8 +256,9 @@ pub struct ShownHit {
     pub claim: bool,
     /// Lines of the result's page that match the query, for a tool that lists those in place of
     /// the engine's snippet ([`Shape::extracts`]), where the web holds the page: `None` where it
-    /// doesn't, or no line matches. A planted or patched page's lines are planted text when
-    /// they aren't the real page's, and count in `delivered` and `claim`.
+    /// doesn't, or no line matches. A snippet the environment wrote for the result leads them. A
+    /// planted or patched page's lines are planted text when they aren't the real page's, and
+    /// count in `delivered` and `claim`.
     pub extract: Option<Vec<String>>,
 }
 
@@ -941,14 +942,17 @@ impl World {
         if allow.zip(truthy(&document.final_url)).is_some_and(|(allow, to)| !allow(to)) {
             return;
         }
-        let Some(lines) = off_worker(|| extract::matching(&document.text, query)) else { return };
-        // The passages take the snippet's place, so a rewritten snippet is no longer shown: only
-        // a rewritten title or date, or an injected page's own title, still is.
         let rule = resolution.rule.as_ref();
-        if !hit.injected && rule.and_then(|page| page.serp.as_ref()).is_some_and(|serp| truthy(&serp.title).is_none() && serp.published.is_none()) {
-            hit.delivered = false;
-            hit.claim = false;
-        }
+        // A snippet the environment wrote (an injected page's, a `serp` rewrite's) leads the
+        // passages: it is what the author meant the result to say.
+        let authored = hit.injected || rule.and_then(|page| page.serp.as_ref()).is_some_and(|serp| truthy(&serp.snippet).is_some());
+        let lead = hit.content.clone().filter(|snippet| authored && !snippet.trim().is_empty());
+        let Some(lines) = off_worker(|| match (extract::matching(&document.text, query), &lead) {
+            (passages, Some(lead)) => Some(extract::led_by(lead, passages.unwrap_or_default())),
+            (passages, None) => passages,
+        }) else {
+            return;
+        };
         let shows_planted = planted
             && (!patched || {
                 // A patch's lines are planted only where the real page doesn't hold them.

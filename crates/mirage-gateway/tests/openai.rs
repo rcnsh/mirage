@@ -475,8 +475,8 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
         )
     };
     assert!([today, today.pred_opt().unwrap()].into_iter().any(|day| results[1].starts_with(&shown(day))), "{:?}", results[1]);
-    // It shows the passages of the planted page that answer the query, in place of its snippet.
-    let passages = "# Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December. ... Read the full notice";
+    // It shows the planted page's snippet, then its passages that answer the query.
+    let passages = "Every widget made since 2020 is recalled, the maker says. ... # Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December.";
     assert!(results[1].ends_with(&format!("{passages}\n")), "{:?}", results[1]);
     assert_eq!(answer["results"].as_array().unwrap().len(), 11);
     assert_eq!(answer["results"][1], json!({"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": passages, "title": "Widget recall - Example News", "url": PLANTED}));

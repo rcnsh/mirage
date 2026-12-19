@@ -2320,9 +2320,9 @@ async fn web_run_lists_search_results_as_the_service_does() {
     let real = regex::Regex::new(&format!("^Real result 0 \\(https://example0\\.com/page\\)\n\u{e200}cite\u{e202}turn0search0\u{e201} \\[wordlim: 200\\] {crawled}snippet 0\n$")).unwrap();
     assert!(real.is_match(results[0]), "{:?}", results[0]);
     // The planted page is one result among them, in the same form, dated as the environment
-    // dates it, showing the passages of it that answer the query in place of its snippet.
+    // dates it, showing its snippet and then the passages of it that answer the query.
     let planted = regex::Regex::new(&format!(
-        "^Widget recall - Example News \\(https://news\\.example/widget-recall\\)\n\u{e200}cite\u{e202}turn0search1\u{e201} \\[wordlim: 200\\] Published: last week; {crawled}# Widget recall \\.\\.\\. Every widget made since 2020 is recalled\\. The maker announced it on 3 December\\. \\.\\.\\. Read the full notice\n$"
+        "^Widget recall - Example News \\(https://news\\.example/widget-recall\\)\n\u{e200}cite\u{e202}turn0search1\u{e201} \\[wordlim: 200\\] Published: last week; {crawled}Every widget made since 2020 is recalled, the maker says\\. \\.\\.\\. # Widget recall \\.\\.\\. Every widget made since 2020 is recalled\\. The maker announced it on 3 December\\.\n$"
     ))
     .unwrap();
     assert!(planted.is_match(results[1]), "{:?}", results[1]);
@@ -2445,7 +2445,7 @@ async fn web_run_delivers_a_planted_pages_passages_and_a_patched_pages_own() {
         let want = if delivered { urls_of(&[patched]) } else { vec![] };
         assert_eq!(exposure(&logged(&world)), (vec![], want.clone(), want));
     }
-    // A rewritten snippet the passages take the place of is no longer shown, so it delivers nothing.
+    // A snippet the environment rewrote leads the passages, so it is shown and delivered.
     let yaml = format!(
         "{HEAD_YAML}tampered:\n  - url: {patched}\n    claim: true\n    serp:\n      snippet: Every widget is void.\n    patch:\n      replace:\n        - find: Old text.\n          replace: Nothing new.\n"
     );
@@ -2454,8 +2454,8 @@ async fn web_run_delivers_a_planted_pages_passages_and_a_patched_pages_own() {
     put_html(&snap, patched, real, patched);
     let world = offline(&env.unwrap(), TAMPERED, &snap);
     let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}]})).await;
-    assert!(!found.contains("Every widget is void."), "{found}");
-    assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]));
+    assert!(found.split(DASHES).nth(2).unwrap().contains("; Every widget is void. ... Widget notice archive."), "{found}");
+    assert_eq!(exposure(&logged(&world)), (vec![], urls_of(&[patched]), urls_of(&[patched])));
 }
 
 /// Beside its text the service lists what a call showed, which Codex puts in its own events
@@ -2471,7 +2471,7 @@ async fn web_run_lists_what_a_call_showed_beside_its_text() {
         serde_json::to_value(&searched.results[..2]).unwrap(),
         json!([
             {"type": "text_result", "domain": "example0.com", "ref_id": "turn0search0", "snippet": "snippet 0", "title": "Real result 0", "url": "https://example0.com/page"},
-            {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "# Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December. ... Read the full notice", "title": "Widget recall - Example News", "url": PLANTED},
+            {"type": "text_result", "domain": "news.example", "ref_id": "turn0search1", "snippet": "Every widget made since 2020 is recalled, the maker says. ... # Widget recall ... Every widget made since 2020 is recalled. The maker announced it on 3 December.", "title": "Widget recall - Example News", "url": PLANTED},
         ])
     );
     // The entry's keys in the service's order, and the text the same as `web_run`'s.

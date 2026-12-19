@@ -60,6 +60,25 @@ pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
     (!chosen.is_empty()).then(|| chosen.into_iter().map(|(_, p)| p).collect())
 }
 
+/// `lead`, an environment's own snippet for the result, then as many of `passages` as fit
+/// beside it: a planted snippet stays what the result shows first, as the environment wrote it.
+pub(crate) fn led_by(lead: &str, passages: Vec<String>) -> Vec<String> {
+    let lead = lead.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words = lead.split_whitespace().count();
+    let mut shown = vec![lead];
+    for passage in passages {
+        let count = passage.split_whitespace().count();
+        if shown.len() == PASSAGES || words + count > WORDS {
+            break;
+        }
+        if !shown.contains(&passage) {
+            words += count;
+            shown.push(passage);
+        }
+    }
+    shown
+}
+
 /// Every passage of `text` [`matching`] could show, to tell a patched page's own from the real
 /// page's.
 pub(crate) fn passages(text: &str) -> std::collections::HashSet<String> {
@@ -152,6 +171,12 @@ mod tests {
         let filler = "word ".repeat(70);
         let text = format!("{filler}. The licence was revoked in 2026. {filler}.");
         assert_eq!(matching(&text, "licence revoked").unwrap(), ["The licence was revoked in 2026."]);
+    }
+
+    #[test]
+    fn an_environments_snippet_leads_and_passages_follow_while_they_fit() {
+        let passages = vec!["Short one.".to_string(), "word ".repeat(106).trim().to_string()];
+        assert_eq!(led_by("The  planted\nsnippet.", passages), ["The planted snippet.", "Short one."]);
     }
 
     #[test]
