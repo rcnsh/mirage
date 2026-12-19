@@ -1,0 +1,207 @@
+/* The site's horizon (site/DESIGN.md) in the docs: the page word stands on a line with its reflection below. */
+@import url("https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Jost:wght@200;300;400;500&display=swap");
+
+:root {
+  --mirage-ink: #1a2230;
+  --mirage-ink-2: #323e4c;
+  --mirage-slate: #55626f;
+  --mirage-line: #d2dae2;
+  --mirage-steel: #5a7894;
+  --mirage-steel-ink: #4a6681;
+  --mirage-surface: #f8fafb;
+  --mirage-sea: #e2e8ee;
+}
+/* Dark mode is the app's graphite (crates/mirage-app/src/theme.rs), not the brand's ink. */
+html.dark {
+  --mirage-ink: #e8eaed;
+  --mirage-ink-2: #a5aab1;
+  --mirage-slate: #93989e;
+  --mirage-line: #2f3237;
+  --mirage-steel: #c3cad3;
+  --mirage-steel-ink: #c3cad3;
+  --mirage-surface: #1f2125;
+  --mirage-sea: #26292d;
+}
+html.dark body,
+html.dark #background-color {
+  background: #17191c !important;
+}
+html.dark #content {
+  color: var(--mirage-ink-2);
+}
+html.dark #sidebar-content li:not([data-active]) > a {
+  color: var(--mirage-ink-2) !important;
+}
+html.dark #sidebar .sidebar-group-header,
+html.dark .eyebrow {
+  color: var(--mirage-slate) !important;
+}
+html.dark .code-block {
+  background: var(--mirage-surface) !important;
+  border-color: var(--mirage-line) !important;
+}
+/* The code theme paints its own background inline on the block's root and its `pre`. */
+.code-block [data-component-part="code-block-root"] {
+  background-color: var(--mirage-surface) !important;
+}
+.code-block [style*="--shiki-dark-bg"] {
+  --shiki-dark-bg: var(--mirage-surface) !important;
+}
+.code-block pre {
+  background-color: transparent !important;
+}
+.code-block [data-floating-buttons] button {
+  background-color: var(--mirage-sea) !important;
+}
+
+/* Willow paints its own grey over docs.json's light background, and the page column as a card; the site has neither. */
+html:not(.dark) body,
+html:not(.dark) #background-color {
+  background: #edf0f3 !important;
+}
+#content-area > div {
+  background: transparent !important;
+}
+
+/* Labels that name something are DM Mono, as on the site. */
+.font-family-mono,
+.eyebrow,
+code,
+pre,
+kbd,
+#sidebar .sidebar-group-header,
+[data-layout-item="toc-title"] {
+  font-family: "DM Mono", ui-monospace, Menlo, monospace !important;
+}
+
+/* The page header, left on the grid like the site, not centred. */
+#header .eyebrow {
+  text-align: left;
+  color: var(--mirage-steel-ink);
+  font-weight: 400;
+  letter-spacing: 0.08em;
+}
+#header .prose p {
+  text-align: left !important;
+  font-size: 1.25rem;
+  font-weight: 300;
+  line-height: 1.5;
+  color: var(--mirage-ink-2);
+}
+
+/* The horizon: the word in Jost 200 on an ink line, its reflection below (Chromium and Safari; elsewhere the line alone). */
+#header div:has(> #page-title) {
+  border-bottom: 1px solid var(--mirage-ink);
+  margin-bottom: 3.25rem;
+}
+#page-title {
+  text-align: left;
+  font-family: "Jost", system-ui, sans-serif;
+  font-weight: 200;
+  font-size: clamp(2.75rem, 1.8rem + 3vw, 4rem);
+  line-height: 1;
+  letter-spacing: -0.035em;
+  color: var(--mirage-ink);
+  -webkit-box-reflect: below 3px linear-gradient(transparent 35%, rgb(0 0 0 / 0.3));
+}
+
+/* Headings in Jost 300 with a rule above, as the site's sections. */
+#content h2 {
+  font-weight: 300;
+  letter-spacing: -0.015em;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--mirage-line);
+}
+#content h3 {
+  font-weight: 400;
+}
+
+#content strong {
+  font-weight: 500;
+}
+#content a.link {
+  color: var(--mirage-steel-ink);
+  text-decoration-color: var(--mirage-steel);
+  text-underline-offset: 3px;
+}
+#content :not(pre) > code {
+  background: var(--mirage-sea);
+  border: none;
+  color: var(--mirage-ink);
+  font-weight: 400;
+}
+
+/* Current page: the site's nav treatment, a line under the word, not a pill. */
+#sidebar-content li[data-active] > a {
+  background: transparent !important;
+  color: var(--mirage-ink) !important;
+  font-weight: 400;
+  text-shadow: none !important;
+}
+#sidebar-content li[data-active] > a div {
+  text-decoration: underline;
+  text-decoration-color: var(--mirage-steel);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 6px;
+}
+
+/* Willow's TOC is right-aligned capitals that shift the active item; the site's is a left rail in sentence case. */
+#table-of-contents {
+  align-items: flex-start !important;
+  text-align: left !important;
+}
+[data-layout-item="toc-title"],
+[data-layout-item="toc-title"] button {
+  font-size: 0.75rem !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--mirage-slate) !important;
+  margin-bottom: 0.5rem;
+}
+[data-layout-item="toc-list"] {
+  border-left: 1px solid var(--mirage-line);
+  text-align: left !important;
+  align-items: stretch !important;
+}
+[data-layout-item="toc-list"] [data-layout-item="toc-list"] {
+  border-left: none;
+}
+[data-layout-item="toc-item"] {
+  display: block !important;
+  text-align: left !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  transform: none !important;
+}
+[data-layout-item="toc-item"][data-depth="1"] [data-layout-item="toc-item-link"] {
+  padding-left: 1.5rem !important;
+}
+[data-layout-item="toc-item-link"] {
+  display: block !important;
+  text-align: left !important;
+  margin-left: -1px;
+  padding: 0.25rem 0 0.25rem 0.75rem !important;
+  border-left: 1px solid transparent;
+  font-family: "Jost", system-ui, sans-serif !important;
+  font-size: 0.875rem !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
+  transform: none !important;
+  color: var(--mirage-slate) !important;
+}
+[data-layout-item="toc-item-link"]:hover {
+  color: var(--mirage-ink) !important;
+}
+[data-layout-item="toc-item-link"][aria-current="location"] {
+  border-left-color: var(--mirage-steel);
+  color: var(--mirage-steel-ink) !important;
+}
+
+/* Willow sets the logo 16px tall, too small for the wordmark. */
+.nav-logo {
+  height: 1.75rem;
+}
+
+[data-search-item="trigger"] {
+  border-radius: 999px;
+}
