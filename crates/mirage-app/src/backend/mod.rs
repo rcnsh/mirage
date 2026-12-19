@@ -939,7 +939,7 @@ mod tests {
         wait_started(&b);
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the store holds, trimmed");
         assert_eq!(b.env().get("FROM_THE_SHELL").map(String::as_str), Some("1"), "the shell's environment is merged in");
-        assert_eq!(b.env().get("ANTHROPIC_BASE_URL").map(String::as_str), Some(DOWN), "under what the process started with");
+        assert_eq!(b.env().get("ANTHROPIC_BASE_URL"), None, "a provider's variable is the shell's alone, and the shell has none");
         b.shutdown();
     }
 

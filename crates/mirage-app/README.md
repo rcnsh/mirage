@@ -89,7 +89,7 @@ Chats and judges that run through a client run it in a folder of that home: `cla
 
 Snapshots and logs default to the repo checkout's `snapshots/` and `logs/`. The app finds the checkout from `MIRAGE_REPO`, else the nearest folder above the executable or the working directory that holds `environments/` and `crates/mirage-app`. With no checkout (an installed app), they default to `~/.mirage/snapshots` and `~/.mirage/logs`. A relative folder in Settings is relative to the same base.
 
-A Mac app opened from Finder or at login has almost no environment, and a Linux app opened from a launcher misses what the shell's startup files add, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and each one's credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Variables Mirage was started with win. Windows has no login shell to read, and an app there starts with the user's whole environment.
+A Mac app opened from Finder or at login has almost no environment, and a Linux app opened from a launcher misses what the shell's startup files add, so at start Mirage reads the login shell's (`$SHELL -ilc env`): `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and each one's credentials decide where the gateway and model calls go, and its `PATH` is where `claude`, `inspect` and `uvx` are found. Other tools' variables (`ANTHROPIC_*`, `OPENAI_*`, `CLAUDE_*`, `CODEX_*`, and Claude Code's `CLAUDECODE`) come from the login shell alone, however Mirage was opened: they are dropped from the environment it was started with, and the shell is read from a clean one, as Finder would start it (launchd's on macOS, `launchctl setenv` included, and the desktop session's on Linux), so a terminal's or a coding agent's never reach the app. If the shell can't be read, the app has none of them until it can. Mirage's own (`MIRAGE_*`) and any other variable Mirage was started with win, so a second home can still be chosen at launch. Settings › Gateway says "from your shell" beside a Forwarding URL that is the shell's, as a key's row says when it uses the shell's credentials. Windows has no login shell to read, and an app there starts with the user's whole environment.
 
 ## The mirage command
 
@@ -124,7 +124,7 @@ rune bundle                                  # ../../target/bundle/Mirage.app, f
 open ../../target/bundle/Mirage.app          # or copy it to /Applications
 ```
 
-`open` hands the app the environment of the shell it is run in, and variables Mirage was started with win over the login shell's ([Where Mirage keeps things](#where-mirage-keeps-things)). From a shell whose variables aren't the ones you'd run Mirage on (one that points `ANTHROPIC_BASE_URL` at a proxy or sets `CLAUDE_CONFIG_DIR`, as a coding agent's shell does), start it with the environment Finder would give it:
+`open` hands the app the environment of the shell it is run in, but other tools' variables come from the login shell alone ([Where Mirage keeps things](#where-mirage-keeps-things)), so opening it from a terminal or a coding agent's shell runs it on your own upstream and sign-ins. Only `MIRAGE_*` and variables no tool owns pass through. To leave those out too, start it with the environment Finder would give it:
 
 ```sh
 env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL="$SHELL" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin open ../../target/bundle/Mirage.app

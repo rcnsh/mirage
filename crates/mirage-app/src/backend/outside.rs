@@ -228,10 +228,12 @@ pub struct Outside {
     pub credentials: Credentials,
     /// Open at login.
     pub login_item: Arc<dyn LoginItem>,
-    /// The environment the process starts with: where the gateway and model calls go until the
-    /// shell's is read, and what wins over the shell's after.
+    /// The environment the process starts with, less other tools' variables where a login shell
+    /// is read ([`shellenv::launch_env`]): those are the shell's alone. Mirage's own (`MIRAGE_*`)
+    /// and the rest win over the shell's.
     pub env: HashMap<String, String>,
-    /// The login shell's environment, read once while starting and merged under `env`.
+    /// The login shell's environment, read once while starting and merged with `env`
+    /// ([`shellenv::merge`]).
     pub shell_env: ShellEnv,
     /// The app's executable as it was started, or why it can't be found.
     pub executable: Executable,
@@ -260,7 +262,7 @@ impl Outside {
             listen: Listen::Ports,
             credentials: Credentials::system(),
             login_item: Arc::new(SystemLoginItem),
-            env: process_env(),
+            env: shellenv::launch_env(process_env()),
             shell_env: Arc::new(|| shellenv::login_shell_env(Duration::from_secs(10))),
             executable: Arc::new(std::env::current_exe),
         }

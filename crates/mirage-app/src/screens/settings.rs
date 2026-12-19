@@ -835,7 +835,7 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         ),
     ];
     // The URL the shell default resolves to; a custom one shows in its field below.
-    let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| f.shell_upstream.clone());
+    let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| from_shell(&f.shell_upstream, f.shell_upstream != mirage_model::names::API_URL));
     let upstream = forwarding_row(
         k,
         ForwardingRow {
@@ -929,7 +929,18 @@ fn forwarding_row(k: &Kit, r: ForwardingRow) -> El {
 /// row shows its URL: the shell's `OPENAI_BASE_URL` when it names one, else api.openai.com. A
 /// ChatGPT sign-in's go to chatgpt.com whatever is set here; a custom URL shows in its own field.
 fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
-    (!f.openai_upstream_custom).then(|| f.shell_openai_upstream.clone().unwrap_or_else(|| OPENAI_API_URL.into()))
+    (!f.openai_upstream_custom).then(|| match &f.shell_openai_upstream {
+        Some(shell) => from_shell(shell, true),
+        None => OPENAI_API_URL.into(),
+    })
+}
+
+/// A Default row's URL, and where it came from when that is the login shell's variable rather
+/// than the provider's own API, as a key's row says "using your shell's credentials". Windows
+/// reads no login shell: there it is the user's environment.
+fn from_shell(url: &str, shell: bool) -> String {
+    let source = if cfg!(windows) { "from your environment" } else { "from your shell" };
+    if shell { format!("{url} · {source}") } else { url.to_owned() }
 }
 
 /// Where an API key's OpenAI requests go with no upstream at all.

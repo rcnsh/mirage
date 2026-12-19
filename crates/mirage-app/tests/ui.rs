@@ -617,7 +617,12 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert!(!rt.state.settings.openai_upstream_custom);
     // What Default means follows the shell.
     let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into()));
-    assert!(texts(&rt).iter().any(|t| t == "http://127.0.0.1:4000/v1"), "{:?}", texts(&rt));
+    let source = if cfg!(windows) { "from your environment" } else { "from your shell" };
+    assert!(texts(&rt).iter().any(|t| *t == format!("http://127.0.0.1:4000/v1 · {source}")), "{:?}", texts(&rt));
+    // The Anthropic row says so too when its URL is the shell's, and not for the API's own.
+    let rt = scene_with("settings-gateway", (1280.0, 800.0), |s| s.settings.shell_upstream = "http://127.0.0.1:8317".into());
+    assert!(texts(&rt).iter().any(|t| *t == format!("http://127.0.0.1:8317 · {source}")), "{:?}", texts(&rt));
+    assert!(texts(&scene("settings-gateway", false)).iter().any(|t| t == "https://api.anthropic.com"));
 }
 
 /// The Connections head says where the gateway sends what it doesn't answer, the OpenAI
