@@ -58,8 +58,9 @@ fn promote(s: &mut State, session: String) {
     s.connections.eval_error = None;
     let opening = s.connections.eval_gen;
     let from = super::shown_now(s);
+    let on = from.0.clone().filter(|name| name != crate::state::EVERY_CLIENT);
     s.net(
-        move |b| b.promote(&session, &name, &claim, &truth, history),
+        move |b| b.promote(&session, on.as_deref(), &name, &claim, &truth, history),
         move |s, tx, r| {
             s.connections.busy = false;
             match r {

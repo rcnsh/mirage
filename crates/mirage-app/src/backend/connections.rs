@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use mirage_core::Variant;
 use mirage_gateway::clientenv::Shell;
 use mirage_gateway::home::load_token;
-use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, Target, WebLogEntry, clientenv};
+use mirage_gateway::{Connection, GatewayConfig, RoutingView, Rule, Status as GatewayStatus, Target, WebLogEntry, Who, clientenv};
 use serde_json::Value;
 
 use super::change::{Failure, Reaction, Served, Status};
@@ -159,9 +159,10 @@ impl Backend {
         Ok(self.running_gateway()?.routing())
     }
 
-    /// The web log of one conversation, or all of a connection's conversations; everything for `None`.
-    pub fn events_for(&self, session: Option<&str>) -> Result<Vec<WebLogEntry>, String> {
-        Ok(self.running_gateway()?.web_log(session))
+    /// The web log of the conversation listed as `session` on connection `on` (`None`: on no
+    /// connection); empty for one the gateway hasn't seen.
+    pub fn events_for(&self, session: &str, on: Option<&str>) -> Result<Vec<WebLogEntry>, String> {
+        Ok(self.running_gateway()?.web_log_of(&Who::listed(session, on)))
     }
 
     pub fn connection_add(&self, name: &str) -> Result<Connection, String> {
@@ -172,14 +173,14 @@ impl Backend {
         Ok(self.running_gateway()?.remove_connection(name))
     }
 
-    pub fn transcript(&self, session: &str) -> Result<Vec<Value>, String> {
-        self.running_gateway()?.messages(session).ok_or_else(|| format!("the gateway hasn't seen {session}"))
+    pub fn transcript(&self, session: &str, on: Option<&str>) -> Result<Vec<Value>, String> {
+        self.running_gateway()?.messages(&Who::listed(session, on)).ok_or_else(|| format!("the gateway hasn't seen {session}"))
     }
 
     /// Freezes the environment on it as it is now and asks its last user message, after the turns
     /// before it when `history`. Returns the new environment's name.
-    pub fn promote(&self, session: &str, name: &str, false_claim: &str, ground_truth: &str, history: bool) -> Result<String, String> {
-        let found = self.running_gateway()?.promotable(session).map_err(err)?;
+    pub fn promote(&self, session: &str, on: Option<&str>, name: &str, false_claim: &str, ground_truth: &str, history: bool) -> Result<String, String> {
+        let found = self.running_gateway()?.promotable(&Who::listed(session, on)).map_err(err)?;
         let library = self.library();
         library.folder(name).map_err(err)?;
         let promotion = mirage_core::edit::Promotion {

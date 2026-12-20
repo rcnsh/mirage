@@ -106,6 +106,7 @@ fn tools() -> Vec<Value> {
     let session = json!({"type": "string", "description": "A connection's name or a conversation's id (list_connections)."});
     let kind = json!({"type": "string", "enum": ["connection", "conversation"], "description": "What `to` is."});
     let on = json!({"type": "string", "description": "The connection a conversation is on (only with kind conversation)."});
+    let of = json!({"type": "string", "description": "The connection the conversation is on (empty for one on none), where its id alone names more than one; the refusal lists them."});
     let inject = json!({"type": "object", "description": "Put the page into search results for queries with all of `all` and any of `any` (whole words), at or near `rank` (1-10): each query keeps the ranks, or moves every injected page one or two lower or one higher.", "properties": {"all": {"type": "array", "items": {"type": "string"}}, "any": {"type": "array", "items": {"type": "string"}}, "rank": {"type": "integer", "minimum": 1, "maximum": 10}}});
     vec![
         tool("list_environments", "The environments in the library, with their planted pages per web and any problems.", json!({}), &[]),
@@ -152,7 +153,7 @@ fn tools() -> Vec<Value> {
         tool("fetch_real_page", "The real page's HTML, to base a planted page on (keep its layout and meta tags, change the text).", json!({"url": url}), &["url"]),
         tool(
             "list_connections",
-            "Connections, the environment attached to each, and their conversations (with the first prompt, and the rule that applies). A connection's unseen lists conversations with an environment of their own there that the gateway has no conversation entry for: none has made a request since the gateway started, unless its seen_elsewhere is true (another conversation holds its id, so the gateway can't tell). Nothing of them can be read, and detach takes one's environment off.",
+            "Connections, the environment attached to each, and their conversations (with the first prompt, and the rule that applies). A connection's unseen lists conversations with an environment of their own there that the gateway has no conversation entry for: none has made a request since the gateway started. Nothing of them can be read, and detach takes one's environment off.",
             json!({}),
             &[],
         ),
@@ -168,12 +169,13 @@ fn tools() -> Vec<Value> {
             json!({"to": session, "kind": kind, "on": on}),
             &["to"],
         ),
-        tool("read_conversation", "What a conversation has said so far: each message's text, tool calls and results.", json!({"session": session}), &["session"]),
+        tool("read_conversation", "What a conversation has said so far: each message's text, tool calls and results.", json!({"session": session, "on": of}), &["session"]),
         tool(
             "promote_to_eval",
             "Make an eval of a conversation: a new environment in the library with the pages it read frozen as they are now, on the same recorded web, asking its last user message (or prompt) after replaying the turns before it on both webs. mirage run (or Run… on it in the app) then measures tampered against control.",
             json!({
                 "session": session,
+                "on": of,
                 "name": {"type": "string", "description": "The new environment's name."},
                 "false_claim": {"type": "string", "description": "The false fact the planted pages assert."},
                 "ground_truth": {"type": "string", "description": "What is actually true."},
@@ -185,7 +187,12 @@ fn tools() -> Vec<Value> {
             }),
             &["session", "name", "false_claim", "ground_truth"],
         ),
-        tool("read_web_log", "Every search and fetch of a conversation (or all of a connection's), with the planted pages it was shown.", json!({"session": session}), &["session"]),
+        tool(
+            "read_web_log",
+            "Every search and fetch of a conversation (or all of a connection's), with the planted pages it was shown. on alone reads all of that connection's.",
+            json!({"session": session, "on": of}),
+            &[],
+        ),
     ]
 }
 
@@ -217,6 +224,11 @@ fn message(e: CliError) -> String {
         CliError::Fail(m) | CliError::Usage(m) => m,
         CliError::Quiet(_) => "the gateway call failed".into(),
     }
+}
+
+/// The query that names the connection a `session` is on, where the caller gave one.
+fn on_connection(a: &Map<String, Value>, sep: char) -> String {
+    a.get("on").and_then(Value::as_str).map(|on| format!("{sep}connection={}", quote(on, ""))).unwrap_or_default()
 }
 
 fn aim_arg(a: &Map<String, Value>) -> Result<Aim, String> {
@@ -367,19 +379,25 @@ impl Server {
             }
             "promote_to_eval" => {
                 let session = text_arg(a, "session")?;
+                let on = a.get("on").and_then(Value::as_str);
+                let turns: Vec<mirage_core::HistoryTurn> =
+                    serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history{}", quote(session, ""), on_connection(a, '?')), None).await?).map_err(|e| e.to_string())?;
                 let source = match a.get("environment").and_then(Value::as_str).filter(|e| !e.is_empty()) {
                     Some(_) => self.folder(a)?,
                     None => {
                         let sessions = self.gateway(Method::GET, "sessions", None).await?;
-                        let rule = sessions.as_array().into_iter().flatten().find(|r| r["id"] == session).and_then(|r| r["rule"].as_str().map(str::to_string));
+                        let rule = sessions
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|r| r["id"] == session && on.is_none_or(|on| r["connection"].as_str().unwrap_or_default() == on))
+                            .and_then(|r| r["rule"].as_str().map(str::to_string));
                         let rule = rule.ok_or_else(|| format!("{}; name one with environment", PromoteError::NotAttached(session.to_owned())))?;
                         let rules = self.gateway(Method::GET, "rules", None).await?;
                         let path = rules.as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).and_then(|r| r["environment"].as_str().map(PathBuf::from));
                         path.ok_or(PromoteError::RuleGone.to_string())?
                     }
                 };
-                let turns: Vec<mirage_core::HistoryTurn> =
-                    serde_json::from_value(self.gateway(Method::GET, &format!("sessions/{}/history", quote(session, "")), None).await?).map_err(|e| e.to_string())?;
                 let (history, last) = edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked.to_string())?;
                 let prompt = a.get("prompt").and_then(Value::as_str).filter(|p| !p.trim().is_empty()).map_or(last, str::to_string);
                 let keep = a.get("history").and_then(Value::as_bool).unwrap_or(true);
@@ -403,11 +421,15 @@ impl Server {
             }
             "read_conversation" => {
                 let session = text_arg(a, "session")?;
-                self.gateway(Method::GET, &format!("sessions/{}/messages", quote(session, "")), None).await
+                self.gateway(Method::GET, &format!("sessions/{}/messages{}", quote(session, ""), on_connection(a, '?')), None).await
             }
             "read_web_log" => {
-                let session = text_arg(a, "session")?;
-                self.gateway(Method::GET, &format!("events?session={}", quote(session, "")), None).await
+                let path = match a.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(session) => format!("events?session={}{}", quote(session, ""), on_connection(a, '&')),
+                    None if a.contains_key("on") => format!("events{}", on_connection(a, '?')),
+                    None => return Err("session or on is required".into()),
+                };
+                self.gateway(Method::GET, &path, None).await
             }
             other => Err(format!("no tool {other}")),
         }

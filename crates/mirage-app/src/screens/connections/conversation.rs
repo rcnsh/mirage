@@ -153,8 +153,7 @@ fn client_line(x: &Conversation) -> String {
     if x.client.is_empty() { client_of(x).to_owned() } else { format!("{} · {}", client_of(x), x.client) }
 }
 
-/// The gateway keeps one row per conversation id: with none under the id, this conversation hasn't
-/// made a request; with another conversation's, the gateway can't tell whether it has.
+/// A conversation with an environment of its own that hasn't made a request since the gateway started.
 struct Unseen {
     title: &'static str,
     note: &'static str,
@@ -163,29 +162,15 @@ struct Unseen {
 
 impl Unseen {
     fn of(x: &UnseenConversation) -> Unseen {
-        let placed = x.connection.is_some();
-        match (x.seen_elsewhere, placed) {
-            (true, true) => Unseen {
-                title: "Shares its id with a listed conversation",
-                note: "its requests can't be told from that conversation's",
-                why: "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it on this connection. You can detach it here; it can't be changed from here.",
-            },
-            (true, false) => Unseen {
-                title: "Shares its id with a listed conversation",
-                note: "its requests can't be told from that conversation's",
-                why: "A conversation with the same id is already listed, and the gateway keeps one conversation per id, so it can't tell whether this one has made a request, and has no transcript or web log for it. Its environment is still attached to it, on whichever connection its next request comes from. You can detach it here; it can't be changed from here.",
-            },
-            (false, true) => Unseen {
-                title: "Not seen since the gateway started",
-                note: "no request since the gateway started",
-                why: "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again.",
-            },
-            (false, false) => Unseen {
-                title: "Not seen since the gateway started",
-                note: "no request since the gateway started",
-                why: "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request, whichever connection that comes from. You can detach it here, and change it once the conversation is seen again.",
-            },
-        }
+        let why = match x.connection {
+            Some(_) => {
+                "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again."
+            }
+            None => {
+                "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request, whichever connection that comes from. You can detach it here, and change it once the conversation is seen again."
+            }
+        };
+        Unseen { title: "Not seen since the gateway started", note: "no request since the gateway started", why }
     }
 }
 

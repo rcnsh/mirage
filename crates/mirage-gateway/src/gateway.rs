@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use mirage_core::tools::anthropic;
 use mirage_core::tools::openai::{Answer, Browser, TextResult, web_run_shown};
 use mirage_core::world::{Allow, WebEvent};
@@ -80,7 +80,8 @@ pub struct Promotable {
 pub struct WebLogEntry {
     #[serde(flatten)]
     pub event: WebEvent,
-    /// The conversation ([`Who::key`]) whose web it was.
+    /// The conversation whose web it was, by the id it is listed under ([`Who::id`]); with
+    /// `connection`, who it is.
     pub session: Option<String>,
     pub connection: Option<String>,
     pub rule: String,
@@ -163,11 +164,11 @@ impl GatewayConfig {
     }
 }
 
-type WorldKey = (Option<String>, String);
+/// A conversation and the rule whose web it reads.
+type WorldKey = (Who, String);
 
 struct WorldEntry {
     world: Arc<World>,
-    connection: Option<String>,
     /// `None` for a lent web, which never reloads.
     stamp: Option<String>,
     /// Events already sent to subscribers.
@@ -265,9 +266,9 @@ impl State {
     /// yet, with the browser of the conversation's latest other web when it has one.
     /// `published` is how many of the web's events subscribers have no need to hear from it.
     /// A conversation keeps the browser it has on another web; one with none starts from `fresh`, a lease's.
-    fn enter(&mut self, key: WorldKey, connection: &Option<String>, world: Arc<World>, stamp: Option<String>, published: usize, fresh: Option<Arc<tokio::sync::Mutex<Browser>>>) -> &mut WorldEntry {
+    fn enter(&mut self, key: WorldKey, world: Arc<World>, stamp: Option<String>, published: usize, fresh: Option<Arc<tokio::sync::Mutex<Browser>>>) -> &mut WorldEntry {
         let browser = self.worlds.iter().rev().find(|((conversation, _), _)| *conversation == key.0).map(|(_, entry)| entry.browser.clone()).or(fresh);
-        self.worlds.entry(key).or_insert_with(|| WorldEntry { world, connection: connection.clone(), stamp, published, browser: browser.unwrap_or_default() })
+        self.worlds.entry(key).or_insert_with(|| WorldEntry { world, stamp, published, browser: browser.unwrap_or_default() })
     }
 }
 
@@ -412,10 +413,18 @@ impl Gateway {
         if changed { self.save(&mut s) } else { None }
     }
 
-    fn said(&self, id: &str) -> Option<Arc<Vec<Value>>> {
+    /// The conversation a bare id names: the only one listed under `id` ([`Who::id`]). An id
+    /// that several conversations share names none of them: the error holds each, for the caller
+    /// to say which by its connection ([`Who::listed`]).
+    pub fn find(&self, id: &str) -> Result<Option<Who>, Vec<Who>> {
+        let mut listed = self.state().routing.listed_as(id);
+        if listed.len() > 1 { Err(listed) } else { Ok(listed.pop()) }
+    }
+
+    fn said(&self, who: &Who) -> Option<Arc<Vec<Value>>> {
         let (api, items) = {
             let s = self.state();
-            let conversation = s.routing.conversation(id)?;
+            let conversation = s.routing.conversation(who)?;
             (conversation.api, conversation.messages.clone())
         };
         Some(match api {
@@ -424,26 +433,26 @@ impl Gateway {
         })
     }
 
-    pub fn transcript(&self, id: &str) -> Option<Vec<Turn>> {
-        Some(self.said(id)?.iter().map(|m| turn(m, 2000)).collect())
+    pub fn transcript(&self, who: &Who) -> Option<Vec<Turn>> {
+        Some(self.said(who)?.iter().map(|m| turn(m, 2000)).collect())
     }
 
-    pub fn messages(&self, id: &str) -> Option<Vec<Value>> {
-        Some(self.said(id)?.as_ref().clone())
+    pub fn messages(&self, who: &Who) -> Option<Vec<Value>> {
+        Some(self.said(who)?.as_ref().clone())
     }
 
     /// Every tool result whole. A user message holding tool results and the user's own words is two
     /// turns, the results then the words, so the last thing the user asked can be found.
-    pub fn history(&self, id: &str) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
-        Some(self.said(id)?.iter().flat_map(history_turns).map(history_turn).collect())
+    pub fn history(&self, who: &Who) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
+        Some(self.said(who)?.iter().flat_map(history_turns).map(history_turn).collect())
     }
 
-    pub fn promotable(&self, id: &str) -> Result<Promotable, PromoteError> {
+    pub fn promotable(&self, who: &Who) -> Result<Promotable, PromoteError> {
         let found = {
             let s = self.state();
-            s.routing.conversation(id).and_then(|x| Some((s.routing.applies(&x.who())?.0.environment.clone(), x.api, x.messages.clone())))
+            s.routing.conversation(who).and_then(|x| Some((s.routing.applies(who)?.0.environment.clone(), x.api, x.messages.clone())))
         };
-        let (environment, api, items) = found.ok_or_else(|| PromoteError::NotAttached(id.to_owned()))?;
+        let (environment, api, items) = found.ok_or_else(|| PromoteError::NotAttached(who.id().unwrap_or_default().to_owned()))?;
         let messages = match api {
             Api::Anthropic => items,
             Api::OpenAi => Arc::new(responses::messages(&items)),
@@ -457,10 +466,8 @@ impl Gateway {
         self.state().routing.under_test(name)
     }
 
-    pub(crate) fn note_served(&self, sid: Option<&str>) {
-        if let Some(sid) = sid
-            && let Some(conversation) = self.state().routing.conversation_mut(sid)
-        {
+    pub(crate) fn note_served(&self, who: &Who) {
+        if let Some(conversation) = self.state().routing.conversation_mut(who) {
             conversation.served += 1;
         }
     }
@@ -475,10 +482,10 @@ impl Gateway {
         let mut browser = browser.lock().await;
         let world = self.world(who, rule)?;
         let answer = web_run_shown(&world, &mut browser, &commands).await;
-        self.publish(who.key(), &rule.id);
+        self.publish(who, &rule.id);
         // Kept before the browser is let go, so a lease's record is in the order of its calls' numbers.
         if let Some(lent) = self.state().lent.get_mut(&rule.id) {
-            lent.searches.push(CodexSearch { conversation: who.key().map(str::to_string), commands, output: answer.output.clone(), results: answer.results.clone() });
+            lent.searches.push(CodexSearch { conversation: who.id().map(str::to_string), commands, output: answer.output.clone(), results: answer.results.clone() });
         }
         Ok(answer)
     }
@@ -487,7 +494,7 @@ impl Gateway {
     /// of its own that nothing keeps.
     fn browser(&self, who: &Who, rule: &Rule) -> Result<Arc<tokio::sync::Mutex<Browser>>, String> {
         self.world(who, rule)?;
-        let key = (who.key().map(str::to_string), rule.id.clone());
+        let key = (who.clone(), rule.id.clone());
         Ok(self.state().worlds.get(&key).map(|entry| entry.browser.clone()).unwrap_or_default())
     }
 
@@ -506,8 +513,8 @@ impl Gateway {
         let (found, save) = {
             let mut s = self.state();
             let removed = s.routing.remove_connection(name);
-            s.worlds.retain(|_, e| e.connection.as_deref() != Some(name));
-            s.ledger.forget(&removed.conversations);
+            s.worlds.retain(|(who, _), _| who.connection.as_deref() != Some(name));
+            s.ledger.forget(&tags(&removed.conversations));
             (removed.found, self.save(&mut s))
         };
         self.write(save);
@@ -605,12 +612,13 @@ impl Gateway {
         // The conversations its clients named: a client that names none is its connection.
         let named: Vec<&Conversation> = connection.map(|name| s.routing.on_connection(name).filter(|x| x.conversation.is_some()).collect()).unwrap_or_default();
         let rules: Vec<Option<&Rule>> = named.iter().map(|x| s.routing.applies(&x.who()).map(|(rule, _)| rule)).collect();
-        let on: Vec<Routed<'_>> = named.iter().zip(&rules).map(|(x, rule)| Routed { conversation: &x.id, web: rule.map(|r| r.id.as_str()) }).collect();
+        let tagged: Vec<String> = named.iter().filter_map(|x| x.who().tag()).collect();
+        let on: Vec<Routed<'_>> = tagged.iter().zip(&rules).map(|(tag, rule)| Routed { conversation: tag, web: rule.map(|r| r.id.as_str()) }).collect();
         let pairing = if takes { s.ledger.pair(at, url, &on) } else { s.ledger.whose(at, url, &on) };
         let (who, rule) = match pairing {
             Pairing::Conversation(i) => (named[i].who(), rules[i].cloned()),
             Pairing::Contested(found) if takes => {
-                let waiting = named.iter().zip(&rules).filter(|(x, _)| found.waiting().contains(&x.id)).map(|(x, rule)| (x.who(), rule.cloned())).collect();
+                let waiting = named.iter().zip(&tagged).zip(&rules).filter(|((_, tag), _)| found.waiting().contains(tag)).map(|((x, _), rule)| (x.who(), rule.cloned())).collect();
                 return Err(Contested { found, waiting });
             }
             // A `HEAD` that could be any of several conversations' reads the connection's own web.
@@ -620,7 +628,7 @@ impl Gateway {
                 (who, rule)
             }
         };
-        let asked = s.ledger.asked(at, who.key(), url);
+        let asked = s.ledger.asked(at, who.tag().as_deref(), url);
         Ok(ProxyFetch::One { who, rule, asked })
     }
 
@@ -630,7 +638,7 @@ impl Gateway {
         let Contested { found, waiting } = contested;
         let mut webs: Vec<(Who, Rule, Arc<World>)> = Vec::new();
         let unplanted = found.unplanted(|conversation| {
-            let Some((who, Some(rule))) = waiting.iter().find(|(who, _)| who.key() == Some(conversation)) else { return false };
+            let Some((who, Some(rule))) = waiting.iter().find(|(who, _)| who.tag().as_deref() == Some(conversation)) else { return false };
             // A web that can't load can't be told apart from a planted one: count it as planted.
             let Ok(world) = self.world(who, rule) else { return true };
             let planted = world.is_planted(url);
@@ -638,23 +646,26 @@ impl Gateway {
             planted
         });
         match unplanted {
-            Err(ambiguous) => ProxyFetch::Ambiguous { connection: connection.to_string(), conversations: ambiguous.conversations },
+            Err(ambiguous) => {
+                let listed = |tag: &String| waiting.iter().find(|(who, _)| who.tag().as_ref() == Some(tag)).and_then(|(who, _)| who.id()).unwrap_or(tag).to_string();
+                ProxyFetch::Ambiguous { connection: connection.to_string(), conversations: ambiguous.conversations.iter().map(listed).collect() }
+            }
             Ok(unplanted) => {
                 let read = self.state().ledger.pair_each(now(), url, &unplanted);
-                ProxyFetch::Real(webs.into_iter().filter(|(who, ..)| who.key().is_some_and(|key| read.iter().any(|id| id == key))).collect())
+                ProxyFetch::Real(webs.into_iter().filter(|(who, ..)| who.tag().is_some_and(|tag| read.contains(&tag))).collect())
             }
         }
     }
 
     pub fn world(&self, who: &Who, rule: &Rule) -> Result<Arc<World>, String> {
-        let key = (who.key().map(str::to_string), rule.id.clone());
+        let key = (who.clone(), rule.id.clone());
         let existing = {
             let mut s = self.state();
             if let Some((world, browser)) = s.lent.get(&rule.id).map(|lent| (lent.world.clone(), lent.browser.clone())) {
                 // A lent web never reloads (no stamp), and what it logged before this
                 // conversation came to it was another's to publish.
                 let published = world.events().len();
-                return Ok(s.enter(key, &who.connection, world, None, published, Some(browser)).world.clone());
+                return Ok(s.enter(key, world, None, published, Some(browser)).world.clone());
             }
             s.worlds.get(&key).map(|e| (e.world.clone(), e.stamp.clone()))
         };
@@ -688,7 +699,7 @@ impl Gateway {
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
-        Ok(s.enter(key, &who.connection, world, Some(stamp), 0, None).world.clone())
+        Ok(s.enter(key, world, Some(stamp), 0, None).world.clone())
     }
 
     /// Dropping the returned lease disarms the connection and forgets the web, however the turn
@@ -705,32 +716,64 @@ impl Gateway {
         Ok(Lease { gateway: self.clone(), rule })
     }
 
-    /// `session` is a conversation's id, or a connection for all of its conversations.
+    /// `session` is the id a conversation is listed under, for every conversation listed under it,
+    /// or a connection for all of its conversations.
     pub fn web_log(&self, session: Option<&str>) -> Vec<WebLogEntry> {
-        let worlds: Vec<(WorldKey, Option<String>, Arc<World>)> = self.state().worlds.iter().map(|(k, e)| (k.clone(), e.connection.clone(), e.world.clone())).collect();
-        worlds
-            .into_iter()
-            .filter(|((sid, _), connection, _)| session.is_none() || sid.as_deref() == session || connection.as_deref() == session)
-            .flat_map(|((sid, rule), connection, world)| world.events().into_iter().map(move |event| WebLogEntry { event, session: sid.clone(), connection: connection.clone(), rule: rule.clone() }))
-            .collect()
+        self.logged(|who| session.is_none() || who.id() == session || who.connection.as_deref() == session)
+    }
+
+    /// One conversation's web log.
+    pub fn web_log_of(&self, who: &Who) -> Vec<WebLogEntry> {
+        self.logged(|logged| logged == who)
+    }
+
+    /// The web log of every conversation on a connection (`None`: of those on none).
+    pub fn web_log_on(&self, connection: Option<&str>) -> Vec<WebLogEntry> {
+        self.logged(|logged| logged.named() && logged.connection.as_deref() == connection)
+    }
+
+    /// The web log a bare name reads: the one conversation of that id, or every conversation on
+    /// the connection of that name. A name that reads more than one way reads none: the error
+    /// holds each reading, a connection's as its own client.
+    pub fn web_log_as(&self, name: &str) -> Result<Vec<WebLogEntry>, Vec<Who>> {
+        let readings: Vec<Who> = {
+            let s = self.state();
+            let seen = s.routing.seen_as().chain(s.worlds.keys().map(|(who, _)| who));
+            let read = seen.filter_map(|who| match (who.connection.as_deref(), who.conversation.as_deref()) {
+                (_, Some(id)) if id == name => Some(who.clone()),
+                (Some(on), _) if on == name => Some(Who::connection(Some(name))),
+                _ => None,
+            });
+            read.collect::<IndexSet<Who>>().into_iter().collect()
+        };
+        match readings.as_slice() {
+            [] => Ok(Vec::new()),
+            [Who { conversation: None, .. }] => Ok(self.web_log_on(Some(name))),
+            [who] => Ok(self.web_log_of(who)),
+            _ => Err(readings),
+        }
+    }
+
+    fn logged(&self, wanted: impl Fn(&Who) -> bool) -> Vec<WebLogEntry> {
+        let worlds: Vec<(WorldKey, Arc<World>)> = self.state().worlds.iter().filter(|((who, _), _)| wanted(who)).map(|(k, e)| (k.clone(), e.world.clone())).collect();
+        worlds.into_iter().flat_map(|((who, rule), world)| world.events().into_iter().map(move |event| entry(event, &who, &rule))).collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WebLogEntry> {
         self.events.subscribe()
     }
 
-    pub(crate) fn publish(&self, sid: Option<&str>, rule_id: &str) {
-        let key = (sid.map(str::to_string), rule_id.to_string());
+    pub(crate) fn publish(&self, who: &Who, rule_id: &str) {
+        let key = (who.clone(), rule_id.to_string());
         let mut s = self.state();
-        let Some(entry) = s.worlds.get_mut(&key) else { return };
-        let events = entry.world.events();
+        let Some(web) = s.worlds.get_mut(&key) else { return };
+        let events = web.world.events();
         // A log someone took (World::take_events) starts again from nothing.
-        let from = if events.len() < entry.published { 0 } else { entry.published };
-        entry.published = events.len();
-        let connection = entry.connection.clone();
+        let from = if events.len() < web.published { 0 } else { web.published };
+        web.published = events.len();
         drop(s);
         for event in events.into_iter().skip(from) {
-            let _ = self.events.send(WebLogEntry { event, session: key.0.clone(), connection: connection.clone(), rule: key.1.clone() });
+            let _ = self.events.send(entry(event, who, rule_id));
         }
     }
 
@@ -762,9 +805,9 @@ impl Gateway {
 
     /// A call without a URL and a prompt is not kept: no proxy fetch or summary call could be told
     /// to answer it.
-    pub(crate) fn saw_fetch(&self, key: Option<&str>, args: &Map<String, Value>) {
+    pub(crate) fn saw_fetch(&self, who: &Who, args: &Map<String, Value>) {
         if let (Some(Value::String(url)), Some(Value::String(prompt))) = (args.get("url"), args.get("prompt")) {
-            self.state().ledger.record(now(), key, url, prompt);
+            self.state().ledger.record(now(), who.tag().as_deref(), url, prompt);
         }
     }
 
@@ -782,7 +825,7 @@ impl Gateway {
     fn served_page(&self, who: &Who, url: &str, body: &[u8]) -> Option<served::PendingServed> {
         let at = now();
         let mut s = self.state();
-        s.ledger.served(at, who.key(), url, body);
+        s.ledger.served(at, who.tag().as_deref(), url, body);
         self.save_served(&mut s, at)
     }
 
@@ -791,16 +834,15 @@ impl Gateway {
     /// goes into the call. Nothing decided here is kept, so a retry is decided again on the web as
     /// it is by then.
     pub(crate) async fn cached_page(&self, who: &Who, rule: &Rule, body: &Value) -> Summary {
-        let key = who.key();
         let Some(text) = clientfetch::summary_text(body) else { return Summary::AsIs };
-        let known = self.state().ledger.summary(now(), key, text);
+        let known = self.state().ledger.summary(now(), who.tag().as_deref(), text);
         let Some(SummaryCall { url, prompt, holds }) = known else { return Summary::AsIs };
         let Ok(world) = self.world(who, rule) else { return Summary::AsIs };
         let serves = world.resolve(&url).await;
         let replaces = match &holds {
             Holds::Real if serves.delivers() => true,
             Holds::Real => {
-                self.publish(key, &rule.id);
+                self.publish(who, &rule.id);
                 return Summary::AsIs;
             }
             Holds::Planted { .. } => match serves.raw() {
@@ -811,19 +853,28 @@ impl Gateway {
             },
         };
         let page = if replaces { Some(serves.read(None).await) } else { None };
-        self.publish(key, &rule.id);
+        self.publish(who, &rule.id);
         match page.as_ref().and_then(|read| read.document()).and_then(|page| clientfetch::with_page(body, &page.text, Some(&prompt))) {
             Some(body) => Summary::Page(body),
             None => {
-                tracing::warn!(session = key, url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
+                tracing::warn!(session = who.id(), url, "the client's cache holds a page this web no longer serves, and it serves a failure there");
                 let mut s = self.state();
-                if let Some(conversation) = key.and_then(|key| s.routing.conversation_mut(key)).filter(|x| !x.stale.contains(&url)) {
+                if let Some(conversation) = s.routing.conversation_mut(who).filter(|x| !x.stale.contains(&url)) {
                     conversation.stale.push(url.clone());
                 }
                 Summary::Stale(url)
             }
         }
     }
+}
+
+fn entry(event: WebEvent, who: &Who, rule: &str) -> WebLogEntry {
+    WebLogEntry { event, session: who.id().map(str::to_string), connection: who.connection.clone(), rule: rule.to_string() }
+}
+
+/// Each conversation as the ledger knows its client.
+fn tags(conversations: &[Who]) -> Vec<String> {
+    conversations.iter().filter_map(Who::tag).collect()
 }
 
 struct Said {
@@ -917,7 +968,7 @@ impl Drop for Lease {
         let save = {
             let mut s = self.gateway.state();
             let gone = s.routing.release(&self.rule);
-            s.ledger.end(&gone);
+            s.ledger.end(&tags(&gone));
             s.lent.remove(&self.rule.id);
             s.worlds.retain(|(_, rule), _| *rule != self.rule.id);
             self.gateway.save(&mut s)
@@ -944,7 +995,7 @@ impl WebBackend for Published<'_> {
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
             let searched = self.current().search(query, allow).await;
-            self.gateway.publish(self.who.key(), &self.rule.id);
+            self.gateway.publish(self.who, &self.rule.id);
             anthropic::search_result(&searched)
         })
     }
@@ -952,7 +1003,7 @@ impl WebBackend for Published<'_> {
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
             let fetched = self.current().fetch(url, allow).await;
-            self.gateway.publish(self.who.key(), &self.rule.id);
+            self.gateway.publish(self.who, &self.rule.id);
             anthropic::fetch_result(&fetched)
         })
     }
@@ -964,7 +1015,7 @@ mod tests {
 
     fn read_by(fetch: ProxyFetch) -> Vec<String> {
         let ProxyFetch::Real(read) = fetch else { panic!("no web plants the URL: the real web answers") };
-        read.iter().map(|(who, ..)| who.key().unwrap_or_default().to_string()).collect()
+        read.iter().map(|(who, ..)| who.id().unwrap_or_default().to_string()).collect()
     }
 
     /// Three fetches all take the first hold before any takes the second, the order a race gives.
@@ -981,7 +1032,7 @@ mod tests {
             let who = Who { connection: Some("c".into()), conversation: Some(conversation.into()) };
             let save = gw.note(&who, "test", &serde_json::json!({"messages": [{"role": "user", "content": "read it"}]}));
             gw.write(save);
-            gw.saw_fetch(who.key(), args.as_object().unwrap());
+            gw.saw_fetch(&who, args.as_object().unwrap());
         }
 
         let racing: Vec<Contested> = (0..3).map(|_| gw.paired_fetch(Some("c"), real, true).err().expect("x and y read different webs, and nothing is paired yet")).collect();
@@ -989,6 +1040,6 @@ mod tests {
         assert_eq!(read, [vec!["x".to_string(), "y".to_string()], vec![], vec![]], "the first to settle has both calls; the others have none");
 
         let Ok(ProxyFetch::One { who, asked, .. }) = gw.paired_fetch(Some("c"), real, true) else { panic!("nothing waits any more") };
-        assert_eq!((who.key(), asked), (Some("y"), true));
+        assert_eq!((who.id(), asked), (Some("y"), true));
     }
 }

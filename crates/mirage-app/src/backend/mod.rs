@@ -1065,11 +1065,14 @@ mod tests {
         let recall = mirage_core::testing::recall();
         let b = with_recall(home.path(), repo.path(), &recall, Outside { listen: Listen::Ports, ..offline() });
         let port = serve(&b);
-        let ask = |eval: &str, history: bool| b.promote("sess", eval, "the false claim", "the truth", history);
+        let ask = |eval: &str, history: bool| b.promote("sess", Some("sess"), eval, "the false claim", "the truth", history);
         assert_eq!(ask("early", true).unwrap_err(), "no environment is attached to sess");
         // The upstream is down; the gateway notes the request first.
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "is it true?"}]}).to_string();
         http(port, "POST", "/v1/messages", &[("x-mirage-session", "sess")], &body);
+        // A client can't split its connection's row in two by naming its conversation after it.
+        http(port, "POST", "/v1/messages", &[("x-mirage-session", "sess"), ("x-claude-code-session-id", "sess")], &body);
+        assert_eq!((b.transcript("sess", Some("sess")).map(|t| t.len()), b.events_for("sess", Some("sess")).map(|e| e.len())), (Ok(3), Ok(0)));
         b.arm(recall.path().to_str().unwrap(), Variant::Tampered, &connection("sess")).unwrap();
         assert_eq!(ask("from-chat", true).unwrap(), "from-chat");
         let made = load_environment(recall.root().join("from-chat")).unwrap();
@@ -1087,7 +1090,7 @@ mod tests {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let b = with_recall(home.path(), repo.path(), &recall, offline());
-        let ask = |b: &Backend| b.promote("sess", "made", "the false claim", "the truth", true);
+        let ask = |b: &Backend| b.promote("sess", Some("sess"), "made", "the false claim", "the truth", true);
         assert!(ask(&b).unwrap_err().contains("isn't running"), "paused");
         b.start_gateway().unwrap();
         assert_eq!(ask(&b).unwrap_err(), "no environment is attached to sess");

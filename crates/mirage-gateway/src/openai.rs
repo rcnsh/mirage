@@ -134,11 +134,11 @@ async fn search(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {
     };
     match gw.codex_search(&who, &rule, &body).await {
         Ok(answer) => {
-            gw.note_served(who.key());
+            gw.note_served(&who);
             json_response(200, &json!({"output": answer.output, "results": answer.results}))
         }
         Err(e) => {
-            tracing::error!(session = who.key(), rule = %rule.id, environment = %rule.environment, "a search under a rule couldn't be answered from its web: {e}");
+            tracing::error!(session = who.id(), rule = %rule.id, environment = %rule.environment, "a search under a rule couldn't be answered from its web: {e}");
             error(Api::OpenAi, 500, SEARCH_FAILED)
         }
     }

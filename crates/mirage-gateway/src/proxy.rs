@@ -68,7 +68,7 @@ impl Gateway {
         tokio::spawn(async move {
             let _pending = pending;
             world.observe(&url).await;
-            gateway.publish(who.key(), &rule_id);
+            gateway.publish(&who, &rule_id);
         });
     }
 
@@ -96,7 +96,6 @@ impl Gateway {
                 return Some(ProxyReply { status: 503, content_type: "text/plain".into(), body, content_length });
             }
         };
-        let session = who.key();
         let world = match self.world(&who, &rule) {
             Ok(w) => w,
             Err(e) => {
@@ -106,14 +105,14 @@ impl Gateway {
             }
         };
         let page = AssertUnwindSafe(world.raw_page(url, get)).catch_unwind().await;
-        self.publish(session, &rule.id);
+        self.publish(&who, &rule.id);
         let page = match page {
             Ok(Some(page)) => page,
             // A run's web serves every page from the recorded web. It is no planted page, so
             // nothing of it goes in `served.json`.
             Ok(None) if get && asked && world.serves_every_page() => {
                 let page = world.served_page(url).await;
-                self.publish(session, &rule.id);
+                self.publish(&who, &rule.id);
                 let content_length = page.body.len();
                 return Some(ProxyReply { status: page.status, content_type: page.content_type, body: page.body, content_length });
             }

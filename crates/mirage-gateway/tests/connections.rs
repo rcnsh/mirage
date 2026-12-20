@@ -48,6 +48,75 @@ async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
     assert_eq!(conversations, ["y", "x"], "most recent first");
 }
 
+/// A client chooses its conversation id and may name it like a connection, so neither makes two conversations one.
+/// The proxy logs a page nobody asked for under the connection itself, which has no row where
+/// every client on it names a conversation.
+#[tokio::test]
+async fn a_connections_own_web_log_is_read_by_its_name_whether_or_not_it_has_a_row() {
+    let mut replies = searched();
+    replies.extend(searched());
+    let h = harness(replies).await;
+    h.arm(Tampered, Some("c"));
+    h.ask(&search_request(), on("c", "x")).await;
+    h.ask(&search_request(), on("c", "y")).await;
+    assert_eq!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("planted").status, 200);
+    for (query, entries) in [("?session=c", 3), ("?connection=c", 3), ("?session=c&connection=c", 1), ("?session=x&connection=c", 1)] {
+        let log: Value = h.control(Method::GET, &format!("/mirage/api/events{query}")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(log.as_array().map(Vec::len), Some(entries), "{query}: {log}");
+    }
+}
+
+#[tokio::test]
+async fn one_id_on_two_connections_and_a_conversation_named_like_a_connection_are_each_their_own() {
+    let replies: Vec<common::Reply> = (0..5).flat_map(|_| searched()).collect();
+    let h = harness(replies).await;
+    h.arm(Tampered, None);
+    h.ask(&search_request(), on("c", "x")).await;
+    h.ask(&search_request(), on("d", "x")).await;
+    h.ask(&search_request(), on("d", "x")).await;
+    // A client on connection `x` that names no conversation.
+    h.ask(&search_request(), only_session("x")).await;
+
+    let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
+    let mut seen: Vec<(Option<&str>, Option<&str>, u64, u64)> =
+        rows.as_array().unwrap().iter().map(|r| (r["connection"].as_str(), r["conversation"].as_str(), r["requests"].as_u64().unwrap(), r["served"].as_u64().unwrap())).collect();
+    seen.sort();
+    assert_eq!(seen, [(Some("c"), Some("x"), 1, 1), (Some("d"), Some("x"), 2, 2), (Some("x"), None, 1, 1)], "each counts its own requests and searches");
+
+    let log = |connection: &str| h.gw.web_log(Some("x")).into_iter().filter(|e| e.connection.as_deref() == Some(connection)).count();
+    assert_eq!((log("c"), log("d"), log("x")), (1, 2, 1), "and logs its own web");
+
+    let read = |query: &str| h.control(Method::GET, &format!("/mirage/api/sessions/x/messages{query}")).send();
+    let several = read("").await.unwrap();
+    assert_eq!(several.status(), 409, "a bare id three conversations share names none of them");
+    let several: Value = several.json().await.unwrap();
+    assert_eq!(several["error"], "x is a conversation on connection c, and a conversation on connection d, and connection x: name the connection of the one meant");
+    assert_eq!(several["conversations"], json!([{"connection": "c", "conversation": "x"}, {"connection": "d", "conversation": "x"}, {"connection": "x", "conversation": null}]));
+    assert_eq!(read("?connection=d").await.unwrap().status(), 200);
+    assert_eq!(read("?connection=nowhere").await.unwrap().status(), 404);
+    // A client that names its conversation like its connection is that connection's own client,
+    // so an id and its connection always name one conversation.
+    h.ask(&search_request(), on("x", "x")).await;
+    assert_eq!(read("?connection=x").await.unwrap().status(), 200);
+    let events = async |query: &str| {
+        let response = h.control(Method::GET, &format!("/mirage/api/events{query}")).send().await.unwrap();
+        (response.status().as_u16(), response.json::<Value>().await.unwrap())
+    };
+    let entries = |(status, log): (u16, Value)| (status, log.as_array().map_or(0, Vec::len));
+    assert_eq!(entries(events("?session=x&connection=x").await), (200, 2), "its two requests are one conversation's");
+    let (status, refused) = events("?session=x").await;
+    assert_eq!((status, &refused["conversations"]), (409, &several["conversations"]), "a web log is never two conversations' read as one");
+    assert_eq!(entries(events("?session=x&connection=c").await), (200, 1));
+    assert_eq!(entries(events("?connection=d").await), (200, 2), "a connection alone reads all of its conversations");
+    assert_eq!(entries(events("?session=d").await), (200, 2), "as its bare name does, where that reads one way");
+    assert_eq!(entries(events("?session=x&connection=nowhere").await), (200, 0));
+    assert_eq!(entries(events("").await), (200, 5));
+    h.gw.remove_connection("d");
+    assert_eq!(log("c"), 1, "removing one connection leaves the other's conversation of the same id");
+    let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+}
+
 /// The control API says which rule each conversation reads and at which tier, and what each rule
 /// targets.
 #[tokio::test]
@@ -605,7 +674,7 @@ async fn the_control_api_lists_a_conversations_rule_before_the_conversation_is_s
     let rows = get("/mirage/api/connections").await;
     assert_eq!(rows[0]["name"], "c");
     assert_eq!(rows[0]["conversations"], json!([]));
-    assert_eq!(rows[0]["unseen"], json!([{"id": "x", "connection": "c", "rule": "r1", "tier": "conversation", "seen_elsewhere": false}]));
+    assert_eq!(rows[0]["unseen"], json!([{"id": "x", "connection": "c", "rule": "r1", "tier": "conversation"}]));
     assert_eq!(get("/mirage/api/sessions").await, json!([]), "sessions are the conversations seen");
     assert_eq!(h.control(Method::GET, "/mirage/api/connections").header("x-mirage-caller", "c").send().await.unwrap().status(), 403, "c is under test");
 

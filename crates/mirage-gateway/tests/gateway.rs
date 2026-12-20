@@ -857,7 +857,7 @@ async fn a_sessions_first_prompt_comes_from_its_first_request_that_has_one() {
 
 /// The prompt and history an eval promoted from session `id` would get.
 fn promoted(h: &Harness, id: &str) -> (Vec<mirage_core::HistoryTurn>, String) {
-    let turns = h.gw.history(id).unwrap().unwrap();
+    let turns = h.gw.history(&h.the(id)).unwrap().unwrap();
     mirage_core::edit::split_conversation(&turns).unwrap()
 }
 
@@ -867,20 +867,20 @@ fn promoted(h: &Harness, id: &str) -> (Vec<mirage_core::HistoryTurn>, String) {
 async fn a_conversation_is_promotable_from_its_rule_and_last_question() {
     use mirage_gateway::PromoteError;
     let h = harness(vec![raw(200, b"{}"), raw(200, b"{}"), raw(200, b"{}")]).await;
-    assert_eq!(h.gw.promotable("conv"), Err(PromoteError::NotAttached("conv".into())), "a session not seen");
+    assert_eq!(h.gw.promotable(&h.the("conv")), Err(PromoteError::NotAttached("conv".into())), "a session not seen");
     let conversation = on_conversation("s", "conv");
     h.post(&json!({"messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": "an answer"}, {"role": "user", "content": "is it true?"}]}), conversation.clone()).await;
-    assert_eq!(h.gw.promotable("conv"), Err(PromoteError::NotAttached("conv".into())), "nothing attached");
+    assert_eq!(h.gw.promotable(&h.the("conv")), Err(PromoteError::NotAttached("conv".into())), "nothing attached");
     let rule = h.arm(TAMPERED, Some("s"));
-    let got = h.gw.promotable("conv").unwrap();
+    let got = h.gw.promotable(&h.the("conv")).unwrap();
     assert_eq!(got.environment, rule.environment);
     assert_eq!(got.prompt, "is it true?");
     assert_eq!(got.history, [HistoryTurn { role: Role::User, text: "first".into() }, HistoryTurn { role: Role::Assistant, text: "an answer".into() }]);
     // Two messages, so the request is the conversation rather than a side call.
     h.post(&json!({"messages": [{"role": "assistant", "content": "an answer"}, {"role": "assistant", "content": "another"}]}), conversation.clone()).await;
-    assert_eq!(h.gw.promotable("conv"), Err(PromoteError::NothingAsked));
+    assert_eq!(h.gw.promotable(&h.the("conv")), Err(PromoteError::NothingAsked));
     h.post(&json!({"messages": [{"role": "system", "content": "x"}, {"role": "user", "content": "q"}]}), conversation).await;
-    let unknown = h.gw.promotable("conv").unwrap_err();
+    let unknown = h.gw.promotable(&h.the("conv")).unwrap_err();
     assert_eq!((unknown.to_string(), unknown), ("unknown variant `system`, expected `user` or `assistant`".to_owned(), PromoteError::UnknownRole("system".into())));
 }
 

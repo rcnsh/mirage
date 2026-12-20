@@ -106,7 +106,7 @@ Several conversations on one connection can each read a different environment, w
 
 Connections and rules live in `~/.mirage/gateway.json` and survive a restart. If the file can't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without it; `mirage gateway status` and the app's top bar say so.
 
-**The control API** under `/mirage/api/` (rules, targets, connections, sessions, status) is what `mirage gateway`, `mirage mcp` and the app use. It needs the token in `~/.mirage/token`, sent as `X-Mirage-Token`. Names in its paths are percent-encoded.
+**The control API** under `/mirage/api/` (rules, targets, connections, sessions, status) is what `mirage gateway`, `mirage mcp` and the app use. It needs the token in `~/.mirage/token`, sent as `X-Mirage-Token`. Names in its paths are percent-encoded. A client picks its conversation's id, so two connections can each hold a conversation with the same one: `sessions/<id>/messages`, `sessions/<id>/history` and `events?session=<id>` then take `connection=NAME` (empty for one on no connection), and answer 409 with the conversations listed when the id alone names several. `events?connection=NAME` is the web log of every conversation on a connection.
 
 ## Edits and recording
 

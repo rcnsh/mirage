@@ -231,18 +231,18 @@ async fn a_codex_conversation_reads_as_its_searches_and_what_they_returned() {
     assert_eq!(history[1], json!({"role": "user", "text": QUESTION}));
     assert!(history[0]["text"].as_str().unwrap().starts_with("<environment_context>"));
     assert_eq!(history.as_array().unwrap().len(), 14);
-    assert_eq!(h.gw.history(SESSION).unwrap().unwrap()[2].role, Role::Assistant);
+    assert_eq!(h.gw.history(&h.the(SESSION)).unwrap().unwrap()[2].role, Role::Assistant);
 
     // The app draws the same messages it draws for Claude Code: Messages API blocks.
-    let messages = h.gw.messages(SESSION).unwrap();
+    let messages = h.gw.messages(&h.the(SESSION)).unwrap();
     assert_eq!(messages[1]["content"][1]["type"], "tool_use");
     assert_eq!((messages[1]["content"][1]["name"].as_str(), messages[2]["content"][0]["type"].as_str()), (Some("web.run"), Some("tool_result")));
     assert_eq!(messages[1]["content"][1]["id"], messages[2]["content"][0]["tool_use_id"]);
 
     // Promotion asks what the user asked.
-    assert!(h.gw.promotable(SESSION).is_err(), "nothing attached yet");
+    assert!(h.gw.promotable(&h.the(SESSION)).is_err(), "nothing attached yet");
     h.gw.arm_target(h.env.path(), Variant::Tampered, &Target::Connection { name: "desk".into() }).unwrap();
-    let promoted = h.gw.promotable(SESSION).unwrap();
+    let promoted = h.gw.promotable(&h.the(SESSION)).unwrap();
     assert!(promoted.prompt.ends_with(QUESTION) && promoted.history.is_empty(), "{promoted:?}");
 }
 
@@ -269,7 +269,7 @@ async fn a_deeply_nested_script_reads_back_as_the_exec_call_it_is() {
         assert_eq!(said.matches("[calls exec ").count(), 2, "{view}: both nested scripts stay exec calls");
         assert!(said.ends_with(r#"[calls web.run {"open":[{"ref_id":"turn0search0"}]}]"#), "{view}: a real call still reads as one: {said}");
     }
-    let messages = h.gw.messages(SESSION).unwrap();
+    let messages = h.gw.messages(&h.the(SESSION)).unwrap();
     let names: Vec<&str> = messages[1]["content"].as_array().unwrap().iter().map(|block| block["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["exec", "exec", "web.run"]);
 }
@@ -279,7 +279,7 @@ async fn a_side_request_and_a_search_never_replace_the_conversation() {
     let b = both(vec![], vec![ok(), ok(), ok(), ok()]).await;
     let h = &b.h;
     send_turn(h).await;
-    let before = h.gw.transcript(SESSION).unwrap();
+    let before = h.gw.transcript(&h.the(SESSION)).unwrap();
 
     let turn = &codex()["responses"];
     let mut side = pairs(&turn["headers"]);
@@ -287,14 +287,14 @@ async fn a_side_request_and_a_search_never_replace_the_conversation() {
     let summary = json!({"model": "gpt-6-luna", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize the conversation so far."}]}]});
     h.post_raw("/c/desk/openai/v1/responses", summary.to_string().into_bytes(), Some(side)).await;
     send_search(h).await;
-    assert_eq!(h.gw.transcript(SESSION).unwrap(), before);
+    assert_eq!(h.gw.transcript(&h.the(SESSION)).unwrap(), before);
     let row = h.gw.conversations().into_iter().find(|x| x.conversation.id == SESSION).unwrap();
     assert_eq!((row.conversation.requests, row.conversation.served), (3, 0), "all three are the one conversation's, and nothing is attached");
     assert_eq!(b.openai.requests().len(), 3);
 
     // A main request is the conversation as it is now.
     h.post_raw("/c/desk/openai/v1/responses", summary.to_string().into_bytes(), Some(pairs(&turn["headers"]))).await;
-    assert_eq!(h.gw.transcript(SESSION).unwrap().len(), 1);
+    assert_eq!(h.gw.transcript(&h.the(SESSION)).unwrap().len(), 1);
     // A connection a Codex client was the first to use is one, as any other.
     assert_eq!(h.gw.connections().iter().map(|c| (c.name.as_str(), c.saved)).collect::<Vec<_>>(), [("desk", true)]);
 }
@@ -305,7 +305,7 @@ async fn a_search_starting_a_conversation_gives_it_its_first_prompt() {
     send_search(&b.h).await;
     let row = &b.h.gw.conversations()[0].conversation;
     assert_eq!((row.id.as_str(), row.first_prompt.as_str()), (SESSION, QUESTION));
-    assert_eq!(b.h.gw.transcript(SESSION).unwrap(), [], "a search holds the latest items only: no conversation to keep");
+    assert_eq!(b.h.gw.transcript(&b.h.the(SESSION)).unwrap(), [], "a search holds the latest items only: no conversation to keep");
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn a_zstd_body_is_read_noted_and_passed_on_as_it_came() {
     assert_eq!((sent.body.as_ref(), &sent.headers["content-encoding"]), (packed.as_slice(), &HeaderValue::from_static("zstd")), "the bytes and the header that says how to read them");
     assert_eq!(zstd::decode_all(sent.body.as_ref()).unwrap(), plain);
     assert_eq!(h.gw.conversations()[0].conversation.first_prompt, QUESTION, "and the gateway read it");
-    assert_eq!(h.gw.transcript(SESSION).unwrap().len(), 13);
+    assert_eq!(h.gw.transcript(&h.the(SESSION)).unwrap().len(), 13);
 
     // So a compressed request under a rule is checked like any other.
     h.arm(Variant::Tampered, Some("desk"));
