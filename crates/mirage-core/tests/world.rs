@@ -2932,8 +2932,10 @@ async fn web_run_delivers_a_patch_that_adds_no_line_where_a_view_shows_it() {
 }
 
 /// A live web that counts what it is asked for, every page the same.
+#[cfg(unix)]
 struct CountedWeb(Mutex<usize>);
 
+#[cfg(unix)]
 impl Live for CountedWeb {
     fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         Box::pin(async { Ok(Vec::new()) })
