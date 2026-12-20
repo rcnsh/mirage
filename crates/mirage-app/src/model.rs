@@ -24,6 +24,8 @@ pub struct Chat {
     pub client_prompt: mirage_chat::ClientPrompt,
     /// None for a client's chat.
     pub profile: Option<mirage_model::Profile>,
+    /// What a chat on an endpoint read of its route when it was made.
+    pub route: Option<mirage_chat::ChatRoute>,
     pub nodes: BTreeMap<String, Node>,
     /// The environment's prompt, a draft for the first message.
     pub prompt: Option<String>,
@@ -35,7 +37,19 @@ impl TryFrom<mirage_chat::ChatView> for Chat {
     fn try_from(view: mirage_chat::ChatView) -> Result<Chat, String> {
         let c = view.chat;
         let nodes = c.nodes.into_values().map(|n| Node::read(n).map(|n| (n.id.clone(), n))).collect::<Result<_, _>>().map_err(|e| format!("chat: unexpected shape: {e}"))?;
-        Ok(Chat { id: c.id, environment: c.environment, model: c.model, engine: c.engine, title: c.title, web: c.web, client_prompt: c.client_prompt, profile: c.profile, nodes, prompt: view.prompt })
+        Ok(Chat {
+            id: c.id,
+            environment: c.environment,
+            model: c.model,
+            engine: c.engine,
+            title: c.title,
+            web: c.web,
+            client_prompt: c.client_prompt,
+            profile: c.profile,
+            route: c.route,
+            nodes,
+            prompt: view.prompt,
+        })
     }
 }
 

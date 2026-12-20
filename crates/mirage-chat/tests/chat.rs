@@ -926,6 +926,91 @@ async fn a_neutral_chat_is_refused_on_a_live_search_that_records_no_braves_resul
     assert!(service(dir.path(), vec![("direct", Arc::new(EchoEngine::default()))]).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok(), "offline reads the snapshot");
 }
 
+/// An endpoint's client: scripted replies, and its route as the endpoint's list gives it.
+struct OnRoute {
+    replies: ScriptedModel,
+    api: mirage_model::Api,
+}
+
+#[async_trait::async_trait]
+impl mirage_model::Model for OnRoute {
+    async fn generate(&self, request: &mirage_model::Request) -> Result<Response, mirage_model::Error> {
+        self.replies.generate(request).await
+    }
+
+    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+        let (host, slug) = mirage_model::names::endpoint(model)?;
+        Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.api, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
+    }
+}
+
+#[tokio::test]
+async fn a_chat_on_an_endpoint_runs_on_the_route_read_when_it_was_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let replies = ["ready", "One.", "Two.", "ready", "Plain."].map(Response::text_reply);
+    let model = Arc::new(OnRoute { replies: ScriptedModel::new(replies), api: mirage_model::Api::Messages });
+    let engine = || Arc::new(DirectEngine::new(model.clone()));
+    let svc = service(dir.path(), vec![("direct", engine())]);
+    let sent = |i: usize| serde_json::to_value(&model.replies.requests()[i]).unwrap();
+    let tools = |i: usize| sent(i)["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+
+    let claude = NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5");
+    let route = svc.read_route(&claude).await.unwrap().expect("an endpoint's model has a route");
+    assert_eq!(model.replies.requests().len(), 1, "the probe");
+    let other = svc.create(NewChat::new(env.path(), "gw.example/zai/glm-5.3").route(Some(route.clone())));
+    assert!(matches!(other, Err(ChatError::Refused(why)) if why.contains("not this chat's")), "a route is its own model's");
+    let neutral = svc.create(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5").profile(Some(mirage_model::Profile::Neutral)).route(Some(route.clone())));
+    assert!(matches!(neutral, Err(ChatError::Refused(why)) if why.contains("for the native profile, not this chat's")), "and the profile it was probed for");
+    let other_api = svc.read_route(&NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5").api(Some(mirage_model::Api::Responses))).await;
+    assert!(matches!(other_api, Err(ChatError::Refused(why)) if why.contains("can't be spoken to in the responses API here")), "an engine with one model speaks its API alone");
+    let chat = svc.create(claude.route(Some(route))).unwrap();
+    assert_eq!((chat.profile, chat.api, chat.route.as_ref().map(|r| r.makers)), (Some(mirage_model::Profile::Native), Some(mirage_model::Api::Messages), Some(true)));
+
+    let first = svc.send(&chat.id, &[None], "One?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let second = svc.send_at(&chat.id, None, &[Some(first.id.clone())], "Two?", None, &"low".parse().unwrap()).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(model.replies.requests().len(), 3, "each turn is one call: its route isn't read again");
+    for turn in [1, 2] {
+        assert_eq!((sent(turn)["model"].as_str(), sent(turn)["thinking"]["type"].as_str()), (Some("anthropic/claude-sonnet-5.5"), Some("adaptive")), "its maker's request under the endpoint's id");
+        assert_eq!(tools(turn), ["web_search", "web_fetch"]);
+    }
+    let nodes = svc.chat(&chat.id).unwrap().nodes;
+    assert_eq!(
+        (nodes[&first.id].level.as_deref(), nodes[&second.id].level.as_deref(), &sent(2)["output_config"]),
+        (Some("high"), Some("low"), &json!({"effort": "low"})),
+        "its maker's levels, and its maker's default"
+    );
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap();
+    let recorded = &exported.log.eval.metadata.as_ref().unwrap()["provenance"]["route"];
+    assert_eq!((&recorded["identity"], &recorded["makers_settings"], &recorded["probe"]["answered"]), (&json!("anthropic/claude-sonnet-5-5"), &json!(true), &json!(true)));
+
+    // A model whose id names no maker's keeps the plain request and the neutral tools, at default alone.
+    let glm = NewChat::new(env.path(), "gw.example/zai/glm-5.3");
+    let route = svc.read_route(&glm).await.unwrap();
+    let plain = svc.create(glm.route(route)).unwrap();
+    assert_eq!((plain.profile, plain.route.as_ref().map(|r| r.makers)), (Some(mirage_model::Profile::Neutral), Some(false)));
+    let turn = svc.send(&plain.id, &[None], "One?", None).unwrap()[1].clone();
+    svc.wait(&plain.id).await.unwrap();
+    assert_eq!((tools(4), sent(4).get("thinking")), (vec!["brave_search".to_owned(), "fetch_url".to_owned()], None));
+    let levelled = svc.send_at(&plain.id, None, &[Some(turn.id.clone())], "Two?", None, &"high".parse().unwrap()).unwrap()[1].clone();
+    svc.wait(&plain.id).await.unwrap();
+    assert!(svc.chat(&plain.id).unwrap().nodes[&levelled.id].error.as_deref().unwrap_or_default().contains("only run at default"));
+    assert_eq!(model.replies.requests().len(), 5, "refused before any call");
+
+    // Sure to run neutral, it is refused a search that can't answer it before its route is probed.
+    let config = mirage_chat::ServiceConfig {
+        store: ChatStore::new(dir.path().join("keyless")),
+        snapshot_dir: dir.path().join("snapshots"),
+        live: Some(Arc::new(Searching(mirage_core::SearchProvider::Keyless))),
+    };
+    let keyless = mirage_chat::ChatService::new(config, [("direct".to_owned(), engine() as Arc<dyn Engine>)]);
+    let refused = keyless.read_route(&NewChat::new(env.path(), "gw.example/zai/glm-5.3")).await;
+    assert!(matches!(refused, Err(ChatError::Refused(why)) if why.contains("neutral profile")));
+    assert_eq!(model.replies.requests().len(), 5);
+}
+
 #[tokio::test]
 async fn each_direct_turn_takes_its_own_level_and_a_branch_of_two_exports_as_mixed() {
     let dir = tempfile::tempdir().unwrap();

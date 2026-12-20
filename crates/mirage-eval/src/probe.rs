@@ -1,4 +1,4 @@
-//! An endpoint's model before a run's first call: the profile and level it settles on over its route, and the
+//! An endpoint's model before a run's or a chat's first call: the profile and level it settles on over its route, and the
 //! probe that checks the route carries them.
 
 use mirage_model::reasoning::{self, Reasoning};
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::turn::Subject;
 
-/// What a run settled for a model on an endpoint, as its log records it.
+/// What a run or a new chat settled for a model on an endpoint, as its log records it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Probed {
     pub route: Route,
@@ -27,19 +27,23 @@ impl Probed {
         self.makers.then_some(&self.route)
     }
 
-    /// As `provenance.route` records it: the id sent, the model it was read as, the API, whether the maker's
-    /// settings were sent, and the probe.
     pub fn provenance(&self) -> Value {
-        json!({
-            "host": self.route.host,
-            "slug": self.route.slug,
-            "identity": self.route.identity.as_ref().map(|i| i.name()),
-            "api": self.route.api.as_str(),
-            "makers_settings": self.makers,
-            "unlisted": self.route.unlisted,
-            "probe": self.probe.value(),
-        })
+        provenance(&self.route, self.makers, &self.probe.value())
     }
+}
+
+/// A route as `provenance.route` records it: the id sent, the model it was read as, the API, whether the maker's
+/// settings were sent (`makers`), and what its probe answered.
+pub fn provenance(route: &Route, makers: bool, probe: &Value) -> Value {
+    json!({
+        "host": route.host,
+        "slug": route.slug,
+        "identity": route.identity.as_ref().map(|i| i.name()),
+        "api": route.api.as_str(),
+        "makers_settings": makers,
+        "unlisted": route.unlisted,
+        "probe": probe,
+    })
 }
 
 /// One request with the run's settings and tools, and where reasoning came back, a second that sends it back.
@@ -54,7 +58,7 @@ pub struct Probe {
 }
 
 impl Probe {
-    fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         json!({"answered": self.answered, "reasoning": self.reasoning, "returned": self.returned, "error": self.error})
     }
 

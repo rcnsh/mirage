@@ -137,6 +137,13 @@ pub struct Chat {
     /// whose model gets the client's own tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<mirage_model::Profile>,
+    /// The API every turn speaks to the chat's endpoint in: the one its route was read in, else the one named
+    /// for it. None for a model on its provider's API, and for an endpoint's first API where no route was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<mirage_model::Api>,
+    /// What a chat on an endpoint read of its route when it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<ChatRoute>,
     /// The title; empty means the first message stands in.
     #[serde(default)]
     pub title: String,
@@ -152,6 +159,40 @@ pub struct Chat {
     /// Fields this version doesn't know, kept so a newer version's file survives a save.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// An endpoint model's route as a chat read and probed it once, when it was made: every turn's request is built
+/// on it, and an export records it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatRoute {
+    #[serde(flatten)]
+    pub route: mirage_model::Route,
+    /// Whether the chat's requests carry its model's maker's settings: where the route took them.
+    pub makers: bool,
+    /// What the probe answered, as a run's log records one.
+    pub probe: Value,
+}
+
+impl ChatRoute {
+    pub fn of(probed: &mirage_eval::probe::Probed) -> ChatRoute {
+        ChatRoute { route: probed.route.clone(), makers: probed.makers, probe: probed.probe.value() }
+    }
+
+    /// The route a turn's request is built for ([`mirage_model::Request::for_route`]): None where it is the
+    /// plain endpoint's.
+    pub fn speaking(&self) -> Option<&mirage_model::Route> {
+        self.makers.then_some(&self.route)
+    }
+
+    /// The levels a turn can ask for, as a run's model has them over its route.
+    pub fn levels(&self) -> Option<mirage_model::Levels> {
+        let maker = self.speaking().and_then(mirage_model::Route::makers).map(|identity| identity.name());
+        mirage_model::reasoning::over_route(self.route.levels.clone(), maker.as_deref())
+    }
+
+    pub fn provenance(&self) -> Value {
+        mirage_eval::probe::provenance(&self.route, self.makers, &self.probe)
+    }
 }
 
 /// Whose system prompt a turn through Claude Code or Codex reads: the client's own with the chat's added, or the
@@ -238,6 +279,8 @@ impl Chat {
             system: system.into(),
             client_prompt: ClientPrompt::Keep,
             profile: None,
+            api: None,
+            route: None,
             title: String::new(),
             web: tampered(),
             nodes: IndexMap::new(),

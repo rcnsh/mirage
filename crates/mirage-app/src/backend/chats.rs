@@ -89,9 +89,11 @@ impl Backend {
         self.chats().list()
     }
 
+    /// An endpoint's model has its route read and probed first, with a call or two.
     pub fn chat_create(&self, new: NewChat) -> Result<ChatView, String> {
         let chats = self.chats();
-        let chat = chats.create(new).map_err(err)?;
+        let route = self.block(chats.read_route(&new))?.map_err(err)?;
+        let chat = chats.create(new.route(route)).map_err(err)?;
         chats.view(&chat.id).map_err(err)
     }
 
@@ -100,7 +102,7 @@ impl Backend {
     pub fn chat_duplicate(&self, id: &str) -> Result<ChatView, String> {
         let old = self.chats().chat(id).map_err(err)?;
         let dated = old.on_a_client() && mirage_core::load_environment(&old.environment).is_ok_and(|env| old.system_is_environments(&env) || old.system == env.system_prompt());
-        let mut new = NewChat::new(&old.environment, &old.model).engine(&old.engine).web(&old.web).client_prompt(old.client_prompt).profile(old.profile);
+        let mut new = NewChat::new(&old.environment, &old.model).engine(&old.engine).web(&old.web).client_prompt(old.client_prompt).profile(old.profile).api(old.api);
         new.system = (!dated).then_some(old.system);
         self.chat_create(new)
     }
@@ -206,7 +208,17 @@ pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, liv
         let model = model.clone();
         Arc::new(move |name: &str| model.key_source(name))
     };
-    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>).telling(key_of)));
+    let speaking = {
+        let model = model.clone();
+        Arc::new(move |name: &str, api: Option<mirage_model::Api>| {
+            let (host, _) = mirage_model::names::endpoint(name).ok_or_else(|| format!("{name} is on no endpoint"))?;
+            match api {
+                Some(api) => model.endpoint_speaks(&host, api).map_or_else(|| Ok(model.speaking(api)), Err),
+                None => model.endpoint_unavailable(&host).map_or_else(|| Ok(model.clone() as Arc<dyn Model>), Err),
+            }
+        })
+    };
+    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>).telling(key_of).speaking(speaking)));
     let engines: Vec<_> = std::iter::once(direct).chain(clients.named()).collect();
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }

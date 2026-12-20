@@ -47,7 +47,7 @@ impl Profile {
     /// Why `model` has no native profile, or None where it may have one, before any route is read. Native tools
     /// are the maker's, so they need a model whose maker mirage knows: an endpoint's model has one only where its
     /// id names a model by its maker's spelling rule ([`crate::identify`]), and then only over a route known to
-    /// carry them: a run's, read before its first call, in its maker's API; never a chat's.
+    /// carry them: one read before the first call, in its maker's API.
     pub fn native_unavailable(model: &str, route: RouteRead) -> Option<String> {
         let identity = crate::maker(model);
         match (resolve(model).map(|(provider, _)| provider), identity, route) {
@@ -130,9 +130,9 @@ impl FromStr for Profile {
 /// Whether a model's route is read before its first call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteRead {
-    /// A run's: read and probed before its first call, spoken to in the API named where one is.
+    /// A run's or a new chat's: read and probed before its first call, spoken to in the API named where one is.
     Ahead(Option<Api>),
-    /// A chat's, which never reads it, since a probe per turn would cost more than the chat.
+    /// A model whose route had nothing to read.
     Never,
 }
 
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(endpoint.profile, Profile::Neutral);
         assert!(endpoint.note.unwrap().contains("names no model whose maker mirage knows"));
         assert_eq!(settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", run).unwrap().profile, Profile::Native, "until its route says otherwise");
-        assert_eq!(settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Never).unwrap().profile, Profile::Neutral, "a chat's");
+        assert_eq!(settle(None, "ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Never).unwrap().profile, Profile::Neutral, "nothing was read");
         assert!(Profile::native_unavailable("ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Never).unwrap().contains("route wasn't read"));
         let other_api = Profile::native_unavailable("ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5", RouteRead::Ahead(Some(Api::Responses))).unwrap();
         assert!(other_api.contains("spoken in the messages API, not the responses API"), "{other_api}");

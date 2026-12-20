@@ -1,6 +1,8 @@
 //! Which model an endpoint's id names ([`identify`]), and what a run reads of its route before its first call
 //! ([`Route`]).
 
+use serde::{Deserialize, Serialize};
+
 use crate::endpoint::Api;
 use crate::names::{Provider, resolve};
 use crate::reasoning::Levels;
@@ -25,6 +27,23 @@ impl Identity {
         match self.provider {
             Provider::OpenAi => Api::Responses,
             Provider::Anthropic | Provider::Endpoint(_) => Api::Messages,
+        }
+    }
+}
+
+/// Kept as its [`Identity::name`], which names it alone.
+impl Serialize for Identity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Identity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match resolve(&name) {
+            Ok((provider, id)) if provider.host().is_none() => Ok(Identity { provider, id }),
+            _ => Err(serde::de::Error::custom(format!("'{name}' names no model on its maker's API"))),
         }
     }
 }
@@ -56,7 +75,7 @@ pub fn maker(model: &str) -> Option<Identity> {
 
 /// An endpoint's model as a run reads it before its first call: the endpoint, the API mirage speaks to it in,
 /// the model its id names and the levels its list gives.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Route {
     pub host: String,
     /// The endpoint's own id for the model, as its requests name it.
@@ -92,6 +111,18 @@ mod tests {
             assert_eq!(identify(unknown, None), None, "{unknown}");
         }
         assert_eq!(identify("anthropic/claude-sonnet-5.5", Some("bedrock")), None, "the endpoint's own word wins");
+    }
+
+    #[test]
+    fn a_route_is_kept_and_read_back_as_it_was() {
+        let levels = Levels::new(&["low", "high"], None, "gw.example's model list");
+        let route = Route { host: "gw.example".into(), slug: "openai/gpt-6-luna".into(), api: Api::Responses, identity: identify("openai/gpt-6-luna", None), levels: Some(levels), unlisted: None };
+        let kept = serde_json::to_value(&route).unwrap();
+        assert_eq!((&kept["identity"], &kept["api"]), (&serde_json::json!("openai/gpt-6-luna"), &serde_json::json!("responses")));
+        assert_eq!(serde_json::from_value::<Route>(kept.clone()).unwrap(), route);
+        let mut other = kept;
+        other["identity"] = serde_json::json!("gw.example/openai/gpt-6-luna");
+        assert!(serde_json::from_value::<Route>(other).is_err(), "an identity is a maker's own model");
     }
 
     #[test]

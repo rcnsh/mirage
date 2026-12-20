@@ -3000,12 +3000,11 @@ fn the_run_sheet_says_which_tools_each_model_gets() {
     use mirage_app::ui::profile::line;
     use mirage_eval::Routed;
     let endpoint = [Routed::api("localhost:8080/qwen3")];
-    assert!(line(ProfilePick::Native, &endpoint, true).unwrap_err().contains("custom endpoint"));
-    assert_eq!(line(ProfilePick::Automatic, &endpoint, true).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+    let refused = line(ProfilePick::Native, &endpoint).unwrap_err();
+    assert!(refused.contains("custom endpoint") && !refused.contains("--profile"), "an app user is told no flag: {refused}");
+    assert_eq!(line(ProfilePick::Automatic, &endpoint).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
     let gpt = [Routed::api("localhost:8080/openai/gpt-6-luna")];
-    assert_eq!(line(ProfilePick::Automatic, &gpt, true).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools");
-    assert_eq!(line(ProfilePick::Automatic, &gpt, false).unwrap(), "localhost:8080/openai/gpt-6-luna: LangChain's brave_search and deepagents' fetch_url", "a chat reads no route");
-    assert!(!line(ProfilePick::Native, &gpt, false).unwrap_err().contains("--profile"), "an app user is told no flag");
+    assert_eq!(line(ProfilePick::Automatic, &gpt).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools, in a run and a chat");
 }
 
 /// A client's chat has no profile: its Tools say the client brings its own.
@@ -3051,6 +3050,42 @@ fn the_composer_picks_the_next_turns_level_from_the_models_own() {
     assert_eq!(rt.state.chat.reasoning.as_str(), "high");
     mirage_app::screens::chat::select(&mut rt.state, "another");
     assert!(rt.state.chat.reasoning.is_default());
+}
+
+/// A chat on an endpoint offers the levels its turns can take over the route it read, and a new one's Tools say
+/// what the endpoint's first API carries.
+#[test]
+fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_apis() {
+    use mirage_app::screens::settings::EndpointState;
+    use mirage_app::ui::choice::ProfilePick;
+    use mirage_model::{Api, Route};
+    let model = "gw.example/anthropic/claude-sonnet-5.5";
+    let mut rt = scene_with("chat-fork", (900.0, 560.0), |s| {
+        let route = Route {
+            host: "gw.example".into(),
+            slug: "anthropic/claude-sonnet-5.5".into(),
+            api: Api::Messages,
+            identity: mirage_model::identify("anthropic/claude-sonnet-5.5", None),
+            levels: None,
+            unlisted: None,
+        };
+        let chat = s.chat.chat.as_mut().unwrap();
+        chat.model = model.into();
+        chat.route = Some(mirage_chat::ChatRoute { route, makers: true, probe: serde_json::json!({}) });
+        let endpoint = EndpointState { host: "gw.example".into(), label: None, url: "https://gw.example".into(), apis: vec!["messages", "responses"], saved: vec![], in_use: None, unclear: None };
+        s.settings.keys.endpoints = vec![endpoint];
+    });
+    rt.click("chat-reasoning-trigger");
+    rt.frame(DT);
+    rt.click("chat-reasoning-option-xhigh");
+    rt.frame(DT);
+    assert_eq!(rt.state.chat.reasoning.as_str(), "xhigh", "its maker's levels, which its route carries");
+
+    let tools = |model: &str, picked| mirage_app::ui::profile::line(picked, &[mirage_app::ui::route_pick::first_api(&rt.state, model.to_owned())]);
+    assert_eq!(tools(model, ProfilePick::Automatic).unwrap(), format!("{model}@messages: Claude's web_search and web_fetch"), "named with the API it will speak");
+    let gpt = "gw.example/openai/gpt-6-luna";
+    assert_eq!(tools(gpt, ProfilePick::Automatic).unwrap(), format!("{gpt}@messages: LangChain's brave_search and deepagents' fetch_url"), "GPT's tools are the Responses API's");
+    assert!(tools(gpt, ProfilePick::Native).unwrap_err().contains("spoken in the responses API, not the messages API"));
 }
 
 /// Routes: each model measured alike on more than one route, its maker's API first, the route in place of the

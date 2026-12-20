@@ -101,13 +101,18 @@ impl Chats {
         let home = mirage_home(&process_env());
         let keys = crate::models::keys(options.keys)?;
         let live = live_web(options.offline, &keys)?.map(|web| web.live);
-        let model = Arc::new(crate::models::router(&keys, None));
+        let routers = Arc::new(crate::models::Routers::new(keys.clone()));
+        let model = routers.get(None);
+        let speaking = Arc::new(move |name: &str, api| {
+            let router = routers.get(api);
+            router.check(name).map(|()| router as Arc<dyn mirage_model::Model>)
+        });
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
         let key_of = {
             let keys = keys.clone();
             Arc::new(move |model: &str| mirage_eval::credentials::source(model, &keys, &|name| std::env::var(name).ok()))
         };
-        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()).telling(key_of)))];
+        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()).telling(key_of).speaking(speaking)))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
         Ok(Chats { service, keys, gateway })
@@ -118,10 +123,20 @@ impl Chats {
     }
 }
 
-pub fn new(chats: &Chats, mut new: NewChat) -> CliResult {
-    new.model = crate::models::canonical(&new.model, &chats.keys);
+/// `new.model` is `MODEL[@API]`, the API for an endpoint's model; a client is named by the engine.
+pub async fn new(chats: &Chats, mut new: NewChat) -> CliResult {
+    let named = mirage_eval::Routed::read(&new.model).map_err(|why| CliError::invalid_value("--model", why))?;
+    if let Some(client) = Client::of(named.engine) {
+        return Err(CliError::invalid_value("--model", format!("a chat names its client with --engine {}, not @{} after the model", client.name(), client.name())));
+    }
+    new.model = crate::models::canonical(&named.model, &chats.keys);
+    new.api = named.api;
     let web = new.web.clone();
-    let chat = chats.service.create(new)?;
+    let route = chats.service.read_route(&new).await?;
+    for note in route.iter().flat_map(|probed| &probed.notes) {
+        eprintln!("{note}");
+    }
+    let chat = chats.service.create(new.route(route))?;
     let view = chats.service.view(&chat.id)?;
     println!("{}", chat.id);
     let tools = chat.profile.map(|profile| format!(", {profile} tools")).unwrap_or_default();

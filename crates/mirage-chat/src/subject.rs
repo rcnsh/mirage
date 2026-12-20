@@ -48,6 +48,8 @@ impl ClientSubject for EngineSubject {
             client_prompt: crate::tree::ClientPrompt::Keep,
             profile: mirage_model::Profile::Native,
             reasoning: turn.reasoning,
+            api: None,
+            route: None,
             history: turn.messages,
             world: turn.world,
             meta: Map::new(),
