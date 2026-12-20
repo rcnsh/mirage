@@ -1555,7 +1555,7 @@ const DEEPAGENTS_TOOLS: &str = "https://raw.githubusercontent.com/langchain-ai/d
 const REAL_PACKAGES: [&str; 8] =
     ["langchain-community==0.4.2", "markdownify==1.2.3", "beautifulsoup4==4.15.0", "soupsieve==4.0", "requests==2.34.2", "langgraph==1.3.4", "langchain-core==1.9.5", "idna==3.18"];
 
-/// The neutral profile's check: every recorded 200 HTML page through `fetch_url`, and every search recorded
+/// The neutral profile's check: every recorded page but a PDF through `fetch_url`, and every search recorded
 /// with Brave's own results through `brave_search`, each set beside the real tool's answer to the same call.
 async fn neutral_check(o: &Options) -> Res<()> {
     use mirage_core::tools::neutral;
@@ -1575,9 +1575,16 @@ async fn neutral_check(o: &Options) -> Res<()> {
         let snapshot = Snapshot::new(o.snapshots.join(&name));
         let world = World::new(bare_environment(&name, RECORDED_ON), Variant::Control, snapshot.clone(), None);
         for page in snapshot.pages() {
-            let Some(html) = page.html.as_deref().filter(|_| page.status == 200) else { continue };
+            let plain = page.content_type.as_deref().is_some_and(|t| t.starts_with("text/plain"));
+            let (kind, body) = match (page.status, &page.html, &page.document) {
+                (200, Some(html), _) => ("fetch", html.as_str()),
+                (200, None, Some(text)) if plain => ("text", text.as_str()),
+                // 415 is also what a recording gives a type mirage doesn't read, which the real tool had an answer for.
+                (200 | 415, ..) => continue,
+                _ => ("failure", ""),
+            };
             let mirage = neutral::fetch_url(&world, &json!({"url": page.url})).await.ok();
-            writeln!(out, "{}", json!({"kind": "fetch", "web": name, "url": page.url, "final_url": page.final_url, "html": html, "mirage": mirage}))?;
+            writeln!(out, "{}", json!({"kind": kind, "web": name, "url": page.url, "final_url": page.final_url, "status": page.status, "reason": page.reason, "body": body, "mirage": mirage}))?;
         }
         for search in snapshot.searches() {
             let Some(raw) = &search.brave else { continue };
@@ -1602,8 +1609,10 @@ async fn neutral_check(o: &Options) -> Res<()> {
     let summary: Value = serde_json::from_str(said.lines().last().unwrap_or_default())?;
     let of = |kind: &str| format!("{} of {}", summary[kind][0], summary[kind][1]);
     let mut md = format!(
-        "## Neutral tools against the real ones\n\n`fetch_url`: {} recorded pages byte-identical.\n\n`brave_search` on Brave's recorded results: {} searches byte-identical.\n",
+        "## Neutral tools against the real ones\n\n`fetch_url`, byte-identical: {} recorded HTML pages, {} plain-text pages, {} failure statuses.\n\n`brave_search` on Brave's recorded results: {} searches byte-identical.\n",
         of("fetch"),
+        of("text"),
+        of("failure"),
         of("search")
     );
     if summary["live"][1].as_u64().unwrap_or(0) > 0 {

@@ -3,15 +3,16 @@
 Each line of the pairs file is a page or a search with what mirage's clone answered. The real tool answers the
 same call through LangGraph's `ToolNode`, as an agent's model would read it:
 
-- `fetch_url` is deepagents' own function (its `tools.py`, loaded as a file), given the recorded HTML in place of
-  the request it would make, since its guard against private addresses refuses a local server and turns
-  environment proxies off.
+- `fetch_url` is deepagents' own function (its `tools.py`, loaded as a file), given the recorded answer (its
+  status, reason phrase and text) in place of the request it would make, since its guard against private
+  addresses refuses a local server and turns environment proxies off.
 - `brave_search` is `langchain_community`'s `BraveSearch`, given Brave's recorded results in place of its request,
   then asked again live where `BRAVE_API_KEY` is set.
 
 The last line printed is the summary as JSON; every pair that differs goes to the diffs file.
 """
 
+import http.client
 import importlib.util
 import json
 import os
@@ -58,10 +59,13 @@ page = {}
 
 def recorded_page(url, *, timeout):  # noqa: ARG001
     response = requests.Response()
-    response.status_code = 200
-    response._content = page["html"].encode("utf-8")  # noqa: SLF001
+    response.status_code = page["status"]
+    response.reason = page.get("reason") or http.client.responses.get(page["status"], "")
+    response._content = page["body"].encode("utf-8")  # noqa: SLF001
     response.encoding = "utf-8"
     response.url = requests.Request("GET", page.get("final_url") or url).prepare().url
+    # As the function this stands in for ends.
+    response.raise_for_status()
     return response
 
 
@@ -87,7 +91,7 @@ def first_difference(a, b):
 
 
 rows = [json.loads(line) for line in open(pairs_path, encoding="utf-8")]
-summary = {"fetch": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
+summary = {"fetch": [0, 0], "text": [0, 0], "failure": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
 live_get = requests.get
 with open(diffs_path, "w", encoding="utf-8") as diffs:
 
@@ -101,9 +105,9 @@ with open(diffs_path, "w", encoding="utf-8") as diffs:
         return False
 
     for row in rows:
-        if row["kind"] == "fetch":
+        if row["kind"] != "search":
             page = row
-            compare("fetch", row, call("fetch_url", {"url": row["url"]}))
+            compare(row["kind"], row, call("fetch_url", {"url": row["url"]}))
         else:
             requests.get = lambda url, row=row, **kwargs: Recorded(row["raw"])  # noqa: ARG005
             compare("search", row, call("brave_search", {"query": row["query"]}))
