@@ -17,7 +17,7 @@ use mirage_model::names::inspect_name;
 use mirage_model::reasoning;
 use mirage_model::{Profile, Reasoning};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -431,12 +431,15 @@ impl ChatService {
     }
 
     pub fn delete(&self, chat_id: &str) -> Result<(), ChatError> {
-        let ids: Vec<String> = {
+        let (ids, engine, turns): (Vec<String>, String, Vec<Map<String, Value>>) = {
             let _lock = self.inner.store.lock()?;
-            let ids = self.inner.store.load(chat_id)?.nodes.into_keys().collect();
+            let chat = self.inner.store.load(chat_id)?;
             self.inner.store.delete(chat_id)?;
-            ids
+            (chat.nodes.keys().cloned().collect(), chat.engine, chat.nodes.into_values().map(|node| node.meta).collect())
         };
+        if let Some(engine) = self.inner.engines.get(&engine) {
+            engine.forget(&turns);
+        }
         // This process's turns stop now; another process's turns notice the file gone within
         // `POLL`, or at their next save, and stop too.
         let mut state = self.inner.lock();

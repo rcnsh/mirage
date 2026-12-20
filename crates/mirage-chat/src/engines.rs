@@ -64,6 +64,9 @@ impl TurnError {
 
 #[async_trait]
 pub trait Engine: Send + Sync {
+    /// Drops what the engine left outside mirage's home for turns that are gone, each given by its [`Turn::meta`].
+    fn forget(&self, _turns: &[Map<String, Value>]) {}
+
     /// Why this engine can't run `model` (an Inspect model name), or None when it can.
     fn check_model(&self, _model: &str) -> Option<String> {
         None

@@ -198,6 +198,15 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
+
+    // Claude Code keeps each turn's session in the user's home; deleting the chat takes its sessions with it.
+    let project = s.dir.path().join(".claude/projects/-tmp-work");
+    std::fs::create_dir_all(&project).unwrap();
+    for name in ["S-NEW.jsonl", "S-OTHER.jsonl"] {
+        std::fs::write(project.join(name), "{}").unwrap();
+    }
+    svc.delete(&chat.id).unwrap();
+    assert!(!project.join("S-NEW.jsonl").exists() && project.join("S-OTHER.jsonl").exists());
 }
 
 #[tokio::test]

@@ -232,10 +232,30 @@ pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
     reply(model, text, counted)
 }
 
+/// Removes the session files Claude Code keeps for `sessions` in the home `env` gives it (`CLAUDE_CONFIG_DIR`, else
+/// `.claude` in the user's folder): `projects/<the folder it ran in, respelt>/<session>.jsonl`. No flag stops it
+/// keeping one, since the next turn resumes it. The file is found by its name under any project, so Claude Code's
+/// spelling of the folder isn't copied here.
+pub fn forget_sessions<'a>(env: &HashMap<String, String>, sessions: impl IntoIterator<Item = &'a str>) {
+    let set = |name: &str| env.get(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let users = if cfg!(windows) { set("USERPROFILE").or_else(|| set("HOME")) } else { set("HOME") };
+    let Some(home) = set("CLAUDE_CONFIG_DIR").or_else(|| Some(users.or_else(std::env::home_dir)?.join(".claude"))) else { return };
+    let projects: Vec<PathBuf> = std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    for session in sessions.into_iter().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        for project in &projects {
+            drop(std::fs::remove_file(project.join(format!("{session}.jsonl"))));
+        }
+    }
+}
+
 #[async_trait]
 impl Engine for ClaudeCodeEngine {
     fn check_model(&self, model: &str) -> Option<String> {
         check_model(model)
+    }
+
+    fn forget(&self, turns: &[Map<String, Value>]) {
+        forget_sessions(&self.setup.base_env(), turns.iter().filter_map(|meta| meta.get("claude_session").and_then(Value::as_str)));
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {
