@@ -85,7 +85,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace(temp_beside(path, false, bytes)?, path)
 }
 
-/// [`write_atomic`] for a secret: owner-only (0o600 on Unix) from the moment it exists.
+/// [`write_atomic`] for a secret: owner-only from the moment it holds anything (0o600 on Unix; on Windows its
+/// owner's alone, with nothing inherited from its folder).
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     replace(temp_beside(path, true, bytes)?, path)
 }
@@ -115,11 +116,93 @@ fn temp_beside(path: &Path, private: bool, bytes: &[u8]) -> std::io::Result<temp
     if !private {
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
     }
-    #[cfg(not(unix))]
-    let _ = private;
     let mut tmp = builder.tempfile_in(dir)?;
+    // Where the folder's file system keeps no permissions (FAT), the file stays as private as its folder.
+    #[cfg(windows)]
+    if private && let Err(e) = owners_alone(tmp.path()) {
+        tracing::warn!("{} is in a folder whose permissions it keeps, since its own couldn't be set: {e}", path.display());
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = private;
     tmp.write_all(bytes)?;
     Ok(tmp)
+}
+
+/// The owner's rights in full and no one else's, with nothing inherited (a protected DACL), in SDDL.
+#[cfg(windows)]
+const OWNERS_ALONE: &str = "(A;;FA;;;OW)";
+
+/// Gives the file at `path` to its owner alone. `true` when it had been anyone else's as well.
+#[cfg(windows)]
+pub fn owners_alone(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION};
+    if dacl_of(path)?.strip_prefix("D:P").is_some_and(|rest| rest.trim_start_matches(|c: char| c != '(') == OWNERS_ALONE) {
+        return Ok(false);
+    }
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let sddl: Vec<u16> = format!("D:P{OWNERS_ALONE}").encode_utf16().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: `sddl` is a NUL-ended string that outlives the call, and `descriptor` receives memory this
+    // function frees below.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let (mut present, mut defaulted, mut dacl): (i32, i32, *mut ACL) = (0, 0, std::ptr::null_mut());
+    // SAFETY: `descriptor` is the one the call above made; `dacl` points into it and is used before it is freed.
+    let set = unsafe {
+        match GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => match SetNamedSecurityInfoW(
+                name.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            ) {
+                0 => Ok(true),
+                code => Err(std::io::Error::from_raw_os_error(code as i32)),
+            },
+        }
+    };
+    // SAFETY: memory the conversion above allocated, freed once.
+    unsafe { LocalFree(descriptor) };
+    set
+}
+
+/// Who may do what with the file at `path`, as SDDL (`D:P(A;;FA;;;OW)`).
+#[cfg(windows)]
+pub fn dacl_of(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: `name` is a NUL-ended path that outlives the call; only the descriptor is asked for, which this
+    // function frees below.
+    let code = unsafe {
+        GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor)
+    };
+    if code != 0 {
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    let (mut text, mut len) = (std::ptr::null_mut::<u16>(), 0u32);
+    // SAFETY: `descriptor` is the one the call above made; `text` receives a string of `len` units, NUL included,
+    // that is copied before both are freed.
+    unsafe {
+        let read = match ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, DACL_SECURITY_INFORMATION, &mut text, &mut len) {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize)).trim_end_matches('\0').to_owned()),
+        };
+        LocalFree(text.cast());
+        LocalFree(descriptor);
+        read
+    }
 }
 
 /// `keep` comes before the rename: on Windows it clears the temporary attribute by path, which is
@@ -648,6 +731,34 @@ mod tests {
         write_new(&dir.path().join("new"), b"").unwrap();
         assert_eq!(mode("shared"), mode("std"));
         assert_eq!((mode("private"), mode("new")), (0o600, 0o600));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn private_files_are_the_owners_and_shared_ones_as_std_writes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dacl = |name: &str| dacl_of(&dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join("std"), "").unwrap();
+        write_atomic(&dir.path().join("shared"), b"").unwrap();
+        write_private(&dir.path().join("private"), b"secret").unwrap();
+        write_new(&dir.path().join("new"), b"secret").unwrap();
+        assert_eq!(dacl("shared"), dacl("std"));
+        assert!(!dacl("std").starts_with("D:P"), "a file takes its folder's permissions: {}", dacl("std"));
+        for private in ["private", "new"] {
+            let dacl = dacl(private);
+            assert!(dacl.starts_with("D:P") && dacl.ends_with(OWNERS_ALONE) && dacl.matches('(').count() == 1, "{private}: {dacl}");
+            assert_eq!(std::fs::read(dir.path().join(private)).unwrap(), b"secret", "its owner still reads it");
+        }
+        // Windows' own account of it: one entry, the owner's, not inherited.
+        let listed = command("icacls").arg(dir.path().join("private")).output().unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert!(listed.contains("OWNER RIGHTS:(F)") && !listed.contains("(I)"), "{listed}");
+        write_private(&dir.path().join("private"), b"again").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("private")).unwrap(), b"again", "and replaces it");
+
+        let loose = dir.path().join("std");
+        assert!(owners_alone(&loose).unwrap(), "a file found shared is made private");
+        assert!(!owners_alone(&loose).unwrap(), "and then there is nothing to change");
     }
 
     #[test]
