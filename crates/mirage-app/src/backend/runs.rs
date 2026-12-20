@@ -138,7 +138,7 @@ impl Backend {
     }
 
     /// Never a key. `models` are the ones mirage calls itself for the job.
-    fn keys_used<'a>(&self, models: impl IntoIterator<Item = &'a str>, search: Option<&Search>) -> KeysUsed {
+    pub(super) fn keys_used<'a>(&self, models: impl IntoIterator<Item = &'a str>, search: Option<&Search>) -> KeysUsed {
         let keys = self.keys();
         let env = self.env();
         let mut used: KeysUsed = credentials::sources(models, &keys.selection(), &|name| env.get(name).cloned());

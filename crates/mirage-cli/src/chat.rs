@@ -103,7 +103,11 @@ impl Chats {
         let live = live_web(options.offline, &keys)?.map(|web| web.live);
         let model = Arc::new(crate::models::router(&keys, None));
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
-        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone())))];
+        let key_of = {
+            let keys = keys.clone();
+            Arc::new(move |model: &str| mirage_eval::credentials::source(model, &keys, &|name| std::env::var(name).ok()))
+        };
+        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()).telling(key_of)))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
         Ok(Chats { service, keys, gateway })
@@ -368,7 +372,10 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: 
             Some(judged)
         }
     };
-    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level() });
+    let on_api = judged.as_ref().filter(|(judging, _)| judging.engine == mirage_eval::judges::JudgeEngine::Api);
+    let key = on_api.and_then(|(judging, _)| mirage_eval::credentials::source(&judging.model, &chats.keys, &|name| std::env::var(name).ok()));
+    let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
+    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level(), key });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
     for sample in exported.log.samples.iter().flatten() {

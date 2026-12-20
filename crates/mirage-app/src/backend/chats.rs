@@ -161,7 +161,10 @@ impl Backend {
         let judged = self.block(self.judge(&choice, self.saved_judge_api(&choice, evals.judge_api)))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let evals = self.settings().evals;
-        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level() });
+        let on_api = judged.as_ref().ok().filter(|judged| judged.judging.engine == mirage_eval::judges::JudgeEngine::Api);
+        let key = on_api.and_then(|judged| self.keys_used([judged.judging.model.as_str()], None).into_iter().next());
+        let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
+        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level(), key });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();
@@ -199,7 +202,11 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
 /// The engines a chat can name are listed here and nowhere else.
 pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, clients: &ClientEngines) -> ChatService {
     let live = web.record.then(|| live.clone() as Arc<dyn Live>);
-    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>)));
+    let key_of = {
+        let model = model.clone();
+        Arc::new(move |name: &str| model.key_source(name))
+    };
+    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>).telling(key_of)));
     let engines: Vec<_> = std::iter::once(direct).chain(clients.named()).collect();
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }

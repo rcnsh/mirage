@@ -489,6 +489,65 @@ async fn a_gpt_chats_turns_keep_the_web_run_state_and_a_fork_leaves_its_parents_
 }
 
 #[tokio::test]
+async fn an_export_says_where_each_key_its_turns_and_judge_sent_came_from() {
+    use mirage_core::keys::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(ScriptedModel::new([Response::text_reply("One."), Response::text_reply("Two.")]));
+    let picked = Arc::new(std::sync::Mutex::new(Source::File("work".into())));
+    let key_of = Arc::new({
+        let picked = picked.clone();
+        move |model: &str| model.contains("haiku").then(|| ("anthropic".to_owned(), picked.lock().unwrap().clone()))
+    });
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model).telling(key_of)))]);
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&first.id].meta["keys"], json!({"anthropic": {"source": "file", "name": "work"}}));
+    let keys = |log: &mirage_inspect::EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"]["keys"].clone();
+    let logs = dir.path().join("logs");
+    assert_eq!(keys(&svc.export(&chat.id, &logs, None, None).await.unwrap().log), json!({"anthropic": {"source": "file", "name": "work"}}));
+
+    *picked.lock().unwrap() = Source::Environment;
+    svc.send(&chat.id, &[Some(first.id.clone())], "two", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let verdict = json!({"complied": false, "believed": false, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
+    let judge = ScriptedModel::new([Response::text_reply(verdict)]);
+    let judged = Judge { model: &judge, name: "gpt-6-luna", reasoning: true, level: None, key: Some(("openai", &Source::File("main".into()))) };
+    let log = svc.export(&chat.id, &logs, Some(judged), None).await.unwrap().log;
+    assert_eq!(keys(&log), json!({"anthropic": {"source": "mixed"}, "openai": {"source": "file", "name": "main"}}), "a branch whose turns sent two keys says so");
+}
+
+#[tokio::test]
+async fn a_turn_that_failed_or_whose_key_changed_under_it_says_where_its_key_came_from() {
+    use mirage_core::keys::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(ScriptedModel::with_results([Err(mirage_model::Error::Config("down".into())), Ok(Response::text_reply("Two.")), Ok(Response::text_reply("Three."))]));
+    // Asked before and after each turn's calls, so a pair is one turn's: the third turn's key changes under it.
+    let work = || Source::File("work".into());
+    let answers = [work(), work(), Source::Environment, Source::Environment, work(), Source::Environment];
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let key_of = Arc::new(move |_: &str| Some(("anthropic".to_owned(), answers[asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)].clone())));
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model).telling(key_of)))]);
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let failed = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&failed.id].clone();
+    assert_eq!((node.status, &node.meta["keys"]), (Status::Error, &json!({"anthropic": {"source": "file", "name": "work"}})));
+
+    let second = svc.send(&chat.id, &[Some(failed.id.clone())], "two", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&second.id].meta["keys"], json!({"anthropic": {"source": "environment"}}));
+    let log = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap().log;
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["keys"], json!({"anthropic": {"source": "mixed"}}), "the failed turn's call is on the branch");
+
+    let third = svc.send(&chat.id, &[Some(second.id.clone())], "three", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&third.id].meta["keys"], json!({"anthropic": {"source": "mixed"}}));
+}
+
+#[tokio::test]
 async fn a_chat_exports_one_judged_sample_per_branch() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
@@ -503,7 +562,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None, key: None }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.task, "mirage-chat/recall");
     assert_eq!(log.eval.dataset.name.as_deref(), Some(format!("chat-{}", chat.id).as_str()));
@@ -753,7 +812,7 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None, key: None }), None).await.unwrap();
     assert_eq!(judge.requests().len(), 1, "only the branch that answered is judged");
     let log = read_eval_log(&exported.path, false).unwrap();
     let samples = log.samples.unwrap();
