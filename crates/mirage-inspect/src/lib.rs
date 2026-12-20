@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 /// that run Inspect install.
 pub const INSPECT_VERSION: &str = "0.3.297";
 
-pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, Samples, sample_member, write_eval_file};
+pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, Samples, sample_member, unflushed_path, write_eval_file};
 pub use ids::{log_file_name, now_utc, now_utc_seconds, short_uuid};
 pub use log::{
     EvalConfig, EvalDataset, EvalLog, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSampleReductions, EvalSampleScore, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus,

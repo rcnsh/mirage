@@ -14,6 +14,12 @@
 //! atomically replaces the log file with it, so the file on disk is always a valid zip, as
 //! Inspect does it. A whole log written at once ([`write_eval_file`]) is published only when it is
 //! complete, so a rewrite that fails leaves the file it would have replaced as it was.
+//!
+//! A flush copies the whole archive, so a long log is flushed less often than every sample. The
+//! samples finished since the last flush are also appended, one JSON line each, to a file beside
+//! the log ([`unflushed_path`]), which a flush empties and `finish` removes. A reader of an
+//! unfinished log adds them, so a writer killed between flushes loses no finished sample. Inspect
+//! reads the zip alone.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -51,6 +57,31 @@ pub fn sample_member(id: &SampleId, epoch: u32) -> String {
     format!("samples/{id}_epoch_{epoch}.json")
 }
 
+/// Where the samples a running log's writer finished since its last flush are kept: the log's name with
+/// `.unflushed` after it, which no log lister takes for a log.
+pub fn unflushed_path(log: &Path) -> PathBuf {
+    let mut name = log.file_name().unwrap_or_default().to_os_string();
+    name.push(".unflushed");
+    log.with_file_name(name)
+}
+
+/// The samples in `beside`, the file beside a log as it read, that the log's zip lacks (`names`, its members), by
+/// member name. A line cut short is a sample its writer was still writing; a sample written twice keeps its last
+/// line.
+fn unflushed(beside: &[u8], names: &[String]) -> IndexMap<String, (Vec<u8>, EvalSampleSummary)> {
+    let bytes = beside;
+    let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(&[][..], |end| &bytes[..end]);
+    let mut kept = IndexMap::new();
+    for line in whole.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let Ok(sample) = json::from_slice::<EvalSample>(line) else { continue };
+        let member = sample_member(&sample.id, sample.epoch);
+        if !names.contains(&member) {
+            kept.insert(member, (line.to_vec(), sample.summary()));
+        }
+    }
+    kept
+}
+
 /// `_journal/start.json`: what a running log knows before any sample finishes.
 #[derive(Serialize, Deserialize)]
 struct LogStart {
@@ -83,13 +114,23 @@ impl SampleKey {
 pub struct EvalLogReader<R: Read + Seek = BufReader<File>> {
     archive: ZipArchive<R>,
     names: Vec<String>,
+    /// An unfinished log's samples from the file beside it, which read as its members.
+    unflushed: IndexMap<String, (Vec<u8>, EvalSampleSummary)>,
 }
 
 impl EvalLogReader<BufReader<File>> {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        // Read before the zip is opened: a flush replaces the zip and then empties this file, so a sample that
+        // has left the copy read here is in the zip opened after it.
+        let beside = std::fs::read(unflushed_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))).unwrap_or_default();
         let file = open_shared(path).map_err(|e| Error::io(path, e))?;
-        Self::new(BufReader::new(file))
+        let mut reader = Self::new(BufReader::new(file))?;
+        if !reader.is_finished() {
+            reader.unflushed = unflushed(&beside, &reader.names);
+            reader.names.extend(reader.unflushed.keys().cloned());
+        }
+        Ok(reader)
     }
 }
 
@@ -114,7 +155,7 @@ impl<R: Read + Seek> EvalLogReader<R> {
         let archive = ZipArchive::new(reader)?;
         let mut seen = HashSet::new();
         let names = archive.file_names().filter_map(|n| n.ok()).map(|n| n.to_string()).filter(|n| seen.insert(n.clone())).collect();
-        Ok(Self { archive, names })
+        Ok(Self { archive, names, unflushed: IndexMap::new() })
     }
 
     pub fn member_names(&self) -> &[String] {
@@ -126,6 +167,9 @@ impl<R: Read + Seek> EvalLogReader<R> {
     }
 
     pub fn member_bytes(&mut self, name: &str) -> Result<Vec<u8>> {
+        if let Some((bytes, _)) = self.unflushed.get(name) {
+            return Ok(bytes.clone());
+        }
         let mut entry = match self.archive.by_name(name) {
             Ok(entry) => entry,
             Err(zip::result::ZipError::FileNotFound) => return Err(Error::MissingMember(name.into())),
@@ -171,7 +215,8 @@ impl<R: Read + Seek> EvalLogReader<R> {
         let batches: Vec<Vec<EvalSampleSummary>> =
             if self.has_member(SUMMARIES_JSON) { vec![self.member(SUMMARIES_JSON)?] } else { self.journal(JOURNAL_SUMMARIES).iter().map(|name| self.member(name)).collect::<Result<_>>()? };
         let mut by_key: IndexMap<(String, u32), EvalSampleSummary> = IndexMap::new();
-        for summary in batches.into_iter().flatten() {
+        let unflushed = self.unflushed.values().map(|(_, summary)| summary.clone());
+        for summary in batches.into_iter().flatten().chain(unflushed) {
             by_key.insert((summary.id.to_string(), summary.epoch), summary);
         }
         Ok(by_key.into_values().collect())
@@ -268,6 +313,8 @@ pub struct EvalLogWriter {
     /// Whether flushes replace the file on disk. A whole log written at once is staged and
     /// published only by `finish`.
     live: bool,
+    /// The file at [`unflushed_path`], once a sample has waited on a flush.
+    unflushed: Option<File>,
 }
 
 impl EvalLogWriter {
@@ -282,10 +329,11 @@ impl EvalLogWriter {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
         let temp = tempfile::tempfile().map_err(|e| Error::io(&path, e))?;
-        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1, live };
+        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1, live, unflushed: None };
         let start = json::to_vec(&writer.start).map_err(|e| Error::Member { member: START_JSON.into(), source: Box::new(e) })?;
         writer.put(START_JSON, &start)?;
         if live {
+            let _ = std::fs::remove_file(unflushed_path(&writer.path));
             writer.snapshot(false)?;
         }
         Ok(writer)
@@ -320,15 +368,42 @@ impl EvalLogWriter {
         self.pending.push(summary);
         if self.pending.len() >= self.flush_every && self.pending.len() * CHECKPOINT_PARTS >= self.summaries.len() {
             self.flush()?;
+        } else if self.live {
+            self.keep_unflushed(bytes);
         }
         Ok(())
+    }
+
+    /// Appends a sample that waits on a flush to the file beside the log. The log is whole without that file, so
+    /// a write that fails costs only what a kill before the next flush would lose: each line starts on a line of
+    /// its own, so one cut short takes no later one with it.
+    fn keep_unflushed(&mut self, sample: Vec<u8>) {
+        let sample = [b"\n", sample.as_slice(), b"\n"].concat();
+        if self.unflushed.is_none() {
+            self.unflushed = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(unflushed_path(&self.path)).ok();
+        }
+        if let Some(file) = &mut self.unflushed {
+            let _ = io::Write::write_all(file, &sample);
+        }
+    }
+
+    /// Empties the file beside the log once the log on disk holds its samples.
+    fn drop_unflushed(&mut self) {
+        if let Some(file) = &mut self.unflushed {
+            let _ = file.set_len(0).and_then(|()| file.seek(SeekFrom::Start(0)));
+        }
     }
 
     /// Journal the pending summaries and replace the file on disk with the current state (a
     /// staged whole log is only journalled; `finish` publishes it).
     pub fn flush(&mut self) -> Result<()> {
         self.journal_pending()?;
-        if self.live { self.snapshot(false) } else { Ok(()) }
+        if !self.live {
+            return Ok(());
+        }
+        self.snapshot(false)?;
+        self.drop_unflushed();
+        Ok(())
     }
 
     pub fn finish(self, finish: LogFinish) -> Result<EvalLog> {
@@ -357,6 +432,8 @@ impl EvalLogWriter {
         if let Some(zip) = self.zip.take() {
             zip.finish()?;
         }
+        self.unflushed = None;
+        let _ = std::fs::remove_file(unflushed_path(&self.path));
         header.reductions = reductions.filter(|_| header.results.is_some());
         Ok(header)
     }

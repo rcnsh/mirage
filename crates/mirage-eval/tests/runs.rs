@@ -108,6 +108,21 @@ async fn summaries_are_cached_until_the_log_changes() {
 }
 
 #[tokio::test]
+async fn a_running_logs_row_counts_the_samples_it_hasnt_flushed() {
+    let dir = workspace();
+    let done = read_eval_log(one_run(&dir).await, false).unwrap();
+    let runs = Runs::new(dir.path().join("logs"));
+    let name = "2026-12-20T00-00-00+00-00_running_x.eval";
+    let mut writer = mirage_inspect::EvalLogWriter::create(dir.path().join("logs").join(name), done.eval.clone(), done.plan.clone()).unwrap();
+    for epoch in 1..=23 {
+        writer.write_sample(&mirage_inspect::EvalSample { epoch, ..done.samples.as_ref().unwrap()[0].clone() }).unwrap();
+        assert_eq!(runs.summary(name).unwrap().sample_count, epoch as usize, "a sample that waits on a flush changes the row");
+    }
+    std::mem::forget(writer);
+    assert_eq!((runs.summary(name).unwrap().sample_count, runs.samples(name).unwrap().samples.len()), (23, 23));
+}
+
+#[tokio::test]
 async fn latest_run_reads_the_newest_runs_logs() {
     let dir = workspace();
     assert!(latest_run(dir.path().join("logs")).unwrap().logs.is_empty());

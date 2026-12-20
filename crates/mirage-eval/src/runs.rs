@@ -282,12 +282,15 @@ pub struct RunDetail {
     pub samples: Vec<SampleView>,
 }
 
-/// Summaries are cached per file and modification time.
+/// Summaries are cached per file, by what a reader of it would read differently: its modification time, and the
+/// size of the file a running log keeps its latest samples in.
 #[derive(Debug)]
 pub struct Runs {
     log_dir: PathBuf,
-    cache: Mutex<HashMap<String, (SystemTime, RunSummary)>>,
+    cache: Mutex<HashMap<String, (Read, RunSummary)>>,
 }
+
+type Read = (SystemTime, Option<u64>);
 
 impl Runs {
     pub fn new(log_dir: impl Into<PathBuf>) -> Self {
@@ -332,7 +335,8 @@ impl Runs {
 
     pub fn summary(&self, name: &str) -> Result<RunSummary, RunError> {
         let path = self.path(name)?;
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let beside = std::fs::metadata(mirage_inspect::unflushed_path(&path)).ok().map(|m| m.len());
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(|at| (at, beside));
         if let Some(modified) = modified
             && let Some((at, row)) = self.cache.lock().expect("cache lock").get(name)
             && *at == modified
@@ -360,6 +364,7 @@ impl Runs {
             return Err(RunError::NotFound { name: name.to_owned(), dir: self.log_dir.clone() });
         }
         std::fs::remove_file(self.log_dir.join(name)).map_err(|e| RunError::Undeletable { name: name.to_owned(), error: e.to_string() })?;
+        let _ = std::fs::remove_file(mirage_inspect::unflushed_path(&self.log_dir.join(name)));
         self.cache.lock().expect("cache lock").remove(name);
         Ok(())
     }

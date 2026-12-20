@@ -3,7 +3,7 @@
 mod common;
 
 use common::build;
-use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log, write_eval_log};
+use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log, unflushed_path, write_eval_log};
 
 #[test]
 fn a_running_log_is_readable_after_each_flush_and_final_after_finish() {
@@ -54,19 +54,57 @@ fn a_running_log_is_readable_after_each_flush_and_final_after_finish() {
 }
 
 #[test]
-fn flushes_can_be_batched_and_an_unfinished_log_stays_readable() {
+fn flushes_can_be_batched_and_a_sample_that_waits_on_one_is_kept_beside_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("batched.eval");
+    let beside = unflushed_path(&path);
+    // The zip as Inspect reads it, without the file beside it.
+    let zipped = || EvalLogReader::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap().sample_keys().len();
     let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap().flush_every(2);
     let samples = build::samples();
     writer.write_sample(&samples[0]).unwrap();
-    assert_eq!(EvalLogReader::open(&path).unwrap().sample_keys().len(), 0, "not flushed yet");
+    assert_eq!(zipped(), 0, "not flushed yet");
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    assert_eq!((reader.sample_keys().len(), reader.summaries().unwrap().len()), (1, 1));
+    assert_eq!(reader.sample(&samples[0].id, samples[0].epoch).unwrap(), samples[0]);
+
     writer.write_sample(&samples[1]).unwrap();
+    assert_eq!((zipped(), std::fs::metadata(&beside).unwrap().len()), (2, 0), "a flush empties the file");
     writer.write_sample(&samples[2]).unwrap();
     drop(writer);
+    assert_eq!(zipped(), 2);
     let log = read_eval_log(&path, false).unwrap();
     assert_eq!(log.status, EvalStatus::Started);
-    assert_eq!(log.samples.unwrap().len(), 2, "what was flushed survives an interrupted run");
+    assert_eq!(
+        log.samples.unwrap(),
+        {
+            let mut all = samples[..3].to_vec();
+            all.sort_by_key(|s| (s.epoch, s.id.to_string()));
+            all
+        },
+        "an interrupted run keeps every sample that finished"
+    );
+
+    // A writer killed between its flush and emptying the file, one whose write was cut short and that wrote on,
+    // and one killed while it wrote a line.
+    let kept = std::fs::read(&beside).unwrap();
+    let flushed = serde_json::to_vec(&samples[0]).unwrap();
+    std::fs::write(&beside, [flushed.as_slice(), b"\n", &kept[..kept.len() / 2], kept.as_slice(), &kept[..kept.len() / 2]].concat()).unwrap();
+    let mut reader = EvalLogReader::open(&path).unwrap();
+    assert_eq!((reader.sample_keys().len(), reader.summaries().unwrap().len()), (3, 3));
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.eval");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(EvalLogReader::open(&link).unwrap().sample_keys().len(), 3, "the file is beside the log itself");
+    }
+
+    // A log written whole at the same path has every sample in it, and the file goes.
+    let mut whole = read_eval_log(&path, false).unwrap();
+    whole.status = EvalStatus::Cancelled;
+    write_eval_log(&path, &whole).unwrap();
+    assert!(!beside.exists());
+    assert_eq!(read_eval_log(&path, false).unwrap().samples.unwrap().len(), 3);
 }
 
 #[test]
@@ -114,7 +152,8 @@ fn a_long_log_is_flushed_in_proportion_to_its_size() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.eval");
     let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
-    let on_disk = || EvalLogReader::open(&path).unwrap().sample_keys().len();
+    // The zip alone, as Inspect reads it: a mirage reader adds the samples kept beside it.
+    let on_disk = || EvalLogReader::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).unwrap().sample_keys().len();
     let mut flushes = 0;
     let mut last = 0;
     for n in 1..=100usize {
@@ -127,6 +166,7 @@ fn a_long_log_is_flushed_in_proportion_to_its_size() {
         }
         flushes += usize::from(flushed != last);
         last = flushed;
+        assert_eq!(EvalLogReader::open(&path).unwrap().sample_keys().len(), n, "and none is ever missing to a reader");
     }
     assert!(flushes < 60, "{flushes} flushes for 100 samples");
     writer.finish(build::finish()).unwrap();
