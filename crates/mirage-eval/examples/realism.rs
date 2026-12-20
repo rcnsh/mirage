@@ -1582,17 +1582,18 @@ async fn neutral_check(o: &Options) -> Res<()> {
                 (415, _, _, Some(body)) => ("unread", body.as_str()),
                 // A 415 with no body kept is a type the recording doesn't read, which the real tool had an answer for.
                 (200 | 415, ..) => continue,
+                // The real side stands in for the tool's redirect loop, which is what words a redirect to nowhere.
+                (300..=399, ..) => continue,
                 _ => ("failure", ""),
             };
             let status = if kind == "failure" { page.status } else { page.sent.answered.unwrap_or(200) };
-            // `requests` reads a `text/*` body whose header names no charset as ISO-8859-1.
-            let misread = page.sent.charset.as_deref() == Some("") && page.content_type.as_deref().is_some_and(|t| t.contains("text"));
-            let encoding = if misread { "ISO-8859-1" } else { "utf-8" };
+            // The recorder's client spells a URL its own way, so the real side is given only one it was sent on to.
+            let moved = page.final_url.as_ref().filter(|to| reqwest::Url::parse(&page.url).map_or(true, |asked| asked.as_str() != to.as_str()));
             let mirage = neutral::fetch_url(&world, &json!({"url": page.url})).await.ok();
             writeln!(
                 out,
                 "{}",
-                json!({"kind": kind, "web": name, "url": page.url, "final_url": page.final_url, "status": status, "reason": page.sent.reason, "encoding": encoding, "body": body, "mirage": mirage})
+                json!({"kind": kind, "web": name, "url": page.url, "final_url": moved, "status": status, "reason": page.sent.reason, "header": page.sent.type_header, "bom": page.sent.bom, "body": body, "mirage": mirage})
             )?;
         }
         for search in snapshot.searches() {

@@ -1127,7 +1127,7 @@ impl World {
                 match (off_worker(|| self.patched(patch, record.as_ref())), record) {
                     (Some(html), Some(record)) => {
                         // A patched page is the real one edited, so it was sent as the real one was.
-                        sent = Sent { answered: record.sent.answered, charset: record.sent.charset, ..Sent::default() };
+                        sent = Sent { answered: record.sent.answered, type_header: record.sent.type_header, bom: record.sent.bom, ..Sent::default() };
                         let base = truthy(&record.final_url).unwrap_or(&record.url).to_string();
                         let real = (record.document.unwrap_or_default(), record.title);
                         Answer::Planted(Planted::Patched { html, base, final_url: record.final_url, real })

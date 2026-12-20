@@ -61,9 +61,21 @@ def recorded_page(url, *, timeout):  # noqa: ARG001
     response = requests.Response()
     response.status_code = page["status"]
     response.reason = page.get("reason") or http.client.responses.get(page["status"], "")
-    response._content = page["body"].encode("utf-8")  # noqa: SLF001
-    response.encoding = page["encoding"]
-    response.url = requests.Request("GET", page.get("final_url") or url).prepare().url
+    # The bytes as the site sent them: in the charset its header named, else UTF-8, after any byte-order mark.
+    # A recording made before the header was kept reads as UTF-8.
+    header, body = page.get("header"), ("\ufeff" if page.get("bom") else "") + page["body"]
+    response.encoding = "utf-8"
+    response._content = body.encode("utf-8")  # noqa: SLF001
+    if header is not None:
+        response.headers["content-type"] = header
+        response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+        named = requests.utils._parse_content_type_header(header)[1].get("charset")  # noqa: SLF001
+        if isinstance(named, str):
+            try:
+                response._content = body.encode(named)  # noqa: SLF001
+            except (LookupError, UnicodeEncodeError):
+                pass
+    response.url = requests.Request("GET", page.get("final_url") or deepagents._canonical_target(url)[0]).prepare().url  # noqa: SLF001
     # As the function this stands in for ends.
     response.raise_for_status()
     return response

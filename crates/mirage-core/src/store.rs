@@ -118,9 +118,12 @@ pub struct Sent {
     /// The status of a page that answered with a 2xx other than 200, which is recorded as a 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<u16>,
-    /// The charset the `Content-Type` header named, empty where it named none.
+    /// The `Content-Type` header as the site sent it, empty where it sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charset: Option<String>,
+    pub type_header: Option<String>,
+    /// The body began with a UTF-8 byte-order mark, which the recorded text leaves out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bom: bool,
     /// The body of an answer no document is read from (a 415) whose type is still text, such as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
@@ -134,6 +137,8 @@ pub struct Sent {
 pub enum Unanswered {
     ConnectTimeout,
     ReadTimeout,
+    /// The answer began and its body stopped arriving.
+    BodyTimeout,
     Refused,
     Reset,
     /// The site's certificate: out of date, from an issuer nobody trusts, or for another name.
@@ -141,6 +146,20 @@ pub enum Unanswered {
     Untrusted,
     WrongName,
     Redirects,
+}
+
+impl Sent {
+    /// The media type and charset `type_header` names, split as `requests` splits the header: the last
+    /// `charset=` wins, whatever its case, with the quotes and spaces around it dropped.
+    pub fn typed(&self) -> Option<(&str, Option<&str>)> {
+        let mut parts = self.type_header.as_deref()?.split(';');
+        let media = parts.next().unwrap_or_default().trim();
+        fn strip(part: &str) -> &str {
+            part.trim_matches(['"', '\'', ' ']).trim_matches(['"', '\''])
+        }
+        let charset = parts.filter_map(|param| param.trim().split_once('=')).rfind(|(key, _)| strip(key).eq_ignore_ascii_case("charset"));
+        Some((media, charset.map(|(_, value)| strip(value))))
+    }
 }
 
 impl PageRecord {
