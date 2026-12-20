@@ -19,6 +19,7 @@ hyper.workspace = true
 pdf-extract.workspace = true
 percent-encoding.workspace = true
 pulldown-cmark = { workspace = true, optional = true }
+base64.workspace = true
 encoding_rs.workspace = true
 idna.workspace = true
 regex.workspace = true

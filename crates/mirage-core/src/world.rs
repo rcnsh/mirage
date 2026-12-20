@@ -1173,8 +1173,13 @@ impl World {
             Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }), sent: Sent::default(), answered_from: None };
         self.log(read.event(Reach::Shown { claim: true }));
         let Some(record) = record else { return RawPage::empty(502) };
-        // A base where it redirected, so its relative links resolve as they did there. A PDF
-        // record keeps only its text layer, served as a PDF for the client's own reader.
+        use base64::Engine;
+        let kept = record.sent.pdf.as_deref().and_then(|pdf| base64::engine::general_purpose::STANDARD.decode(pdf).ok());
+        if let Some(body) = kept {
+            return RawPage { status: record.sent.answered.unwrap_or(200), body, content_type: TextType::Pdf.media_type().to_string() };
+        }
+        // A base where it redirected, so its relative links resolve as they did there. A PDF recorded
+        // without its bytes is its text layer, served as a PDF for the client's own reader.
         let (body, content_type) = match (&record.html, &record.document) {
             (Some(html), _) => {
                 let html = match truthy(&record.final_url).filter(|to| *to != record.url) {

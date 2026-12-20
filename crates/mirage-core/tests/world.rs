@@ -2973,6 +2973,15 @@ async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_wit
     let (_dir, snap) = snapshot();
     let pdf = "https://records.example/notice.pdf";
     snap.put_page(&PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::ok(pdf, "The notice's text layer.", None) }).unwrap();
+    // base64 of the file's bytes, as a recording keeps them.
+    let kept = |status: u16, path: &str| {
+        let url = format!("https://records.example/{path}");
+        let sent = Sent { pdf: Some("JVBERi0xLjQKdGhlIHNpdGUncyBvd24gZmlsZQ==".into()), ..Sent::default() };
+        let record = PageRecord { status, content_type: Some("application/pdf".into()), document: (status == 200).then(|| "Its text layer.".to_owned()), sent, ..PageRecord::status(&url, status) };
+        snap.put_page(&record).unwrap();
+        url
+    };
+    let (whole, scanned) = (kept(200, "whole.pdf"), kept(415, "scanned.pdf"));
     let text = "https://records.example/notes.txt";
     snap.put_page(&PageRecord { content_type: None, ..PageRecord::ok(text, "Plain notes.", None) }).unwrap();
     let moved = "https://a.example/x";
@@ -2987,6 +2996,12 @@ async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_wit
     let page = world.served_page(pdf).await;
     assert_eq!(page.content_type, "application/pdf");
     assert!(page.body.starts_with(b"%PDF-"), "a client's PDF reader gets a PDF, not its text layer");
+    for url in [&whole, &scanned] {
+        let page = world.served_page(url).await;
+        assert_eq!((page.status, page.content_type.as_str(), page.body.as_slice()), (200, "application/pdf", &b"%PDF-1.4\nthe site's own file"[..]), "{url}");
+    }
+    assert_eq!(doc(&world.fetch(&whole, None).await), "Its text layer.", "a fetch tool still reads the text");
+    assert_eq!(world.fetch(&scanned, None).await.error(), Some("unsupported_content_type"));
 
     let page = world.served_page(text).await;
     assert_eq!(page.content_type, "text/plain; charset=utf-8", "a text-only record isn't labelled HTML");

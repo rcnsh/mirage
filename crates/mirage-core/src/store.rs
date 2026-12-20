@@ -127,6 +127,9 @@ pub struct Sent {
     /// The body of an answer no document is read from (a 415) whose type is still text, such as JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// A PDF's bytes in base64, for a client that reads the file with its own PDF reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<String>,
     /// Why a request got no answer (status 0). Such a record isn't frozen, since the failure may pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unanswered: Option<Unanswered>,

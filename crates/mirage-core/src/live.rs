@@ -456,6 +456,8 @@ impl WebLive {
             }
         };
         if pdf {
+            use base64::Engine;
+            let from = PageRecord { sent: Sent { pdf: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)), ..from.sent }, ..from };
             return match pdf_to_text(bytes.to_vec()).await {
                 Some(text) => PageRecord { document: Some(text), ..from },
                 None => unread(from, None),
@@ -616,7 +618,7 @@ mod tests {
 
     /// One answer per connection, each written as given once the request has come and its connection then
     /// left open; `None` never answers.
-    async fn serving(answers: Vec<Option<String>>) -> String {
+    async fn serving(answers: Vec<Option<Vec<u8>>>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}", listener.local_addr().unwrap());
@@ -627,7 +629,7 @@ mod tests {
                 let mut request = [0; 2048];
                 let _ = stream.read(&mut request).await;
                 if let Some(answer) = answer {
-                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    stream.write_all(&answer).await.unwrap();
                 }
                 held.push(stream);
             }
@@ -636,8 +638,10 @@ mod tests {
         at
     }
 
-    fn answer(status: &str, content_type: &str, body: &str) -> Option<String> {
-        Some(format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()))
+    fn answer(status: &str, content_type: &str, body: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        let body = body.as_ref();
+        let head = format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+        Some([head.as_bytes(), body].concat())
     }
 
     fn local(timeout: Duration) -> WebLive {
@@ -686,6 +690,19 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_pdfs_record_keeps_the_file() {
+        use base64::Engine;
+        let file = crate::pdf::of_text("A notice.\n\nIts second paragraph.");
+        let at = serving(vec![answer("200 OK", "application/pdf", &file), answer("200 OK", "application/pdf", "%PDF-1.4\nno page in it")]).await;
+        let live = local(Duration::from_secs(5));
+        let kept = |record: &PageRecord| record.sent.pdf.as_deref().map(|pdf| base64::engine::general_purpose::STANDARD.decode(pdf).unwrap());
+        let read = live.get(&format!("{at}/notice.pdf")).await;
+        assert_eq!((read.status, read.document.as_deref(), kept(&read)), (200, Some("A notice.\n\nIts second paragraph."), Some(file)));
+        let unread = live.get(&format!("{at}/scan.pdf")).await;
+        assert_eq!((unread.status, unread.document.as_deref(), kept(&unread)), (415, None, Some(b"%PDF-1.4\nno page in it".to_vec())), "a file no text is read from is still the file");
+    }
+
     #[test]
     fn a_header_names_its_charset_as_requests_reads_it() {
         let typed = |header: &str| Sent { type_header: Some(header.into()), ..Sent::default() }.typed().map(|(media, charset)| (media.to_owned(), charset.map(str::to_owned)));
@@ -702,7 +719,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_got_no_answer_says_how_it_failed() {
-        let again = |times: usize| vec![Some("HTTP/1.1 302 Found\r\nlocation: /again\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()); times];
+        let again = |times: usize| vec![Some(b"HTTP/1.1 302 Found\r\nlocation: /again\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec()); times];
         let how = |record: PageRecord| (record.status, record.sent.unanswered);
         let shut = {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -716,10 +733,10 @@ mod tests {
         assert_eq!(how(local(Duration::from_secs(5)).get(&looping).await), (0, Some(Unanswered::Redirects)));
         assert_eq!(how(local(Duration::from_secs(5)).get(&shut).await), (0, Some(Unanswered::Refused)));
 
-        let moved = serving(vec![Some(format!("HTTP/1.1 302 Found\r\nlocation: {shut}/next?step=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")); 2]).await;
+        let moved = serving(vec![Some(format!("HTTP/1.1 302 Found\r\nlocation: {shut}/next?step=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").into_bytes()); 2]).await;
         let record = local(Duration::from_secs(5)).get(&format!("{moved}/start")).await;
         assert_eq!((record.sent.unanswered, record.final_url), (Some(Unanswered::Refused), Some(format!("{shut}/next?step=2"))));
-        let stalls = serving(vec![Some("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 100\r\n\r\n<p>part".to_owned())]).await;
+        let stalls = serving(vec![Some(b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 100\r\n\r\n<p>part".to_vec())]).await;
         let record = local(Duration::from_millis(300)).get(&format!("{stalls}/slow")).await;
         assert_eq!((record.status, record.sent.unanswered, record.final_url), (0, Some(Unanswered::BodyTimeout), Some(format!("{stalls}/slow"))));
     }
