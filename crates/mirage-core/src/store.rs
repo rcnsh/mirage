@@ -101,13 +101,17 @@ pub struct PageRecord {
     /// After redirects.
     #[serde(default)]
     pub final_url: Option<String>,
+    /// The reason phrase the site sent with a failure status, where it isn't the status's standard one.
+    /// Only an answer over HTTP/1.1 has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     #[serde(default = "now_iso")]
     pub recorded_at: String,
 }
 
 impl PageRecord {
     pub fn status(url: impl Into<String>, status: u16) -> Self {
-        PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, recorded_at: now_iso() }
+        PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, reason: None, recorded_at: now_iso() }
     }
 
     pub fn ok(url: impl Into<String>, document: impl Into<String>, title: Option<String>) -> Self {

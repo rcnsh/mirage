@@ -15,6 +15,7 @@ testing = []
 axum = { workspace = true, optional = true }
 chrono.workspace = true
 hex.workspace = true
+hyper.workspace = true
 pdf-extract.workspace = true
 percent-encoding.workspace = true
 pulldown-cmark = { workspace = true, optional = true }

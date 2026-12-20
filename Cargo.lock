@@ -1941,6 +1941,7 @@ dependencies = [
  "axum",
  "chrono",
  "hex",
+ "hyper",
  "libc",
  "mirage-core",
  "pdf-extract",

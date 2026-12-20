@@ -6,7 +6,9 @@
 //! Where the text differs from the real tools':
 //! - A request that failed outright gets the tool's error for a host that doesn't resolve (macOS's
 //!   wording), whatever the real failure was, and a failure status gets the standard reason phrase
-//!   where the site may send its own.
+//!   unless the recording kept the site's own, which only an answer over HTTP/1.1 has
+//!   ([`PageRecord::reason`](crate::PageRecord)); `requests` always speaks HTTP/1.1. A phrase with a byte
+//!   beyond ASCII is recorded empty.
 //! - A URL is put in `requests`' form by lowercasing its scheme and host, giving an empty path `/`,
 //!   removing dot segments and requoting it; the host isn't IDNA-encoded, and a URL whose parts
 //!   `urllib` and urllib3 read differently isn't refused.
@@ -145,7 +147,8 @@ pub fn fetch_result(fetched: &Fetched) -> String {
         // `raise_for_status`.
         Outcome::Failed(FetchFailure::Status(status)) => {
             let side = if *status < 500 { "Client" } else { "Server" };
-            error(format!("{status} {side} Error: {} for url: {requested}", reason(*status)), "network")
+            let reason = fetched.reason.as_deref().unwrap_or_else(|| reason(*status));
+            error(format!("{status} {side} Error: {reason} for url: {requested}"), "network")
         }
     }
 }

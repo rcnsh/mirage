@@ -33,6 +33,8 @@ include_dir = "0.7"
 # mirage-core on macOS: what a child process inherits (`os::command`).
 libc = "0.2"
 http = "1"
+# Named for `ext::ReasonPhrase` alone; reqwest brings the rest.
+hyper = { version = "1", default-features = false, features = ["http1"] }
 hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "rustls-client"] }
 pdf-extract = "0.12"
 percent-encoding = "2"

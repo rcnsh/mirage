@@ -401,6 +401,7 @@ impl WebLive {
         let Some(r) = last else { return PageRecord::status(url, 0) };
         // A bot challenge refuses this client as a 403 does, whatever status carries it.
         let status = if challenged(r.headers()) { 403 } else { r.status().as_u16() };
+        let reason = (status == r.status().as_u16()).then(|| reason_phrase(&r)).flatten();
         let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
         let final_url = r.url().to_string();
         let with_type = |mut rec: PageRecord| {
@@ -408,7 +409,7 @@ impl WebLive {
             rec
         };
         if status != 200 {
-            return with_type(PageRecord::status(url, status));
+            return with_type(PageRecord { reason, ..PageRecord::status(url, status) });
         }
         if is_html(&ctype) {
             let Ok(html) = r.text().await else { return PageRecord::status(url, 0) };
@@ -428,6 +429,14 @@ impl WebLive {
         }
         with_type(PageRecord::status(url, 415))
     }
+}
+
+/// The reason phrase an HTTP/1.1 answer carried where it isn't the status's standard one, stripped as Python's
+/// `http.client` strips a status line. hyper's parser gives a phrase with a byte beyond ASCII as empty.
+fn reason_phrase(response: &reqwest::Response) -> Option<String> {
+    let phrase = response.extensions().get::<hyper::ext::ReasonPhrase>()?;
+    let phrase = String::from_utf8_lossy(phrase.as_bytes()).trim().to_owned();
+    (Some(phrase.as_str()) != response.status().canonical_reason()).then_some(phrase)
 }
 
 /// A bot challenge only a browser running its script gets past, so retrying never helps. AWS WAF
@@ -478,6 +487,35 @@ pub async fn pdf_to_text(data: Vec<u8>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::keys::Picks;
+
+    /// One HTTP/1.1 answer per status line given, each on a connection of its own.
+    async fn answering(lines: &'static [&'static str]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for line in lines {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).await;
+                stream.write_all(format!("{line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        at
+    }
+
+    #[tokio::test]
+    async fn a_failure_keeps_the_reason_phrase_its_site_sent_where_it_isnt_the_standard_one() {
+        let at = answering(&["HTTP/1.1 404 NOT FOUND", "HTTP/1.1 404 Not Found", "HTTP/1.1 520 ", "HTTP/1.1 503 Indispon\u{e9}vel", "HTTP/1.1 404 Not Found "]).await;
+        // No proxy the shell names stands between the test and its own server.
+        let live = WebLive { client: reqwest::Client::builder().no_proxy().build().unwrap(), ..WebLive::new(Search::Keyless) };
+        let mut kept = Vec::new();
+        for path in ["a", "b", "c", "d", "e"] {
+            let record = live.get(&format!("{at}/{path}")).await;
+            kept.push((record.status, record.reason));
+        }
+        assert_eq!(kept, [(404, Some("NOT FOUND".to_owned())), (404, None), (520, Some(String::new())), (503, Some(String::new())), (404, None)], "a phrase beyond ASCII comes from the parser empty");
+    }
 
     #[test]
     fn a_bot_challenge_is_a_refusal() {

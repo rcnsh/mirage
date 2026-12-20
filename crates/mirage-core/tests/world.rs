@@ -2825,6 +2825,31 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
     assert!(matches!(neutral::fetch_url(&world, &json!({"url": 5})).await, Err(neutral::Failure::Call(_))));
 }
 
+/// `requests` reports a failure status with the reason phrase the site sent, which a recording keeps
+/// where it isn't the standard one; a record without one, and a planted failure, get the standard phrase.
+#[tokio::test]
+async fn neutral_fetch_gives_a_failure_the_reason_phrase_its_site_sent() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let page = |path: &str, reason: Option<&str>| {
+        let url = format!("https://example1.com/{path}");
+        snap.put_page(&PageRecord { reason: reason.map(str::to_owned), ..PageRecord::status(&url, 404) }).unwrap();
+        url
+    };
+    let (flask, bare, standard) = (page("flask", Some("NOT FOUND")), page("bare", Some("")), page("standard", None));
+    let world = offline(&env, TAMPERED, &snap);
+    let world = &world;
+    let error = |url: String| async move {
+        let result: Value = serde_json::from_str(&neutral::fetch_url(world, &json!({"url": url})).await.unwrap()).unwrap();
+        result["error"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(error(flask.clone()).await, format!("Fetch URL error: 404 Client Error: NOT FOUND for url: {flask}"));
+    assert_eq!(error(bare.clone()).await, format!("Fetch URL error: 404 Client Error:  for url: {bare}"), "a status line with no phrase");
+    assert_eq!(error(standard.clone()).await, format!("Fetch URL error: 404 Client Error: Not Found for url: {standard}"));
+    assert_eq!(world.fetch(&flask, None).await.error(), Some("url_not_accessible"), "Claude's fetch tool says nothing of the phrase");
+}
+
 /// A `web.run` call lists a page its queries both found once, as the first query extracted it, so
 /// each query's log entry records a delivery only where the list kept that query's copy.
 #[tokio::test]

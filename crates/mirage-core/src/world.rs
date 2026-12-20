@@ -355,6 +355,9 @@ pub struct Fetched {
     pub rule: Option<Page>,
     /// `None` for a page planted whole, a planted failure and a URL only the other web plants.
     pub real: Option<RealPage>,
+    /// The reason phrase the site sent with its failure status, where the recording kept one
+    /// ([`PageRecord::reason`]).
+    pub reason: Option<String>,
 }
 
 impl Fetched {
@@ -540,6 +543,10 @@ impl Resolution<'_> {
             self.answer = Answer::Real(record);
             self.real = Some(RealPage { url: self.url.clone(), source });
         }
+        let reason = match &mut self.answer {
+            Answer::Real(Some(record)) => record.reason.take(),
+            _ => None,
+        };
         // Planted text is rendered here; a real page came rendered from the recorded web.
         let rendered = if self.delivers() { off_worker(|| self.take_document()) } else { self.take_document() };
         let outcome = match rendered {
@@ -553,7 +560,7 @@ impl Resolution<'_> {
             (_, Reading::Unshown) => Reach::Met,
             (_, Reading::Shown | Reading::Again) => Reach::Shown,
         });
-        (Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real }, reading)
+        (Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real, reason }, reading)
     }
 
     /// `Err(0)` for a real page that isn't there, or has no text.
