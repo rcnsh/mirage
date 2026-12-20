@@ -353,8 +353,10 @@ pub fn user_instructions(env: &HashMap<String, String>, workdir: &Path) -> Optio
 
 pub(crate) fn unfit(env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
     let file = user_instructions(env, workdir)?;
+    // Windows lets a program without the symlink right make links once Developer Mode is on.
+    let way_out = if cfg!(windows) { "turn on Developer Mode in Windows' settings, which lets mirage make that home, or move the file aside to use Codex" } else { "move the file aside to use Codex" };
     Some(format!(
-        "it adds {} to every conversation and has no switch that leaves it out, and mirage couldn't give it a home without that file here, so it would read differently here than anywhere else; move the file aside to use Codex",
+        "it adds {} to every conversation and has no switch that leaves it out, and mirage couldn't give it a home without that file here, so it would read differently here than anywhere else; {way_out}",
         file.display()
     ))
 }
