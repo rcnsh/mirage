@@ -356,6 +356,35 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     }
 }
 
+/// A session's file under `home`, where Codex keeps it: `sessions/<year>/<month>/<day>/rollout-<time>-<id>.jsonl`.
+fn session_file(home: &Path, session: &str) -> Option<PathBuf> {
+    fn find(dir: &Path, ending: &str, depth: u8) -> Option<PathBuf> {
+        let entries: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.path()).collect();
+        let named = |path: &&PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(ending));
+        entries.iter().find(named).cloned().or_else(|| (depth > 0).then(|| entries.iter().filter(|path| path.is_dir()).find_map(|path| find(path, ending, depth - 1))).flatten())
+    }
+    let an_id = !session.is_empty() && session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    an_id.then(|| find(&home.join("sessions"), &format!("-{session}.jsonl"), 3)).flatten()
+}
+
+/// Puts `session`'s file into the home `env` gives Codex when another of mirage's homes, or the user's own
+/// (`users`, the environment before mirage's home was named), holds it: `codex exec fork` needs only that file
+/// (checked on Codex CLI 0.177.4), and a chat's earlier turns ran in another home when `CODEX_HOME` changed
+/// between them, or links couldn't be made then. Whether it did; a fork whose session is nowhere fails as before.
+pub fn bring_session(env: &HashMap<String, String>, users: &HashMap<String, String>, workdir: &Path, session: &str) -> bool {
+    let Some(home) = home_in(env, workdir) else { return false };
+    if session_file(&home, session).is_some() {
+        return false;
+    }
+    let ours = |path: &PathBuf| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == HOME || name.strip_prefix(HOME).is_some_and(|rest| rest.starts_with('-')));
+    let beside = workdir.parent().and_then(|mirage| std::fs::read_dir(mirage).ok()).into_iter().flatten().flatten().map(|entry| entry.path()).filter(ours);
+    let others: Vec<PathBuf> = beside.chain(home_in(users, workdir)).map(|other| mirage_core::os::resolve(&other)).filter(|other| *other != home).collect();
+    let Some((other, file)) = others.iter().find_map(|other| Some((other, session_file(other, session)?))) else { return false };
+    let Ok(place) = file.strip_prefix(other).map(|within| home.join(within)) else { return false };
+    let copied = std::fs::read(&file).and_then(|bytes| place.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&place, &bytes)));
+    copied.inspect_err(|e| tracing::warn!("couldn't copy Codex's session {session} from {} to {}: {e}", other.display(), home.display())).is_ok()
+}
+
 /// The instructions file Codex adds to every conversation from its home, with no switch to leave it out.
 pub fn user_instructions(env: &HashMap<String, String>, workdir: &Path) -> Option<PathBuf> {
     let home = home_in(env, workdir)?;
@@ -460,6 +489,9 @@ impl Engine for CodexEngine {
         }
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
+        if let Some(parent) = ctx.meta.get(SESSION_KEY).and_then(Value::as_str) {
+            bring_session(&base, &self.setup.base_env(), &self.setup.workdir, parent);
+        }
         let env = self.environment_from(base, &session)?;
         let cmd = self.command(&ctx)?;
         if ctx.client_prompt == ClientPrompt::Replace {

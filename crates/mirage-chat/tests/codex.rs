@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common::{PLANTED, QUERY, TestEnvironment, recall, service};
 use mirage_chat::Client;
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, catalogue, own_home, signed_in, user_instructions};
+use mirage_chat::codex::{CONFIG, DISABLED, EventReader, bring_session, catalogue, own_home, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
 use mirage_chat::{ChatError, ChatService, ClientPrompt, CodexEngine, Judge, NewChat, SignIn, Status};
 use mirage_core::tools::openai::TextResult;
@@ -578,6 +578,32 @@ async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
     assert_eq!(error, NO_SESSION);
+}
+
+#[test]
+fn a_parents_session_in_another_of_mirages_homes_is_brought_to_this_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (users, work) = (dir.path().join("home/.codex"), dir.path().join("mirage/codex"));
+    let (own, other) = (dir.path().join("mirage/codex-home"), dir.path().join("mirage/codex-home-0123456789ab"));
+    let day = "sessions/2026/12/20";
+    for folder in [&users, &work, &own, &other.join(day)] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let id = "01a2928d-80e3-7ed1-af36-572f36c20ecb";
+    let name = format!("{day}/rollout-2026-12-20T16-24-37-{id}.jsonl");
+    std::fs::write(other.join(&name), "{}\n").unwrap();
+    let before = HashMap::from([("HOME".to_owned(), dir.path().join("home").display().to_string())]);
+    let env = own_home(&before, &work).unwrap();
+    assert!(bring_session(&env, &before, &work, id));
+    assert_eq!(std::fs::read_to_string(own.join(&name)).unwrap(), "{}\n");
+    assert!(!bring_session(&env, &before, &work, id), "it is here now");
+    assert!(!bring_session(&env, &before, &work, "01a2928d-0000-7ed1-af36-572f36c20ecb"), "a session no home holds");
+    assert!(!bring_session(&env, &before, &work, "../auth"), "only an id names a session");
+
+    std::fs::create_dir_all(users.join(day)).unwrap();
+    let theirs = "01a2928d-1111-7ed1-af36-572f36c20ecb";
+    std::fs::write(users.join(format!("{day}/rollout-2026-12-20T16-24-37-{theirs}.jsonl")), "{}\n").unwrap();
+    assert!(bring_session(&env, &before, &work, theirs), "a turn that ran in the user's own home, when no link could be made");
 }
 
 #[tokio::test]
