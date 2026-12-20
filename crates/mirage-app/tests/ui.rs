@@ -3074,6 +3074,32 @@ fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_
     assert!(tools(gpt, ProfilePick::Native).unwrap_err().contains("spoken in the responses API, not the messages API"));
 }
 
+/// A chat whose route refused its maker's settings says so beside its tools and offers no level, as its turns
+/// take none.
+#[test]
+fn a_chat_whose_route_fell_back_says_so_and_offers_no_level() {
+    use mirage_model::{Api, Levels, Route};
+    let mut rt = scene_with("chat-fork", (1600.0, 560.0), |s| {
+        let route = Route {
+            host: "gw.example".into(),
+            slug: "anthropic/claude-sonnet-5.5".into(),
+            api: Api::Messages,
+            identity: mirage_model::identify("anthropic/claude-sonnet-5.5", None),
+            levels: Some(Levels::new(&["low", "high"], None, "gw.example's model list")),
+            unlisted: None,
+        };
+        let chat = s.chat.chat.as_mut().unwrap();
+        chat.model = "gw.example/anthropic/claude-sonnet-5.5".into();
+        chat.profile = Some(mirage_model::Profile::Neutral);
+        chat.route = Some(mirage_chat::ChatRoute { route, makers: false, probe: serde_json::json!({}) });
+    });
+    let header = texts_in(&rt, "chat-header").join(" | ");
+    assert!(header.contains("neutral tools, since its route refused its maker's settings"), "{header}");
+    rt.click("chat-reasoning-trigger");
+    rt.frame(DT);
+    assert!(rt.find("chat-reasoning-option-high").is_none(), "a level its turns would be refused");
+}
+
 /// Routes: each model measured alike on more than one route, its maker's API first, the route in place of the
 /// model.
 #[test]

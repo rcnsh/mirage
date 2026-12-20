@@ -1024,7 +1024,7 @@ impl Inner {
             Err(e) => Ended::early(e.to_string()),
             Ok((engine, origin, digest, ctx)) => {
                 let level = match &ctx.route {
-                    Some(route) => reasoning::resolve_level(&ctx.model, route.levels().as_ref(), &ctx.reasoning),
+                    Some(route) => route.level(&ctx.model, &ctx.reasoning),
                     None => reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await,
                 };
                 let level = match level {

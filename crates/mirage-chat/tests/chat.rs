@@ -975,6 +975,7 @@ async fn a_neutral_chat_is_refused_on_a_live_search_that_records_no_braves_resul
 struct OnRoute {
     replies: ScriptedModel,
     api: mirage_model::Api,
+    levels: Option<mirage_model::Levels>,
 }
 
 #[async_trait::async_trait]
@@ -985,8 +986,39 @@ impl mirage_model::Model for OnRoute {
 
     async fn route(&self, model: &str) -> Option<mirage_model::Route> {
         let (host, slug) = mirage_model::names::endpoint(model)?;
-        Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.api, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
+        Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.api, identity: mirage_model::identify(slug, None), levels: self.levels.clone(), unlisted: None })
     }
+}
+
+/// A run asked for a level on such a route fails at its probe; a chat's probe asks for none, so its turns can't.
+#[tokio::test]
+async fn a_chat_whose_route_refused_its_makers_settings_takes_no_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let refusal =
+        mirage_model::Error::Api { status: 400, kind: "invalid_request_error".into(), message: "thinking: unknown field".into(), body: String::new(), retry_after: None, should_retry: Some(false) };
+    let replies = ScriptedModel::with_results([Err(refusal), Ok(Response::text_reply("ready")), Ok(Response::text_reply("One."))]);
+    let levels = mirage_model::Levels::new(&["low", "high"], None, "gw.example's model list");
+    let model = Arc::new(OnRoute { replies, api: mirage_model::Api::Messages, levels: Some(levels) });
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
+
+    let claude = NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5");
+    let route = svc.read_route(&claude).await.unwrap();
+    let chat = svc.create(claude.route(route)).unwrap();
+    let kept = chat.route.as_ref().unwrap();
+    assert_eq!((chat.profile, kept.makers, kept.fell_back(), kept.levels()), (Some(mirage_model::Profile::Neutral), false, true, None));
+
+    let levelled = svc.send_at(&chat.id, None, &[None], "One?", None, &"high".parse().unwrap()).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let error = svc.chat(&chat.id).unwrap().nodes[&levelled.id].error.clone().unwrap_or_default();
+    assert!(error.contains("gw.example refused gw.example/anthropic/claude-sonnet-5.5's maker's settings when this chat was made"), "{error}");
+    assert_eq!(model.replies.requests().len(), 2, "refused before any call");
+
+    let plain = svc.send(&chat.id, &[None], "One?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&plain.id].clone();
+    let sent = serde_json::to_value(&model.replies.requests()[2]).unwrap();
+    assert_eq!((node.error, node.level, sent.get("thinking"), sent.get("output_config")), (None, None, None, None), "the endpoint's plain request");
 }
 
 #[tokio::test]
@@ -994,7 +1026,7 @@ async fn a_chat_on_an_endpoint_runs_on_the_route_read_when_it_was_made() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let replies = ["ready", "One.", "Two.", "ready", "Plain."].map(Response::text_reply);
-    let model = Arc::new(OnRoute { replies: ScriptedModel::new(replies), api: mirage_model::Api::Messages });
+    let model = Arc::new(OnRoute { replies: ScriptedModel::new(replies), api: mirage_model::Api::Messages, levels: None });
     let engine = || Arc::new(DirectEngine::new(model.clone()));
     let svc = service(dir.path(), vec![("direct", engine())]);
     let sent = |i: usize| serde_json::to_value(&model.replies.requests()[i]).unwrap();

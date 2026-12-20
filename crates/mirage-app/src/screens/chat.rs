@@ -708,6 +708,9 @@ fn header_meta(chat: &Chat) -> String {
     if let Some(profile) = chat.profile {
         engine.push_str(&format!(" · {profile} tools"));
     }
+    if chat.route.as_ref().is_some_and(mirage_chat::ChatRoute::fell_back) {
+        engine.push_str(", since its route refused its maker's settings");
+    }
     format!("{} · {} · {engine} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.web, chat.id)
 }
 

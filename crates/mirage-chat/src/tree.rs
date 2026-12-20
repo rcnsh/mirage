@@ -184,10 +184,28 @@ impl ChatRoute {
         self.makers.then_some(&self.route)
     }
 
-    /// The levels a turn can ask for, as a run's model has them over its route.
+    /// Whether the route refused the model's maker's settings when the chat was made, so its turns send the
+    /// endpoint's plain request.
+    pub fn fell_back(&self) -> bool {
+        !self.makers && self.route.makers().is_some()
+    }
+
+    /// The levels a turn can ask for, as a run's model has them over its route: none where the route refused
+    /// its maker's settings, since a run asked for a level there fails at its probe and the chat's asked for none.
     pub fn levels(&self) -> Option<mirage_model::Levels> {
+        if self.fell_back() {
+            return None;
+        }
         let maker = self.speaking().and_then(mirage_model::Route::makers).map(|identity| identity.name());
         mirage_model::reasoning::over_route(self.route.levels.clone(), maker.as_deref())
+    }
+
+    /// The level `asked` gives a turn of `model` on this route.
+    pub fn level(&self, model: &str, asked: &mirage_model::Reasoning) -> Result<Option<String>, String> {
+        if self.fell_back() && !asked.is_default() {
+            return Err(format!("{} refused {model}'s maker's settings when this chat was made, so its turns run at default: a new chat reads the route again", self.route.host));
+        }
+        mirage_model::reasoning::resolve_level(model, self.levels().as_ref(), asked)
     }
 
     pub fn provenance(&self) -> Value {
