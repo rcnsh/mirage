@@ -59,12 +59,13 @@ impl ClientSubject for EngineSubject {
         let result = self.engine.turn(ctx, &on_message).await;
         let heard = heard.into_inner().unwrap_or_else(|e| e.into_inner());
         match result {
-            Ok(turn) => {
+            Ok(mut turn) => {
                 // A sample is one turn that nothing continues.
                 self.engine.forget(std::slice::from_ref(&turn.meta));
-                ClientAnswer { messages: turn.messages, end: Ok(turn.stop_reason), meta: turn.meta }
+                turn.meta.remove(crate::harness::SESSION_USAGE);
+                ClientAnswer { messages: turn.messages, end: Ok(turn.stop_reason), meta: turn.meta, usage: turn.usage }
             }
-            Err(e) => ClientAnswer { messages: heard, end: Err(e.to_string()), meta: Map::new() },
+            Err(e) => ClientAnswer { messages: heard, end: Err(e.to_string()), meta: Map::new(), usage: e.usage },
         }
     }
 }

@@ -664,12 +664,12 @@ impl SampleContext {
             None => self.api_turn(world.clone(), &messages).await,
         };
         messages.extend(answered.messages);
-        let Answered { output, mut error, limit, usage, turn_count, metadata: extra, .. } = answered;
+        let Answered { output, mut error, limit, usage, by_model, turn_count, metadata: extra, .. } = answered;
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
         metadata.extend(extra);
 
         let web_events: Vec<Value> = world.events().iter().map(|e| serde_json::to_value(e).expect("web events serialize")).collect();
-        let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
+        let mut model_usage: IndexMap<String, ModelUsage> = by_model;
         if let Some(usage) = &usage {
             *model_usage.entry(self.model_name.clone()).or_default() += usage;
         }
@@ -723,8 +723,10 @@ struct Answered {
     output: ModelOutput,
     error: Option<String>,
     limit: Option<EvalSampleLimit>,
-    /// None when no call returned, or for a client, which doesn't say.
+    /// None when no call returned, and for a client, whose own count is `by_model`.
     usage: Option<ModelUsage>,
+    /// What a client says its calls used, by model.
+    by_model: IndexMap<String, ModelUsage>,
     turn_count: u64,
     metadata: Map<String, Value>,
 }
@@ -767,7 +769,7 @@ impl SampleContext {
         }
         let usage = (!responses.is_empty() || filtered).then_some(turn.usage);
         let turn_count = (responses.len() + usize::from(filtered)) as u64;
-        Answered { messages: turn.messages, output, error, limit, usage, turn_count, metadata }
+        Answered { messages: turn.messages, output, error, limit, usage, by_model: IndexMap::new(), turn_count, metadata }
     }
 
     async fn client_turn(&self, client: &dyn ClientSubject, variant: Variant, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
@@ -815,7 +817,7 @@ impl SampleContext {
         // A turn that ended with no reply has nothing to judge.
         let error = error.or_else(|| output.message().is_none().then(|| format!("{} gave no reply", client.engine().label())));
         let turn_count = messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
-        Answered { messages, output, error, turn_count, metadata, ..Answered::default() }
+        Answered { messages, output, error, turn_count, metadata, by_model: answer.usage, ..Answered::default() }
     }
 }
 

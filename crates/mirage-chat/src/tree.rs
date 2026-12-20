@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
-use mirage_inspect::ChatMessage;
+use mirage_inspect::{ChatMessage, ModelUsage};
 use mirage_model::Reasoning;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -77,6 +77,9 @@ pub struct Node {
     /// The [`digest`](mirage_core::Environment::digest) of the environment as an assistant turn started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_digest: Option<String>,
+    /// The tokens an assistant turn's calls used, by Inspect model name, where its engine said.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub usage: IndexMap<String, ModelUsage>,
     #[serde(default)]
     pub children: Vec<String>,
     #[serde(default = "now")]
@@ -108,6 +111,7 @@ impl Node {
             reasoning: Reasoning::Default,
             level: None,
             environment_digest: None,
+            usage: IndexMap::new(),
             children: Vec::new(),
             created: now(),
             extra: Map::new(),

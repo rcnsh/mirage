@@ -200,7 +200,7 @@ impl Engine for Stepped {
         let reply = mirage_inspect::ChatMessage::assistant("ok", Some(ctx.model.clone()));
         on_message(reply.clone());
         self.said.send_replace(true);
-        Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default() })
+        Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
     }
 }
 
@@ -269,7 +269,7 @@ impl Engine for ReadOnlyWhileSaying {
         if self.fails {
             return Err(mirage_chat::TurnError::new("ModelError", "down"));
         }
-        Ok(mirage_chat::Turn { messages, stop_reason: Some("stop".into()), meta: Default::default() })
+        Ok(mirage_chat::Turn { messages, stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
     }
 }
 

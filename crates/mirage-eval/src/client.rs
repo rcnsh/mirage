@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use mirage_core::World;
-use mirage_inspect::ChatMessage;
+use mirage_inspect::{ChatMessage, ModelUsage};
 use serde_json::{Map, Value};
 
 use crate::judges::JudgeEngine;
@@ -34,6 +35,8 @@ pub struct ClientAnswer {
     pub end: Result<Option<String>, String>,
     /// Kept in the sample's metadata under `client` (its session's id, `unlogged_fetches`).
     pub meta: Map<String, Value>,
+    /// The tokens the client says its calls used, by Inspect model name; empty where it didn't say.
+    pub usage: IndexMap<String, ModelUsage>,
 }
 
 #[async_trait]

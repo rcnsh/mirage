@@ -1172,7 +1172,7 @@ mod tests {
         async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
             self.1.bump();
             let _ = self.0.clone().wait_for(|open| *open).await;
-            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some("stop".into()), meta: Default::default() })
+            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
         }
     }
 
@@ -1228,7 +1228,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Engine for Named {
         async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some(self.0.into()), meta: Default::default() })
+            Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some(self.0.into()), meta: Default::default(), usage: Default::default() })
         }
     }
 
@@ -1541,7 +1541,7 @@ mod tests {
         async fn turn(&self, ctx: mirage_chat::TurnContext, on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
             let reply = mirage_inspect::ChatMessage::assistant(format!("No, on {}.", ctx.world.variant()), Some("claude-haiku-5-5".into()));
             on_message(reply.clone());
-            Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default() })
+            Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
         }
     }
 

@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
-use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
+use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelUsage, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
 use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
 use serde_json::{Map, Value, json};
@@ -232,6 +233,34 @@ pub fn verdict_reply(printed: &str, model: &str) -> Result<Response, Unread> {
     reply(model, text, counted)
 }
 
+/// What a `result` event counts in `modelUsage`: every call the session made, by the model that answered, its side
+/// calls (a `WebFetch` summary, a session's name) among them. Its `usage` beside it counts this run's main loop alone.
+fn used(result: &Map<String, Value>) -> IndexMap<String, ModelUsage> {
+    let models = result.get("modelUsage").and_then(Value::as_object);
+    let one = |(model, counts): (&String, &Value)| {
+        let n = |key: &str| count(&counts[key]);
+        let (input, output, write, read) = (n("inputTokens"), n("outputTokens"), n("cacheCreationInputTokens"), n("cacheReadInputTokens"));
+        let usage = ModelUsage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output + write + read,
+            input_tokens_cache_write: Some(write),
+            input_tokens_cache_read: Some(read),
+            reasoning_tokens: Some(n("thinkingTokens")),
+            ..Default::default()
+        };
+        (format!("anthropic/{model}"), usage)
+    };
+    models.into_iter().flatten().map(one).collect()
+}
+
+/// A turn's own use: its session's counts less the turn above's, without the models it never called.
+fn own(session: &IndexMap<String, ModelUsage>, parent: &Map<String, Value>) -> IndexMap<String, ModelUsage> {
+    let earlier = harness::earlier(parent);
+    let turn = |(model, counts): (&String, &ModelUsage)| (model.clone(), earlier.get(model).map_or_else(|| counts.clone(), |earlier| harness::less(counts, earlier)));
+    session.iter().map(turn).filter(|(_, counts)| counts.total_tokens > 0).collect()
+}
+
 /// Removes the session files Claude Code keeps for `sessions` in the home `env` gives it (`CLAUDE_CONFIG_DIR`, else
 /// `.claude` in the user's folder): `projects/<the folder it ran in, respelt>/<session>.jsonl`. No flag stops it
 /// keeping one, since the next turn resumes it. The file is found by its name under any project, so Claude Code's
@@ -288,13 +317,18 @@ impl Engine for ClaudeCodeEngine {
         reader.flush();
         let mut meta = Map::new();
         harness::settle(&lease, &mut meta).await;
+        let usage = own(&reader.usage, &ctx.meta);
         if reader.error.is_some() || !exit.status.success() {
-            return Err(error(reader.error.take().unwrap_or_else(|| format!("claude exited with {}: {}", exit.code(), exit.detail))));
+            let failed = error(reader.error.take().unwrap_or_else(|| format!("claude exited with {}: {}", exit.code(), exit.detail)));
+            return Err(TurnError { usage, ..failed });
         }
         let Some(claude_session) = reader.session.clone() else { return Err(error("claude reported no session id")) };
         let mut ids = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
         ids.append(&mut meta);
-        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids })
+        if !reader.usage.is_empty() {
+            ids.insert(harness::SESSION_USAGE.to_owned(), json!(reader.usage));
+        }
+        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids, usage })
     }
 }
 
@@ -313,6 +347,8 @@ pub struct StreamReader<'a> {
     pub session: Option<String>,
     pub stop_reason: Option<String>,
     pub error: Option<String>,
+    /// The session's counts so far, a resumed session's earlier turns among them.
+    pub usage: IndexMap<String, ModelUsage>,
     pending: Option<Pending>,
     names: HashMap<String, String>,
 }
@@ -339,7 +375,7 @@ fn truthy<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
 
 impl<'a> StreamReader<'a> {
     pub fn new(on_message: OnMessage<'a>) -> Self {
-        StreamReader { on_message, messages: Vec::new(), session: None, stop_reason: None, error: None, pending: None, names: HashMap::new() }
+        StreamReader { on_message, messages: Vec::new(), session: None, stop_reason: None, error: None, usage: IndexMap::new(), pending: None, names: HashMap::new() }
     }
 
     pub fn feed(&mut self, event: &Map<String, Value>) {
@@ -377,6 +413,7 @@ impl<'a> StreamReader<'a> {
                     self.session = Some(s.to_owned());
                 }
                 self.stop_reason = Some(mirage_model::StopReason::from(str_of(event, "stop_reason").unwrap_or_default()).inspect().to_owned());
+                self.usage = used(event);
                 if event.get("is_error").is_some_and(|v| v.as_bool() == Some(true)) {
                     self.error = Some(format!("claude: {}", truthy(event, "result").or_else(|| truthy(event, "subtype")).unwrap_or("error")));
                 }

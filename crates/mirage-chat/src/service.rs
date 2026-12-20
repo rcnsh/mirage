@@ -987,6 +987,7 @@ impl Inner {
                 Outcome::Done(turn) => {
                     node.stop_reason = turn.stop_reason;
                     node.meta = turn.meta;
+                    node.usage = turn.usage;
                     node.status = Status::Done;
                 }
                 Outcome::Failed(error) => {

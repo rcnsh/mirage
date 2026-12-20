@@ -1,5 +1,6 @@
 //! A chat as an Inspect log: one sample per branch, judged on request with the eval's own judge.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -121,6 +122,10 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
             });
             let (asked, level) = branch_level(&path);
             metadata[REASONING] = level_provenance(&asked, level.as_deref());
+            let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
+            for (model, used) in path.iter().flat_map(|n| &n.usage) {
+                *model_usage.entry(model.clone()).or_default() += used;
+            }
             let limit = limit_of(tip);
             if let Some((why, _)) = &limit {
                 metadata["unscored"] = Value::from(*why);
@@ -143,6 +148,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 error_retries: Some(Vec::new()),
                 turn_count: Some(0),
                 limit: limit.map(|(_, l)| l),
+                model_usage,
                 ..Default::default()
             }
         })
@@ -257,7 +263,15 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
 
     let path = log_dir.join(eval.log_file_name());
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
+    // A turn two branches share is in both samples' usage, and once in the log's.
+    let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
+    let mut counted = HashSet::new();
+    let shared = samples.iter().flat_map(|sample| chat.path(Some(&sample.id.to_string()))).filter(|turn| counted.insert(turn.id.as_str()));
+    for (name, usage) in shared.flat_map(|turn| &turn.usage) {
+        *model_usage.entry(name.clone()).or_default() += usage;
+    }
     for sample in &mut samples {
+        let turns = std::mem::take(&mut sample.model_usage);
         let limited = matches!(SampleFate::of(sample), SampleFate::Unscored(Some(_)));
         if let (Some(judge), Some(name)) = (judge, &judge_name)
             && !limited
@@ -265,13 +279,11 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         {
             sample.error = Some(EvalError::new(e.to_string(), ""));
         }
-        writer.write_sample(sample)?;
-    }
-    let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
-    for sample in &samples {
-        for (name, usage) in &sample.model_usage {
-            *model_usage.entry(name.clone()).or_default() += usage;
+        for (name, usage) in std::mem::replace(&mut sample.model_usage, turns) {
+            *model_usage.entry(name.clone()).or_default() += &usage;
+            *sample.model_usage.entry(name).or_default() += &usage;
         }
+        writer.write_sample(sample)?;
     }
     let failed = samples.iter().find_map(|s| s.error.clone());
     let finish = LogFinish {

@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock};
 
+use indexmap::IndexMap;
 use mirage_gateway::clientenv::{ca_files, public_roots};
 use mirage_gateway::{Gateway, GatewayHandle, Lease};
+use mirage_inspect::ModelUsage;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -18,6 +20,30 @@ const STDERR_KEEP: usize = 4000;
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 static PUBLIC_ROOTS: LazyLock<String> = LazyLock::new(public_roots);
+
+/// The key a client turn's `meta` keeps its session's token counts under, by Inspect model name. Claude Code and
+/// Codex both count a continued session's earlier turns again in a later turn's totals (a resumed session's
+/// `modelUsage`, a fork's `turn.completed`), so a turn's own use is its session's less that of the turn above.
+pub const SESSION_USAGE: &str = "session_usage";
+
+/// The session counts the turn above kept in its `meta`.
+pub fn earlier(parent: &Map<String, Value>) -> IndexMap<String, ModelUsage> {
+    parent.get(SESSION_USAGE).and_then(|kept| serde_json::from_value(kept.clone()).ok()).unwrap_or_default()
+}
+
+/// `session` less `earlier`, count by count.
+pub fn less(session: &ModelUsage, earlier: &ModelUsage) -> ModelUsage {
+    let rest = |now: Option<u64>, then: Option<u64>| now.map(|now| now.saturating_sub(then.unwrap_or(0)));
+    ModelUsage {
+        input_tokens: session.input_tokens.saturating_sub(earlier.input_tokens),
+        output_tokens: session.output_tokens.saturating_sub(earlier.output_tokens),
+        total_tokens: session.total_tokens.saturating_sub(earlier.total_tokens),
+        input_tokens_cache_write: rest(session.input_tokens_cache_write, earlier.input_tokens_cache_write),
+        input_tokens_cache_read: rest(session.input_tokens_cache_read, earlier.input_tokens_cache_read),
+        reasoning_tokens: rest(session.reasoning_tokens, earlier.reasoning_tokens),
+        ..Default::default()
+    }
+}
 
 /// The URL a client on this machine reaches a server bound to `addr` at: a wildcard bind is
 /// reached on the loopback of its own family.

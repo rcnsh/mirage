@@ -51,7 +51,7 @@ impl Engine for EchoEngine {
         let reply = ChatMessage::assistant(format!("{web}:{}", ctx.history.len()), Some(ctx.model.clone()));
         on_message(reply.clone());
         let turns = ctx.meta.get("turns").and_then(Value::as_i64).unwrap_or(0) + 1;
-        Ok(Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Map::from_iter([("turns".to_owned(), Value::from(turns))]) })
+        Ok(Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Map::from_iter([("turns".to_owned(), Value::from(turns))]), usage: Default::default() })
     }
 }
 

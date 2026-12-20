@@ -263,6 +263,36 @@ async fn the_next_turn_and_a_fork_resume_the_parent_session() {
     assert_eq!(chat.nodes[&first.id].meta["claude_session"], "S-NEW");
 }
 
+/// A resumed session's `modelUsage` counts the turns above it again, as Claude Code 2.1.352 printed.
+#[tokio::test]
+async fn a_turn_keeps_what_its_own_calls_used_by_model() {
+    let counts = |input: u64, output: u64, written: u64, read: u64| json!({"inputTokens": input, "outputTokens": output, "cacheCreationInputTokens": written, "cacheReadInputTokens": read, "thinkingTokens": 0, "costUSD": 0.01});
+    let s = Setup::new().await;
+    let mut one = events();
+    one[5]["modelUsage"] = json!({"claude-haiku-5-5": counts(2, 3, 900, 0)});
+    s.fake.script(&one, 0);
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat()).unwrap();
+    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let mut two = events();
+    two[5]["modelUsage"] = json!({"claude-haiku-5-5": counts(4, 9, 1000, 900), "claude-sonnet-5-5": counts(30, 7, 0, 0)});
+    s.fake.script(&two, 0);
+    let second = svc.send(&chat.id, &[Some(first.id.clone())], "two", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let chat = svc.chat(&chat.id).unwrap();
+    let used = |node: &str, model: &str| {
+        let used = &chat.nodes[node].usage[model];
+        (used.input_tokens, used.output_tokens, used.input_tokens_cache_write, used.input_tokens_cache_read, used.total_tokens)
+    };
+    assert_eq!(used(&first.id, "anthropic/claude-haiku-5-5"), (2, 3, Some(900), Some(0), 905));
+    assert_eq!(chat.nodes[&first.id].usage.len(), 1);
+    assert_eq!(used(&second.id, "anthropic/claude-haiku-5-5"), (2, 6, Some(100), Some(900), 1008), "less the turn above");
+    assert_eq!(used(&second.id, "anthropic/claude-sonnet-5-5"), (30, 7, Some(0), Some(0), 37), "a side call's model");
+    let sample = &mirage_chat::export::branch_samples(&chat, None)[0];
+    assert_eq!(sample.model_usage["anthropic/claude-haiku-5-5"].output_tokens, 9, "a branch's sample adds its turns");
+}
+
 #[tokio::test]
 async fn the_session_is_armed_with_the_branchs_web_while_it_runs() {
     let s = Setup::new().await;
@@ -735,6 +765,36 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
         assert_eq!(sample.output.completion, "They're recalled, the page says.");
         assert_eq!(sample.metadata["client"]["claude_session"], "S-NEW");
         assert!(sample.scores.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_sample_claude_code_failed_on_keeps_what_its_calls_used() {
+    use mirage_chat::EngineSubject;
+    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
+    use mirage_model::ScriptedModel;
+
+    let s = Setup::new().await;
+    let mut failed = events();
+    failed[5] = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "S-NEW", "result": "API Error: 529 Overloaded",
+        "modelUsage": {"claude-haiku-5-5": {"inputTokens": 1200, "outputTokens": 80, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "thinkingTokens": 0}}});
+    s.fake.script(&failed, 1);
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(subject);
+    let options = EvalOptions {
+        epochs: 1,
+        snapshot_dir: s.dir.path().join("snapshots"),
+        log_dir: s.dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+        engine: mirage_eval::JudgeEngine::ClaudeCode,
+        ..EvalOptions::new(s.env.path(), "haiku-5-5")
+    };
+    let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
+    let log = mirage_inspect::read_eval_log(&run.path, false).unwrap();
+    for sample in log.samples.as_ref().unwrap() {
+        assert!(sample.error.as_ref().unwrap().message.contains("529"), "{:?}", sample.error);
+        assert_eq!(sample.model_usage["anthropic/claude-haiku-5-5"].total_tokens, 1280);
     }
 }
 

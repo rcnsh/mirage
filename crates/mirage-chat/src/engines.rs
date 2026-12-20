@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use mirage_core::World;
 use mirage_core::tools::openai::Browser;
 use mirage_eval::{Subject, TurnFailure, web_turn};
-use mirage_inspect::ChatMessage;
+use mirage_inspect::{ChatMessage, ModelUsage};
 use mirage_model::names::resolve;
 use mirage_model::{LoopConfig, Model};
 use serde_json::{Map, Value};
@@ -24,6 +25,9 @@ pub struct Turn {
     pub stop_reason: Option<String>,
     /// Engine state the next turn gets back as [`TurnContext::meta`].
     pub meta: Map<String, Value>,
+    /// The tokens the turn's calls used, by Inspect model name; empty where the engine wasn't told. A client's
+    /// count is its own, of every call it made for the turn, its side calls to other models among them.
+    pub usage: IndexMap<String, ModelUsage>,
 }
 
 pub struct TurnContext {
@@ -49,16 +53,18 @@ pub struct TurnContext {
     pub unseen: Vec<ChatMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[error("{kind}: {message}")]
 pub struct TurnError {
     pub kind: String,
     pub message: String,
+    /// What the turn's calls used before it failed, as [`Turn::usage`], where the engine was told.
+    pub usage: IndexMap<String, ModelUsage>,
 }
 
 impl TurnError {
     pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
-        TurnError { kind: kind.into(), message: message.into() }
+        TurnError { kind: kind.into(), message: message.into(), usage: IndexMap::new() }
     }
 }
 
@@ -123,7 +129,7 @@ impl Engine for DirectEngine {
             meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(&turn.browser).unwrap_or(Value::Null));
         }
         match turn.end {
-            Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta }),
+            Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta, usage: IndexMap::from([(ctx.model.clone(), turn.usage)]) }),
             Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),
             Err(e @ TurnFailure::Web(_)) => Err(TurnError::new("WebError", e.to_string())),
         }

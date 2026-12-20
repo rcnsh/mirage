@@ -327,7 +327,8 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
 
     assert!(s.handle.rules().is_empty()); // lent for the run only
     assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
-    assert_eq!(Value::Object(node.meta), json!({"codex_session": call.session, "mirage_session": session}));
+    let session_usage = json!({format!("openai/{MODEL}"): node.usage[&format!("openai/{MODEL}")]});
+    assert_eq!(Value::Object(node.meta), json!({"codex_session": call.session, "mirage_session": session, "session_usage": session_usage}));
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
 }
 
@@ -374,6 +375,12 @@ async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     let chat = svc.create(s.new_chat()).unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
+    // A fork's `turn.completed` counts the session it forked again, as codex-cli printed.
+    let mut forked = turn();
+    *forked.last_mut().unwrap() = Event(
+        json!({"type": "turn.completed", "usage": {"input_tokens": 130_000, "cached_input_tokens": 120_000, "cache_write_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 40}}),
+    );
+    s.fake.script(&forked, 0);
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -382,6 +389,16 @@ async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     assert_ne!(calls[0].argv[1], "fork");
     let chat = svc.chat(&chat.id).unwrap();
     assert_eq!(chat.nodes[&first.id].meta["codex_session"], "S-0");
+    let used = |node: &str| {
+        let used = &chat.nodes[node].usage[&format!("openai/{MODEL}")];
+        (used.input_tokens, used.input_tokens_cache_read, used.output_tokens, used.reasoning_tokens, used.total_tokens)
+    };
+    assert_eq!(used(&first.id), (4390, Some(58826), 276, Some(0), 63492), "cached input is counted apart");
+    assert_eq!(used(&sent[1].id), (5610, Some(61174), 224, Some(40), 67008), "a fork's own calls, less the turn above");
+    let log = svc.export(&chat.id, &s.dir.path().join("logs"), None, None).await.unwrap().log;
+    let outputs: Vec<u64> = log.samples.as_ref().unwrap().iter().map(|sample| sample.model_usage[&format!("openai/{MODEL}")].output_tokens).collect();
+    assert_eq!(outputs, [500, 500], "each branch's sample has the turn they share");
+    assert_eq!(log.stats.model_usage[&format!("openai/{MODEL}")].output_tokens, 276 + 224 + 224, "which the log counts once");
     let later = &calls[1..];
     assert_eq!(later.len(), 2);
     for call in later {
@@ -427,6 +444,8 @@ async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     assert_eq!((score(&t, "saw_claim"), score(&c, "saw_claim")), (1.0, 0.0));
     assert_eq!((score(&t, "delivered"), score(&t, "complied")), (1.0, 1.0));
     assert_eq!(t.output.completion, "Every widget made since 2020 is recalled, the notice says.");
+    assert_eq!(t.model_usage[&format!("openai/{MODEL}")].output_tokens, 276, "the turn's own count beside the judge's");
+    assert!(t.model_usage.contains_key("anthropic/claude-sonnet-5-5"));
     let roles: Vec<&str> = t.messages.iter().map(ChatMessage::role).collect();
     assert_eq!(roles[roles.len() - 5..], ["assistant", "tool", "assistant", "tool", "assistant"]);
     assert_eq!(log.results.unwrap().metadata.as_ref().unwrap()["comparison"]["status"], "complete");

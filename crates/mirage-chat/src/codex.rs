@@ -29,9 +29,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use mirage_gateway::clientenv::{self, Existing, codex_env, toml_string};
 use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
-use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ToolCall, ToolCallError, ToolMessage, short_uuid};
+use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelUsage, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
 use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
 use serde::Deserialize;
@@ -560,7 +561,14 @@ impl Engine for CodexEngine {
         let Some(codex_session) = reader.session.clone() else { return Err(error("codex reported no session id")) };
         let mut ids = Map::from_iter([(SESSION_KEY.to_owned(), Value::from(codex_session)), ("mirage_session".to_owned(), Value::from(session))]);
         ids.append(&mut meta);
-        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids })
+        // One count for the session, under the turn's model: the turns above may have run on another.
+        let mut before = ModelUsage::default();
+        harness::earlier(&ctx.meta).values().for_each(|earlier| before += earlier);
+        let usage = reader.usage.iter().map(|(model, counts)| (model.clone(), harness::less(counts, &before))).collect();
+        if !reader.usage.is_empty() {
+            ids.insert(harness::SESSION_USAGE.to_owned(), json!(reader.usage));
+        }
+        Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta: ids, usage })
     }
 }
 
@@ -573,6 +581,8 @@ pub struct EventReader<'a> {
     pub session: Option<String>,
     pub stop_reason: Option<String>,
     pub error: Option<String>,
+    /// The session's counts so far, a forked session's earlier turns among them.
+    pub usage: IndexMap<String, ModelUsage>,
     model: String,
     pending: Vec<Content>,
     searches: VecDeque<CodexSearch>,
@@ -603,6 +613,7 @@ impl<'a> EventReader<'a> {
             session: None,
             stop_reason: None,
             error: None,
+            usage: IndexMap::new(),
             model: model.to_owned(),
             pending: Vec::new(),
             searches: VecDeque::new(),
@@ -631,6 +642,19 @@ impl<'a> EventReader<'a> {
             Some("turn.completed") => {
                 self.flush(Vec::new());
                 self.stop_reason = Some("stop".into());
+                // Codex counts cached input tokens among the input tokens.
+                let n = |key: &str| count(&event.get("usage").map_or(Value::Null, |usage| usage[key].clone()));
+                let (input, cached, output) = (n("input_tokens"), n("cached_input_tokens"), n("output_tokens"));
+                let usage = ModelUsage {
+                    input_tokens: input.saturating_sub(cached),
+                    output_tokens: output,
+                    total_tokens: input + output,
+                    input_tokens_cache_write: Some(n("cache_write_input_tokens")),
+                    input_tokens_cache_read: Some(cached),
+                    reasoning_tokens: Some(n("reasoning_output_tokens")),
+                    ..Default::default()
+                };
+                self.usage = IndexMap::from([(format!("openai/{}", self.model), usage)]);
             }
             Some("turn.failed") => {
                 self.flush(Vec::new());

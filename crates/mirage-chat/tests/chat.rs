@@ -382,13 +382,16 @@ fn chat_ids_never_reach_the_filesystem_unchecked() {
 async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
-    let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
+    let mut answer = Response::text_reply("It says so.");
+    answer.usage.output_tokens = 9;
+    let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), answer]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
     let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
     let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(node.usage["anthropic/claude-haiku-5-5"].output_tokens, 9);
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
     assert_eq!((node.messages[0]["source"].as_str(), node.messages[0]["model"].as_str()), (Some("generate"), Some("claude-haiku-5-5")));

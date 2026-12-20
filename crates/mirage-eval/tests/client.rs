@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use common::*;
 use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{ClientAnswer, ClientSubject, ClientTurn, EvalDeps, RunControl, RunStatus, run_eval, summarize};
-use mirage_inspect::{ChatMessage, StopReason, read_eval_log};
+use mirage_inspect::{ChatMessage, ModelUsage, StopReason, read_eval_log};
 use mirage_model::ScriptedModel;
 use serde_json::{Map, Value, json};
 
@@ -49,8 +49,14 @@ impl ClientSubject for FakeClient {
             }
             Err(why) => Err(why.clone()),
         };
-        ClientAnswer { messages, end, meta: Map::from_iter([("claude_session".to_owned(), json!("s-1"))]) }
+        ClientAnswer { messages, end, meta: Map::from_iter([("claude_session".to_owned(), json!("s-1"))]), usage: used() }
     }
+}
+
+/// What the fake client says a turn used: its model's calls and a side call to another model.
+fn used() -> indexmap::IndexMap<String, ModelUsage> {
+    let count = |input, output| ModelUsage { input_tokens: input, output_tokens: output, total_tokens: input + output, ..Default::default() };
+    [("anthropic/claude-haiku-5-5".to_owned(), count(1200, 80)), ("anthropic/claude-sonnet-5-5".to_owned(), count(40, 7))].into()
 }
 
 fn claude_code(options: mirage_eval::EvalOptions) -> mirage_eval::EvalOptions {
@@ -62,7 +68,7 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     let ws = workspace();
     let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok(QUOTE));
     let model = Arc::new(ScriptedModel::default());
-    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let judge = Arc::new(ScriptedModel::new([using(verdict(true), 300, 20), using(verdict(false), 300, 20)]));
     let deps = EvalDeps::new(model.clone(), judge, None).through(client.clone());
     let run = run_eval(&claude_code(options_judged_by(&ws, 1, "sonnet-5-5")), deps, RunControl::default()).await.unwrap();
     assert_eq!(run.status, RunStatus::Success);
@@ -101,8 +107,10 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
         let events = sample.store["web_events"].as_array().unwrap();
         assert_eq!(events.len(), 2, "the client's search and fetch are the sample's web log");
         assert!(sample.scores.is_some());
-        assert!(sample.model_usage.get("anthropic/claude-haiku-5-5").is_none(), "a client doesn't say what its calls used");
+        assert_eq!(sample.model_usage["anthropic/claude-haiku-5-5"].total_tokens, 1280, "the client's own count");
+        assert_eq!(sample.model_usage["anthropic/claude-sonnet-5-5"].input_tokens, 340, "a side call to the judge's model adds to the judge's");
     }
+    assert_eq!(log.stats.model_usage["anthropic/claude-haiku-5-5"].output_tokens, 160);
 }
 
 /// A name a gateway connection may have.
