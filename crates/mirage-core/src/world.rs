@@ -1175,8 +1175,14 @@ impl World {
         let Some(record) = record else { return RawPage::empty(502) };
         use base64::Engine;
         let kept = record.sent.pdf.as_deref().and_then(|pdf| base64::engine::general_purpose::STANDARD.decode(pdf).ok());
+        let answered = record.sent.answered.unwrap_or(200);
         if let Some(body) = kept {
-            return RawPage { status: record.sent.answered.unwrap_or(200), body, content_type: TextType::Pdf.media_type().to_string() };
+            return RawPage { status: answered, body, content_type: TextType::Pdf.media_type().to_string() };
+        }
+        // A body no page is read from (JSON, XML), which a client reads for itself.
+        if let (415, Some(body)) = (record.status, &record.sent.body) {
+            let media = record.sent.typed().map(|(media, _)| media).filter(|media| !media.is_empty()).unwrap_or("text/plain");
+            return RawPage { status: answered, body: body.clone().into_bytes(), content_type: format!("{media}; charset=utf-8") };
         }
         // A base where it redirected, so its relative links resolve as they did there. A PDF recorded
         // without its bytes is its text layer, served as a PDF for the client's own reader.
@@ -1197,7 +1203,7 @@ impl World {
                 }
             }
         };
-        RawPage { status: record.status, body, content_type }
+        RawPage { status: if record.status == 200 { answered } else { record.status }, body, content_type }
     }
 
     /// Including a page that exists only on the other web.

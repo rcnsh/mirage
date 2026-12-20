@@ -2982,6 +2982,11 @@ async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_wit
         url
     };
     let (whole, scanned) = (kept(200, "whole.pdf"), kept(415, "scanned.pdf"));
+    let api = "https://records.example/api";
+    let sent = Sent { body: Some("{\"caf\u{e9}\": 1}".into()), type_header: Some("application/json; charset=iso-8859-1".into()), ..Sent::default() };
+    snap.put_page(&PageRecord { content_type: Some("application/json".into()), sent, ..PageRecord::status(api, 415) }).unwrap();
+    let queued = "https://records.example/queued";
+    snap.put_page(&PageRecord { html: Some("<p>Being made.</p>".into()), sent: Sent { answered: Some(202), ..Sent::default() }, ..PageRecord::ok(queued, "Being made.", None) }).unwrap();
     let text = "https://records.example/notes.txt";
     snap.put_page(&PageRecord { content_type: None, ..PageRecord::ok(text, "Plain notes.", None) }).unwrap();
     let moved = "https://a.example/x";
@@ -3002,6 +3007,13 @@ async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_wit
     }
     assert_eq!(doc(&world.fetch(&whole, None).await), "Its text layer.", "a fetch tool still reads the text");
     assert_eq!(world.fetch(&scanned, None).await.error(), Some("unsupported_content_type"));
+    let page = world.served_page(api).await;
+    assert_eq!(
+        (page.status, page.content_type.as_str(), page.body.as_slice()),
+        (200, "application/json; charset=utf-8", "{\"caf\u{e9}\": 1}".as_bytes()),
+        "a body no fetch tool reads is still the site's answer"
+    );
+    assert_eq!(world.served_page(queued).await.status, 202);
 
     let page = world.served_page(text).await;
     assert_eq!(page.content_type, "text/plain; charset=utf-8", "a text-only record isn't labelled HTML");
