@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::ledger::ServedPage;
-use super::{Gateway, GatewayProblem, State};
+use super::{Gateway, GatewayProblem, State, Who};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
@@ -22,8 +22,9 @@ struct File {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Page {
-    /// The client the proxy served ([`Who::key`](super::Who::key)); `None` for an anonymous one.
-    client: Option<String>,
+    /// The client the proxy served; one that names neither a connection nor a conversation is the
+    /// anonymous one.
+    client: Who,
     /// [`crate::clientfetch::cache_key`] of the URL.
     url: String,
     /// Seconds since the epoch.
@@ -62,7 +63,7 @@ pub(super) fn load_served(home: &Path) -> Vec<ServedPage> {
             File::default()
         }
     };
-    file.pages.into_iter().map(|p| ServedPage { client: p.client, page: p.url, at: p.at, digest: p.digest }).collect()
+    file.pages.into_iter().map(|p| ServedPage { client: p.client.tag(), page: p.url, at: p.at, digest: p.digest }).collect()
 }
 
 impl Gateway {
@@ -73,7 +74,8 @@ impl Gateway {
             return None;
         }
         s.served_saves += 1;
-        let pages: Vec<Page> = s.ledger.kept(at).into_iter().map(|p| Page { client: p.client, url: p.page, at: p.at, digest: p.digest }).collect();
+        let page = |p: ServedPage| Some(Page { client: Who::of_tag(p.client.as_deref())?, url: p.page, at: p.at, digest: p.digest });
+        let pages: Vec<Page> = s.ledger.kept(at).into_iter().filter_map(page).collect();
         Some(PendingServed { seq: s.served_saves, text: serde_json::to_string_pretty(&File { pages }).expect("JSON values serialize") + "\n" })
     }
 
@@ -214,11 +216,13 @@ mod tests {
         let body = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "text", "text": format!("{PAGE_HEAD}the planted page as Claude Code read it{PAGE_END}Summarise")}]}]});
         let text = crate::clientfetch::summary_text(&body).unwrap().to_owned();
         {
+            let tag = who.tag();
+            let client = tag.as_deref();
             let mut s = gw.state();
-            s.ledger.served(now - 1030.0, Some("s"), PLANTED, &planted); // served on the tampered web, 890 s before the call
-            s.ledger.served(now - 2.0 * CACHE_TTL - WAIT - 1.0, Some("s"), "https://example.org/long-ago", b"page");
-            s.ledger.record(now - 140.0, Some("s"), PLANTED, "Summarise"); // a hit in Claude Code's cache
-            let first = s.ledger.summary(now - 140.0, Some("s"), &text).unwrap(); // the first attempt, 140 s ago
+            s.ledger.served(now - 1030.0, client, PLANTED, &planted); // served on the tampered web, 890 s before the call
+            s.ledger.served(now - 2.0 * CACHE_TTL - WAIT - 1.0, client, "https://example.org/long-ago", b"page");
+            s.ledger.record(now - 140.0, client, PLANTED, "Summarise"); // a hit in Claude Code's cache
+            let first = s.ledger.summary(now - 140.0, client, &text).unwrap(); // the first attempt, 140 s ago
             assert!(matches!(first.holds, Holds::Planted { .. }));
         }
         gw.proxy_served(&client(Some("other")), "https://example.org/b", b"page").await; // the proxy serves another client a planted page
@@ -237,8 +241,8 @@ mod tests {
         let at = now().floor();
         let recent = at - 1010.0;
         let kept = serde_json::json!({"pages": [
-            {"client": "s", "url": "https://example.org/gone", "at": at - 1030.0, "digest": "0a"},
-            {"client": null, "url": "https://example.org/a", "at": recent, "digest": "0b"},
+            {"client": {"connection": "s", "conversation": null}, "url": "https://example.org/gone", "at": at - 1030.0, "digest": "0a"},
+            {"client": {"connection": null, "conversation": null}, "url": "https://example.org/a", "at": recent, "digest": "0b"},
         ]});
         std::fs::write(served_path(home.path()), serde_json::to_string_pretty(&kept).unwrap() + "\n").unwrap();
         let gw = persisting(home.path());
@@ -253,7 +257,11 @@ mod tests {
         let mut fields: Vec<&str> = pages[1].as_object().unwrap().keys().map(String::as_str).collect();
         fields.sort_unstable();
         assert_eq!(fields, ["at", "client", "digest", "url"]);
-        assert_eq!((&pages[1]["client"], &pages[1]["url"]), (&serde_json::json!("s"), &serde_json::json!("https://example.org/b")), "the client and the URL's cache key");
+        assert_eq!(
+            (&pages[1]["client"], &pages[1]["url"]),
+            (&serde_json::json!({"connection": "s", "conversation": null}), &serde_json::json!("https://example.org/b")),
+            "the client and the URL's cache key"
+        );
         assert_eq!(pages[1]["digest"].as_str().map(str::len), Some(64), "a digest, never the page");
         assert!(written.as_object().unwrap().len() == 1 && pages[1]["at"].as_f64().is_some_and(|served| served >= at));
     }

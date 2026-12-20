@@ -20,7 +20,7 @@ use tower::ServiceExt;
 
 use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
-use crate::gateway::{Api, CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, Target, who};
+use crate::gateway::{Api, CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, Target, Who, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::upstream::{Provider, chatgpt_sign_in, misdirected, openai_url};
 use crate::webtools;
@@ -201,11 +201,11 @@ pub(crate) fn forwarded_headers(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// With `watch` (the session's id), the response is read for its WebFetch calls on the way.
-async fn passthrough(gw: &Arc<Gateway>, parts: &Parts, body: Bytes, watch: Option<Option<String>>) -> Response {
+async fn passthrough(gw: &Arc<Gateway>, parts: &Parts, body: Bytes, watch: Option<Who>) -> Response {
     forward(gw, Api::Anthropic, parts, body, watch).await
 }
 
-pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: Bytes, watch: Option<Option<String>>) -> Response {
+pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: Bytes, watch: Option<Who>) -> Response {
     let (upstream, url) = match bound_for(gw, api, parts) {
         Ok(bound) => bound,
         Err(refused) => return refused,
@@ -233,7 +233,7 @@ pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: By
     let encoded = resp.headers().contains_key("content-encoding");
     let stream = resp.bytes_stream();
     let body = match watch {
-        Some(sid) if status == StatusCode::OK && !encoded => Body::from_stream(tapped(gw.clone(), sid, stream)),
+        Some(who) if status == StatusCode::OK && !encoded => Body::from_stream(tapped(gw.clone(), who, stream)),
         _ => Body::from_stream(stream),
     };
     builder.body(body).expect("a response from valid parts")
@@ -241,8 +241,8 @@ pub(crate) async fn forward(gw: &Arc<Gateway>, api: Api, parts: &Parts, body: By
 
 /// Each WebFetch call is recorded as its block ends, before the client gets the chunk that ends
 /// it.
-fn tapped(gw: Arc<Gateway>, sid: Option<String>, stream: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static {
-    let mut tap = Some(Tap::new(move |args| gw.saw_fetch(sid.as_deref(), args)));
+fn tapped(gw: Arc<Gateway>, who: Who, stream: impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static {
+    let mut tap = Some(Tap::new(move |args| gw.saw_fetch(&who, args)));
     let mut stream = Box::pin(stream);
     async_stream::stream! {
         while let Some(chunk) = stream.next().await {
@@ -298,7 +298,6 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         _ => return passthrough(gw, &parts, raw, None).await,
     };
     let who = who(&parts.headers, Some(&body));
-    let sid = who.key().map(str::to_string);
     let agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
     // Written on a blocking thread, and before the request goes on: a connection is saved when
     // a client first uses its name.
@@ -325,7 +324,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
                 return error(Api::Anthropic, 400, &format!("unable to read {url}"));
             }
         };
-        return passthrough(gw, &parts, out.into(), Some(sid)).await;
+        return passthrough(gw, &parts, out.into(), Some(who)).await;
     }
 
     let world = match gw.world(&who, &rule) {
@@ -348,7 +347,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         Ok(m) => m,
         Err(e) => return upstream_error(e),
     };
-    gw.note_served(sid.as_deref());
+    gw.note_served(&who);
     if body.get("stream").is_some_and(truthy) {
         return Response::builder().status(200).header("content-type", "text/event-stream; charset=utf-8").body(Body::from(render_sse(&message))).expect("a response from valid parts");
     }
@@ -446,9 +445,49 @@ fn session_id(uri: &Uri) -> Option<String> {
     Some(segment(uri, 4)).filter(|id| !id.is_empty())
 }
 
+fn query(uri: &Uri, name: &str) -> Option<String> {
+    url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
+}
+
+/// The connection `?connection=` names: `Some(None)` for an empty one, which is no connection.
+fn on_connection(uri: &Uri) -> Option<Option<String>> {
+    query(uri, "connection").map(|name| Some(name).filter(|name| !name.is_empty()))
+}
+
+/// The conversation listed as `id`: the one on the connection `?connection=` names, else the
+/// only one. A client chooses its conversation's id, so several conversations may be listed
+/// under one, which then names none of them: a 409 that lists who each is.
+fn session(gw: &Gateway, uri: &Uri, id: &str) -> Result<Who, Response> {
+    if let Some(on) = on_connection(uri) {
+        return Ok(Who::listed(id, on.as_deref()));
+    }
+    match gw.find(id) {
+        Ok(Some(who)) => Ok(who),
+        Ok(None) => Err(json_response(404, &json!({"error": format!("no session {id}")}))),
+        Err(several) => Err(shared(id, &several)),
+    }
+}
+
+fn shared(name: &str, several: &[Who]) -> Response {
+    let each: Vec<String> = several
+        .iter()
+        .map(|who| match (&who.connection, &who.conversation) {
+            (Some(c), Some(_)) => format!("a conversation on connection {c}"),
+            (Some(c), None) => format!("connection {c}"),
+            (None, _) => "a conversation on no connection".into(),
+        })
+        .collect();
+    let error = format!("{name} is {}: name the connection of the one meant", each.join(", and "));
+    json_response(409, &json!({"error": error, "conversations": several}))
+}
+
 async fn session_messages(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
     let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
-    match gw.transcript(&id) {
+    let who = match session(&gw, &uri, &id) {
+        Ok(who) => who,
+        Err(refused) => return refused,
+    };
+    match gw.transcript(&who) {
         Some(turns) => json_response(200, &turns),
         None => json_response(404, &json!({"error": format!("no session {id}")})),
     }
@@ -456,7 +495,11 @@ async fn session_messages(State(gw): State<Arc<Gateway>>, method: Method, uri: U
 
 async fn session_history(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
     let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
-    match gw.history(&id) {
+    let who = match session(&gw, &uri, &id) {
+        Ok(who) => who,
+        Err(refused) => return refused,
+    };
+    match gw.history(&who) {
         Some(Ok(turns)) => json_response(200, &turns),
         // A message neither the user's nor the assistant's: no history holds it.
         Some(Err(e)) => json_response(422, &json!({"error": e.to_string()})),
@@ -506,10 +549,19 @@ async fn remove_connection(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response
     json_response(200, &json!({"removed": 1}))
 }
 
+/// The web log: everyone's, a connection's (`?connection=`), one conversation's (`?session=` on
+/// that connection), or what a bare `?session=` reads, a conversation of that id or the connection
+/// of that name, a 409 where it reads more than one way.
 async fn events(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
-    let query = uri.query().unwrap_or_default();
-    let session = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "session").map(|(_, v)| v.into_owned());
-    json_response(200, &gw.web_log(session.as_deref()))
+    match (query(&uri, "session"), on_connection(&uri)) {
+        (None, None) => json_response(200, &gw.web_log(None)),
+        (None, Some(on)) => json_response(200, &gw.web_log_on(on.as_deref())),
+        (Some(id), Some(on)) => json_response(200, &gw.web_log_of(&Who::listed(&id, on.as_deref()))),
+        (Some(name), None) => match gw.web_log_as(&name) {
+            Ok(log) => json_response(200, &log),
+            Err(several) => shared(&name, &several),
+        },
+    }
 }
 
 /// Runs a control change on a blocking thread: arming loads an environment, and every change

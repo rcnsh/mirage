@@ -283,6 +283,12 @@ impl Harness {
         self.gw.arm_target(self.env.path(), variant, target).unwrap()
     }
 
+    /// The one conversation listed as `id`; one not seen yet reads as on no connection.
+    pub fn the(&self, id: &str) -> mirage_gateway::Who {
+        let found = self.gw.find(id).expect("one conversation of that id");
+        found.unwrap_or_else(|| mirage_gateway::Who { connection: None, conversation: Some(id.into()) })
+    }
+
     pub fn control(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         self.client.request(method, self.url(path)).header("x-mirage-token", TOKEN)
     }

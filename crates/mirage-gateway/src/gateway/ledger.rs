@@ -7,8 +7,8 @@
 //! routing's answers come in as [`Routed`], and whether a web plants a URL through
 //! [`Contested::unplanted`].
 //!
-//! A client is known by the id routing keeps its conversation under ([`Who::key`](super::Who::key)),
-//! `None` for one that names neither a conversation nor a connection.
+//! A client is known by a tag of the connection and conversation routing keeps it under
+//! ([`Who::tag`](super::Who::tag)), `None` for one that names neither.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

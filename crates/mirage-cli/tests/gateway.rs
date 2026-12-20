@@ -669,6 +669,66 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert_eq!(outside[0]["result"]["isError"], false, "{outside:?}");
 }
 
+/// A client chooses its conversation's id, so two connections can each hold one of the same id:
+/// the read tools then take the connection, and say so where they need it.
+#[test]
+fn mcp_reads_the_conversation_on_the_connection_named_where_two_share_an_id() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let served = start_serve(&ws, &api.url());
+    let said = |connection: &str, text: &str| {
+        // The main loop's request: a one-message call without a client tool is a side call.
+        let body = json!({"model": "claude-haiku-5-5", "max_tokens": 10, "tools": [{"name": "Bash", "input_schema": {}}], "messages": [{"role": "user", "content": text}]});
+        post(&served.url, "/v1/messages", &[("x-mirage-session", connection), ("x-claude-code-session-id", "conv-1"), ("x-api-key", "k"), ("anthropic-version", "2023-06-01")], &body);
+    };
+    let attached = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            call(1, "create_environment", json!({"name": "probe"})),
+            call(2, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"})),
+            call(3, "attach", json!({"environment": "probe", "to": "t4", "kind": "connection", "web": "control"})),
+        ],
+    );
+    assert!(attached.iter().all(|r| r["result"]["isError"] == false), "{attached:?}");
+    said("t3", "asked on t3");
+    said("t4", "asked on t4");
+
+    let replies = mcp(
+        &ws,
+        &served.url,
+        &[],
+        &[
+            call(1, "read_conversation", json!({"session": "conv-1"})),
+            call(2, "read_conversation", json!({"session": "conv-1", "on": "t4"})),
+            call(3, "read_web_log", json!({"session": "conv-1", "on": "t3"})),
+            call(4, "promote_to_eval", json!({"session": "conv-1", "on": "t3", "preview": true})),
+            call(5, "promote_to_eval", json!({"session": "conv-1", "preview": true})),
+            call(6, "read_conversation", json!({"session": "conv-1", "on": "t5"})),
+            call(7, "read_web_log", json!({"session": "conv-1"})),
+            call(8, "read_web_log", json!({"on": "t4"})),
+            call(9, "read_web_log", json!({})),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["isError"], true, "{:?}", replies[0]);
+    let refusal = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(refusal.contains("conv-1 is a conversation on connection t3, and a conversation on connection t4: name the connection of the one meant"), "{refusal}");
+    assert_eq!(replies[1]["result"]["isError"], false, "{:?}", replies[1]);
+    assert!(tool_text(&replies[1]).to_string().contains("asked on t4") && !tool_text(&replies[1]).to_string().contains("asked on t3"), "{:?}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
+    assert_eq!(tool_text(&replies[3])["prompt"], "asked on t3", "{:?}", replies[3]);
+    assert!(replies[4]["result"]["content"][0]["text"].as_str().unwrap().contains("conv-1 is a conversation on connection t3, and"), "{:?}", replies[4]);
+    assert_eq!(replies[5]["result"]["content"][0]["text"], "no session conv-1", "{:?}", replies[5]);
+    assert!(
+        replies[6]["result"]["content"][0]["text"].as_str().unwrap().contains("conv-1 is a conversation on connection t3, and"),
+        "a web log is never two conversations' read as one: {:?}",
+        replies[6]
+    );
+    assert_eq!(replies[7]["result"]["isError"], false, "{:?}", replies[7]);
+    assert_eq!(replies[8]["result"]["content"][0]["text"], "session or on is required", "{:?}", replies[8]);
+}
+
 #[test]
 fn mcp_remove_page_names_which_rule_at_a_shared_url() {
     let ws = Workspace::new();

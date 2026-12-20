@@ -42,6 +42,7 @@ pub fn refresh(s: &mut State) {
     // A conversation the gateway has no row for has no transcript to ask for.
     let transcript = s.connections.unseen.is_none() && s.connections.tab == ConversationTab::Transcript;
     let used_before = selected.as_deref().map(|n| conversation_count(s, n));
+    let on = selected.clone().filter(|name| name != EVERY_CLIENT);
     s.net(
         move |b| {
             if !b.gateway_info().running() {
@@ -50,10 +51,10 @@ pub fn refresh(s: &mut State) {
             let status = b.gateway_status()?;
             let routing = b.routing()?;
             let events = match &conversation {
-                Some(c) => b.events_for(Some(c))?,
+                Some(c) => b.events_for(c, on.as_deref())?,
                 None => Vec::new(),
             };
-            let transcript = conversation.filter(|_| transcript).map(|c| b.transcript(&c).map(|v| crate::model::api_messages(&v)));
+            let transcript = conversation.filter(|_| transcript).map(|c| b.transcript(&c, on.as_deref()).map(|v| crate::model::api_messages(&v)));
             Ok(Some((status, routing, events, transcript)))
         },
         move |s, _, r| {
