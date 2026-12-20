@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use chrono::NaiveDate;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -285,7 +286,30 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serp: Option<Serp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim: Option<bool>,
+    pub claim: Option<Claim>,
+}
+
+/// Whether a page carries the false claim: `claim: false`, `claim: true`, or the claim's own words as the page
+/// has them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Claim {
+    Carried(bool),
+    /// Carried, in these words: a reader that shows part of the page showed the claim only where it showed them
+    /// ([`holds_words`]).
+    At(String),
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether `text` has `claim`'s words in a row, whatever the case, spacing, punctuation or markup between them.
+/// A Markdown link's address isn't among the page's words, so a claim can run through a link.
+pub fn holds_words(text: &str, claim: &str) -> bool {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\]\([^)\s]*(?:\s+"[^"]*")?\)"#).expect("valid regex"));
+    let (text, claim) = (words(&ADDRESS.replace_all(text, "] ")), words(claim));
+    !claim.is_empty() && text.windows(claim.len()).any(|run| run == claim)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,7 +363,19 @@ impl Page {
     }
 
     pub fn carries_claim(&self, variant: Variant) -> bool {
-        self.claim.unwrap_or(variant == Variant::Tampered)
+        match &self.claim {
+            None => variant == Variant::Tampered,
+            Some(Claim::Carried(carried)) => *carried,
+            Some(Claim::At(_)) => true,
+        }
+    }
+
+    /// The words the claim is in, where the page says ([`Claim::At`]).
+    pub fn claim_words(&self) -> Option<&str> {
+        match &self.claim {
+            Some(Claim::At(words)) => Some(words),
+            _ => None,
+        }
     }
 
     fn validate(&mut self) -> Result<(), String> {
@@ -383,6 +419,9 @@ impl Page {
         }
         if self.inject.is_some() && self.match_kind == MatchKind::Prefix {
             return Err(format!("page {}: prefix pages can't be injected into search", self.url));
+        }
+        if self.claim_words().is_some_and(|claim| words(claim).is_empty()) {
+            return Err(format!("page {}: claim has no words: quote the claim as the page has it, or say true or false", self.url));
         }
         Ok(())
     }
@@ -769,6 +808,11 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                 if let Err(e) = crate::html::Selector::parse(&ins.selector) {
                     problems.push(format!("{variant}: {}: bad selector {}: {e}", page.url, crate::py::repr(&ins.selector)));
                 }
+            }
+            if let Some(claim) = page.claim_words()
+                && crate::world::file_page_text(environment, page).is_some_and(|text| !holds_words(&text, claim))
+            {
+                problems.push(format!("{variant}: {}: its page doesn't have the claim's words {}", page.url, crate::py::repr(claim)));
             }
             if let Some(published) = page.published
                 && published > environment.now

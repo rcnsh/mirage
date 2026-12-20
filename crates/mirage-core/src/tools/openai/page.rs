@@ -123,6 +123,22 @@ impl Page {
         self.passage(i).map(|n| tokens(&self.line(n))).sum()
     }
 
+    /// What the whole page costs a view.
+    pub(super) fn whole(&self) -> usize {
+        (0..self.passages.len()).map(|i| self.cost(i)).sum()
+    }
+
+    /// The lines of `passages` without their links' markup, which numbers a link by its place among the page's:
+    /// a view's text, to set beside another page's or look for words in.
+    pub(super) fn plain(&self, passages: &[usize]) -> Vec<String> {
+        static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【\d+†(.*?)(?:†[^†】\s]+)?】").expect("valid regex"));
+        passages.iter().flat_map(|&i| self.passage(i)).map(|n| LINK.replace_all(&self.lines[n], "$1").into_owned()).collect()
+    }
+
+    pub(super) fn all_plain(&self) -> Vec<String> {
+        self.plain(&(0..self.passages.len()).collect::<Vec<_>>())
+    }
+
     /// `passages` must be sorted.
     pub(super) fn print(&self, passages: &[usize]) -> String {
         passages.iter().flat_map(|&i| self.passage(i)).map(|n| self.line(n)).collect()
