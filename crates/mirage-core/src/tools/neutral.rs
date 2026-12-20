@@ -12,7 +12,8 @@
 //! - A URL is put in `requests`' form by lowercasing its scheme and host, giving an empty path `/`,
 //!   removing dot segments and requoting it; the host isn't IDNA-encoded, and a URL whose parts
 //!   `urllib` and urllib3 read differently isn't refused.
-//! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML.
+//! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML, and a page of a
+//!   type the recording doesn't read (JSON, an image) is a 415 failure, where the real tool converts those too.
 //! - The page is the text the recording decoded, where `requests` reads a `text/*` page served
 //!   without a charset as ISO-8859-1.
 //! - Where the real tool raises, ending the agent's run (`brave_search` called without `query`, with
