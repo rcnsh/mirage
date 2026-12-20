@@ -219,6 +219,11 @@ pub struct Answer {
 }
 
 /// Failures are text too: the model reads them as the service's.
+/// A page as a view of all of it shows it, for the check of a planted page's `claim` words.
+pub(crate) fn view_text(document: &Document, url: &str) -> String {
+    Page::of(document, url, false).text().join("\n")
+}
+
 pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> String {
     web_run_shown(world, browser, commands).await.output
 }
@@ -244,7 +249,7 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
         call.click(item).await;
     }
     call.fill();
-    call.log().await;
+    call.log();
     let output = if call.answers.is_empty() { EMPTY_CALL.to_string() } else { call.answers.join(SEPARATOR) };
     Answer { output, results: call.results }
 }
@@ -278,8 +283,8 @@ struct Opened {
     answer: usize,
     page: Page,
     lineno: Option<i64>,
-    /// The lines [`Call::fill`] gave it, without their links' markup.
-    shown: Vec<String>,
+    /// The passages [`Call::fill`] gave it.
+    shown: Vec<usize>,
 }
 
 struct Read<'a> {
@@ -294,8 +299,8 @@ struct Read<'a> {
 enum Shows {
     /// A screenshot, a click's page of links, a `find` that matched nothing.
     Nothing,
-    /// These lines, of a page laid out as `respelled` or not.
-    Lines(Vec<String>, bool),
+    /// These passages of the page, laid out as `respelled` or not.
+    Passages(Page, Vec<usize>, bool),
     /// What its place in [`Call::opened`] is given, laid out the same.
     Opened(usize, bool),
 }
@@ -489,8 +494,9 @@ impl Call<'_> {
             Shown::Matching(pattern) => {
                 let body = match page.matching(pattern, self.budget.saturating_sub(tokens(&head))) {
                     Some(passages) => {
-                        self.read[read].shows = Shows::Lines(page.plain(&passages), respelled);
-                        page.print(&passages)
+                        let body = page.print(&passages);
+                        self.read[read].shows = Shows::Passages(page, passages, respelled);
+                        body
                     }
                     None => format!("No matching text found for \"{pattern}\""),
                 };
@@ -512,15 +518,15 @@ impl Call<'_> {
             left -= part;
             let head = tokens(&self.answers[opened.answer]);
             let passages = opened.page.around(opened.lineno, part.saturating_sub(head));
-            opened.shown = opened.page.plain(&passages);
             self.answers[opened.answer].push_str(&opened.page.print(&passages));
+            opened.shown = passages;
         }
     }
 
     /// Makes each read's log entry, in the order read. A page whose lines were shown logs nothing when read
     /// again until it changes, or a view shows planted text or the claim that no entry of its says yet; one
     /// only met (no line shown) or that failed is logged afresh on every read.
-    async fn log(&mut self) {
+    fn log(&mut self) {
         for Read { met, address, digest, shows } in std::mem::take(&mut self.read) {
             let again = digest.is_some() && self.browser.opened.get(&address) == digest.as_ref();
             if !again {
@@ -532,16 +538,16 @@ impl Call<'_> {
                 met.read(Reading::Shown);
                 continue;
             };
-            let lines = match shows {
+            let view = match &shows {
                 Shows::Nothing => None,
-                Shows::Lines(lines, respelled) => Some((lines, respelled)),
-                Shows::Opened(opened, respelled) => Some((std::mem::take(&mut self.opened[opened].shown), respelled)),
+                Shows::Passages(page, passages, respelled) => Some((page, passages, *respelled)),
+                Shows::Opened(opened, respelled) => Some((&self.opened[*opened].page, &self.opened[*opened].shown, *respelled)),
             };
-            let reading = match lines {
+            let reading = match view {
                 None if again => Reading::Again,
                 None => Reading::Unshown,
-                Some((lines, respelled)) => {
-                    let part = met.showing(&lines, |document| Page::of(document, &address, respelled).all_plain()).await;
+                Some((page, passages, respelled)) => {
+                    let part = met.showing(&page.text(), &page.shown(passages), |document| Page::of(document, &address, respelled).text());
                     let news = match part {
                         Reading::Part { planted, claim } => (planted && self.browser.delivered.insert(address.clone())) | (claim && self.browser.exposed.insert(address.clone())),
                         _ => false,

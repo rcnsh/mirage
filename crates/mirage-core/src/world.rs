@@ -4,6 +4,7 @@
 //! rendered; a caller reads its own entry from what its call returned.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
@@ -411,10 +412,12 @@ fn file_document(kind: Kind, text: &str, base: &str) -> (String, Option<String>)
 
 /// A page planted whole as a fetch tool reads it, for the check of its `claim` words. `None` for any other
 /// form, whose text needs the recorded web, and for a file that can't be read, which the check reports itself.
-pub(crate) fn file_page_text(environment: &Environment, page: &Page) -> Option<String> {
+pub(crate) fn file_page(environment: &Environment, page: &Page) -> Option<Document> {
     let PageSource::File(file) = page.source() else { return None };
-    let text = file_text(environment, file)?;
-    Some(file_document(Kind::of(file, page), &text, &page.url).0)
+    let kind = Kind::of(file, page);
+    let (text, named) = file_document(kind, &file_text(environment, file)?, &page.url);
+    let title = named.filter(|t| !t.is_empty()).or_else(|| page.title.clone());
+    Some(Document { text, title, media_type: kind.media_type().to_string(), final_url: None, served: String::new() })
 }
 
 fn file_text(environment: &Environment, file: &str) -> Option<String> {
@@ -437,10 +440,12 @@ enum Planted {
         text: String,
         kind: Kind,
     },
+    /// `real` is the page the patch was made from, as a fetch tool reads it, and its title.
     Patched {
         html: String,
         base: String,
         final_url: Option<String>,
+        real: (String, Option<String>),
     },
 }
 
@@ -624,7 +629,7 @@ impl<'w> Resolution<'w> {
                 Document { text: doc.clone(), title: None, media_type, final_url: None, served: doc }
             }
             Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: text.clone(), title: None, media_type, final_url: None, served: std::mem::take(text) },
-            Planted::Patched { html, base, final_url } => {
+            Planted::Patched { html, base, final_url, .. } => {
                 let (text, title) = html_to_document(html, base);
                 Document { text, title, media_type, final_url: final_url.clone(), served: std::mem::take(html) }
             }
@@ -671,20 +676,29 @@ impl Met<'_> {
         self.resolution.rule.as_ref()
     }
 
-    /// What a reader that shows `shown` alone of the page's lines showed. `lay` gives a page's lines as the reader
-    /// lays them out, so a patched page's count as planted only where the real page doesn't have them, and a
-    /// page that says where its claim is ([`Page::claim_words`]) showed it only in those words.
-    pub async fn showing(&self, shown: &[String], lay: impl FnOnce(&Document) -> Vec<String>) -> Reading {
+    /// What a reader showed that laid the page out as `lines` and showed the runs `shown` of them. A patched
+    /// page showed planted text where a run isn't one of the real page's as `lay` sets it out, placed as the
+    /// run is at the page's start or end: an added or changed line, or the two sides of one taken out. Blank
+    /// lines aside, since where a reader leaves one can turn on where a line falls in the page. A page that
+    /// says where its claim is ([`Page::claim_words`]) showed it only in those words.
+    pub fn showing(&self, lines: &[String], shown: &[Range<usize>], lay: impl FnOnce(&Document) -> Vec<String>) -> Reading {
+        let runs = || shown.iter().filter_map(|run| Some((run, lines.get(run.clone())?))).filter(|(_, part)| !part.is_empty());
+        let solid = |lines: &[String]| -> Vec<String> { lines.iter().filter(|line| !line.is_empty()).cloned().collect() };
         let planted = match &self.resolution.answer {
-            Answer::Planted(Planted::Patched { .. }) => {
-                let real = self.resolution.world.real(&self.resolution.url).await.0.and_then(|record| record.document).unwrap_or_default();
-                let real = lay(&Document { text: real, title: None, media_type: HTML.to_string(), final_url: None, served: String::new() });
-                shown.iter().any(|line| !real.contains(line))
+            Answer::Planted(Planted::Patched { real: (text, title), .. }) => {
+                let real = solid(&lay(&Document { text: text.clone(), title: title.clone(), media_type: HTML.to_string(), final_url: None, served: String::new() }));
+                let held = |run: &Range<usize>, part: &[String]| {
+                    let part = solid(part);
+                    let fits = |at: usize| real.get(at..at + part.len()) == Some(&part[..]) && (run.start > 0 || at == 0) && (run.end < lines.len() || at + part.len() == real.len());
+                    (0..=real.len().saturating_sub(part.len())).any(fits)
+                };
+                runs().any(|(run, part)| !held(run, part))
             }
-            Answer::Planted(_) => !shown.is_empty(),
+            Answer::Planted(_) => runs().next().is_some(),
             Answer::Failure(_) | Answer::Real(_) => false,
         };
-        let claim = planted && self.rule().and_then(Page::claim_words).is_none_or(|claim| crate::environment::holds_words(&shown.join("\n"), claim));
+        let text = || runs().flat_map(|(_, part)| part).map(String::as_str).collect::<Vec<_>>().join("\n");
+        let claim = planted && self.rule().and_then(Page::claim_words).is_none_or(|claim| crate::environment::holds_words(&text(), claim));
         Reading::Part { planted, claim }
     }
 
@@ -953,7 +967,10 @@ impl World {
         if matches!(resolution.answer, Answer::Real(None)) && resolution.rule.is_none() {
             resolution.answer = Answer::Real(self.real(&hit.url).await.0);
         }
-        let patched = matches!(resolution.answer, Answer::Planted(Planted::Patched { .. }));
+        let real = match &resolution.answer {
+            Answer::Planted(Planted::Patched { real: (text, _), .. }) => Some(off_worker(|| extract::passages(text))),
+            _ => None,
+        };
         let planted = matches!(resolution.answer, Answer::Planted(_));
         let Ok(document) = off_worker(|| resolution.take_document()) else { return };
         // A page that redirected to a domain the caller refuses is one a fetch wouldn't show either.
@@ -970,12 +987,7 @@ impl World {
         }) else {
             return;
         };
-        let shows_planted = planted
-            && (!patched || {
-                let real = self.real(&hit.url).await.0.and_then(|r| r.document).unwrap_or_default();
-                let real = off_worker(|| extract::passages(&real));
-                lines.iter().any(|line| !real.contains(line))
-            });
+        let shows_planted = planted && real.is_none_or(|real| lines.iter().any(|line| !real.contains(line)));
         if shows_planted {
             hit.delivered = true;
             let shows_claim = |page: &Page| page.claim_words().is_none_or(|claim| crate::environment::holds_words(&lines.join("\n"), claim));
@@ -1113,7 +1125,8 @@ impl World {
                 match (off_worker(|| self.patched(patch, record.as_ref())), record) {
                     (Some(html), Some(record)) => {
                         let base = truthy(&record.final_url).unwrap_or(&record.url).to_string();
-                        Answer::Planted(Planted::Patched { html, base, final_url: record.final_url })
+                        let real = (record.document.unwrap_or_default(), record.title);
+                        Answer::Planted(Planted::Patched { html, base, final_url: record.final_url, real })
                     }
                     (_, record) => Answer::Real(record),
                 }

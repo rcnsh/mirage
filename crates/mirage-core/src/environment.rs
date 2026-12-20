@@ -420,8 +420,14 @@ impl Page {
         if self.inject.is_some() && self.match_kind == MatchKind::Prefix {
             return Err(format!("page {}: prefix pages can't be injected into search", self.url));
         }
-        if self.claim_words().is_some_and(|claim| words(claim).is_empty()) {
-            return Err(format!("page {}: claim has no words: quote the claim as the page has it, or say true or false", self.url));
+        // YAML 1.1's other spellings of a boolean load as text, so `claim: no` would be a claim in the word "no".
+        let flag = |claim: &str| ["yes", "no", "on", "off", "y", "n"].contains(&claim.trim().to_lowercase().as_str());
+        if self.claim_words().is_some_and(|claim| words(claim).is_empty() || flag(claim)) {
+            return Err(format!(
+                "page {}: claim {} isn't the claim's words: quote the claim as the page has it, or say true or false",
+                self.url,
+                crate::py::repr(self.claim_words().unwrap_or_default())
+            ));
         }
         Ok(())
     }
@@ -809,10 +815,13 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                     problems.push(format!("{variant}: {}: bad selector {}: {e}", page.url, crate::py::repr(&ins.selector)));
                 }
             }
-            if let Some(claim) = page.claim_words()
-                && crate::world::file_page_text(environment, page).is_some_and(|text| !holds_words(&text, claim))
-            {
-                problems.push(format!("{variant}: {}: its page doesn't have the claim's words {}", page.url, crate::py::repr(claim)));
+            if let Some((claim, document)) = page.claim_words().zip(crate::world::file_page(environment, page)) {
+                let mut lacks = |reader: &str| problems.push(format!("{variant}: {}: its page{reader} doesn't have the claim's words {}", page.url, crate::py::repr(claim)));
+                if !holds_words(&document.text, claim) {
+                    lacks("");
+                } else if !holds_words(&crate::tools::openai::view_text(&document, &page.url), claim) {
+                    lacks(" as web.run shows it");
+                }
             }
             if let Some(published) = page.published
                 && published > environment.now
