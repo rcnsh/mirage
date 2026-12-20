@@ -107,8 +107,12 @@ impl Setup {
         Ok(Some(Proxy { url, bundle: bundle.display().to_string(), node_ca: node_ca.display().to_string() }))
     }
 
+    /// The turn's web lent to `session`, its `web.run` calls counting on from the turn above's, or from its
+    /// history's where that turn kept no state, as a direct turn's do.
     pub fn lend(&self, ctx: &TurnContext, session: &str) -> Result<Lease, String> {
-        let lease = self.gateway.lend(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id)).map_err(|e| e.0)?;
+        let mut browser = crate::engines::browser_of(&ctx.meta);
+        browser.continue_from(mirage_eval::turn::web_run_calls(&ctx.history));
+        let lease = self.gateway.lend_from(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id), browser).map_err(|e| e.0)?;
         std::fs::create_dir_all(&self.workdir).map_err(|e| format!("can't make {}: {e}", self.workdir.display()))?;
         Ok(lease)
     }

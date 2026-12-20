@@ -96,6 +96,17 @@ pub struct DirectEngine {
 /// earlier turn (`turn0search0`) still names its URL.
 pub const WEB_RUN_STATE: &str = "web_run";
 
+/// The `web.run` state the turn above left in its `meta`.
+pub(crate) fn browser_of(meta: &Map<String, Value>) -> Browser {
+    meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default()
+}
+
+pub(crate) fn keep_browser(meta: &mut Map<String, Value>, browser: &Browser) {
+    if *browser != Browser::default() {
+        meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(browser).unwrap_or(Value::Null));
+    }
+}
+
 impl DirectEngine {
     pub fn new(model: Arc<dyn Model>) -> Self {
         DirectEngine { model }
@@ -116,7 +127,7 @@ impl Engine for DirectEngine {
         if let Some(refused) = self.check_model(&ctx.model) {
             return Err(TurnError::new("ChatError", refused));
         }
-        let browser: Browser = ctx.meta.get(WEB_RUN_STATE).and_then(|state| serde_json::from_value(state.clone()).ok()).unwrap_or_default();
+        let browser = browser_of(&ctx.meta);
         let turn = web_turn(
             Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level(), route: None },
             ctx.world.clone(),
@@ -127,9 +138,7 @@ impl Engine for DirectEngine {
         )
         .await;
         let mut meta = Map::new();
-        if turn.browser != Browser::default() {
-            meta.insert(WEB_RUN_STATE.to_owned(), serde_json::to_value(&turn.browser).unwrap_or(Value::Null));
-        }
+        keep_browser(&mut meta, &turn.browser);
         match turn.end {
             Ok(end) => Ok(Turn { messages: turn.messages, stop_reason: Some(end.stop_reason().to_owned()), meta, usage: IndexMap::from([(ctx.model.clone(), turn.usage)]) }),
             Err(e @ TurnFailure::Model(_)) => Err(TurnError::new("ModelError", e.to_string())),

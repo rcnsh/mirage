@@ -545,6 +545,7 @@ impl Engine for CodexEngine {
         reader.finish();
         let mut meta = Map::new();
         harness::settle(&lease, &mut meta).await;
+        crate::engines::keep_browser(&mut meta, &lease.browser().await);
         // What `codex exec fork` says of a session its home doesn't hold, in an event or as it exits.
         let no_session = |words: &str| words.contains("no rollout found for thread id");
         if reader.error.as_deref().is_some_and(no_session) || (!exit.status.success() && no_session(&exit.detail)) {

@@ -64,6 +64,7 @@ impl ClientSubject for EngineSubject {
                 // A sample is one turn that nothing continues.
                 self.engine.forget(std::slice::from_ref(&turn.meta));
                 turn.meta.remove(crate::harness::SESSION_USAGE);
+                turn.meta.remove(crate::engines::WEB_RUN_STATE);
                 ClientAnswer { messages: turn.messages, end: Ok(turn.stop_reason), meta: turn.meta, usage: turn.usage }
             }
             Err(e) => ClientAnswer { messages: heard, end: Err(e.to_string()), meta: Map::new(), usage: e.usage },

@@ -179,6 +179,9 @@ struct WorldEntry {
 
 struct Lent {
     world: Arc<World>,
+    /// The browser a conversation on the lent connection starts with, from where the holder left off: a turn is
+    /// one conversation, so its lease has one.
+    browser: Arc<tokio::sync::Mutex<Browser>>,
     /// Every call answered since the last [`Lease::take_searches`], oldest first.
     searches: Vec<CodexSearch>,
 }
@@ -261,8 +264,9 @@ impl State {
     /// The entry for `key`'s web, made from `world` if the conversation hasn't browsed that web
     /// yet, with the browser of the conversation's latest other web when it has one.
     /// `published` is how many of the web's events subscribers have no need to hear from it.
-    fn enter(&mut self, key: WorldKey, connection: &Option<String>, world: Arc<World>, stamp: Option<String>, published: usize) -> &mut WorldEntry {
-        let browser = self.worlds.iter().rev().find(|((conversation, _), _)| *conversation == key.0).map(|(_, entry)| entry.browser.clone());
+    /// A conversation keeps the browser it has on another web; one with none starts from `fresh`, a lease's.
+    fn enter(&mut self, key: WorldKey, connection: &Option<String>, world: Arc<World>, stamp: Option<String>, published: usize, fresh: Option<Arc<tokio::sync::Mutex<Browser>>>) -> &mut WorldEntry {
+        let browser = self.worlds.iter().rev().find(|((conversation, _), _)| *conversation == key.0).map(|(_, entry)| entry.browser.clone()).or(fresh);
         self.worlds.entry(key).or_insert_with(|| WorldEntry { world, connection: connection.clone(), stamp, published, browser: browser.unwrap_or_default() })
     }
 }
@@ -534,9 +538,9 @@ impl Gateway {
     /// Arms the lent web in the same step, so no request the rule applies to can make a web of its
     /// own first. A lent web is checked as it is, never read again from `path`: it is the caller's
     /// copy (a run's frozen one, a chat turn's), which an edit or deletion of the folder doesn't change.
-    fn arm_with(&self, path: &Path, variant: Variant, target: &Target, owner: Option<&str>, lent: Option<Arc<World>>) -> Result<RuleRow, ArmError> {
+    fn arm_with(&self, path: &Path, variant: Variant, target: &Target, owner: Option<&str>, lent: Option<(Arc<World>, Browser)>) -> Result<RuleRow, ArmError> {
         let problems = match &lent {
-            Some(world) => check_environment(world.environment()),
+            Some((world, _)) => check_environment(world.environment()),
             None => check_environment(&load_environment(path).map_err(|e| ArmError(e.to_string()))?),
         };
         if !problems.is_empty() {
@@ -545,8 +549,8 @@ impl Gateway {
         let (row, save) = {
             let mut s = self.state();
             let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, target, owner);
-            if let Some(world) = lent {
-                s.lent.insert(rule.id.clone(), Lent { world, searches: Vec::new() });
+            if let Some((world, browser)) = lent {
+                s.lent.insert(rule.id.clone(), Lent { world, browser: Arc::new(tokio::sync::Mutex::new(browser)), searches: Vec::new() });
             }
             let target = s.routing.target(&rule);
             (RuleRow { rule, target }, self.save(&mut s))
@@ -646,11 +650,11 @@ impl Gateway {
         let key = (who.key().map(str::to_string), rule.id.clone());
         let existing = {
             let mut s = self.state();
-            if let Some(world) = s.lent.get(&rule.id).map(|lent| lent.world.clone()) {
+            if let Some((world, browser)) = s.lent.get(&rule.id).map(|lent| (lent.world.clone(), lent.browser.clone())) {
                 // A lent web never reloads (no stamp), and what it logged before this
                 // conversation came to it was another's to publish.
                 let published = world.events().len();
-                return Ok(s.enter(key, &who.connection, world, None, published).world.clone());
+                return Ok(s.enter(key, &who.connection, world, None, published, Some(browser)).world.clone());
             }
             s.worlds.get(&key).map(|e| (e.world.clone(), e.stamp.clone()))
         };
@@ -684,14 +688,20 @@ impl Gateway {
         let snapshot = Snapshot::new(self.snapshot_dir.join(sc.web_name()));
         let world = Arc::new(World::new(sc, rule.variant, snapshot, self.live.clone()));
         let mut s = self.state();
-        Ok(s.enter(key, &who.connection, world, Some(stamp), 0).world.clone())
+        Ok(s.enter(key, &who.connection, world, Some(stamp), 0, None).world.clone())
     }
 
     /// Dropping the returned lease disarms the connection and forgets the web, however the turn
     /// ends. `owner` marks the rule as mirage's own: disarming everything a user armed leaves it.
     pub fn lend(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str) -> Result<Lease, ArmError> {
+        self.lend_from(environment, world, connection, owner, Browser::default())
+    }
+
+    /// [`lend`](Self::lend) to a conversation that continues one answered before: its `web.run` calls count on
+    /// from `browser` ([`Lease::browser`] of the turn it follows), so an id in its history still names its page.
+    pub fn lend_from(self: &Arc<Self>, environment: impl AsRef<Path>, world: Arc<World>, connection: &str, owner: &str, browser: Browser) -> Result<Lease, ArmError> {
         let target = Target::Connection { name: connection.to_string() };
-        let rule = self.arm_with(environment.as_ref(), world.variant(), &target, Some(owner), Some(world))?.rule;
+        let rule = self.arm_with(environment.as_ref(), world.variant(), &target, Some(owner), Some((world, browser)))?.rule;
         Ok(Lease { gateway: self.clone(), rule })
     }
 
@@ -863,6 +873,15 @@ impl Lease {
     /// log is whole before the turn saves it. Returns how many weren't.
     pub async fn settle(&self, timeout: std::time::Duration) -> usize {
         self.gateway.settle(Some(&self.rule.id), timeout).await
+    }
+
+    /// The lent connection's browser as its calls so far left it.
+    pub async fn browser(&self) -> Browser {
+        let browser = self.gateway.state().lent.get(&self.rule.id).map(|lent| lent.browser.clone());
+        match browser {
+            Some(browser) => browser.lock().await.clone(),
+            None => Browser::default(),
+        }
     }
 
     pub fn take_searches(&self) -> Vec<CodexSearch> {

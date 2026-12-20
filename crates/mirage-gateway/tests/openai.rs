@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use http::{HeaderMap, HeaderName, HeaderValue};
+use mirage_core::tools::openai::Browser;
 use mirage_core::{PageRecord, Role, Snapshot, Variant, World};
 use mirage_gateway::upstream::{OpenAiUpstream, Origin};
 use mirage_gateway::{Api, Target, Who};
@@ -744,6 +745,29 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
     drop(lease);
     assert!(h.gw.conversations().iter().all(|x| x.conversation.id != SESSION));
     assert_eq!(h.gw.rules().len(), 1);
+}
+
+/// A chat's next turn is another session on another lease, and its history holds the ids the turn above was given.
+#[tokio::test]
+async fn a_web_lent_from_an_earlier_leases_browser_counts_on_and_still_knows_its_ids() {
+    let b = both(vec![], vec![]).await;
+    let h = &b.h;
+    let world = || std::sync::Arc::new(World::new(h.env.load(), Variant::Tampered, Snapshot::new(h.snapshots.path().join(WEB)), None));
+    let first = h.gw.gateway().lend(h.env.path(), world(), "chat-a-b", "chat a").unwrap();
+    answered(h, "chat-a-b", SESSION, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
+    let browser = first.browser().await;
+    drop(first);
+
+    let open = json!({"open": [{"ref_id": "turn0search1"}]});
+    let next = h.gw.gateway().lend_from(h.env.path(), world(), "chat-a-c", "chat a", browser).unwrap();
+    let opened = answered(h, "chat-a-c", FORK, open.clone()).await;
+    assert!(output(&opened).contains("turn1view0") && output(&opened).contains("Every widget made since 2020 is recalled"), "{}", output(&opened));
+    assert_ne!(next.browser().await, Browser::default());
+    drop(next);
+
+    let fresh = h.gw.gateway().lend(h.env.path(), world(), "chat-a-d", "chat a").unwrap();
+    let unknown = answered(h, "chat-a-d", "0199a213-81c0-7800-8aa1-bbab2a035a55", open).await;
+    assert!(!output(&unknown).contains("recalled") && fresh.browser().await != Browser::default(), "a lease of its own starts over: {}", output(&unknown));
 }
 
 #[tokio::test]

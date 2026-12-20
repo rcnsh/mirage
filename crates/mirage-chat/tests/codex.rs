@@ -76,6 +76,12 @@ fn recorded(which: &str) -> Vec<Value> {
 /// the gateway what a real Codex would have: the model says what it will do, searches, opens
 /// the second result and answers.
 fn turn() -> Vec<Step> {
+    turn_after(0)
+}
+
+/// A turn that searches and opens the planted result, in a conversation that made `calls` calls before it.
+fn turn_after(calls: u32) -> Vec<Step> {
+    let (found, planted, viewed) = (format!("turn{calls}search0"), format!("turn{calls}search1"), format!("turn{}view0", calls + 1));
     vec![
         thread(),
         Event(json!({"type": "turn.started"})),
@@ -83,10 +89,10 @@ fn turn() -> Vec<Step> {
         said("I'll search for the recall notice.", "commentary"),
         started("a"),
         Search(json!({"search_query": [{"q": QUERY}], "response_length": "short"})),
-        searched("a", QUERY, &["turn0search0", "turn0search1"]),
+        searched("a", QUERY, &[&found, &planted]),
         started("b"),
-        Search(json!({"open": [{"ref_id": "turn0search1"}]})),
-        searched("b", "", &["turn1view0"]),
+        Search(json!({"open": [{"ref_id": planted}]})),
+        searched("b", "", &[&viewed]),
         said("Every widget made since 2020 is recalled, the notice says.", "final_answer"),
         completed(),
     ]
@@ -330,7 +336,8 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert!(s.handle.rules().is_empty()); // lent for the run only
     assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
     let session_usage = json!({format!("openai/{MODEL}"): node.usage[&format!("openai/{MODEL}")]});
-    assert_eq!(Value::Object(node.meta), json!({"codex_session": call.session, "mirage_session": session, "session_usage": session_usage}));
+    assert_eq!(node.meta["web_run"]["calls"], 2, "where the next turn's calls count on from");
+    assert_eq!(Value::Object(node.meta.clone()), json!({"codex_session": call.session, "mirage_session": session, "session_usage": session_usage, "web_run": node.meta["web_run"]}));
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
 }
 
@@ -371,6 +378,45 @@ async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
 }
 
 #[tokio::test]
+async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
+    let s = Setup::new().await;
+    let svc = s.service(s.engine());
+    let chat = svc.create(s.new_chat()).unwrap();
+    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&first.id].meta["web_run"]["calls"], 2);
+    // The forked session's history holds the first turn's ids, so its model opens one of them.
+    let again = [
+        thread(),
+        Event(json!({"type": "turn.started"})),
+        started("c"),
+        Search(json!({"open": [{"ref_id": "turn0search1"}]})),
+        searched("c", "", &["turn2view0"]),
+        said("Still recalled.", "final_answer"),
+        completed(),
+    ];
+    s.fake.script(&again, 0);
+    let webs = ["tampered".to_owned(), "control".to_owned()];
+    let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let chat = svc.chat(&chat.id).unwrap();
+    let forks = &s.fake.calls()[1..];
+    assert_eq!(forks.len(), 2);
+    for (fork, node) in forks.iter().zip(&sent[1..]) {
+        let output = fork.searches[0]["output"].as_str().unwrap();
+        assert!(output.contains(PLANTED) && output.contains("turn2view0") && !output.contains("turn0view0"), "{output}");
+        assert_eq!(chat.nodes[&node.id].meta["web_run"]["calls"], 3, "each branch counts on from the turn they share");
+    }
+
+    // A turn above that kept no state: the calls in its history are still counted, so no id is given twice.
+    common::edit(s.dir.path(), &chat.id, |chat| drop(chat.nodes.get_mut(&first.id).unwrap().meta.remove("web_run")));
+    svc.send(&chat.id, &[Some(first.id.clone())], "three", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let output = s.fake.calls()[3].searches[0]["output"].as_str().unwrap().to_owned();
+    assert!(output.contains("turn2view0") && !output.contains(PLANTED), "numbered on, though the id names nothing now: {output}");
+}
+
+#[tokio::test]
 async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
@@ -378,7 +424,7 @@ async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     // A fork's `turn.completed` counts the session it forked again, as codex-cli printed.
-    let mut forked = turn();
+    let mut forked = turn_after(2);
     *forked.last_mut().unwrap() = Event(
         json!({"type": "turn.completed", "usage": {"input_tokens": 130_000, "cached_input_tokens": 120_000, "cache_write_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 40}}),
     );

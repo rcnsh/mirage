@@ -139,7 +139,8 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     WebTurn { messages: out, output, responses, usage: used, end, browser: tools.into_browser() }
 }
 
-fn web_run_calls(history: &[ChatMessage]) -> u32 {
+/// The `web.run` calls `history` holds, which a conversation's next call is numbered after.
+pub fn web_run_calls(history: &[ChatMessage]) -> u32 {
     let calls = history.iter().filter_map(|m| match m {
         ChatMessage::Assistant(a) => a.tool_calls.as_ref(),
         _ => None,
