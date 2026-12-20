@@ -3018,15 +3018,20 @@ fn a_client_chat_says_its_client_brings_its_own_tools() {
     assert!(shows(&rt, "A client gives its model its own tools."));
 }
 
-/// Each model on the Run sheet offers its own levels, in its vendor's names, and the judge its own.
+/// Each model row on the Run sheet ends in its own levels, in its vendor's names, and the judge's row in its own.
 #[test]
 fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
     use mirage_app::backend::jobs::JobRequest;
     let mut rt = scene_with("run-sheet", (1280.0, 1800.0), |_| {});
-    for key in ["run-model-0-reasoning/segment4", "run-model-1-reasoning/segment1", "run-judge-reasoning-level/segment1"] {
-        rt.click(key);
+    for (select, level) in [("run-model-0-reasoning", "xhigh"), ("run-model-1-reasoning", "minimal"), ("run-judge-reasoning-level", "low")] {
+        rt.click(&format!("{select}-trigger"));
+        rt.frame(DT);
+        rt.click(&format!("{select}-option-{level}"));
         rt.frame(DT);
     }
+    let same_row = |a: &str, b: &str| (rect(&rt, a)[1] + rect(&rt, a)[3] / 2.0 - rect(&rt, b)[1] - rect(&rt, b)[3] / 2.0).abs() < 1.0;
+    assert!(same_row("run-model-0-reasoning-trigger", "run-route-0-trigger"), "at the end of its model's row");
+    assert!(same_row("run-judge-reasoning-level-trigger", "run-judge-route-trigger"), "at the end of the judge's row");
     let JobRequest::Run { reasoning, judge_level, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
     assert_eq!(reasoning.args(), ["haiku-5-5=xhigh", "gpt-6-luna@codex=minimal"], "each named on its route");
     assert_eq!(judge_level.as_str(), "low");

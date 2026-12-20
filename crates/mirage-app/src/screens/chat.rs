@@ -1020,8 +1020,18 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) 
         .key("send-to");
     let engine = Client::named(&chat.engine).map_or(JudgeEngine::Api, Client::engine);
     let levels = ui::reasoning::levels(s, &chat.model, engine);
-    let reasoning =
-        ui::reasoning::select(k, layer, "chat-reasoning", &chat.model, &s.chat.reasoning, levels.as_ref(), &s.chat.reasoning_pick, |s| &mut s.chat.reasoning_pick, |s, level| s.chat.reasoning = level);
+    let reasoning = ui::reasoning::select(
+        k,
+        layer,
+        "chat-reasoning",
+        &chat.model,
+        &s.chat.reasoning,
+        levels.as_ref(),
+        &s.chat.reasoning_pick,
+        ui::reasoning::Look::Bar,
+        |s| &mut s.chat.reasoning_pick,
+        |s, level| s.chat.reasoning = level,
+    );
     let mut bar = row().w_full().gap(8.0).items_center().child(picker).child(reasoning);
     if let Some(pin) = s.chat.send_below.as_deref().filter(|_| s.chat.editing.is_none()) {
         bar = bar.child(ui::faint(k, format!("below {}", place(chat, pin))).key("send-below")).child(

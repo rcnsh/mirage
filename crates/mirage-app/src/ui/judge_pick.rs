@@ -153,9 +153,10 @@ pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>
     if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
-/// The judge's route, then its model from that route's list; `speak` adds the endpoint API toggle.
+/// The judge's route, then its model from that route's list, then `trailing` (the Run sheet's reasoning level);
+/// `speak` adds the endpoint API toggle.
 #[allow(clippy::too_many_arguments)]
-pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), speak: bool) -> El
+pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), speak: bool, trailing: Option<El>) -> El
 where
     L: for<'a> Fn(&'a mut State) -> &'a mut JudgePick + Clone + 'static,
 {
@@ -182,8 +183,11 @@ where
     );
     let on_model = lens.clone();
     let picker = model_picker::picker(s, k, layer, key, "Judge model", pick.model(engine), &route.offer(), move |s| Some(on_model(s).model_mut(engine)), changed, submit);
-    let mut field =
-        col().w_full().gap(space::S).child(row().w_full().gap(space::S).items_center().child(col().w(150.0).shrink().min_w(0.0).child(menu)).child(col().grow(1.0).shrink().w(0.0).child(picker)));
+    let mut line = row().w_full().gap(space::S).items_center().child(col().w(route_pick::ROUTE_WIDTH).shrink().min_w(0.0).child(menu)).child(col().grow(1.0).shrink().w(0.0).child(picker));
+    if let Some(trailing) = trailing {
+        line = line.child(trailing);
+    }
+    let mut field = col().w_full().gap(space::S).child(line);
     if let Some(typed) = &pick.model(engine).custom {
         field = field.child(model_picker::note(s, k, &route.offer(), &[typed.text.as_str()]));
     }

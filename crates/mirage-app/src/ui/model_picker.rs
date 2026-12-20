@@ -158,6 +158,7 @@ pub struct ModelChoice {
     pub typed: bool,
     /// The reasoning level asked of it.
     pub reasoning: mirage_model::Reasoning,
+    pub reasoning_pick: SelectState,
 }
 
 impl ModelChoice {
@@ -271,12 +272,14 @@ pub fn next_model(models: &Models, taken: &[ModelChoice]) -> Option<String> {
 /// loads or can't, the select still holds the current model and "Custom slug…", so a model can
 /// always be given. `lens` gives `None` once the choice is gone.
 #[allow(clippy::too_many_arguments)]
-pub fn picker<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: &Offer, lens: L, changed: fn(&mut State), submit: fn(&mut State)) -> El
+pub fn picker<L, C>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, label: &str, choice: &ModelChoice, offer: &Offer, lens: L, changed: C, submit: fn(&mut State)) -> El
 where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
+    C: Fn(&mut State) + Clone + 'static,
 {
     if let Some(edit) = &choice.custom {
         let to_list = lens.clone();
+        let changed = changed.clone();
         let back = s.lists().lists(offer).next().map(|_| {
             Button::new("List")
                 .variant(ButtonVariant::Ghost)

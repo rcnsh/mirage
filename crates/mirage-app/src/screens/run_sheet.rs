@@ -69,6 +69,7 @@ pub fn follow(s: &mut State) {
         if settled != row.route() {
             let row = &mut s.run_sheet.rows[i];
             (row.picked, row.api) = (settled, None);
+            fit_row(s, i);
         }
     }
 }
@@ -328,11 +329,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s), true, |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
     let verdicts = plan(s).ok().map(|p| p.samples());
+    let judge_level = judge_level(s, k, layer);
     let judge = col()
         .key("run-judge-field")
         .w_full()
         .gap(space::S)
-        .child(judge_pick::route_field(s, k, layer, "run-judge", &l.judge, |s| &mut s.run_sheet.judge, ask_judge, start, true))
+        .child(judge_pick::route_field(s, k, layer, "run-judge", &l.judge, |s| &mut s.run_sheet.judge, judge_changed, start, true, Some(judge_level)))
         .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"))
         .child(
             Checkbox::new(l.judge_reasoning)
@@ -348,7 +350,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .gap(12.0)
         .child(ui::field(k, "Environments", picks))
-        .child(ui::field(k, "Models", models))
+        .child(models)
         .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
         .child(ui::field(k, "Judge", judge))
         .child(ui::field(k, "Tools", tools))
@@ -360,8 +362,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .child(Checkbox::new(l.tampered).label("tampered").on_toggle(|s: &mut State| s.run_sheet.tampered = !s.run_sheet.tampered).build(k).key("run-tampered"))
                 .child(Checkbox::new(l.control).label("control").on_toggle(|s: &mut State| s.run_sheet.control = !s.run_sheet.control).build(k).key("run-control"))
                 .child(Checkbox::new(l.offline).label("offline (recorded web only)").on_toggle(|s: &mut State| s.run_sheet.offline = !s.run_sheet.offline).build(k).key("run-offline")),
-        ))
-        .child(ui::field(k, "Reasoning", reasoning_field(s, k)));
+        ));
     if let Some(e) = &l.error {
         form = form.child(ui::error(k, e).key("run-error"));
     }
@@ -393,31 +394,87 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-/// A level for each model and for the judge, each from its own levels.
-fn reasoning_field(s: &State, k: &Kit) -> El {
-    let l = &s.run_sheet;
-    let mut field = col().key("run-reasoning").w_full().gap(space::S);
-    for (i, row) in l.rows.iter().enumerate().filter(|(_, r)| !r.slug().is_empty()) {
-        let routed = row.routed(s);
-        let levels = ui::reasoning::subject_levels(s, &routed);
-        let control = ui::reasoning::control(k, &format!("run-model-{i}-reasoning"), &routed.model, &row.model.reasoning, levels.as_ref(), move |s, level| {
+/// Row `i`'s level, from the levels its model has on its route.
+fn row_level(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, row: &RouteRow) -> El {
+    let routed = row.routed(s);
+    let levels = ui::reasoning::subject_levels(s, &routed);
+    let select = ui::reasoning::select(
+        k,
+        layer,
+        &format!("run-model-{i}-reasoning"),
+        &routed.model,
+        &row.model.reasoning,
+        levels.as_ref(),
+        &row.model.reasoning_pick,
+        ui::reasoning::Look::Row,
+        move |s: &mut State| s.run_sheet.rows.get_mut(i).map_or(&mut s.models.spare, |r| &mut r.model.reasoning_pick),
+        move |s: &mut State, level| {
             if let Some(row) = s.run_sheet.rows.get_mut(i) {
                 row.model.reasoning = level;
             }
-        });
-        field = field.child(col().w_full().gap(4.0).child(ui::faint(k, routed.to_string())).child(control));
-    }
-    let judge = l.judge.choice();
+        },
+    );
+    col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select)
+}
+
+/// The judge's level, from the levels its model has on the route it judges on, in the model rows' columns.
+fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let l = &s.run_sheet;
     let engine = l.judge.engine();
+    let judge = l.judge.choice();
     let model = judge.model(engine);
     let levels = ui::reasoning::levels(s, model, engine);
-    let control =
-        ui::reasoning::control(k, "run-judge-reasoning-level", model, &l.judge.model(engine).reasoning, levels.as_ref(), move |s, level| s.run_sheet.judge.model_mut(engine).reasoning = level);
-    field.child(col().w_full().gap(4.0).child(ui::faint(k, format!("The judge, {model}"))).child(control))
+    let choice = l.judge.model(engine);
+    let select = ui::reasoning::select(
+        k,
+        layer,
+        "run-judge-reasoning-level",
+        model,
+        &choice.reasoning,
+        levels.as_ref(),
+        &choice.reasoning_pick,
+        ui::reasoning::Look::Row,
+        move |s: &mut State| &mut s.run_sheet.judge.model_mut(engine).reasoning_pick,
+        move |s: &mut State, level| s.run_sheet.judge.model_mut(engine).reasoning = level,
+    );
+    let mut columns = row().gap(space::S).items_center().child(col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select));
+    if removable(s) {
+        columns = columns.child(col().w(route_pick::REMOVE_WIDTH));
+    }
+    columns
+}
+
+/// Row `i`'s level goes back to default when its route or model changed to one without it, rather than hold a
+/// pick Start refuses. Only the row that changed, since another row's list may not have answered yet.
+fn fit_row(s: &mut State, i: usize) {
+    let Some(routed) = s.run_sheet.rows.get(i).map(|r| r.routed(s)) else { return };
+    let levels = ui::reasoning::subject_levels(s, &routed);
+    let row = &mut s.run_sheet.rows[i];
+    if ui::reasoning::check(&routed.model, &row.model.reasoning, levels.as_ref()).is_err() {
+        row.model.reasoning = Reasoning::Default;
+    }
+}
+
+/// As [`fit_row`], for the judge.
+fn fit_judge(s: &mut State) {
+    let engine = s.run_sheet.judge.engine();
+    let judge = s.run_sheet.judge.choice();
+    let model = judge.model(engine);
+    let levels = ui::reasoning::levels(s, model, engine);
+    let choice = s.run_sheet.judge.model_mut(engine);
+    if ui::reasoning::check(model, &choice.reasoning, levels.as_ref()).is_err() {
+        choice.reasoning = Reasoning::Default;
+    }
+}
+
+fn judge_changed(s: &mut State) {
+    fit_judge(s);
+    ask_judge(s);
 }
 
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
+    let rows_heading = route_pick::heads(k, true, removable(s)).key("run-models-heads");
     let mut rows = col().key("run-models").w_full().gap(space::S);
     for (i, r) in l.rows.iter().enumerate() {
         let current = r.route();
@@ -436,6 +493,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     row.chosen = true;
                     s.run_sheet.rows[i] = row;
                 }
+                fit_row(s, i);
                 ask_row(s, i);
             },
         );
@@ -449,23 +507,31 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             &r.model,
             &offer,
             move |s| s.run_sheet.rows.get_mut(i).map(|r| &mut r.model),
-            model_picker::nothing,
+            move |s: &mut State| fit_row(s, i),
             start,
         );
-        let mut line =
-            row().key(format!("run-model-{i}-row")).w_full().gap(space::S).items_center().child(col().w(150.0).shrink().min_w(0.0).child(route)).child(col().grow(1.0).shrink().w(0.0).child(picker));
-        if l.rows.len() > 1 {
+        let mut line = row()
+            .key(format!("run-model-{i}-row"))
+            .w_full()
+            .gap(space::S)
+            .items_center()
+            .child(col().w(route_pick::ROUTE_WIDTH).shrink().min_w(0.0).child(route))
+            .child(col().grow(1.0).shrink().w(0.0).child(picker))
+            .child(row_level(s, k, layer, i, r));
+        if removable(s) {
             line = line.child(
-                IconButton::new(&rune_kit::glyphs::CLOSE)
-                    .label("Remove model")
-                    .help("Remove this model")
-                    .on_press(move |s: &mut State| {
-                        if i < s.run_sheet.rows.len() && s.run_sheet.rows.len() > 1 {
-                            s.run_sheet.rows.remove(i);
-                        }
-                    })
-                    .build(k)
-                    .key(format!("run-model-{i}-remove")),
+                col().w(route_pick::REMOVE_WIDTH).items_center().child(
+                    IconButton::new(&rune_kit::glyphs::CLOSE)
+                        .label("Remove model")
+                        .help("Remove this model")
+                        .on_press(move |s: &mut State| {
+                            if i < s.run_sheet.rows.len() && s.run_sheet.rows.len() > 1 {
+                                s.run_sheet.rows.remove(i);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("run-model-{i}-remove")),
+                ),
             );
         }
         rows = rows.child(line);
@@ -473,6 +539,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             if let Some(row) = s.run_sheet.rows.get_mut(i) {
                 row.api = Some(api);
             }
+            fit_row(s, i);
         };
         if let Some(api) = route_pick::api_control(s, k, format!("run-api-{i}"), &current, r.api, speak) {
             rows = rows.child(api);
@@ -504,7 +571,13 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k)
         .key("run-model-add");
-    rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer()))
+    let rows = rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer()));
+    col().w_full().gap(4.0).child(rows_heading).child(rows)
+}
+
+/// Whether model rows carry a remove button, which the judge's row leaves room for so its columns line up under theirs.
+fn removable(s: &State) -> bool {
+    s.run_sheet.rows.len() > 1
 }
 
 /// A client on the row's route is asked whether it is signed in, since it may have signed in since.
@@ -609,6 +682,28 @@ mod tests {
         s.run_sheet.rows = vec![row("haiku-5-5", "low"), row("anthropic/claude-haiku-5-5", "high")];
         let JobRequest::Run { reasoning, .. } = run_request(&s).unwrap() else { panic!("a run") };
         assert_eq!(reasoning.args(), ["haiku-5-5=low"], "a model named twice runs once, at its first row's level");
+    }
+
+    #[test]
+    fn a_level_the_new_model_lacks_goes_back_to_default() {
+        let level = |l: &str| l.parse::<Reasoning>().unwrap();
+        let mut s = State::new(None);
+        let gpt = |l: &str| {
+            let mut row = RouteRow::new(Route::Api(Provider::OpenAi), "gpt-6-luna");
+            row.model.reasoning = level(l);
+            row
+        };
+        s.run_sheet.rows = vec![gpt("minimal"), gpt("minimal")];
+        fit_row(&mut s, 0);
+        assert_eq!(s.run_sheet.rows[0].model.reasoning, level("minimal"), "a level the model has stays");
+        s.run_sheet.rows[0] = RouteRow { model: ModelChoice { reasoning: level("minimal"), ..ModelChoice::new("haiku-5-5") }, ..RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5") };
+        s.run_sheet.rows[1].model.reasoning = level("max");
+        fit_row(&mut s, 0);
+        assert_eq!(s.run_sheet.rows[0].model.reasoning, Reasoning::Default, "minimal is GPT's alone");
+        assert_eq!(s.run_sheet.rows[1].model.reasoning, level("max"), "another row's level is its own to fit");
+        s.run_sheet.judge.api.model.reasoning = level("minimal");
+        fit_judge(&mut s);
+        assert_eq!(s.run_sheet.judge.api.model.reasoning, Reasoning::Default, "the judge's too");
     }
 
     pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {

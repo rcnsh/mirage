@@ -6,7 +6,7 @@ use mirage_eval::Routed;
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::reasoning::{self, Levels, Reasoning};
 use rune::{El, Tx, col};
-use rune_kit::{Kit, SegmentedControl, Select, SelectOption, SelectState};
+use rune_kit::{Kit, SegmentedControl, Select, SelectAppearance, SelectOption, SelectState};
 
 use crate::state::State;
 use crate::ui;
@@ -65,39 +65,50 @@ pub fn control(k: &Kit, key: &str, model: &str, picked: &Reasoning, levels: Opti
     field
 }
 
-/// The same choice as one compact select, for a bar with no room for [`control`]'s segments. A pick the model
-/// can't have shows as invalid, with the reason as its help.
+/// Where a [`select`] sits, which decides how its options read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// In a bar beside other choices, so each option says it is a reasoning level.
+    Bar,
+    /// At the end of a model's row, after its route and model, where the level alone is enough.
+    Row,
+}
+
+/// The same choice as one compact select, for a bar or a model's row with no room for [`control`]'s segments.
+/// A pick the model can't have shows as invalid, with the reason as its help.
 #[allow(clippy::too_many_arguments)] // One per part of the choice, as `control` takes them, plus the select's open state.
-pub fn select(
-    k: &Kit,
-    layer: &mut Vec<El>,
-    key: &str,
-    model: &str,
-    picked: &Reasoning,
-    levels: Option<&Levels>,
-    state: &SelectState,
-    access: fn(&mut State) -> &mut SelectState,
-    pick: fn(&mut State, Reasoning),
-) -> El {
-    let default = match levels.and_then(|l| l.default.as_deref()) {
-        Some(level) => format!("default reasoning ({level})"),
-        None => "default reasoning".to_owned(),
+pub fn select<A, P>(k: &Kit, layer: &mut Vec<El>, key: &str, model: &str, picked: &Reasoning, levels: Option<&Levels>, state: &SelectState, look: Look, access: A, pick: P) -> El
+where
+    A: for<'a> Fn(&'a mut State) -> &'a mut SelectState + 'static,
+    P: Fn(&mut State, Reasoning) + Clone + 'static,
+{
+    let route_default = levels.and_then(|l| l.default.as_deref());
+    let default = match (look, route_default) {
+        (Look::Bar, Some(level)) => SelectOption::new(Reasoning::DEFAULT, format!("default reasoning ({level})")),
+        (Look::Bar, None) => SelectOption::new(Reasoning::DEFAULT, "default reasoning"),
+        (Look::Row, Some(level)) => SelectOption::new(Reasoning::DEFAULT, Reasoning::DEFAULT).detail(level),
+        (Look::Row, None) => SelectOption::new(Reasoning::DEFAULT, Reasoning::DEFAULT),
     };
-    let options = std::iter::once(SelectOption::new(Reasoning::DEFAULT, default))
-        .chain(levels.into_iter().flat_map(|l| l.levels.iter().map(|level| SelectOption::new(level.clone(), format!("{level} reasoning")))));
+    let label = move |level: &str| if look == Look::Bar { format!("{level} reasoning") } else { level.to_owned() };
+    let options = std::iter::once(default).chain(levels.into_iter().flat_map(|l| l.levels.iter().map(|level| SelectOption::new(level.clone(), label(level)))));
     let help = match (levels, check(model, picked, levels)) {
         (_, Err(why)) => ui::sentence(&why),
+        _ if model.is_empty() => "Pick a model first: its levels are its own.".to_owned(),
         (None, Ok(())) => format!("mirage doesn't know {model}'s reasoning levels, so it runs at default."),
+        (Some(_), Ok(())) if look == Look::Row => format!("How hard {model} thinks, in its own levels."),
         (Some(_), Ok(())) => format!("How hard {model} thinks over this turn, in its own levels."),
     };
-    Select::options(key.to_owned(), options)
+    let mut select = Select::options(key.to_owned(), options)
         .label("Reasoning")
         .current(Some(picked.as_str()))
         .invalid(check(model, picked, levels).is_err())
         .help(help)
         .open_state(state, access)
-        .on_choose(move |s: &mut State, id: &str, _: &mut Tx| pick(s, id.parse().unwrap_or_default()))
-        .build(k, layer)
+        .on_choose(move |s: &mut State, id: &str, _: &mut Tx| pick(s, id.parse().unwrap_or_default()));
+    if look == Look::Row {
+        select = select.appearance(SelectAppearance::Field).fill();
+    }
+    select.build(k, layer)
 }
 
 #[cfg(test)]

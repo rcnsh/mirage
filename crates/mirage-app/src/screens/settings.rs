@@ -1311,7 +1311,7 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         .child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge")).child(
             ui::faint(k, "The model that scores each sample, and what it runs on. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each.").wrap(),
         ))
-        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true)))
+        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, None)))
         .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
     let judge = vec![
         judge_field,
