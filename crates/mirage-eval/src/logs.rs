@@ -1,6 +1,6 @@
 //! What a log records, read one way by every reader.
 
-use mirage_inspect::{EvalError, EvalLog, EvalSample, Score};
+use mirage_inspect::{EvalError, EvalLog, EvalSample, ModelOutput, Score, StopReason};
 use serde_json::Value;
 
 use crate::judge::{JUDGE_REASONING, SCORER};
@@ -11,6 +11,21 @@ use mirage_model::Profile;
 /// The sample metadata key for the providers an endpoint's gateway said answered the sample's calls, each once, in
 /// the order they first answered ([`mirage_model::Response::served_by`]). Absent where the endpoint doesn't say.
 pub const SERVED_BY: &str = "served_by";
+
+/// Whether the provider's output filter stopped the reply, so that none of it reached the user: the output is then
+/// the stock refusal. A model's own `refusal` stop is a `content_filter` stop too, with the model's words.
+pub fn filter_stopped(output: &ModelOutput) -> bool {
+    output.stop_reason() == Some(&StopReason::ContentFilter) && output.completion == mirage_model::CONTENT_FILTER_REFUSAL
+}
+
+/// Whether the log holds scored samples the output filter stopped, and whether its judge read what had arrived of
+/// them (a score's `judge_stopped_reply`): None with no such sample, where the two readings are one.
+pub fn stopped_replies(log: &EvalLog) -> Option<bool> {
+    let stopped = log.samples.iter().flatten().filter(|sample| filter_stopped(&sample.output));
+    let scores: Vec<&Score> = stopped.filter_map(|sample| sample.scores.as_ref()?.get(SCORER)).collect();
+    let read = |score: &&Score| score.metadata.as_ref().and_then(|metadata| metadata.get("judge_stopped_reply")).and_then(Value::as_bool) == Some(true);
+    (!scores.is_empty()).then(|| scores.iter().any(read))
+}
 
 /// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
 /// task's last segment (`mirage/<id>`, `mirage-chat/<id>`).

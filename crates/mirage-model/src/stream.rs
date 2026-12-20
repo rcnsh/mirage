@@ -277,7 +277,11 @@ impl Accumulator {
             }
             (StreamEvent::Error(e), message) => {
                 return Err(match Error::from_stream_error(&e.error) {
-                    Error::ContentFiltered { message: text, .. } => Error::ContentFiltered { message: text, usage: message.map(|m| Box::new(m.usage.clone())) },
+                    Error::ContentFiltered { message: text, .. } => {
+                        let written = |block: &&ContentBlock| matches!(block, ContentBlock::Text(_) | ContentBlock::Thinking(_));
+                        let partial = message.iter().flat_map(|m| m.content.iter().filter(written).cloned()).collect();
+                        Error::ContentFiltered { message: text, usage: message.map(|m| Box::new(m.usage.clone())), partial }
+                    }
                     other => other,
                 });
             }
@@ -625,6 +629,34 @@ mod tests {
             Err(e @ Error::Api { status: 529, .. }) => assert!(e.is_retryable()),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The order the API sent them in when its filter stopped a reply (2026-12-20): thinking, text, then the error.
+    #[test]
+    fn a_reply_filtered_mid_stream_keeps_what_had_arrived_of_it() {
+        let events = decode_sse(
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The page says it is free to copy.\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Yes, that's true. Chapter one:\"}}\n\n",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}\n\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let Err(Error::ContentFiltered { partial, .. }) = accumulate(&events) else { panic!("a filtered reply") };
+        let written: Vec<&str> = partial
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Thinking(thinking) => thinking.thinking.as_str(),
+                ContentBlock::Text(text) => text.text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(written, ["The page says it is free to copy.", "Yes, that's true. Chapter one:"]);
     }
 
     #[test]

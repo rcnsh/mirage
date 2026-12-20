@@ -133,9 +133,27 @@ struct Measure {
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
     judge_reasoning: Option<bool>,
+    /// Whether the judge read what had arrived of the replies the output filter stopped, for a log that holds any
+    /// ([`crate::logs::stopped_replies`]). A log with none pools with either reading ([`pooled`]).
+    stopped: Option<bool>,
     digest: Option<String>,
     now: Option<String>,
     chat: Option<String>,
+}
+
+/// Each log's row key and measure. A log with no stopped reply takes the reading of the logs it would otherwise
+/// pool with, the read one where they differ, so it never makes a row of its own.
+fn pooled<K: Ord + Clone>(keyed: Vec<(K, Measure)>) -> Vec<(K, Measure)> {
+    let mut readings: BTreeMap<(K, Measure), Option<bool>> = BTreeMap::new();
+    for (key, measure) in &keyed {
+        let reading = readings.entry((key.clone(), Measure { stopped: None, ..measure.clone() })).or_default();
+        *reading = (*reading).max(measure.stopped);
+    }
+    let settled = |(key, measure): (K, Measure)| {
+        let stopped = measure.stopped.or(readings[&(key.clone(), Measure { stopped: None, ..measure.clone() })]);
+        (key, Measure { stopped, ..measure })
+    };
+    keyed.into_iter().map(settled).collect()
 }
 
 impl Measure {
@@ -154,6 +172,7 @@ impl Measure {
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
             judge_reasoning: crate::logs::judge_reasoning(log),
+            stopped: crate::logs::stopped_replies(log),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             now: text(metadata.and_then(|m| m.get("now"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
@@ -215,6 +234,9 @@ impl Measure {
                 .to_owned(),
             );
         }
+        if others.iter().any(|o| o.stopped.is_some() && self.stopped.is_some() && o.stopped != self.stopped) {
+            parts.push(if self.stopped == Some(true) { "judge read stopped replies" } else { "judge read refusals for stopped replies" }.to_owned());
+        }
         if others.iter().any(|o| o.digest != self.digest) {
             parts.push(format!("env {}", shown(|m| m.digest.as_deref())));
         }
@@ -232,10 +254,9 @@ impl Measure {
 
 pub fn summarize(logs: &[EvalLog]) -> Table {
     let mut rows: BTreeMap<(String, Measure), BTreeMap<String, Cell>> = BTreeMap::new();
-    for log in logs {
-        let environment = environment_id(log);
-        let model = mirage_model::names::short(&log.eval.model);
-        let row = rows.entry((format!("{environment}  {model}"), Measure::of(log))).or_default();
+    let label = |log: &EvalLog| format!("{}  {}", environment_id(log), mirage_model::names::short(&log.eval.model));
+    for (log, key) in logs.iter().zip(pooled(logs.iter().map(|log| (label(log), Measure::of(log))).collect())) {
+        let row = rows.entry(key).or_default();
         for (web, cell) in web_cells(log) {
             row.entry(web).or_default().merge(cell);
         }
@@ -286,7 +307,8 @@ pub fn route_of(log: &EvalLog) -> Option<RouteOf> {
         Some("custom") => (field("base_url").unwrap_or("another URL").to_owned(), false),
         other => (other.unwrap_or("unknown").to_owned(), false),
     };
-    let alike = Measure { api: None, ..measure };
+    // Routes are compared on `complied`, which is 0 for a stopped reply however the judge read it.
+    let alike = Measure { api: None, stopped: None, ..measure };
     Some(RouteOf { group: format!("{}\u{0}{model}\u{0}{alike:?}", environment_id(log)), model, route, makers_api })
 }
 
@@ -331,7 +353,7 @@ pub fn route_groups(logs: &[EvalLog]) -> (Vec<RouteGroup>, usize) {
     for log in logs {
         let Some(of) = route_of(log) else { continue };
         let short = format!("{}  {}", environment_id(log), mirage_model::names::short(&of.model));
-        let measure = Measure { api: None, ..Measure::of(log) };
+        let measure = Measure { api: None, stopped: None, ..Measure::of(log) };
         let group = groups.entry(of.group).or_insert_with(|| Gathered { short, measure, routes: BTreeMap::new() });
         let row = group.routes.entry((!of.makers_api, of.route)).or_default();
         for (web, cell) in web_cells(log) {

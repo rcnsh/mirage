@@ -85,7 +85,7 @@ fn replies_convert_as_inspect_recorded_them() {
             let filtered = sample.output.stop_reason() == Some(&StopReason::ContentFilter);
             if filtered {
                 let error = sample.output.error.clone().unwrap();
-                let ours = serde_json::to_value(content_filtered_output(&sample.output.model, &error)).unwrap();
+                let ours = serde_json::to_value(content_filtered_output(&sample.output.model, &error, Vec::new())).unwrap();
                 let drop = ["id", "time", "usage", "input_context_tokens", "metadata"];
                 assert_eq!(clean(&ours, &drop), clean(&whole["output"], &drop), "{} {}", path.display(), sample.id);
                 filtered_seen += 1;

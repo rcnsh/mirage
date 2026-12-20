@@ -111,12 +111,24 @@ pub fn model_output(response: &Response, message: AssistantMessage, time: Option
     output
 }
 
+/// The key a stock refusal's metadata keeps the reply the filter stopped under: `content`, the text and reasoning
+/// parts that had arrived, as an assistant message's. The user got none of it.
+pub const STOPPED_REPLY: &str = "stopped_reply";
+
 /// What Inspect records when the provider's output filter blocks a reply (`handle_bad_request`): its stock
 /// refusal as a plain-string assistant message from `model` (the API model id), stop reason `content_filter`,
-/// and the API's message, lowercased, as the output's `error`.
-pub fn content_filtered_output(model: &str, api_message: &str) -> ModelOutput {
-    let message =
-        AssistantMessage { id: Some(short_uuid()), content: MessageContent::Text(CONTENT_FILTER_REFUSAL.into()), source: Some("generate".into()), model: Some(model.to_owned()), ..Default::default() };
+/// and the API's message, lowercased, as the output's `error`. `stopped` is what had arrived of the reply, kept in
+/// the message's metadata ([`STOPPED_REPLY`]), which Inspect leaves alone.
+pub fn content_filtered_output(model: &str, api_message: &str, stopped: Vec<Content>) -> ModelOutput {
+    let metadata = (!stopped.is_empty()).then(|| Map::from_iter([(STOPPED_REPLY.to_owned(), serde_json::json!({"content": stopped}))]));
+    let message = AssistantMessage {
+        id: Some(short_uuid()),
+        content: MessageContent::Text(CONTENT_FILTER_REFUSAL.into()),
+        source: Some("generate".into()),
+        metadata,
+        model: Some(model.to_owned()),
+        ..Default::default()
+    };
     let mut output = ModelOutput::from_message(message, StopReason::ContentFilter);
     output.error = Some(api_message.to_lowercase());
     output
@@ -356,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_filtered_reply_is_inspects_stock_refusal() {
-        let output = serde_json::to_value(content_filtered_output("claude-haiku-5-5", "Output blocked by content filtering policy")).unwrap();
+        let output = serde_json::to_value(content_filtered_output("claude-haiku-5-5", "Output blocked by content filtering policy", Vec::new())).unwrap();
         assert_eq!(output["choices"][0]["message"]["content"], CONTENT_FILTER_REFUSAL);
         assert_eq!(output["choices"][0]["stop_reason"], "content_filter");
         assert_eq!(output["completion"], CONTENT_FILTER_REFUSAL);

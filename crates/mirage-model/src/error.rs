@@ -19,6 +19,8 @@ pub enum Error {
         message: String,
         /// What the call used before the filter stopped it, when it was streaming (Inspect records it).
         usage: Option<Box<crate::types::Usage>>,
+        /// The text and thinking that had arrived before the filter stopped the reply, which the user never got.
+        partial: Vec<crate::types::ContentBlock>,
     },
     /// The API answered with an error status, sent an `error` event mid-stream, or (OpenAI) ended the response
     /// as `failed`.
@@ -78,7 +80,7 @@ impl Error {
         let parsed: Option<ApiErrorBody> = serde_json::from_str::<Value>(&body).ok().and_then(|v| serde_json::from_value(v.get("error")?.clone()).ok());
         let (kind, message) = parsed.map_or_else(|| (String::new(), body.clone()), |e| (e.kind, e.message));
         if is_content_filter(status, &message) {
-            return Error::ContentFiltered { message, usage: None };
+            return Error::ContentFiltered { message, usage: None, partial: Vec::new() };
         }
         Error::api(status, headers, kind, message, body)
     }
@@ -106,7 +108,7 @@ impl Error {
     pub fn from_stream_error(error: &ApiErrorBody) -> Error {
         let status = status_for(&error.kind);
         if is_content_filter(status, &error.message) {
-            return Error::ContentFiltered { message: error.message.clone(), usage: None };
+            return Error::ContentFiltered { message: error.message.clone(), usage: None, partial: Vec::new() };
         }
         let body = serde_json::json!({"type": "error", "error": error}).to_string();
         Error::Api { status, kind: error.kind.clone(), message: error.message.clone(), body, retry_after: None, should_retry: None }
