@@ -89,10 +89,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
             let generation = Request::for_route(&options.model, route).with_reasoning(options.reasoning.level()).generation();
             (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation, Value::from(options.max_model_calls))
         }
-        Some(engine) => {
-            let limit = if engine.limits_calls() { Value::from(options.max_model_calls) } else { Value::Null };
-            (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, limit)
-        }
+        Some(engine) => (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, Value::from(options.max_model_calls)),
     };
     let mut out = Map::from_iter([
         ("subject".to_owned(), serde_json::to_value(subject).unwrap_or(Value::Null)),

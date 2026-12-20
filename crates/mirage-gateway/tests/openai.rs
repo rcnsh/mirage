@@ -747,6 +747,38 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
     assert_eq!(h.gw.rules().len(), 1);
 }
 
+/// Codex takes no limit on its model calls, so a lent connection's holder gives the gateway one: the call past
+/// it is never passed on, and the holder hears of it.
+#[tokio::test]
+async fn a_lent_connections_call_past_its_holders_limit_is_never_passed_on() {
+    let overloaded = raw_with(503, br#"{"error": {"message": "overloaded"}}"#, vec![("content-type", "application/json")]);
+    let b = both(vec![], vec![overloaded, ok(), ok(), ok(), ok(), ok()]).await;
+    let h = &b.h;
+    let world = std::sync::Arc::new(World::new(h.env.load(), Variant::Tampered, Snapshot::new(h.snapshots.path().join(WEB)), None));
+    let lease = h.gw.gateway().lend(h.env.path(), world, "chat-a-b", "chat a").unwrap();
+    let mut reached = Box::pin(lease.limit_calls(2));
+    let turn = &codex()["responses"];
+    let call = |side: bool| {
+        let mut headers = pairs(&turn["headers"]);
+        if side {
+            headers.push(("x-openai-subagent".into(), "compact".into()));
+        }
+        h.post_raw("/c/chat-a-b/openai/v1/responses", turn["request"].to_string().into_bytes(), Some(headers))
+    };
+    assert_eq!(call(false).await.status(), 503);
+    for side in [false, true, false, true] {
+        assert_eq!(call(side).await.status(), 200);
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut reached).await.is_err(), "two calls answered, a failed one made again and Codex's side calls are within the limit");
+    tokio::select! {
+        answer = call(false) => panic!("the third call was answered with {}", answer.status()),
+        () = &mut reached => {}
+    }
+    assert_eq!(b.openai.requests().len(), 5, "the call past the limit never reached OpenAI");
+    drop(lease);
+    assert_eq!(call(false).await.status(), 200, "a client the holder left running is on a connection no rule applies to");
+}
+
 /// A chat's next turn is another session on another lease, and its history holds the ids the turn above was given.
 #[tokio::test]
 async fn a_web_lent_from_an_earlier_leases_browser_counts_on_and_still_knows_its_ids() {

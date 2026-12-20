@@ -315,7 +315,7 @@ impl Engine for ClaudeCodeEngine {
 
         let cmd = self.command(&ctx);
         let mut reader = StreamReader::new(on_message);
-        let client = Run { name: PROGRAM, given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt, stop: None };
         let exit = harness::run(client, |event| reader.feed(event)).await.map_err(error)?;
         reader.flush();
         let mut meta = Map::new();

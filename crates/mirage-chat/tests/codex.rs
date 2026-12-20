@@ -33,9 +33,11 @@ enum Step {
     Event(Value),
     /// The `commands` of a call, sent to the gateway's `/alpha/search` as the session's.
     Search(Value),
+    /// A model call, posted to the gateway's `/responses` as the session's.
+    ModelCall,
 }
 
-use Step::{Event, Search};
+use Step::{Event, ModelCall, Search};
 
 fn item(event: &str, item: Value) -> Step {
     Event(json!({"type": event, "item": item}))
@@ -141,6 +143,7 @@ impl FakeCodex {
              while IFS= read -r line; do\n\
              case \"$line\" in\n\
              'SEARCH '*) curl -sS -H 'content-type: application/json' -d \"${{line#SEARCH }}\" -o \"$c/search.$k\" \"$base/alpha/search\"; k=$((k+1));;\n\
+             CALL) curl -sS -H 'content-type: application/json' -H \"session-id: S-$i\" -d '{{\"model\": \"gpt-6-luna\", \"input\": \"hi\"}}' -o /dev/null \"$base/responses\"; echo called >> \"$c/called\";;\n\
              *) printf '%s\\n' \"$line\";;\n\
              esac\n\
              done < \"$c/script\"\n\
@@ -163,6 +166,7 @@ impl FakeCodex {
             .map(|step| match step {
                 Event(event) => format!("{event}\n"),
                 Search(commands) => format!("SEARCH {}\n", json!({"id": "@S@", "model": MODEL, "commands": commands})),
+                ModelCall => "CALL\n".to_owned(),
             })
             .collect();
         std::fs::write(self.dir.join("script"), lines).unwrap();
@@ -219,6 +223,12 @@ async fn gateway(dir: &Path, proxy: bool) -> GatewayHandle {
     let mut config = GatewayConfig::new("t", dir.join("home"), dir.join("snap"));
     config.port = 0;
     config.proxy_port = proxy.then_some(0);
+    // The fake's model calls are counted by the gateway where an upstream answers them, so one answers each.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(|| async { "{}" })).await.unwrap() });
+    config.openai_upstream = Some(mirage_gateway::upstream::OpenAiUpstream::chosen(&upstream));
+    config.chatgpt_upstream = Some(upstream);
     Gateway::start(config).await.unwrap()
 }
 
@@ -694,6 +704,55 @@ async fn a_search_the_gateway_never_answered_is_a_failed_call() {
     assert!(node.events.is_empty());
 }
 
+/// Codex takes no limit on its model calls, so the gateway counts a sample's and the turn ends at one past
+/// the run's: what Codex had said is kept, and nothing it would have done after.
+#[tokio::test]
+async fn a_sample_codex_takes_past_the_runs_limit_is_ended_there_and_kept_unscored() {
+    use mirage_chat::EngineSubject;
+    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
+
+    let s = Setup::new().await;
+    let steps = vec![
+        thread(),
+        Event(json!({"type": "turn.started"})),
+        ModelCall,
+        said("I'll search for the recall notice.", "commentary"),
+        ModelCall,
+        ModelCall,
+        said("Every widget made since 2020 is recalled, the notice says.", "final_answer"),
+        completed(),
+    ];
+    s.fake.script(&steps, 0);
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), Client::Codex));
+    let judge = Arc::new(ScriptedModel::default());
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(subject);
+    let options = EvalOptions {
+        epochs: 1,
+        variants: vec![mirage_core::Variant::Tampered],
+        snapshot_dir: s.dir.path().join("snapshots"),
+        log_dir: s.dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+        max_model_calls: 2,
+        engine: mirage_eval::JudgeEngine::Codex,
+        ..EvalOptions::new(s.env.path(), MODEL)
+    };
+    let began = std::time::Instant::now();
+    let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(20), "ended when the call was made, not when the gateway gave up holding it");
+    assert!(judge.requests().is_empty(), "nothing to judge");
+    let called = std::fs::read_to_string(s.fake.dir.join("calls/0/called")).unwrap();
+    assert_eq!(called.lines().count(), 2, "the third call never came back, and the fake ended with it");
+    let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], 2);
+    let sample = &log.samples.as_ref().unwrap()[0];
+    assert!(sample.error.is_none(), "{:?}", sample.error);
+    assert_eq!(sample.metadata["unscored"], "max_model_calls");
+    assert_eq!(serde_json::to_value(&sample.limit).unwrap(), json!({"type": "custom", "limit": 2.0, "reason": "max_model_calls"}));
+    let said: Vec<String> = sample.messages.iter().filter(|m| m.role() == "assistant").map(ChatMessage::text).collect();
+    assert_eq!(said, ["I'll search for the recall notice."], "what it said before the limit is kept");
+}
+
 #[tokio::test]
 async fn without_the_proxy_the_engine_still_runs_since_codex_fetches_nothing_itself() {
     let s = Setup::with_proxy(false).await;
@@ -1043,7 +1102,7 @@ fn read(steps: Vec<(Vec<CodexSearch>, Value)>) -> (Vec<ChatMessage>, Option<Stri
 fn event(step: Step) -> Value {
     match step {
         Event(event) => event,
-        Search(_) => panic!("not an event"),
+        Search(_) | ModelCall => panic!("not an event"),
     }
 }
 

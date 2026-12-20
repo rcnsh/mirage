@@ -81,12 +81,6 @@ impl JudgeEngine {
         text(log.eval.task_args.get("judge")).or_else(|| text(log.eval.scorers.as_ref().and_then(|s| s.first()).and_then(|s| s.option("judge"))))
     }
 
-    /// Whether a run's `max_model_calls` stops a sample on this engine. Claude Code takes it as `--max-turns`,
-    /// which leaves its request as it was; Codex has no such limit to set.
-    pub fn limits_calls(self) -> bool {
-        matches!(self, JudgeEngine::Api | JudgeEngine::ClaudeCode)
-    }
-
     /// The environment as a model on this engine reads it on `day`. A client tells its model the real date, so a
     /// client's environment is dated `day` where it was earlier; the API's keeps its own date, since nothing else
     /// tells its model one.

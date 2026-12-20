@@ -868,8 +868,9 @@ impl SampleContext {
             });
             last.map(|m| ModelOutput::from_message(m, stop)).unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() })
         });
-        // A turn that ended with no reply has nothing to judge.
-        let error = error.or_else(|| output.message().is_none().then(|| format!("{} gave no reply", client.engine().label())));
+        // A turn that ended with no reply has nothing to judge; one the limit ended before its first is unscored
+        // for the limit alone.
+        let error = error.or_else(|| (limit.is_none() && output.message().is_none()).then(|| format!("{} gave no reply", client.engine().label())));
         let turn_count = messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
         Answered { messages, output, error, limit, turn_count, metadata, by_model: answer.usage, ..Answered::default() }
     }

@@ -48,6 +48,10 @@ impl ClientSubject for FakeClient {
         let mut messages = vec![ChatMessage::assistant("Let me look.", Some("claude-haiku-5-5".into()))];
         let end = match &self.reply {
             Ok(limit) if limit == "max_model_calls" => Ok(Some(limit.clone())),
+            Ok(limit) if limit == "max_model_calls, nothing said" => {
+                messages.clear();
+                Ok(Some("max_model_calls".to_owned()))
+            }
             Ok(text) => {
                 messages.push(ChatMessage::assistant(text.clone(), Some("claude-haiku-5-5".into())));
                 Ok(Some("stop".to_owned()))
@@ -140,11 +144,17 @@ async fn a_sample_the_client_stopped_at_the_runs_limit_is_kept_unscored_and_code
     }
     assert_eq!(run.counts.unscored.get("max_model_calls"), Some(&2));
 
+    let silent = FakeClient::new(JudgeEngine::ClaudeCode, Ok("max_model_calls, nothing said"));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(silent);
+    let run = run_eval(&limited, deps, RunControl::default()).await.unwrap();
+    let sample = &read_eval_log(&run.path, false).unwrap().samples.unwrap()[0];
+    assert_eq!((&sample.error, &sample.metadata["unscored"], run.counts.failed), (&None, &json!("max_model_calls"), 0), "stopped before its first reply, it is unscored for the limit alone");
+
     let codex = FakeClient::new(JudgeEngine::Codex, Ok(QUOTE));
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::new([verdict(true), verdict(false)])), None).through(codex);
     let options = mirage_eval::EvalOptions { engine: JudgeEngine::Codex, model: "gpt-6-luna".into(), ..options_judged_by(&ws, 1, "sonnet-5-5") };
     let log = run_eval(&options, deps, RunControl::default()).await.unwrap().log;
-    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], Value::Null, "Codex keeps its own limits");
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], 100, "Codex takes no limit, so the gateway holds it to the run's");
 }
 
 #[tokio::test]

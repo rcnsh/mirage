@@ -185,6 +185,10 @@ struct Lent {
     browser: Arc<tokio::sync::Mutex<Browser>>,
     /// Every call answered since the last [`Lease::take_searches`], oldest first.
     searches: Vec<CodexSearch>,
+    /// The main model calls passed on for it.
+    calls: u32,
+    /// The most its holder allows, and how the holder hears of one more ([`Lease::limit_calls`]).
+    most: Option<(u32, tokio::sync::watch::Sender<bool>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -557,7 +561,7 @@ impl Gateway {
             let mut s = self.state();
             let rule = s.routing.arm(rule_id(), resolve(path).display().to_string(), variant, target, owner);
             if let Some((world, browser)) = lent {
-                s.lent.insert(rule.id.clone(), Lent { world, browser: Arc::new(tokio::sync::Mutex::new(browser)), searches: Vec::new() });
+                s.lent.insert(rule.id.clone(), Lent { world, browser: Arc::new(tokio::sync::Mutex::new(browser)), searches: Vec::new(), calls: 0, most: None });
             }
             let target = s.routing.target(&rule);
             (RuleRow { rule, target }, self.save(&mut s))
@@ -590,6 +594,34 @@ impl Gateway {
 
     pub fn rule_for(&self, who: &Who) -> Option<Rule> {
         self.state().routing.route(who).map(|r| r.rule)
+    }
+
+    /// Whether a main model call from `who` may be passed on. One more than a lent connection's holder allowed
+    /// ([`Lease::limit_calls`]) may not, and the holder hears of it.
+    pub(crate) fn admits_call(&self, who: &Who) -> bool {
+        let mut s = self.state();
+        let Some(rule) = s.routing.route(who).map(|r| r.rule) else { return true };
+        let Some(lent) = s.lent.get_mut(&rule.id) else { return true };
+        match &lent.most {
+            Some((most, over)) if lent.calls >= *most => {
+                let _ = over.send(true);
+                false
+            }
+            _ => {
+                lent.calls += 1;
+                true
+            }
+        }
+    }
+
+    /// Takes back a call [`admits_call`](Self::admits_call) counted: one the upstream refused or failed, which
+    /// the client makes again.
+    pub(crate) fn uncount_call(&self, who: &Who) {
+        let mut s = self.state();
+        let Some(rule) = s.routing.route(who).map(|r| r.rule) else { return };
+        if let Some(lent) = s.lent.get_mut(&rule.id) {
+            lent.calls = lent.calls.saturating_sub(1);
+        }
     }
 
     pub fn conversations(&self) -> Vec<ConversationRow> {
@@ -932,6 +964,22 @@ impl Lease {
         match browser {
             Some(browser) => browser.lock().await.clone(),
             None => Browser::default(),
+        }
+    }
+
+    /// Allows the lent connection `calls` main model calls over the OpenAI API, counted from now: one more is
+    /// never passed on, and the future returned ends when the client makes it, for the holder to end the
+    /// client. Codex has no limit of its own to set, so a run holds its turn to the run's here.
+    pub fn limit_calls(&self, calls: u32) -> impl Future<Output = ()> + Send + 'static {
+        let (over, mut reached) = tokio::sync::watch::channel(false);
+        if let Some(lent) = self.gateway.state().lent.get_mut(&self.rule.id) {
+            (lent.calls, lent.most) = (0, Some((calls, over)));
+        }
+        async move {
+            // A lease that ends first never reached its limit.
+            if reached.wait_for(|over| *over).await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
