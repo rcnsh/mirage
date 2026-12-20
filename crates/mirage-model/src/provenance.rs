@@ -31,6 +31,12 @@ impl Origin {
     pub fn is_client(self) -> bool {
         matches!(self, Origin::ClaudeCode | Origin::Codex)
     }
+
+    /// Whether the origin's model list names the level a model runs at when none is sent. Codex's does, and Codex
+    /// sends that level (`tests/fixtures/codex_default_effort.json`); Claude Code's names none.
+    pub fn lists_default(self) -> bool {
+        self == Origin::Codex
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

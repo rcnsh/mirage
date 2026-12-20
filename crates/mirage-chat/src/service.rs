@@ -15,7 +15,7 @@ use mirage_eval::settle::Read;
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use mirage_model::reasoning;
-use mirage_model::{Profile, Reasoning};
+use mirage_model::{Origin, Profile, Reasoning};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
@@ -896,8 +896,8 @@ impl Inner {
         unsaved
     }
 
-    /// The turn's engine, whether it is a client's, and what the turn is given.
-    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, bool, TurnContext), TurnError> {
+    /// The turn's engine, where its calls come from, and what the turn is given.
+    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, Origin, TurnContext), TurnError> {
         let gone = || TurnError::new("ChatError", format!("chat {chat_id} was deleted"));
         let chat = match self.read(chat_id) {
             Ok(chat) => chat,
@@ -933,7 +933,7 @@ impl Inner {
             meta: before.map(|b| b.meta.clone()).unwrap_or_default(),
             max_model_calls: None,
         };
-        Ok((engine, chat.on_a_client(), ctx))
+        Ok((engine, chat.engine_kind().origin(), ctx))
     }
 
     async fn until_deleted(self: &Arc<Self>, chat_id: &str) {
@@ -948,11 +948,11 @@ impl Inner {
 
     async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>, Option<String>) {
         let (c, n) = (chat_id.to_owned(), node_id.to_owned());
-        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, on_client, ctx)| (engine, on_client, ctx.world.environment().digest(), ctx))).await;
+        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, origin, ctx)| (engine, origin, ctx.world.environment().digest(), ctx))).await;
         match prepared {
             Err(e) => (Outcome::Failed(e.to_string()), None, None),
-            Ok((engine, on_client, digest, ctx)) => {
-                let level = match reasoning::level(&ctx.model, &ctx.reasoning, on_client, engine.levels(&ctx.model)).await {
+            Ok((engine, origin, digest, ctx)) => {
+                let level = match reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await {
                     Ok(level) => level,
                     Err(why) => return (Outcome::Failed(TurnError::new("ChatError", why).to_string()), None, None),
                 };

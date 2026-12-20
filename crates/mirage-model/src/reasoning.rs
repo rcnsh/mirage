@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::names::{Provider, resolve};
+use crate::provenance::Origin;
 use crate::types::Request;
 
 /// What a run or turn asks of a model's reasoning: `default` sends what mirage always has, so the route's own
@@ -109,11 +110,13 @@ pub fn resolve_level(model: &str, levels: Option<&Levels>, asked: &Reasoning) ->
     }
 }
 
-/// The level `asked` gives `model` where `listed` asks its route (an API's or a client's) for its levels. At
-/// default the route is asked nothing ([`unasked`]); a level named is checked against the route's list where it
-/// gives one, else [`table`]'s. A client's default is its own.
-pub async fn level(model: &str, asked: &Reasoning, on_client: bool, listed: impl std::future::Future<Output = Option<Levels>>) -> Result<Option<String>, String> {
-    let levels = match asked.is_default() {
+/// The level `asked` gives `model` where `listed` asks its route (`origin`: an API's or a client's) for its
+/// levels. At default the route is asked nothing ([`unasked`]) unless its list names its default
+/// ([`Origin::lists_default`]); a level named is checked against the route's list where it gives one, else
+/// [`table`]'s. A client's default is its own.
+pub async fn level(model: &str, asked: &Reasoning, origin: Origin, listed: impl std::future::Future<Output = Option<Levels>>) -> Result<Option<String>, String> {
+    let on_client = origin.is_client();
+    let levels = match asked.is_default() && !origin.lists_default() {
         true => unasked(model, on_client),
         false => listed.await.or_else(|| unasked(model, on_client)),
     };
@@ -131,9 +134,9 @@ pub fn over_route(listed: Option<Levels>, maker: Option<&str>) -> Option<Levels>
     }
 }
 
-/// `model`'s levels from [`table`] alone, for a turn at default, which asks its route nothing: the route's list
-/// only says which levels exist, and asking costs a call or a process per turn. A client's default is its own,
-/// which the table doesn't know, so through a client it is left unknown.
+/// `model`'s levels from [`table`] alone, for a turn at default that asks its route nothing: a list that names no
+/// default only says which levels exist, and asking costs a call or a process per turn. A client's default is its
+/// own, which the table doesn't know, so through a client it is left unknown.
 pub fn unasked(model: &str, on_client: bool) -> Option<Levels> {
     let table = table(model)?;
     Some(if on_client { Levels { default: None, ..table } } else { table })
@@ -280,6 +283,16 @@ mod tests {
         assert!(resolve_level("localhost:8080/qwen3", None, &asked("high")).unwrap_err().contains("only run at default"));
         let listed = Levels::new(&["low", "high"], None, "Anthropic's model list");
         assert!(resolve_level("haiku-5-5", Some(&listed), &asked("xhigh")).unwrap_err().contains("(Anthropic's model list)"), "the route's list wins over the table");
+    }
+
+    #[tokio::test]
+    async fn default_asks_only_a_route_whose_list_names_its_default() {
+        let codexs = || async { Some(Levels::new(&["low", "high"], Some("low"), "Codex's model list")) };
+        let unasked = || async { panic!("default asks this route nothing") };
+        assert_eq!(level("gpt-6-luna", &Reasoning::Default, Origin::Codex, codexs()).await, Ok(Some("low".into())), "the client's own default, not the table's medium");
+        assert_eq!(level("gpt-6-luna", &Reasoning::Default, Origin::Codex, async { None }).await, Ok(None), "a list that doesn't come leaves it unknown");
+        assert_eq!(level("sonnet-5-5", &Reasoning::Default, Origin::ClaudeCode, unasked()).await, Ok(None));
+        assert_eq!(level("sonnet-5-5", &Reasoning::Default, Origin::Api, unasked()).await, Ok(Some("high".into())));
     }
 
     #[test]

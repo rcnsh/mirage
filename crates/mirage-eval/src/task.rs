@@ -128,14 +128,14 @@ pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Re
     };
     let subject = match (&probed, client) {
         (Some(probed), _) => probed.level.clone(),
-        (None, Some(client)) => reasoning::level(&options.model, &options.reasoning, true, client.levels(&inspect_name(&options.model))).await?,
-        (None, None) => reasoning::level(&options.model, &options.reasoning, false, model.levels(&options.model)).await?,
+        (None, Some(client)) => reasoning::level(&options.model, &options.reasoning, client.engine().origin(), client.levels(&inspect_name(&options.model))).await?,
+        (None, None) => reasoning::level(&options.model, &options.reasoning, model.provenance_for(&options.model).origin, model.levels(&options.model)).await?,
     };
     if let Some(problem) = tools_of(options, probed.as_ref())?.search_problem(&options.model, deps.live.as_ref().and_then(|live| live.provider()), "run offline") {
         return Err(problem);
     }
-    let judge_on_client = deps.judge.provenance_for(&options.judge).origin.is_client();
-    let judge = reasoning::level(&options.judge, &options.judge_level, judge_on_client, deps.judge.levels(&options.judge)).await.map_err(|e| format!("the judge: {e}"))?;
+    let judged_by = deps.judge.provenance_for(&options.judge).origin;
+    let judge = reasoning::level(&options.judge, &options.judge_level, judged_by, deps.judge.levels(&options.judge)).await.map_err(|e| format!("the judge: {e}"))?;
     Ok(Resolved { subject, judge, probed })
 }
 

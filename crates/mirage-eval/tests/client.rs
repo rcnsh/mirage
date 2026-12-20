@@ -35,6 +35,10 @@ impl ClientSubject for FakeClient {
         (self.engine == JudgeEngine::ClaudeCode && !model.starts_with("anthropic/")).then(|| format!("not a Claude model: {model}"))
     }
 
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        Some(mirage_model::Levels::new(&["low", "high"], Some("low"), "the client's model list"))
+    }
+
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer {
         let prompt = turn.messages.last().map(ChatMessage::text).unwrap_or_default();
         self.turns.lock().unwrap().push((turn.id.clone(), turn.model.clone(), turn.system.clone(), prompt));
@@ -138,6 +142,21 @@ async fn a_sample_the_client_stopped_at_the_runs_limit_is_kept_unscored_and_code
     let options = mirage_eval::EvalOptions { engine: JudgeEngine::Codex, model: "gpt-6-luna".into(), ..options_judged_by(&ws, 1, "sonnet-5-5") };
     let log = run_eval(&options, deps, RunControl::default()).await.unwrap().log;
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], Value::Null, "Codex keeps its own limits");
+}
+
+#[tokio::test]
+async fn a_run_at_default_records_the_level_codexs_list_names_and_none_for_claude_code() {
+    let ws = workspace();
+    let reasoning = |log: &mirage_inspect::EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"]["reasoning"].clone();
+    let judge = || Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge(), None).through(FakeClient::new(JudgeEngine::Codex, Ok(QUOTE)));
+    let options = mirage_eval::EvalOptions { engine: JudgeEngine::Codex, model: "gpt-6-luna".into(), ..options_judged_by(&ws, 1, "sonnet-5-5") };
+    let log = run_eval(&options, deps, RunControl::default()).await.unwrap().log;
+    assert_eq!(reasoning(&log), json!({"asked": "default", "level": "low"}), "Codex's own default, where mirage's table says medium");
+
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge(), None).through(FakeClient::new(JudgeEngine::ClaudeCode, Ok(QUOTE)));
+    let log = run_eval(&claude_code(options_judged_by(&ws, 1, "sonnet-5-5")), deps, RunControl::default()).await.unwrap().log;
+    assert_eq!(reasoning(&log), json!({"asked": "default", "level": null}), "Claude Code's list names no default, so it isn't asked");
 }
 
 /// A name a gateway connection may have.

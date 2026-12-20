@@ -97,7 +97,8 @@ fn turn() -> Vec<Step> {
 /// to `<openai_base_url>/alpha/search` (the base URL its `-c` argument set) with its answer
 /// kept in `calls/<n>/search.<k>`. `@S@` in the script is the call's own session id, `S-<n>`,
 /// as each real run has its own. It exits with the code in `code`; with a `gated` file it
-/// first waits for `open` to exist. The test can change the files between turns.
+/// first waits for `open` to exist. The test can change the files between turns. `debug models`
+/// prints the `models` file, when there is one, and is no call.
 struct FakeCodex {
     dir: PathBuf,
 }
@@ -118,6 +119,7 @@ impl FakeCodex {
         let d = dir.display();
         let script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = debug ]; then cat \"{d}/models\" 2>/dev/null; exit 0; fi\n\
              i=0; while ! mkdir \"{d}/calls/$i\" 2>/dev/null; do i=$((i+1)); done\n\
              c=\"{d}/calls/$i\"\n\
              printf '%s\\0' \"$@\" > \"$c/argv\"\n\
@@ -1324,6 +1326,31 @@ fn codexs_list_gives_each_models_levels_and_default_without_the_ones_that_change
     assert_eq!(astra.default.as_deref(), Some("low"));
     assert_eq!(list.find("gpt-6-luna").unwrap().levels.as_ref().unwrap().default.as_deref(), Some("medium"));
     assert!(CATALOGUE.contains("\"ultra\"") && CATALOGUE.contains("\"persistent\""), "the fixture lists both");
+}
+
+#[test]
+fn codex_sends_its_lists_default_level_for_a_turn_given_none() {
+    let list = catalogue(CATALOGUE).unwrap();
+    let recorded: Value = serde_json::from_str(include_str!("../../../tests/fixtures/codex_default_effort.json")).unwrap();
+    let requests = recorded["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let listed = list.find(request["model"].as_str().unwrap()).unwrap().levels.clone().unwrap();
+        assert_eq!(Some(request["reasoning"]["effort"].as_str().unwrap()), listed.default.as_deref(), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_at_default_records_the_level_codexs_list_says_it_runs_at_and_sends_none() {
+    let s = Setup::new().await;
+    std::fs::write(s.fake.dir.join("models"), CATALOGUE).unwrap();
+    let svc = s.service(s.engine());
+    let chat = svc.create(NewChat { model: "gpt-6.1-terra".into(), ..s.new_chat() }).unwrap();
+    let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    assert_eq!((node.status, node.level.as_deref()), (Status::Done, Some("low")), "{:?}", node.error);
+    assert!(!s.fake.calls()[0].argv.iter().any(|a| a.starts_with("model_reasoning_effort")), "the level is Codex's to send");
 }
 
 #[tokio::test]

@@ -1,0 +1,18 @@
+{
+  "requests": [
+    {
+      "model": "gpt-6.1-terra",
+      "reasoning": {
+        "effort": "low",
+        "context": "all_turns"
+      }
+    },
+    {
+      "model": "gpt-6-luna",
+      "reasoning": {
+        "effort": "medium",
+        "context": "all_turns"
+      }
+    }
+  ]
+}

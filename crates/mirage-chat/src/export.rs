@@ -231,8 +231,8 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     let judge_level = match judge {
         Some(judge) => {
             let asked = judge.level.map_or(Reasoning::Default, |level| Reasoning::Level(level.to_owned()));
-            let on_client = judge.model.provenance_for(judge.name).origin.is_client();
-            mirage_model::reasoning::level(judge.name, &asked, on_client, judge.model.levels(judge.name)).await.map_err(|e| ChatError::Refused(format!("the judge: {e}")))?
+            let origin = judge.model.provenance_for(judge.name).origin;
+            mirage_model::reasoning::level(judge.name, &asked, origin, judge.model.levels(judge.name)).await.map_err(|e| ChatError::Refused(format!("the judge: {e}")))?
         }
         None => None,
     };
