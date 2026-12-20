@@ -13,7 +13,7 @@ use mirage_core::SearchProvider;
 
 use mirage_model::Provider;
 
-use crate::settings::{EvalSettings, Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
+use crate::settings::{Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
@@ -338,18 +338,36 @@ impl SettingsScreen {
 
     pub fn form(&self) -> Result<Settings, String> {
         let mut s = self.saved.clone();
-        s.general.on_close = self.on_close;
-        s.general.dock_while_closed = self.dock_while_closed;
-        s.general.open_at_login = self.open_at_login;
+        self.switches(&mut s);
         (s.gateway.port, s.gateway.proxy_port, s.gateway.upstream, s.gateway.openai_upstream) = self.gateway_fields()?;
-        s.gateway.start_on_open = self.start_on_open;
-        s.web.record = self.record;
-        s.web.search = self.search;
         s.folders.environments = self.environments.text.trim().to_owned();
         s.folders.snapshots = self.snapshots.text.trim().to_owned();
         s.folders.logs = self.logs.text.trim().to_owned();
-        s.evals = self.eval_fields()?;
+        (s.evals.epochs, s.evals.max_connections) = self.eval_fields()?;
+        // The judge's models are text too, typed in its picker.
+        s.evals = std::mem::take(&mut s.evals).with_judge(self.judge.choice());
         Ok(s)
+    }
+
+    /// What the switches, segments and pickers set: these apply at once ([`toggled`]), where text waits for
+    /// its quiet ticks. A setting a switch changes is listed here, and only here.
+    fn switches(&self, s: &mut Settings) {
+        s.general.on_close = self.on_close;
+        s.general.dock_while_closed = self.dock_while_closed;
+        s.general.open_at_login = self.open_at_login;
+        s.gateway.start_on_open = self.start_on_open;
+        s.web.record = self.record;
+        s.web.search = self.search;
+        s.evals.judge_with = self.judge.with;
+        s.evals.judge_api = self.judge.saved_api();
+        s.evals.judge_reasoning = self.judge_reasoning;
+        s.evals.judge_level = self.judge_level.clone();
+        if !self.upstream_custom {
+            s.gateway.upstream.clear();
+        }
+        if !self.openai_upstream_custom {
+            s.gateway.openai_upstream.clear();
+        }
     }
 
     pub fn wrong_on(&self, tab: Tab) -> bool {
@@ -392,15 +410,11 @@ impl SettingsScreen {
         (self.upstream_custom && self.upstream.text.trim().is_empty()) || (self.openai_upstream_custom && self.openai_upstream.text.trim().is_empty())
     }
 
-    fn eval_fields(&self) -> Result<EvalSettings, String> {
-        let fields = EvalSettings {
-            epochs: self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?,
-            max_connections: self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?,
-            judge_reasoning: self.judge_reasoning,
-            judge_level: self.judge_level.clone(),
-            ..EvalSettings::default()
-        };
-        Ok(EvalSettings { judge_api: self.judge.saved_api(), ..fields.with_judge(self.judge.choice()) })
+    /// The default epochs and the concurrent calls.
+    fn eval_fields(&self) -> Result<(u32, usize), String> {
+        let epochs = self.epochs.text.trim().parse().ok().filter(|e| (1..=100).contains(e)).ok_or("default epochs must be from 1 to 100")?;
+        let max_connections = self.max_connections.text.trim().parse().ok().filter(|c| (1..=64).contains(c)).ok_or("concurrent calls must be from 1 to 64")?;
+        Ok((epochs, max_connections))
     }
 
     pub fn dirty(&self) -> bool {
@@ -557,24 +571,9 @@ pub fn pending(s: &State) -> Option<Settings> {
 /// A switch or segment changed: only its own setting goes to the target, so half-typed text
 /// elsewhere waits for its quiet ticks.
 fn toggled(s: &mut State) {
-    let f = &mut s.settings;
-    let w = &mut f.want;
-    w.general.on_close = f.on_close;
-    w.general.dock_while_closed = f.dock_while_closed;
-    w.general.open_at_login = f.open_at_login;
-    w.gateway.start_on_open = f.start_on_open;
-    w.web.record = f.record;
-    w.web.search = f.search;
-    w.evals.judge_with = f.judge.with;
-    w.evals.judge_api = f.judge.saved_api();
-    w.evals.judge_reasoning = f.judge_reasoning;
-    w.evals.judge_level = f.judge_level.clone();
-    if !f.upstream_custom {
-        w.gateway.upstream.clear();
-    }
-    if !f.openai_upstream_custom {
-        w.gateway.openai_upstream.clear();
-    }
+    let mut want = std::mem::take(&mut s.settings.want);
+    s.settings.switches(&mut want);
+    s.settings.want = want;
     push(s);
 }
 
