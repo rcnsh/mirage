@@ -275,7 +275,9 @@ fn fake_claude(dir: &std::path::Path) -> std::path::PathBuf {
         r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-5-5","content":[{"type":"text","text":"From Claude Code."}]}}"#,
         r#"{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"S-1","result":"From Claude Code."}"#,
     ];
-    let script = format!("#!/bin/sh\nenv > \"{}/env\"\ncat > /dev/null\ncat <<'EOF'\n{}\nEOF\n", dir.display(), events.join("\n"));
+    // Claude Code keeps each session as a file under its home's `projects`.
+    let kept = "mkdir -p \"$HOME/.claude/projects/-a-folder\"\ntouch \"$HOME/.claude/projects/-a-folder/S-1.jsonl\"";
+    let script = format!("#!/bin/sh\nenv > \"{}/env\"\n{kept}\ncat > /dev/null\ncat <<'EOF'\n{}\nEOF\n", dir.display(), events.join("\n"));
     let path = bin.join("claude");
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -301,6 +303,25 @@ fn a_claude_code_turn_starts_a_gateway_in_the_process() {
     assert_ne!(var("ANTHROPIC_BASE_URL"), "http://127.0.0.1:8790");
     assert!(var("HTTPS_PROXY").starts_with(&format!("http://chat-{id}-")) && var("HTTPS_PROXY").contains("@127.0.0.1:"), "{env}");
     assert!(ws.home().join("ca").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn deleting_a_chat_removes_the_session_files_its_claude_code_turns_left() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let bin = fake_claude(ws.path());
+    let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
+    let env = recall();
+    let created = run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
+    let id = created.stdout.trim().to_owned();
+    run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "send", &id])).ok();
+    let project = ws.path().join(".claude/projects/-a-folder");
+    let (session, another) = (project.join("S-1.jsonl"), project.join("S-2.jsonl"));
+    std::fs::write(&another, "").unwrap();
+    assert!(session.exists(), "the fake left its session");
+    run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "rm", &id])).ok();
+    assert!(!session.exists() && another.exists(), "only the chat's own sessions go");
 }
 
 #[cfg(unix)] // a shell script
