@@ -412,7 +412,7 @@ impl Keys {
     }
 }
 
-/// `true` when it had to. Only Unix has the mode; elsewhere the file is as private as its folder.
+/// `true` when it had to: the mode on Unix, and on Windows the file's permissions, made its owner's alone.
 pub fn tighten(path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
@@ -424,7 +424,11 @@ pub fn tighten(path: &Path) -> std::io::Result<bool> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(true)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::os::owners_alone(path)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Ok(false)
