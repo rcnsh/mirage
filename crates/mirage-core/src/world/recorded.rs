@@ -102,8 +102,10 @@ impl Recorded for PageRecord {
         Box::pin(async move { Some(live.fetch(url).await) })
     }
 
+    /// A 2xx other than 200 may be a holding answer (a 202 while a page is made, or a challenge), so it
+    /// isn't kept as the page.
     fn lasts(&self) -> bool {
-        PERMANENT_STATUSES.contains(&self.status)
+        PERMANENT_STATUSES.contains(&self.status) && self.sent.answered.is_none()
     }
 
     fn publish(&self, snapshot: &Snapshot) -> Result<Published<Self>, StoreError> {

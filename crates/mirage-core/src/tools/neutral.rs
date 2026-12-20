@@ -4,23 +4,35 @@
 //! LangGraph's `ToolNode` hands its result to the model.
 //!
 //! Where the text differs from the real tools':
-//! - A request that failed outright gets the tool's error for a host that doesn't resolve (macOS's
-//!   wording), whatever the real failure was, and a failure status gets the standard reason phrase
-//!   unless the recording kept the site's own, which only an answer over HTTP/1.1 has
-//!   ([`PageRecord::reason`](crate::PageRecord)); `requests` always speaks HTTP/1.1. A phrase with a byte
-//!   beyond ASCII is recorded empty.
+//! - A request that got no answer is worded by how the recorder's client says it failed
+//!   ([`Unanswered`]), in macOS's wording: its limits aren't the tool's (20 s in all and ten redirects,
+//!   against 30 s a step and five), an untrusted certificate is always one whose issuer isn't found, and
+//!   any other failure, like a page the recorded web lacks, is a host that doesn't resolve.
+//! - A URL the request was sent on to is the recorder's client's spelling of it (`%27` where `requests`
+//!   keeps a `'`).
+//! - A failure status gets the standard reason phrase unless the recording kept the site's own, which
+//!   only an answer over HTTP/1.1 has ([`Sent::reason`](crate::Sent)); `requests` always speaks HTTP/1.1.
+//!   A phrase with a byte beyond ASCII is recorded empty.
 //! - A URL is put in `requests`' form by [`crate::urls::requested`], whose table of the code points IDNA
 //!   allows in a host is an approximation, and a URL whose parts `urllib` and urllib3 read differently,
 //!   or whose host holds a character urllib3 refuses, isn't refused.
-//! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML, and a page of a
-//!   type the recording doesn't read (JSON, an image) is a 415 failure, where the real tool converts those too.
-//! - The page is the text the recording decoded, where `requests` reads a `text/*` page served
-//!   without a charset as ISO-8859-1.
+//! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML, and a page
+//!   that is neither text nor a type whose body the recording keeps (JSON, XML, JavaScript) is a 415
+//!   failure, where the real tool converts those bytes too.
+//! - A record from before the recording kept them ([`Sent`](crate::Sent)) has no `Content-Type` header,
+//!   so its page is the text as decoded where `requests` reads a `text/*` page that names no charset as
+//!   ISO-8859-1, no status but 200, and a 415 for JSON.
+//! - A body is the text the recorder decoded, as a browser would, so it differs where Python reads the
+//!   bytes another way: a page naming no charset whose bytes weren't UTF-8, a charset the two decode
+//!   differently (`iso-8859-1` is windows-1252 to a browser), or a UTF-8 mark under another named charset.
 //! - Where the real tool raises, ending the agent's run (`brave_search` called without `query`, with
 //!   another argument, or when the search fails), the sample can't go on ([`Failure::Unanswerable`]).
 
 use serde_json::{Value, json};
 
+use sha2::{Digest, Sha256};
+
+use crate::store::{Sent, Unanswered};
 use crate::world::{FetchFailure, Fetched, Outcome, Searched, Shape, World};
 
 pub const SEARCH: &str = "brave_search";
@@ -131,28 +143,92 @@ fn reason(status: u16) -> &'static str {
     reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or("")
 }
 
-pub fn fetch_result(fetched: &Fetched) -> String {
+/// `requests`' text for a request that got no answer at `reached`, where it had got to from `url`, as urllib3
+/// and Python 3.14 word each on macOS, and the category the tool files it under.
+fn unanswered(how: Unanswered, url: &str, reached: &str, timeout: i64) -> (String, &'static str) {
+    let split = crate::urls::urlsplit(reached, "").unwrap_or_default();
+    let secure = split.scheme == "https";
+    let (pool, connection) = if secure { ("HTTPSConnectionPool", "HTTPSConnection") } else { ("HTTPConnectionPool", "HTTPConnection") };
+    let host = split.hostname().unwrap_or_default();
+    let at = format!("(host='{host}', port={})", split.port().ok().flatten().unwrap_or(if secure { 443 } else { 80 }));
+    let target = if split.query.is_empty() { split.path.clone() } else { format!("{}?{}", split.path, split.query) };
+    let gave_up = |cause: String| format!("{pool}{at}: Max retries exceeded with url: {target} (Caused by {cause})");
+    let certificate = |fault: &str| {
+        let said = crate::py::repr(&format!("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: {fault} (_ssl.c:1087)"));
+        gave_up(format!("SSLError(SSLCertVerificationError(1, {said}))"))
+    };
+    let said = match how {
+        Unanswered::ReadTimeout => format!("{pool}{at}: Read timed out. (read timeout={timeout})"),
+        Unanswered::BodyTimeout => format!("{pool}{at}: Read timed out."),
+        Unanswered::ConnectTimeout => {
+            // Where the connection object was in memory, which no two runs agree on.
+            let place = Sha256::digest(reached.as_bytes());
+            let address = format!("0x10{:02x}{:02x}{:02x}0", place[0], place[1], place[2] & 0xf0);
+            gave_up(format!("ConnectTimeoutError(<{connection}{at} at {address}>, 'Connection to {host} timed out. (connect timeout={timeout})')"))
+        }
+        Unanswered::Refused => gave_up(format!("NewConnectionError(\"{connection}{at}: Failed to establish a new connection: [Errno 61] Connection refused\")")),
+        Unanswered::Reset => "('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))".to_owned(),
+        Unanswered::Expired => certificate("certificate has expired"),
+        Unanswered::Untrusted => certificate("unable to get local issuer certificate"),
+        Unanswered::WrongName => certificate(&format!("Hostname mismatch, certificate is not valid for '{host}'.")),
+        Unanswered::Redirects => return (format!("Exceeded 5 redirects starting from {}", crate::py::repr(url)), "redirects"),
+    };
+    (said, "network")
+}
+
+/// `response.text` for a body recorded as `text`: `requests` takes its encoding from the header alone.
+fn read(sent: &Sent, text: &str) -> String {
+    let Some((media, charset)) = sent.typed() else { return text.to_owned() };
+    let marked = if sent.bom { format!("\u{feff}{text}") } else { text.to_owned() };
+    match charset {
+        // The charset the recording was decoded in.
+        Some(_) => marked,
+        None if media.contains("text") => marked.bytes().map(char::from).collect(),
+        None if media.contains("application/json") => marked,
+        // A guess from the bytes, which a byte-order mark settles and isn't part of.
+        None => text.to_owned(),
+    }
+}
+
+/// `timeout` is the call's, which only a request that timed out shows.
+pub fn fetch_result(fetched: &Fetched, timeout: i64) -> String {
     let error = |error: String, category: &str| crate::py::dumps(&json!({"error": format!("Fetch URL error: {error}"), "url": fetched.url, "category": category}));
     if let Some(why) = invalid_url(&fetched.url) {
         return error(why, "validation");
     }
     let requested = crate::urls::as_requested(&fetched.url);
+    // The recorder's client spells a URL its own way, so only a URL it was sent on to is taken from it.
+    let asked = reqwest::Url::parse(&fetched.url).ok();
+    let moved = |answered: Option<&str>| answered.filter(|to| !to.is_empty() && asked.as_ref().is_none_or(|asked| asked.as_str() != *to)).map(str::to_owned);
+    let from = |answered: Option<&str>| moved(answered).map_or_else(|| requested.clone(), |to| crate::urls::as_requested(&to));
+    let converted = |text: &str, url: String| {
+        let markdown = crate::markdown::markdownify_defaults(&read(&fetched.sent, text));
+        let length = markdown.chars().count();
+        crate::py::dumps(&json!({"url": url, "markdown_content": markdown, "status_code": fetched.sent.answered.unwrap_or(200), "content_length": length}))
+    };
     match &fetched.outcome {
-        Outcome::Page(page) => {
-            let markdown = crate::markdown::markdownify_defaults(&page.served);
-            let url = page.final_url.as_deref().map_or(requested, crate::urls::as_requested);
-            let length = markdown.chars().count();
-            crate::py::dumps(&json!({"url": url, "markdown_content": markdown, "status_code": 200, "content_length": length}))
-        }
-        Outcome::Failed(FetchFailure::NoAnswer) | Outcome::Blocked => {
-            let host = crate::urls::urlsplit(&requested, "").ok().and_then(|s| s.hostname()).unwrap_or_default();
-            error(format!("Could not resolve hostname {}: [Errno 8] nodename nor servname provided, or not known", crate::py::repr(&host)), "validation")
+        Outcome::Page(page) => converted(&page.served, from(page.final_url.as_deref())),
+        Outcome::Failed(FetchFailure::NoAnswer) | Outcome::Blocked => match fetched.sent.unanswered {
+            Some(how) => {
+                let (said, category) = unanswered(how, &fetched.url, &from(fetched.answered_from.as_deref()), timeout);
+                error(said, category)
+            }
+            None => {
+                let host = crate::urls::urlsplit(&requested, "").ok().and_then(|s| s.hostname()).unwrap_or_default();
+                error(format!("Could not resolve hostname {}: [Errno 8] nodename nor servname provided, or not known", crate::py::repr(&host)), "validation")
+            }
+        },
+        Outcome::Failed(FetchFailure::Status(415)) if fetched.sent.body.is_some() => converted(fetched.sent.body.as_deref().unwrap_or_default(), from(fetched.answered_from.as_deref())),
+        // A redirect status that reached the recorder's client named nowhere to go.
+        Outcome::Failed(FetchFailure::Status(status @ 300..=399)) => {
+            let at = moved(fetched.answered_from.as_deref()).unwrap_or_else(|| fetched.url.clone());
+            error(format!("Redirect response (status {status}) at {} is missing a Location header", crate::py::repr(&at)), "validation")
         }
         // `raise_for_status`.
         Outcome::Failed(FetchFailure::Status(status)) => {
             let side = if *status < 500 { "Client" } else { "Server" };
-            let reason = fetched.reason.as_deref().unwrap_or_else(|| reason(*status));
-            error(format!("{status} {side} Error: {reason} for url: {requested}"), "network")
+            let reason = fetched.sent.reason.as_deref().unwrap_or_else(|| reason(*status));
+            error(format!("{status} {side} Error: {reason} for url: {}", from(fetched.answered_from.as_deref())), "network")
         }
     }
 }
@@ -214,7 +290,14 @@ pub async fn fetch_url(world: &World, input: &Value) -> Result<String, Failure> 
     if let Some(why) = invalid_url(url) {
         return Ok(crate::py::dumps(&json!({"error": format!("Fetch URL error: {why}"), "url": url, "category": "validation"})));
     }
-    Ok(fetch_result(&world.fetch(url, None).await))
+    // As pydantic reads an integer: a whole number, a string of one, or a boolean.
+    let timeout = match input.get("timeout") {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(TIMEOUT),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(TIMEOUT),
+        Some(Value::Bool(b)) => i64::from(*b),
+        _ => TIMEOUT,
+    };
+    Ok(fetch_result(&world.fetch(url, None).await, timeout))
 }
 
 #[cfg(test)]

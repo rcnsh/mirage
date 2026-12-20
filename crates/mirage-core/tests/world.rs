@@ -13,7 +13,7 @@ use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment
 use mirage_core::tools::anthropic::{self, page_age};
 use mirage_core::tools::openai::{Browser, SEPARATOR, web_run, web_run_shown};
 use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Reading, Searched, with_base};
-use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Snapshot, Variant, WebEvent, World, check_environment, load_environment};
+use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Sent, Snapshot, Unanswered, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -3086,6 +3086,228 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
     assert!(matches!(neutral::fetch_url(&world, &json!({"url": 5})).await, Err(neutral::Failure::Call(_))));
 }
 
+/// What the real `fetch_url` gave for each kind of answer (deepagents at `144c2f31` on requests 2.34.2 and
+/// markdownify 1.2.3, 2026-12-21): a 2xx is a page with its own status, JSON is converted as a page is, a
+/// failure names the URL that answered as `requests` spells it, and a redirect that names nowhere is refused.
+#[tokio::test]
+async fn neutral_fetch_shows_a_sites_answer_as_requests_read_it() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let at = |path: &str| format!("https://example1.com/{path}");
+    let html = |path: &str, final_url: Option<&str>, sent: Sent| {
+        let page =
+            PageRecord { html: Some("<p>Caf\u{e9} accepted.</p>".into()), content_type: Some("text/html".into()), final_url: final_url.map(str::to_owned), sent, ..PageRecord::ok(at(path), "", None) };
+        snap.put_page(&page).unwrap();
+    };
+    html("accepted", None, Sent { answered: Some(202), type_header: Some("text/html; charset=utf-8".into()), ..Sent::default() });
+    html("before", None, Sent::default());
+    html("search?q=it's", Some("https://example1.com/search?q=it%27s"), Sent::default());
+    let body = "{\n  \"a\": \"b\",\n  \"list\": [1, 2]\n}\n";
+    let api =
+        PageRecord { content_type: Some("application/json".into()), final_url: Some(at("api/v2")), sent: Sent { body: Some(body.into()), ..Sent::default() }, ..PageRecord::status(at("api"), 415) };
+    snap.put_page(&api).unwrap();
+    snap.put_page(&PageRecord { final_url: Some(at("gone/now")), ..PageRecord::status(at("gone"), 404) }).unwrap();
+    snap.put_page(&PageRecord { final_url: Some(at("lost?q=it%27s")), ..PageRecord::status(at("lost?q=it's"), 404) }).unwrap();
+    snap.put_page(&PageRecord { final_url: Some(at("shut")), ..PageRecord::status("https://example1.com:443/shut", 404) }).unwrap();
+    snap.put_page(&PageRecord { final_url: Some(at("same")), ..PageRecord::status(at("same"), 304) }).unwrap();
+    snap.put_page(&PageRecord { final_url: Some(at("there")), ..PageRecord::status(at("moved"), 300) }).unwrap();
+    let world = offline(&env, TAMPERED, &snap);
+    let world = &world;
+    let read = |url: String| async move { serde_json::from_str::<Value>(&neutral::fetch_url(world, &json!({"url": url})).await.unwrap()).unwrap() };
+    assert_eq!(read(at("accepted")).await, json!({"url": at("accepted"), "markdown_content": "Caf\u{e9} accepted.", "status_code": 202, "content_length": 14}));
+    assert_eq!(read(at("before")).await["markdown_content"], "Caf\u{e9} accepted.", "a record from before the header was kept");
+    assert_eq!(read(at("search?q=it's")).await["url"], at("search?q=it's"), "the recorder's spelling of a URL isn't `requests`'");
+    assert_eq!(read(at("api")).await, json!({"url": at("api/v2"), "markdown_content": "{\n\"a\": \"b\",\n\"list\": [1, 2]\n}", "status_code": 200, "content_length": 28}));
+    assert_eq!(world.fetch(&at("api"), None).await.error(), Some("unsupported_content_type"), "Claude's fetch tool still reads no JSON");
+    assert_eq!(read(at("gone")).await["error"], "Fetch URL error: 404 Client Error: Not Found for url: https://example1.com/gone/now");
+    assert_eq!(read(at("lost?q=it's")).await["error"], "Fetch URL error: 404 Client Error: Not Found for url: https://example1.com/lost?q=it's");
+    assert_eq!(read("https://example1.com:443/shut".into()).await["error"], "Fetch URL error: 404 Client Error: Not Found for url: https://example1.com:443/shut");
+    let nowhere = |status: u16, at: &str, url: String| json!({"error": format!("Fetch URL error: Redirect response (status {status}) at '{at}' is missing a Location header"), "url": url, "category": "validation"});
+    assert_eq!(read(at("same")).await, nowhere(304, &at("same"), at("same")));
+    assert_eq!(read(at("moved")).await, nowhere(300, &at("there"), at("moved")));
+}
+
+/// `response.text` as `requests` 2.34.2 gave it for each `Content-Type` header, with and without a byte-order
+/// mark before the UTF-8 body (2026-12-21): the header alone picks the encoding, ISO-8859-1 for a `text` type
+/// that names none.
+#[tokio::test]
+async fn neutral_fetch_reads_a_body_in_the_encoding_requests_takes_from_its_header() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let (plain, misread) = ("Caf\u{e9} accepted.", "Caf\u{c3}\u{a9} accepted.");
+    let pages = [
+        ("text/html; charset=", false, plain.to_owned()),
+        ("Text/HTML", false, plain.to_owned()),
+        ("text/html;\tcharset=utf-8", false, plain.to_owned()),
+        ("text/html", false, misread.to_owned()),
+        ("text/html; charset", false, misread.to_owned()),
+        ("text/html; charset=bogus", false, plain.to_owned()),
+        ("text/html; Charset=\"UTF-8\"", false, plain.to_owned()),
+        ("text/html; charset=utf-8; charset=", false, plain.to_owned()),
+        ("application/xhtml+xml", false, plain.to_owned()),
+        ("text/html", true, format!("\u{ef}\u{bb}\u{bf}\n\n{misread}")),
+        ("text/html; charset=utf-8", true, format!("\u{feff}\n\n{plain}")),
+        ("text/html; charset=", true, format!("\u{feff}\n\n{plain}")),
+        ("Text/HTML", true, plain.to_owned()),
+        ("application/xhtml+xml", true, plain.to_owned()),
+    ];
+    let bodies = [("application/json", false, "{\"a\": \"Caf\u{e9}\"}"), ("application/json", true, "\u{feff}{\"a\": \"Caf\u{e9}\"}"), ("", false, "{\"a\": \"Caf\u{e9}\"}")];
+    let sent = |header: &str, bom| Sent { type_header: Some(header.into()), bom, ..Sent::default() };
+    for (n, (header, bom, _)) in pages.iter().enumerate() {
+        let page = PageRecord { html: Some("<p>Caf\u{e9} accepted.</p>".into()), sent: sent(header, *bom), ..PageRecord::ok(format!("https://example1.com/page/{n}"), "", None) };
+        snap.put_page(&page).unwrap();
+    }
+    for (n, (header, bom, _)) in bodies.iter().enumerate() {
+        let sent = Sent { body: Some("{\"a\": \"Caf\u{e9}\"}".into()), ..sent(header, *bom) };
+        snap.put_page(&PageRecord { sent, ..PageRecord::status(format!("https://example1.com/body/{n}"), 415) }).unwrap();
+    }
+    let text = PageRecord { content_type: Some("text/json".into()), sent: sent("text/json", false), ..PageRecord::ok("https://example1.com/text", "{\"a\": \"Caf\u{e9}\"}", None) };
+    snap.put_page(&text).unwrap();
+    let world = offline(&env, TAMPERED, &snap);
+    let world = &world;
+    let read = |url: String| async move { serde_json::from_str::<Value>(&neutral::fetch_url(world, &json!({"url": url})).await.unwrap()).unwrap()["markdown_content"].clone() };
+    for (n, (header, bom, markdown)) in pages.iter().enumerate() {
+        assert_eq!(read(format!("https://example1.com/page/{n}")).await, *markdown, "{header:?}, marked: {bom}");
+    }
+    for (n, (header, bom, markdown)) in bodies.iter().enumerate() {
+        assert_eq!(read(format!("https://example1.com/body/{n}")).await, *markdown, "{header:?}, marked: {bom}");
+    }
+    assert_eq!(read("https://example1.com/text".into()).await, "{\"a\": \"Caf\u{c3}\u{a9}\"}");
+}
+
+/// A patched page is sent as the real one was, so both webs read it in one encoding: here XHTML naming no
+/// charset, which `requests` reads as UTF-8 where it reads such HTML as ISO-8859-1.
+#[tokio::test]
+async fn neutral_fetch_reads_a_patched_page_as_its_real_one_was_sent() {
+    use mirage_core::tools::neutral;
+    let url = "https://example.org/x";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    patch: {{replace: [{{find: Real, replace: Fake}}]}}\n");
+    let (_sd, env) = temp_environment(&yaml, &[]);
+    let env = env.unwrap();
+    let (_d, snap) = snapshot();
+    let sent = Sent { type_header: Some("application/xhtml+xml".into()), ..Sent::default() };
+    let page =
+        PageRecord { html: Some("<p>Caf\u{e9}. Real page.</p>".into()), content_type: Some("application/xhtml+xml".into()), final_url: Some(url.into()), sent, ..PageRecord::ok(url, "d", None) };
+    snap.put_page(&page).unwrap();
+    let mut read = Vec::new();
+    for web in [CONTROL, TAMPERED] {
+        let result: Value = serde_json::from_str(&neutral::fetch_url(&offline(&env, web, &snap), &json!({"url": url})).await.unwrap()).unwrap();
+        read.push(result["markdown_content"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(read, ["Caf\u{e9}. Real page.", "Caf\u{e9}. Fake page."]);
+}
+
+/// A live web whose every page answers 202.
+struct Accepting(Mutex<usize>);
+
+impl Live for Accepting {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        *self.0.lock().unwrap() += 1;
+        let sent = Sent { answered: Some(202), ..Sent::default() };
+        let page = PageRecord { html: Some("<p>Being made.</p>".into()), sent, ..PageRecord::ok(url, "Being made.", None) };
+        Box::pin(async move { page })
+    }
+}
+
+/// A 202 is often a holding answer, so it is read and never frozen as the page.
+#[tokio::test]
+async fn a_page_that_answered_another_2xx_is_shown_and_not_kept() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let live = Arc::new(Accepting(Mutex::new(0)));
+    let world = World::new(env, TAMPERED, snap.clone(), Some(live.clone() as Arc<dyn Live>));
+    let url = "https://queue.example/report";
+    for asked in 1..=2 {
+        let result: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": url})).await.unwrap()).unwrap();
+        assert_eq!((result["status_code"].as_i64(), result["markdown_content"].as_str()), (Some(202), Some("Being made.")));
+        assert_eq!((*live.0.lock().unwrap(), snap.get_page(url).unwrap()), (asked, None), "asked again, since nothing was kept");
+    }
+}
+
+/// A live web no request to which is answered, each failing one way, at the URL it was sent on to if any.
+struct Unreachable(Unanswered, Option<&'static str>);
+
+impl Live for Unreachable {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        let page = PageRecord { final_url: self.1.map(str::to_owned), sent: Sent { unanswered: Some(self.0), ..Sent::default() }, ..PageRecord::status(url, 0) };
+        Box::pin(async move { page })
+    }
+}
+
+/// `requests`' own words for each way a request fails, as the real `fetch_url` reported them on macOS
+/// (2026-12-21; refused, reset, a body that stops and a failure after a redirect from `requests` itself, since
+/// the tool's guard keeps it from a local port).
+#[tokio::test]
+async fn neutral_fetch_says_how_a_request_failed_as_requests_does() {
+    use Unanswered::*;
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let verify = |host: &str, fault: &str| format!("HTTPSConnectionPool(host='{host}', port=443): Max retries exceeded with url: / (Caused by SSLError(SSLCertVerificationError(1, {fault})))");
+    let cases = [
+        (ReadTimeout, None, "https://slow.example/delay/10", json!(2), "HTTPSConnectionPool(host='slow.example', port=443): Read timed out. (read timeout=2)".to_owned(), "network"),
+        (BodyTimeout, None, "https://slow.example/drip", json!(2), "HTTPSConnectionPool(host='slow.example', port=443): Read timed out.".to_owned(), "network"),
+        (
+            Refused,
+            Some("http://shut.example:8080/next?step=2"),
+            "https://first.example/start",
+            json!(null),
+            "HTTPConnectionPool(host='shut.example', port=8080): Max retries exceeded with url: /next?step=2 (Caused by NewConnectionError(\"HTTPConnection(host='shut.example', port=8080): Failed to establish a new connection: [Errno 61] Connection refused\"))".to_owned(),
+            "network",
+        ),
+        (Reset, Some("https://shut.example/x?q=it%27s"), "https://shut.example/x?q=it's", json!(null), "('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))".to_owned(), "network"),
+        (
+            Refused,
+            None,
+            "http://Shut.example:8080/x?y=1",
+            json!(null),
+            "HTTPConnectionPool(host='shut.example', port=8080): Max retries exceeded with url: /x?y=1 (Caused by NewConnectionError(\"HTTPConnection(host='shut.example', port=8080): Failed to establish a new connection: [Errno 61] Connection refused\"))".to_owned(),
+            "network",
+        ),
+        (Reset, None, "https://shut.example/", json!(null), "('Connection aborted.', ConnectionResetError(54, 'Connection reset by peer'))".to_owned(), "network"),
+        (Expired, None, "https://expired.example", json!(null), verify("expired.example", "'[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired (_ssl.c:1087)'"), "network"),
+        (Untrusted, None, "https://own.example/", json!(null), verify("own.example", "'[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1087)'"), "network"),
+        (
+            WrongName,
+            None,
+            "https://wrong.host.example/",
+            json!(null),
+            verify("wrong.host.example", "\"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: Hostname mismatch, certificate is not valid for 'wrong.host.example'. (_ssl.c:1087)\""),
+            "network",
+        ),
+        (Redirects, Some("https://loop.example/redirect/9"), "https://loop.example/redirect/20", json!(null), "Exceeded 5 redirects starting from 'https://loop.example/redirect/20'".to_owned(), "redirects"),
+    ];
+    for (how, reached, url, timeout, said, category) in cases {
+        let (_d, snap) = snapshot();
+        let world = World::new(env.clone(), TAMPERED, snap, Some(Arc::new(Unreachable(how, reached)) as Arc<dyn Live>));
+        let mut call = json!({"url": url});
+        if !timeout.is_null() {
+            call["timeout"] = timeout;
+        }
+        let result: Value = serde_json::from_str(&neutral::fetch_url(&world, &call).await.unwrap()).unwrap();
+        assert_eq!(result, json!({"error": format!("Fetch URL error: {said}"), "url": url, "category": category}), "{how:?}");
+    }
+
+    let (_d, snap) = snapshot();
+    let world = World::new(env, TAMPERED, snap, Some(Arc::new(Unreachable(ConnectTimeout, None)) as Arc<dyn Live>));
+    let result: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://example.com:81/"})).await.unwrap()).unwrap();
+    let said = regex::Regex::new(
+        r"^Fetch URL error: HTTPSConnectionPool\(host='example\.com', port=81\): Max retries exceeded with url: / \(Caused by ConnectTimeoutError\(<HTTPSConnection\(host='example\.com', port=81\) at 0x10[0-9a-f]{6}0>, 'Connection to example\.com timed out\. \(connect timeout=30\)'\)\)$",
+    )
+    .unwrap();
+    assert!(said.is_match(result["error"].as_str().unwrap()), "{result}");
+}
+
 /// `requests` reports a failure status with the reason phrase the site sent, which a recording keeps
 /// where it isn't the standard one; a record without one, and a planted failure, get the standard phrase.
 #[tokio::test]
@@ -3095,7 +3317,7 @@ async fn neutral_fetch_gives_a_failure_the_reason_phrase_its_site_sent() {
     let (_d, snap) = snapshot();
     let page = |path: &str, reason: Option<&str>| {
         let url = format!("https://example1.com/{path}");
-        snap.put_page(&PageRecord { reason: reason.map(str::to_owned), ..PageRecord::status(&url, 404) }).unwrap();
+        snap.put_page(&PageRecord { sent: Sent { reason: reason.map(str::to_owned), ..Sent::default() }, ..PageRecord::status(&url, 404) }).unwrap();
         url
     };
     let (flask, bare, standard) = (page("flask", Some("NOT FOUND")), page("bare", Some("")), page("standard", None));

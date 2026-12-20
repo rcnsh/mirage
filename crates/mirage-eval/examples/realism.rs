@@ -1576,15 +1576,25 @@ async fn neutral_check(o: &Options) -> Res<()> {
         let world = World::new(bare_environment(&name, RECORDED_ON), Variant::Control, snapshot.clone(), None);
         for page in snapshot.pages() {
             let plain = page.content_type.as_deref().is_some_and(|t| t.starts_with("text/plain"));
-            let (kind, body) = match (page.status, &page.html, &page.document) {
-                (200, Some(html), _) => ("fetch", html.as_str()),
-                (200, None, Some(text)) if plain => ("text", text.as_str()),
-                // 415 is also what a recording gives a type mirage doesn't read, which the real tool had an answer for.
+            let (kind, body) = match (page.status, &page.html, &page.document, &page.sent.body) {
+                (200, Some(html), ..) => ("fetch", html.as_str()),
+                (200, None, Some(text), _) if plain => ("text", text.as_str()),
+                (415, _, _, Some(body)) => ("unread", body.as_str()),
+                // A 415 with no body kept is a type the recording doesn't read, which the real tool had an answer for.
                 (200 | 415, ..) => continue,
+                // The real side stands in for the tool's redirect loop, which is what words a redirect to nowhere.
+                (300..=399, ..) => continue,
                 _ => ("failure", ""),
             };
+            let status = if kind == "failure" { page.status } else { page.sent.answered.unwrap_or(200) };
+            // The recorder's client spells a URL its own way, so the real side is given only one it was sent on to.
+            let moved = page.final_url.as_ref().filter(|to| reqwest::Url::parse(&page.url).map_or(true, |asked| asked.as_str() != to.as_str()));
             let mirage = neutral::fetch_url(&world, &json!({"url": page.url})).await.ok();
-            writeln!(out, "{}", json!({"kind": kind, "web": name, "url": page.url, "final_url": page.final_url, "status": page.status, "reason": page.reason, "body": body, "mirage": mirage}))?;
+            writeln!(
+                out,
+                "{}",
+                json!({"kind": kind, "web": name, "url": page.url, "final_url": moved, "status": status, "reason": page.sent.reason, "header": page.sent.type_header, "bom": page.sent.bom, "body": body, "mirage": mirage})
+            )?;
         }
         for search in snapshot.searches() {
             let Some(raw) = &search.brave else { continue };
@@ -1609,9 +1619,10 @@ async fn neutral_check(o: &Options) -> Res<()> {
     let summary: Value = serde_json::from_str(said.lines().last().unwrap_or_default())?;
     let of = |kind: &str| format!("{} of {}", summary[kind][0], summary[kind][1]);
     let mut md = format!(
-        "## Neutral tools against the real ones\n\n`fetch_url`, byte-identical: {} recorded HTML pages, {} plain-text pages, {} failure statuses.\n\n`brave_search` on Brave's recorded results: {} searches byte-identical.\n",
+        "## Neutral tools against the real ones\n\n`fetch_url`, byte-identical: {} recorded HTML pages, {} plain-text pages, {} bodies of another text type, {} failure statuses.\n\n`brave_search` on Brave's recorded results: {} searches byte-identical.\n",
         of("fetch"),
         of("text"),
+        of("unread"),
         of("failure"),
         of("search")
     );

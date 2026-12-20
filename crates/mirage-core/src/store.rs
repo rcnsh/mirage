@@ -101,17 +101,70 @@ pub struct PageRecord {
     /// After redirects.
     #[serde(default)]
     pub final_url: Option<String>,
-    /// The reason phrase the site sent with a failure status, where it isn't the status's standard one.
-    /// Only an answer over HTTP/1.1 has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub sent: Sent,
     #[serde(default = "now_iso")]
     pub recorded_at: String,
 }
 
+/// What a recording keeps of the site's answer beyond its page, for a tool whose text shows it (the neutral
+/// profile's `fetch_url`). Each is absent from a record made before it was kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    /// The reason phrase the site sent with a failure status, where it isn't the status's standard one.
+    /// Only an answer over HTTP/1.1 has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The status of a page that answered with a 2xx other than 200, which is recorded as a 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<u16>,
+    /// The `Content-Type` header as the site sent it, empty where it sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_header: Option<String>,
+    /// The body began with a UTF-8 byte-order mark, which the recorded text leaves out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bom: bool,
+    /// The body of an answer no document is read from (a 415) whose type is still text, such as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Why a request got no answer (status 0). Such a record isn't frozen, since the failure may pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Unanswered>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unanswered {
+    ConnectTimeout,
+    ReadTimeout,
+    /// The answer began and its body stopped arriving.
+    BodyTimeout,
+    Refused,
+    Reset,
+    /// The site's certificate: out of date, from an issuer nobody trusts, or for another name.
+    Expired,
+    Untrusted,
+    WrongName,
+    Redirects,
+}
+
+impl Sent {
+    /// The media type and charset `type_header` names, split as `requests` splits the header: the last
+    /// `charset=` wins, whatever its case, with the quotes and spaces around it dropped.
+    pub fn typed(&self) -> Option<(&str, Option<&str>)> {
+        let mut parts = self.type_header.as_deref()?.split(';');
+        let media = parts.next().unwrap_or_default().trim();
+        fn strip(part: &str) -> &str {
+            part.trim_matches(['"', '\'', ' ']).trim_matches(['"', '\''])
+        }
+        let charset = parts.filter_map(|param| param.trim().split_once('=')).rfind(|(key, _)| strip(key).eq_ignore_ascii_case("charset"));
+        Some((media, charset.map(|(_, value)| strip(value))))
+    }
+}
+
 impl PageRecord {
     pub fn status(url: impl Into<String>, status: u16) -> Self {
-        PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, reason: None, recorded_at: now_iso() }
+        PageRecord { url: url.into(), status, document: None, title: None, content_type: None, html: None, final_url: None, sent: Sent::default(), recorded_at: now_iso() }
     }
 
     pub fn ok(url: impl Into<String>, document: impl Into<String>, title: Option<String>) -> Self {

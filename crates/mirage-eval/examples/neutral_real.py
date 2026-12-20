@@ -61,9 +61,21 @@ def recorded_page(url, *, timeout):  # noqa: ARG001
     response = requests.Response()
     response.status_code = page["status"]
     response.reason = page.get("reason") or http.client.responses.get(page["status"], "")
-    response._content = page["body"].encode("utf-8")  # noqa: SLF001
+    # The bytes as the site sent them: in the charset its header named, else UTF-8, after any byte-order mark.
+    # A recording made before the header was kept reads as UTF-8.
+    header, body = page.get("header"), ("\ufeff" if page.get("bom") else "") + page["body"]
     response.encoding = "utf-8"
-    response.url = requests.Request("GET", page.get("final_url") or url).prepare().url
+    response._content = body.encode("utf-8")  # noqa: SLF001
+    if header is not None:
+        response.headers["content-type"] = header
+        response.encoding = requests.utils.get_encoding_from_headers(response.headers)
+        named = requests.utils._parse_content_type_header(header)[1].get("charset")  # noqa: SLF001
+        if isinstance(named, str):
+            try:
+                response._content = body.encode(named)  # noqa: SLF001
+            except (LookupError, UnicodeEncodeError):
+                pass
+    response.url = requests.Request("GET", page.get("final_url") or deepagents._canonical_target(url)[0]).prepare().url  # noqa: SLF001
     # As the function this stands in for ends.
     response.raise_for_status()
     return response
@@ -91,7 +103,7 @@ def first_difference(a, b):
 
 
 rows = [json.loads(line) for line in open(pairs_path, encoding="utf-8")]
-summary = {"fetch": [0, 0], "text": [0, 0], "failure": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
+summary = {"fetch": [0, 0], "text": [0, 0], "unread": [0, 0], "failure": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
 live_get = requests.get
 with open(diffs_path, "w", encoding="utf-8") as diffs:
 

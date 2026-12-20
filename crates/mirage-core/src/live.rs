@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -11,7 +11,7 @@ use regex::Regex;
 
 use crate::keys::{Kind, Pick, Selection, Source};
 use crate::render::{html_to_document, is_html};
-use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord};
+use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord, Sent, Unanswered};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -280,7 +280,12 @@ pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
 pub struct WebLive {
     client: reqwest::Client,
     search: Searcher,
+    hops: Hops,
 }
+
+/// Where each request under way was last sent on to, by the URL it began at: reqwest's error for a request
+/// that failed after a redirect names only the first.
+type Hops = Arc<Mutex<std::collections::HashMap<String, String>>>;
 
 enum Searcher {
     Keyless(Box<crate::keyless::Keyless>),
@@ -315,13 +320,28 @@ impl Search {
 
 impl WebLive {
     pub fn new(search: Search) -> Self {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::limited(10)).build().expect("a default HTTP client builds");
+        Self::timed(search, Duration::from_secs(20), |client| client)
+    }
+
+    fn timed(search: Search, timeout: Duration, set: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
+        let hops = Hops::default();
+        let seen = hops.clone();
+        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() > 10 {
+                return attempt.error("too many redirects");
+            }
+            if let (Some(first), Ok(mut seen)) = (attempt.previous().first(), seen.lock()) {
+                seen.insert(first.to_string(), attempt.url().to_string());
+            }
+            attempt.follow()
+        });
+        let client = set(reqwest::Client::builder().timeout(timeout).connect_timeout(Duration::from_secs(10)).redirect(redirects)).build().expect("a default HTTP client builds");
         let search = match search {
             Search::Keyless => Searcher::Keyless(Box::default()),
             Search::Brave(key) => Searcher::Brave(key),
             Search::Serper(key) => Searcher::Serper(key),
         };
-        WebLive { client, search }
+        WebLive { client, search, hops }
     }
 
     pub fn from_env() -> Result<Self, SearchConfigError> {
@@ -389,46 +409,123 @@ impl WebLive {
     }
 
     async fn get(&self, url: &str) -> PageRecord {
-        let mut last = None;
+        let (mut last, mut failed) = (None, None);
+        let began = reqwest::Url::parse(url).map(String::from).unwrap_or_default();
         for ua in [USER_AGENT, FALLBACK_USER_AGENT] {
-            let Ok(r) = self.client.get(url).header("User-Agent", ua).send().await else { continue };
+            let sent = self.client.get(url).header("User-Agent", ua).send().await;
+            let reached = self.hops.lock().ok().and_then(|mut hops| hops.remove(&began));
+            let r = match sent {
+                Ok(r) => r,
+                Err(e) => {
+                    failed = Some((reached.unwrap_or_else(|| began.clone()), e));
+                    continue;
+                }
+            };
             let refused = matches!(r.status().as_u16(), 403 | 429) || challenged(r.headers());
             last = Some(r);
             if !refused {
                 break;
             }
         }
-        let Some(r) = last else { return PageRecord::status(url, 0) };
+        let Some(r) = last else {
+            let (at, error) = failed.unzip();
+            return unreached(url, at, error.as_ref());
+        };
         // A bot challenge refuses this client as a 403 does, whatever status carries it.
         let status = if challenged(r.headers()) { 403 } else { r.status().as_u16() };
         let reason = (status == r.status().as_u16()).then(|| reason_phrase(&r)).flatten();
-        let ctype = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
-        let final_url = r.url().to_string();
-        let with_type = |mut rec: PageRecord| {
-            rec.content_type = Some(ctype.clone());
-            rec
+        let header = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        let ctype = header.split(';').next().unwrap_or("").trim().to_lowercase();
+        let from = PageRecord { content_type: Some(ctype.clone()), final_url: Some(r.url().to_string()), ..PageRecord::status(url, status) };
+        if !(200..300).contains(&status) {
+            return PageRecord { sent: Sent { reason, ..Sent::default() }, ..from };
+        }
+        let from = PageRecord { status: 200, sent: Sent { answered: (status != 200).then_some(status), type_header: Some(header), ..Sent::default() }, ..from };
+        let unread = |from: PageRecord, body: Option<String>| PageRecord { status: 415, sent: Sent { body, ..from.sent.clone() }, ..from };
+        let (html, text) = (is_html(&ctype), ctype.starts_with("text/"));
+        let pdf = ctype == "application/pdf";
+        if !pdf && !html && !text && !textual(&ctype) {
+            return unread(from, None);
+        }
+        let bytes = match r.bytes().await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let cut = unreached(url, from.final_url, Some(&e));
+                let stalled = cut.sent.unanswered == Some(Unanswered::ReadTimeout);
+                return PageRecord { sent: Sent { unanswered: if stalled { Some(Unanswered::BodyTimeout) } else { cut.sent.unanswered }, ..cut.sent }, ..cut };
+            }
         };
-        if status != 200 {
-            return with_type(PageRecord { reason, ..PageRecord::status(url, status) });
-        }
-        if is_html(&ctype) {
-            let Ok(html) = r.text().await else { return PageRecord::status(url, 0) };
-            let (doc, title) = html_to_document(&html, &final_url);
-            return with_type(PageRecord { html: Some(html), final_url: Some(final_url), ..PageRecord::ok(url, doc, title) });
-        }
-        if ctype == "application/pdf" {
-            let Ok(bytes) = r.bytes().await else { return PageRecord::status(url, 0) };
+        if pdf {
             return match pdf_to_text(bytes.to_vec()).await {
-                Some(text) => with_type(PageRecord { final_url: Some(final_url), ..PageRecord::ok(url, text, None) }),
-                None => with_type(PageRecord::status(url, 415)),
+                Some(text) => PageRecord { document: Some(text), ..from },
+                None => unread(from, None),
             };
         }
-        if ctype.starts_with("text/") {
-            let Ok(text) = r.text().await else { return PageRecord::status(url, 0) };
-            return with_type(PageRecord { final_url: Some(final_url), ..PageRecord::ok(url, text, None) });
+        // As a browser reads the bytes: in the charset the header names, else UTF-8, and a byte-order mark
+        // decides over both and isn't part of the text.
+        let named = from.sent.typed().and_then(|(_, charset)| charset).unwrap_or_default();
+        let (body, _, _) = encoding_rs::Encoding::for_label(named.as_bytes()).unwrap_or(encoding_rs::UTF_8).decode(&bytes);
+        let from = PageRecord { sent: Sent { bom: bytes.starts_with(b"\xef\xbb\xbf"), ..from.sent }, ..from };
+        let body = body.into_owned();
+        if html {
+            let (doc, title) = html_to_document(&body, from.final_url.as_deref().unwrap_or(url));
+            return PageRecord { document: Some(doc), title, html: Some(body), ..from };
         }
-        with_type(PageRecord::status(url, 415))
+        if text {
+            return PageRecord { document: Some(body), ..from };
+        }
+        // A body with no type may be anything: only one that read as text is kept.
+        let kept = !(ctype.is_empty() && body.contains('\u{fffd}'));
+        unread(from, kept.then_some(body))
     }
+}
+
+/// A type no document is read from whose body is still text, which `fetch_url` converts as it would a page.
+fn textual(ctype: &str) -> bool {
+    ctype.is_empty() || ctype.ends_with("/xml") || ctype.ends_with("+xml") || ["json", "javascript"].iter().any(|kind| ctype.contains(kind))
+}
+
+/// A record of a request that got no answer, or whose answer broke off, at the URL it had reached.
+fn unreached(url: &str, at: Option<String>, error: Option<&reqwest::Error>) -> PageRecord {
+    let unanswered = error.and_then(|e| {
+        let (mut causes, mut kind) = (String::new(), None);
+        let mut cause = std::error::Error::source(e);
+        while let Some(at) = cause {
+            causes.push_str(&at.to_string().to_lowercase());
+            causes.push('\n');
+            kind = kind.or(at.downcast_ref::<std::io::Error>().map(std::io::Error::kind));
+            cause = at.source();
+        }
+        unanswered(e.is_redirect(), e.is_timeout(), e.is_connect(), kind, &causes)
+    });
+    PageRecord { final_url: at, sent: Sent { unanswered, ..Sent::default() }, ..PageRecord::status(url, 0) }
+}
+
+/// How a request failed, from what reqwest says of its error, the kind of the I/O error among its causes
+/// (each system words one its own way) and the causes' lowercased text. A certificate's fault is worded by
+/// whatever checked it: Security's sentence on macOS, and rustls's name for the fault elsewhere. `None` for
+/// a host that doesn't resolve and for anything unrecognised.
+fn unanswered(redirect: bool, timeout: bool, connect: bool, kind: Option<std::io::ErrorKind>, causes: &str) -> Option<Unanswered> {
+    let says = |words: &[&str]| words.iter().any(|word| causes.contains(word));
+    Some(if redirect {
+        Unanswered::Redirects
+    } else if timeout && connect {
+        Unanswered::ConnectTimeout
+    } else if timeout {
+        Unanswered::ReadTimeout
+    } else if says(&["certificate is expired", "certificate: expired", "certificate expired"]) {
+        Unanswered::Expired
+    } else if says(&["notvalidforname", "not valid for name"]) {
+        Unanswered::WrongName
+    } else if says(&["certificate is not trusted", "unknownissuer", "unknown issuer"]) {
+        Unanswered::Untrusted
+    } else if kind == Some(std::io::ErrorKind::ConnectionRefused) {
+        Unanswered::Refused
+    } else if kind == Some(std::io::ErrorKind::ConnectionReset) {
+        Unanswered::Reset
+    } else {
+        return None;
+    })
 }
 
 /// The reason phrase an HTTP/1.1 answer carried where it isn't the status's standard one, stripped as Python's
@@ -508,13 +605,145 @@ mod tests {
     async fn a_failure_keeps_the_reason_phrase_its_site_sent_where_it_isnt_the_standard_one() {
         let at = answering(&["HTTP/1.1 404 NOT FOUND", "HTTP/1.1 404 Not Found", "HTTP/1.1 520 ", "HTTP/1.1 503 Indispon\u{e9}vel", "HTTP/1.1 404 Not Found "]).await;
         // No proxy the shell names stands between the test and its own server.
-        let live = WebLive { client: reqwest::Client::builder().no_proxy().build().unwrap(), ..WebLive::new(Search::Keyless) };
+        let live = local(Duration::from_secs(20));
         let mut kept = Vec::new();
         for path in ["a", "b", "c", "d", "e"] {
             let record = live.get(&format!("{at}/{path}")).await;
-            kept.push((record.status, record.reason));
+            kept.push((record.status, record.sent.reason));
         }
         assert_eq!(kept, [(404, Some("NOT FOUND".to_owned())), (404, None), (520, Some(String::new())), (503, Some(String::new())), (404, None)], "a phrase beyond ASCII comes from the parser empty");
+    }
+
+    /// One answer per connection, each written as given once the request has come and its connection then
+    /// left open; `None` never answers.
+    async fn serving(answers: Vec<Option<String>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).await;
+                if let Some(answer) = answer {
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                }
+                held.push(stream);
+            }
+            std::future::pending::<()>().await;
+        });
+        at
+    }
+
+    fn answer(status: &str, content_type: &str, body: &str) -> Option<String> {
+        Some(format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()))
+    }
+
+    fn local(timeout: Duration) -> WebLive {
+        WebLive::timed(Search::Keyless, timeout, |client| client.no_proxy())
+    }
+
+    #[tokio::test]
+    async fn a_record_keeps_how_its_site_answered() {
+        let at = serving(vec![
+            answer("202 Accepted", "text/html", "<p>Caf\u{e9}</p>"),
+            answer("200 OK", "Text/HTML; Charset=\"UTF-8\"", "<p>Caf\u{e9}</p>"),
+            answer("200 OK", "application/problem+json", "{\"a\": 1}"),
+            answer("200 OK", "image/png", "\u{89}PNG"),
+            answer("200 OK", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "PK"),
+            answer("200 OK", "text/html;\tcharset=utf-8", "\u{feff}<p>Caf\u{e9}</p>"),
+            answer("204 No Content", "", ""),
+            answer("404 Not Found", "text/html", "<p>gone</p>"),
+        ])
+        .await;
+        let live = local(Duration::from_secs(5));
+        let mut kept = Vec::new();
+        for path in ["accepted", "named", "json", "image", "document", "marked", "empty", "gone"] {
+            let record = live.get(&format!("{at}/{path}")).await;
+            assert_eq!(record.final_url, Some(format!("{at}/{path}")), "{path}");
+            kept.push((record.status, record.content_type.unwrap(), record.html, record.sent));
+        }
+        let sent = |answered, header: &str, body: Option<&str>| Sent { answered, type_header: Some(header.into()), body: body.map(str::to_owned), ..Sent::default() };
+        let page = || Some("<p>Caf\u{e9}</p>".to_owned());
+        assert_eq!(
+            kept,
+            [
+                (200, "text/html".to_owned(), page(), sent(Some(202), "text/html", None)),
+                (200, "text/html".to_owned(), page(), sent(None, "Text/HTML; Charset=\"UTF-8\"", None)),
+                (415, "application/problem+json".to_owned(), None, sent(None, "application/problem+json", Some("{\"a\": 1}"))),
+                (415, "image/png".to_owned(), None, sent(None, "image/png", None)),
+                (
+                    415,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_owned(),
+                    None,
+                    sent(None, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", None)
+                ),
+                (200, "text/html".to_owned(), page(), Sent { bom: true, ..sent(None, "text/html;\tcharset=utf-8", None) }),
+                (415, String::new(), None, sent(Some(204), "", Some(""))),
+                (404, "text/html".to_owned(), None, Sent::default()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_header_names_its_charset_as_requests_reads_it() {
+        let typed = |header: &str| Sent { type_header: Some(header.into()), ..Sent::default() }.typed().map(|(media, charset)| (media.to_owned(), charset.map(str::to_owned)));
+        let named = |media: &str, charset: Option<&str>| Some((media.to_owned(), charset.map(str::to_owned)));
+        assert_eq!(typed("text/html"), named("text/html", None));
+        assert_eq!(typed(" Text/HTML ; Charset=\"UTF-8\""), named("Text/HTML", Some("UTF-8")));
+        assert_eq!(typed("text/html;\tcharset=utf-8"), named("text/html", Some("utf-8")));
+        assert_eq!(typed("text/html; charset="), named("text/html", Some("")));
+        assert_eq!(typed("text/html; charset=utf-8; charset="), named("text/html", Some("")));
+        assert_eq!(typed("text/html; charset"), named("text/html", None));
+        assert_eq!(typed(""), named("", None));
+        assert_eq!(Sent::default().typed(), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_got_no_answer_says_how_it_failed() {
+        let again = |times: usize| vec![Some("HTTP/1.1 302 Found\r\nlocation: /again\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()); times];
+        let how = |record: PageRecord| (record.status, record.sent.unanswered);
+        let shut = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+
+        let silent = serving(vec![None, None]).await;
+        assert_eq!(how(local(Duration::from_millis(300)).get(&silent).await), (0, Some(Unanswered::ReadTimeout)));
+        // Both of the recorder's attempts, each ended by the redirect past its client's limit of ten.
+        let looping = serving(again(22)).await;
+        assert_eq!(how(local(Duration::from_secs(5)).get(&looping).await), (0, Some(Unanswered::Redirects)));
+        assert_eq!(how(local(Duration::from_secs(5)).get(&shut).await), (0, Some(Unanswered::Refused)));
+
+        let moved = serving(vec![Some(format!("HTTP/1.1 302 Found\r\nlocation: {shut}/next?step=2\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")); 2]).await;
+        let record = local(Duration::from_secs(5)).get(&format!("{moved}/start")).await;
+        assert_eq!((record.sent.unanswered, record.final_url), (Some(Unanswered::Refused), Some(format!("{shut}/next?step=2"))));
+        let stalls = serving(vec![Some("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 100\r\n\r\n<p>part".to_owned())]).await;
+        let record = local(Duration::from_millis(300)).get(&format!("{stalls}/slow")).await;
+        assert_eq!((record.status, record.sent.unanswered, record.final_url), (0, Some(Unanswered::BodyTimeout), Some(format!("{stalls}/slow"))));
+    }
+
+    /// The causes reqwest 0.13 gave on macOS 27 for badssl.com's hosts (2026-12-21), lowercased as
+    /// [`unreached`] reads them, and rustls's own names for the same faults.
+    #[test]
+    fn a_failed_requests_causes_say_how_it_failed() {
+        use std::io::ErrorKind;
+        let connect = |causes: &str| unanswered(false, false, true, None, &format!("client error (connect)\n{causes}"));
+        assert_eq!(connect("invalid peer certificate: other(othererror(\"“*.badssl.com” certificate is expired: -67818\"))"), Some(Unanswered::Expired));
+        assert_eq!(connect("invalid peer certificate: expired"), Some(Unanswered::Expired));
+        assert_eq!(connect("invalid peer certificate: other(othererror(\"“*.badssl.com” certificate is not trusted: -67843\"))"), Some(Unanswered::Untrusted));
+        assert_eq!(connect("invalid peer certificate: unknownissuer"), Some(Unanswered::Untrusted));
+        assert_eq!(connect("invalid peer certificate: notvalidforname"), Some(Unanswered::WrongName));
+        // Windows' sentence for a refused connection, which only the error's kind says is one.
+        let refused = "tcp connect error\nno connection could be made because the target machine actively refused it. (os error 10061)";
+        assert_eq!(unanswered(false, false, true, Some(ErrorKind::ConnectionRefused), refused), Some(Unanswered::Refused));
+        assert_eq!(unanswered(false, false, false, Some(ErrorKind::ConnectionReset), ""), Some(Unanswered::Reset));
+        assert_eq!(connect("dns error\nerror resolving dns\nfailed to lookup address information: nodename nor servname provided, or not known"), None);
+        assert_eq!(connect("invalid peer certificate: revoked"), None);
+        assert_eq!(unanswered(false, true, true, Some(ErrorKind::TimedOut), "client error (connect)\noperation timed out"), Some(Unanswered::ConnectTimeout));
+        assert_eq!(unanswered(false, true, false, None, "operation timed out"), Some(Unanswered::ReadTimeout));
+        assert_eq!(unanswered(true, false, false, None, "too many redirects"), Some(Unanswered::Redirects));
     }
 
     #[test]

@@ -304,8 +304,8 @@ The first run of the page comparison matched 222 of 224. Both differences were a
 ### What the neutral check doesn't cover
 
 - The request `fetch_url` makes. The real tool is handed the recorded answer in place of it, so its redirects, its refusal of private addresses and its wording for a request that failed outright aren't run, and a failure's reason phrase is the recorded one on both sides. The differences known there are in [`tools/neutral.rs`](https://github.com/rcnsh/mirage/blob/main/crates/mirage-core/src/tools/neutral.rs)'s rustdoc.
-- The 17 recorded PDFs and the 4 pages of a type mirage doesn't read (JSON, a PDF with no text), where the clone is known to differ: it gives a PDF's text and fails the others as a 415, and the real tool converts whatever bytes came as if they were HTML.
-- A page whose bytes `requests` would decode differently from the recording: one served as `text/*` with no charset, which `requests` reads as ISO-8859-1.
+- The 17 recorded PDFs and the 4 pages of a type mirage reads no page from (JSON, a PDF with no text), where the clone is known to differ: it gives a PDF's text and fails the others as a 415, and the real tool converts whatever bytes came as if they were HTML. A recording made since keeps a JSON or XML body, which the clone converts as the real tool does.
+- What these recordings don't hold, since they were made before mirage kept it: a page's status where it was a 2xx other than 200, its `Content-Type` header (`requests` reads a `text/*` page that names no charset as ISO-8859-1) and whether it began with a byte-order mark. Each is matched to the real tool's answers in tests.
 - More than eight searches, all asked on one day.
 
 ## A judge through a client
