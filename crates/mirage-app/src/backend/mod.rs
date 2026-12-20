@@ -446,7 +446,7 @@ impl Backend {
     /// The providers whose models can't be called now, each with why: no key is saved for it
     /// and the shell has no credentials for it.
     pub fn uncredentialed(&self) -> Vec<(mirage_model::Provider, String)> {
-        mirage_model::Provider::ALL.into_iter().filter_map(|provider| Some((provider, self.0.model.unavailable(provider)?))).collect()
+        mirage_model::Provider::ALL.into_iter().filter_map(|provider| self.0.model.unavailable(&provider).map(|why| (provider, why))).collect()
     }
 
     fn model(&self) -> Arc<dyn Model> {
@@ -749,7 +749,7 @@ mod tests {
         Arc::new(move |provider, _, _| match provider {
             Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
             Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
-            Provider::Endpoint => Err("an endpoint's client comes from the keys file".to_owned()),
+            Provider::Endpoint(_) => Err("an endpoint's client comes from the keys file".to_owned()),
         })
     }
 
@@ -937,7 +937,7 @@ mod tests {
         let models: Models = Arc::new({
             let asked = asked.clone();
             move |provider, key, _| {
-                asked.lock().unwrap().push((provider, key.map(str::to_owned)));
+                asked.lock().unwrap().push((provider.clone(), key.map(str::to_owned)));
                 Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))
             }
         });
@@ -1523,7 +1523,7 @@ mod tests {
         let models: Models = Arc::new({
             let subject = subject.clone();
             move |provider, _, _| match provider {
-                Provider::Anthropic | Provider::Endpoint => Err(NO_KEY.to_owned()),
+                Provider::Anthropic | Provider::Endpoint(_) => Err(NO_KEY.to_owned()),
                 Provider::OpenAi => Ok(ModelCalls::to(subject.clone())),
             }
         });
@@ -1656,7 +1656,7 @@ mod tests {
             let (claude, gpt) = (claude.clone(), gpt.clone());
             move |provider, key, _| {
                 let (shell, keyed) = match provider {
-                    Provider::Anthropic | Provider::Endpoint => &claude,
+                    Provider::Anthropic | Provider::Endpoint(_) => &claude,
                     Provider::OpenAi => &gpt,
                 };
                 Ok(ModelCalls::to(if key.is_some() { keyed.clone() } else { shell.clone() }))
@@ -1697,13 +1697,16 @@ mod tests {
             move |provider, key, _| match (provider, key) {
                 (Provider::Anthropic, _) => Ok(ModelCalls::to(claude.clone())),
                 (Provider::OpenAi, Some(_)) => Ok(ModelCalls::to(gpt.clone())),
-                (Provider::OpenAi, None) | (Provider::Endpoint, _) => Err(WHY.to_owned()),
+                (Provider::OpenAi, None) | (Provider::Endpoint(_), _) => Err(WHY.to_owned()),
             }
         });
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models, ..offline() });
         assert_eq!(b.uncredentialed(), [(Provider::OpenAi, WHY.to_owned())], "Settings says which provider has none");
         let lists = b.models().unwrap();
-        assert_eq!(lists.iter().map(|l| (l.provider, l.list.clone())).collect::<Vec<_>>(), [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NoCredentials(WHY.into())))]);
+        assert_eq!(
+            lists.iter().map(|l| (l.provider.clone(), l.list.clone())).collect::<Vec<_>>(),
+            [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NoCredentials(WHY.into())))]
+        );
         // The judge is Claude's, and the key arrives during its first verdict: this run's GPT
         // calls still fail, each saying why.
         let later = b.clone();
@@ -1745,8 +1748,8 @@ mod tests {
         });
         let models: Models = Arc::new(|_, _, _| Err("no credentials".to_owned()));
         let b = start(home.path(), repo.path(), Outside { models, client_models, ..offline() });
-        assert_eq!(b.client_models(Client::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), endpoint: None, list: Ok(codex) }));
-        assert_eq!(b.client_models(Client::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), endpoint: None, list: Ok(claude) }));
+        assert_eq!(b.client_models(Client::Codex), Ok(ProviderModels { provider: Provider::OpenAi, source: "Codex".into(), list: Ok(codex) }));
+        assert_eq!(b.client_models(Client::ClaudeCode), Ok(ProviderModels { provider: Provider::Anthropic, source: "Claude Code".into(), list: Ok(claude) }));
         let (mirage, env) = (b.home().to_path_buf(), (*b.env()).clone());
         assert_eq!(asked.lock().unwrap()[..], [(Client::Codex, mirage.clone(), env.clone()), (Client::ClaudeCode, mirage, env)], "each is run in mirage's home and started from what its turn is");
         for client in Client::ALL {
@@ -1790,7 +1793,7 @@ mod tests {
         let models: Models = Arc::new({
             let (shell, keyed, asked) = (shell.clone(), keyed.clone(), asked.clone());
             move |provider, key, _| {
-                asked.lock().unwrap().push((provider, key.map(str::to_owned)));
+                asked.lock().unwrap().push((provider.clone(), key.map(str::to_owned)));
                 Ok(ModelCalls::to(if key.is_some() { keyed.clone() } else { shell.clone() }))
             }
         });

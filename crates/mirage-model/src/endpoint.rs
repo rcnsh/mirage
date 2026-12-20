@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::client::{Auth, Client, ClientConfig, LIST_TIMEOUT};
 use crate::error::Error;
 use crate::models::{ModelInfo, ModelList};
-use crate::names::Provider;
 use crate::openai;
 use crate::provenance::{ModelProvenance, Origin, sanitized};
 use crate::reasoning::Levels;
@@ -175,7 +174,7 @@ impl Endpoint {
 impl Model for Endpoint {
     /// Sent straight to the API's client, which would refuse a request that isn't its own provider's.
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
-        if request.provider != Provider::Endpoint || request.endpoint.as_deref() != Some(self.host.as_str()) {
+        if request.provider.host() != Some(self.host.as_str()) {
             return Err(Error::Config(format!("{} isn't a model on {}, which this client calls", request.model, self.host)));
         }
         match &self.inner {

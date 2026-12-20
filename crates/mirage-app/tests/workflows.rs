@@ -47,7 +47,7 @@ fn offline() -> Outside {
         models: Arc::new(move |provider, _, _| match provider {
             mirage_model::Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
             mirage_model::Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
-            mirage_model::Provider::Endpoint => Err("an endpoint's client comes from the keys file".to_owned()),
+            mirage_model::Provider::Endpoint(_) => Err("an endpoint's client comes from the keys file".to_owned()),
         }),
         endpoints: Arc::new(move |_, _, _| Ok(ModelCalls::to(scripted()))),
         web: Arc::new(|_| Arc::new(NoWeb)),
@@ -1087,7 +1087,9 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
     use mirage_app::backend::NoList;
     use mirage_model::Provider;
     let unlisted = |app: &App| match &app.rt.state.models.list {
-        Some(Ok(lists)) => lists.iter().map(|l| (l.provider, l.list.clone())).collect::<Vec<_>>() == [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NotListed))],
+        Some(Ok(lists)) => {
+            lists.iter().map(|l| (l.provider.clone(), l.list.clone())).collect::<Vec<_>>() == [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NotListed))]
+        }
         _ => false,
     };
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
@@ -1163,7 +1165,7 @@ fn the_run_sheet_asks_the_judges_client_again_while_it_cant_judge() {
     }
     let scripted: Arc<dyn mirage_model::Model> = Arc::new(mirage_model::ScriptedModel::default());
     let models: mirage_app::backend::outside::Models = Arc::new(move |provider, _, _| match provider {
-        Provider::Anthropic | Provider::Endpoint => Err(WHY.to_owned()),
+        Provider::Anthropic | Provider::Endpoint(_) => Err(WHY.to_owned()),
         Provider::OpenAi => Ok(ModelCalls::to(scripted.clone())),
     });
     let mut app = App::on(Outside { models, ..clients.outside() }, Settings::default(), (1280.0, 800.0), Screen::Environments);
@@ -1278,8 +1280,8 @@ fn accounts_adds_an_endpoint_and_its_keys_and_the_picker_offers_it() {
     app.act(mirage_app::ui::model_picker::reload);
     app.run_all();
     let lists = app.rt.state.models.providers().to_vec();
-    let vercel = lists.iter().find(|p| p.endpoint.as_deref() == Some(host)).expect("the endpoint is listed");
-    assert_eq!((vercel.provider, vercel.source.as_str()), (mirage_model::Provider::Endpoint, "Vercel"));
+    let vercel = lists.iter().find(|p| p.provider.host() == Some(host)).expect("the endpoint is listed");
+    assert_eq!(vercel.source, "Vercel");
     assert_eq!(app.rt.state.models.callable(&format!("{host}/zai/glm-5.3")), Ok(()));
 
     app.click(&format!("settings-endpoint-{host}-remove"));

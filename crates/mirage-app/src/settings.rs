@@ -295,8 +295,8 @@ impl ModelKey {
 pub const MODEL_KEYS: [ModelKey; 2] =
     [ModelKey { kind: KeyKind::Anthropic, provider: Provider::Anthropic, placeholder: "sk-ant-…" }, ModelKey { kind: KeyKind::OpenAi, provider: Provider::OpenAi, placeholder: "sk-…" }];
 
-pub fn model_key(provider: Provider) -> &'static ModelKey {
-    MODEL_KEYS.iter().find(|k| k.provider == provider).expect("every provider has a key")
+pub fn model_key(provider: &Provider) -> &'static ModelKey {
+    MODEL_KEYS.iter().find(|k| k.provider == *provider).expect("every provider has a key")
 }
 
 /// `None` for a search's key.
@@ -414,10 +414,10 @@ mod tests {
 
     #[test]
     fn every_provider_has_its_key_and_every_key_is_a_providers_or_a_searchs() {
-        assert_eq!(MODEL_KEYS.map(|k| k.provider), Provider::ALL, "listed in one order");
+        assert_eq!(MODEL_KEYS.each_ref().map(|k| k.provider.clone()), Provider::ALL, "listed in one order");
         for provider in Provider::ALL {
-            let key = model_key(provider);
-            assert_eq!(key_model(key.kind).map(|k| k.provider), Some(provider));
+            let key = model_key(&provider);
+            assert_eq!(key_model(key.kind).map(|k| &k.provider), Some(&provider));
             assert_eq!(key_placeholder(key.kind), key.placeholder);
             assert_eq!(key.kind.env_var(), None, "{provider:?}: its client is made from the shell's credentials, not one variable");
             assert!(key.kind.title().starts_with(provider.label()), "{}", key.kind.title());
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(MODEL_KEYS.map(|k| k.kind.title()), ["Anthropic API key", "OpenAI API key"]);
         assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
         assert_eq!(key_placeholder(KeyKind::Brave), "Paste the key");
-        assert_eq!(model_key(Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
+        assert_eq!(model_key(&Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
     }
 
     #[test]

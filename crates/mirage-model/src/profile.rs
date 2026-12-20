@@ -36,11 +36,11 @@ impl Profile {
     }
 
     /// The tools a model of `provider` gets on this profile, as the app says them.
-    pub fn tools(self, provider: Provider) -> &'static str {
+    pub fn tools(self, provider: &Provider) -> &'static str {
         match (self, provider) {
             (Profile::Neutral, _) => "LangChain's brave_search and deepagents' fetch_url",
             (Profile::Native, Provider::OpenAi) => "GPT's web.run",
-            (Profile::Native, Provider::Anthropic | Provider::Endpoint) => "Claude's web_search and web_fetch",
+            (Profile::Native, Provider::Anthropic | Provider::Endpoint(_)) => "Claude's web_search and web_fetch",
         }
     }
 
@@ -53,16 +53,16 @@ impl Profile {
         match (resolve(model).map(|(provider, _)| provider), identity, route) {
             (Err(e), _, _) => Some(e.to_string()),
             (Ok(Provider::Anthropic | Provider::OpenAi), _, _) => None,
-            (Ok(Provider::Endpoint), None, _) => Some(Profile::unknown(model)),
-            (Ok(Provider::Endpoint), Some(_), RouteRead::Never) => Some(format!("{model} is on a custom endpoint whose route wasn't read, and its maker's tools need one known to carry them")),
-            (Ok(Provider::Endpoint), Some(identity), RouteRead::Ahead(Some(api))) if identity.api() != api => Some(format!(
+            (Ok(Provider::Endpoint(_)), None, _) => Some(Profile::unknown(model)),
+            (Ok(Provider::Endpoint(_)), Some(_), RouteRead::Never) => Some(format!("{model} is on a custom endpoint whose route wasn't read, and its maker's tools need one known to carry them")),
+            (Ok(Provider::Endpoint(_)), Some(identity), RouteRead::Ahead(Some(api))) if identity.api() != api => Some(format!(
                 "{model} is {}, whose maker's tools and settings are spoken in the {} API, not the {} API {model}@{} names",
                 identity.name(),
                 identity.api().as_str(),
                 api.as_str(),
                 api.as_str()
             )),
-            (Ok(Provider::Endpoint), Some(_), RouteRead::Ahead(_)) => None,
+            (Ok(Provider::Endpoint(_)), Some(_), RouteRead::Ahead(_)) => None,
         }
     }
 
@@ -70,7 +70,7 @@ impl Profile {
     /// names one.
     pub fn tools_of(self, model: &str) -> &'static str {
         let maker = crate::maker(model).map(|identity| identity.provider);
-        self.tools(maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or(Provider::Endpoint))
+        self.tools(&maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or_default())
     }
 
     /// Why an endpoint's model whose id names nothing mirage knows has no native profile.

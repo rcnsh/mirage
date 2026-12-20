@@ -287,8 +287,8 @@ fn models() -> Vec<ProviderModels> {
         gpt("gpt-4o", "2024-05-10T00:00:00Z"),
     ]);
     vec![
-        ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), endpoint: None, list: Ok(anthropic) },
-        ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), endpoint: None, list: Ok(openai) },
+        ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), list: Ok(anthropic) },
+        ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: Ok(openai) },
     ]
 }
 

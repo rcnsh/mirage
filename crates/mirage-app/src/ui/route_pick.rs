@@ -35,7 +35,7 @@ impl Route {
 
     pub fn offer(&self) -> Offer {
         match self {
-            Route::Api(provider) => Offer::Api(*provider),
+            Route::Api(provider) => Offer::Api(provider.clone()),
             Route::Endpoint(host) => Offer::Endpoint(host.clone()),
             Route::Client(client) => Offer::Client(*client),
         }
@@ -47,10 +47,10 @@ impl Route {
         if let Some(client) = Client::of(engine) {
             return Route::Client(client);
         }
-        if let Some((host, _)) = names::endpoint(model) {
-            return Route::Endpoint(host);
+        match names::resolve(model).map_or(Provider::Anthropic, |(provider, _)| provider) {
+            Provider::Endpoint(host) => Route::Endpoint(host),
+            provider => Route::Api(provider),
         }
-        Route::Api(names::resolve(model).map_or(Provider::Anthropic, |(provider, _)| provider))
     }
 
     fn id(&self) -> String {
@@ -86,8 +86,8 @@ pub fn unusable(s: &State, route: &Route) -> Option<String> {
         _ => None,
     };
     match route {
-        Route::Api(provider) => s.models.providers().iter().find(|p| p.provider == *provider && p.endpoint.is_none()).and_then(no_credentials),
-        Route::Endpoint(host) => s.models.providers().iter().find(|p| p.endpoint.as_deref() == Some(host.as_str())).and_then(no_credentials),
+        Route::Api(provider) => s.models.providers().iter().find(|p| p.provider == *provider).and_then(no_credentials),
+        Route::Endpoint(host) => s.models.providers().iter().find(|p| p.provider.host() == Some(host.as_str())).and_then(no_credentials),
         Route::Client(client) => match s.clients.usable(*client) {
             Some(Ok(SignIn::Out)) => Some(ui::sentence(&client.signed_out())),
             Some(Err(why)) => Some(format!("{} can't run here: {why}", client.label())),

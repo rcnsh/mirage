@@ -150,7 +150,7 @@ pub fn table(model: &str) -> Option<Levels> {
     match provider {
         Provider::Anthropic => claude(&id),
         Provider::OpenAi => gpt(&id),
-        Provider::Endpoint => None,
+        Provider::Endpoint(_) => None,
     }
 }
 
@@ -199,7 +199,7 @@ impl Request {
     pub fn with_reasoning(mut self, level: Option<&str>) -> Request {
         let Some(level) = level else { return self };
         match self.speaks() {
-            Provider::Anthropic | Provider::Endpoint => {
+            Provider::Anthropic | Provider::Endpoint(_) => {
                 self.extra.insert("output_config".into(), json!({"effort": level}));
             }
             Provider::OpenAi => {
@@ -215,7 +215,7 @@ impl Request {
     /// The level [`Request::with_reasoning`] put in this request, for a route that carries it another way.
     pub fn reasoning_level(&self) -> Option<&str> {
         let effort = match self.speaks() {
-            Provider::Anthropic | Provider::Endpoint => self.extra.get("output_config"),
+            Provider::Anthropic | Provider::Endpoint(_) => self.extra.get("output_config"),
             Provider::OpenAi => self.extra.get("reasoning"),
         };
         effort.and_then(|e| e.get("effort")).and_then(Value::as_str)

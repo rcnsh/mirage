@@ -81,7 +81,7 @@ impl ModelCalls {
 }
 
 /// The error names the key to add. Asked again each time a key or the environment changes.
-pub type Models = Arc<dyn Fn(Provider, Option<&str>, &HashMap<String, String>) -> Result<ModelCalls, String> + Send + Sync>;
+pub type Models = Arc<dyn Fn(&Provider, Option<&str>, &HashMap<String, String>) -> Result<ModelCalls, String> + Send + Sync>;
 
 /// A custom endpoint's calls, with the key it sends: its default, or none where it has no keys. Asked again
 /// each time the keys file changes.
@@ -223,12 +223,12 @@ impl Outside {
     }
 }
 
-fn client_for(provider: Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
+fn client_for(provider: &Provider, key: Option<&str>, env: &HashMap<String, String>) -> Result<ApiClient, String> {
     let var = |name: &str| env.get(name).cloned();
     match credentials::client(provider, key, &var) {
         Ok(ProviderClient::Anthropic(client)) => Ok(ApiClient::Anthropic(client)),
         Ok(ProviderClient::OpenAi(client)) => Ok(ApiClient::OpenAi(client)),
-        Err(e) if key.is_none() && provider != Provider::Endpoint && !credentials::in_environment(provider, &var) => {
+        Err(e) if key.is_none() && provider.host().is_none() && !credentials::in_environment(provider, &var) => {
             Err(format!("{e}, or save an {} in Settings › Accounts", model_key(provider).kind.title()))
         }
         Err(e) => Err(e.to_string()),
@@ -258,25 +258,25 @@ mod tests {
         let shell = env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9999"), ("ANTHROPIC_AUTH_TOKEN", "tok"), ("OPENAI_BASE_URL", "http://127.0.0.1:4000/v1"), ("OPENAI_API_KEY", "sk-shell")]);
         let key = |k: &str| Auth::ApiKey(k.to_owned());
         let bearer = |k: &str| Auth::Bearer(k.to_owned());
-        assert_eq!(made(client_for(Provider::Anthropic, Some(" sk-ant-test "), &shell)), (API_URL.to_owned(), key("sk-ant-test"), "your Anthropic API key".to_owned()));
-        assert_eq!(made(client_for(Provider::Anthropic, None, &shell)), ("http://127.0.0.1:9999".to_owned(), bearer("tok"), "127.0.0.1:9999".to_owned()));
-        assert_eq!(made(client_for(Provider::OpenAi, Some("sk-test"), &shell)), (openai::API_URL.to_owned(), bearer("sk-test"), "your OpenAI API key".to_owned()), "a saved key goes to OpenAI's API");
-        assert_eq!(made(client_for(Provider::OpenAi, None, &shell)), ("http://127.0.0.1:4000/v1".to_owned(), bearer("sk-shell"), "127.0.0.1:4000/v1".to_owned()));
+        assert_eq!(made(client_for(&Provider::Anthropic, Some(" sk-ant-test "), &shell)), (API_URL.to_owned(), key("sk-ant-test"), "your Anthropic API key".to_owned()));
+        assert_eq!(made(client_for(&Provider::Anthropic, None, &shell)), ("http://127.0.0.1:9999".to_owned(), bearer("tok"), "127.0.0.1:9999".to_owned()));
+        assert_eq!(made(client_for(&Provider::OpenAi, Some("sk-test"), &shell)), (openai::API_URL.to_owned(), bearer("sk-test"), "your OpenAI API key".to_owned()), "a saved key goes to OpenAI's API");
+        assert_eq!(made(client_for(&Provider::OpenAi, None, &shell)), ("http://127.0.0.1:4000/v1".to_owned(), bearer("sk-shell"), "127.0.0.1:4000/v1".to_owned()));
         let api = env(&[("ANTHROPIC_AUTH_TOKEN", "tok"), ("OPENAI_API_KEY", "sk-shell")]);
-        assert_eq!(made(client_for(Provider::Anthropic, None, &api)).2, "your Claude subscription");
-        assert_eq!(made(client_for(Provider::OpenAi, None, &api)), (openai::API_URL.to_owned(), bearer("sk-shell"), "your OpenAI API key".to_owned()));
-        assert_eq!(made(client_for(Provider::OpenAi, Some("  "), &shell)).0, "http://127.0.0.1:4000/v1");
+        assert_eq!(made(client_for(&Provider::Anthropic, None, &api)).2, "your Claude subscription");
+        assert_eq!(made(client_for(&Provider::OpenAi, None, &api)), (openai::API_URL.to_owned(), bearer("sk-shell"), "your OpenAI API key".to_owned()));
+        assert_eq!(made(client_for(&Provider::OpenAi, Some("  "), &shell)).0, "http://127.0.0.1:4000/v1");
     }
 
     #[test]
     fn a_provider_without_credentials_says_which_key_to_add() {
         let only_claude = env(&[("ANTHROPIC_API_KEY", "sk-ant-shell")]);
-        assert_eq!(made(client_for(Provider::Anthropic, None, &only_claude)).1, Auth::ApiKey("sk-ant-shell".into()), "Anthropic's own key");
-        assert_eq!(client_for(Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts"));
+        assert_eq!(made(client_for(&Provider::Anthropic, None, &only_claude)).1, Auth::ApiKey("sk-ant-shell".into()), "Anthropic's own key");
+        assert_eq!(client_for(&Provider::OpenAi, None, &only_claude).err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts"));
         let only_gpt = env(&[("OPENAI_API_KEY", "sk-shell")]);
-        assert_eq!(made(client_for(Provider::OpenAi, None, &only_gpt)).1, Auth::Bearer("sk-shell".into()), "OpenAI's own key");
+        assert_eq!(made(client_for(&Provider::OpenAi, None, &only_gpt)).1, Auth::Bearer("sk-shell".into()), "OpenAI's own key");
         assert_eq!(
-            client_for(Provider::Anthropic, None, &only_gpt).err().as_deref(),
+            client_for(&Provider::Anthropic, None, &only_gpt).err().as_deref(),
             Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Settings › Accounts")
         );
     }

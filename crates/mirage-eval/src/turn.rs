@@ -60,15 +60,15 @@ pub enum TurnFailure {
 pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMessage], mut browser: Browser, config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
     let Subject { model, name: model_name, profile, reasoning, route } = subject;
     let mut request = Request::for_route(model_name, route).with_reasoning(reasoning);
-    let provider = request.speaks();
-    let (system, messages) = api_messages(history, provider);
+    let provider = request.speaks().clone();
+    let (system, messages) = api_messages(history, &provider);
     request.system = system;
     request.messages = messages;
     // The API id, as a reply names its model; its maker's, where the request is written for its maker.
     let model_id = request.identity.as_ref().map_or_else(|| request.model.clone(), |identity| identity.id.clone());
     let model_id = model_id.as_str();
     browser.continue_from(web_run_calls(history));
-    let tools = Guarded { tools: WebTools::for_model(provider, model_id, profile, world, browser), panic: Mutex::default() };
+    let tools = Guarded { tools: WebTools::for_model(&provider, model_id, profile, world, browser), panic: Mutex::default() };
     let request = request.with_tools(tools.tools.definitions());
     let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
 
@@ -82,7 +82,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
             Role::Assistant => match recorder.replies.lock().unwrap_or_else(PoisonError::into_inner).get(recorded) {
                 Some((reply, time)) => {
                     recorded += 1;
-                    let assistant = assistant_message(reply, provider, true);
+                    let assistant = assistant_message(reply, &provider, true);
                     for call in assistant.tool_calls.iter().flatten() {
                         calls.insert(call.id.clone(), call.function.clone());
                     }

@@ -45,18 +45,24 @@ impl Current {
         let selection = keys.selection();
         let var = |name: &str| env.get(name).cloned();
         // A keys file that can't say which key is the reason a provider has no client, not a missing key.
-        let made = |provider| match credentials::pick(provider, &selection, &var) {
+        let made = |provider: &Provider| match credentials::pick(provider, &selection, &var) {
             Ok(Pick::File(saved)) => models(provider, Some(&saved.key), env),
             Ok(_) => models(provider, None, env),
             Err(unclear) => models(provider, None, env).map_err(|_| unclear),
         };
-        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL.into_iter().map(|provider| (provider, made(provider))).collect();
+        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL
+            .into_iter()
+            .map(|provider| {
+                let calls = made(&provider);
+                (provider, calls)
+            })
+            .collect();
         let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
-            Ok(calls) => router.with(*provider, calls.model.clone()),
+            Ok(calls) => router.with(provider.clone(), calls.model.clone()),
             // No client: every call for the provider fails this way, a pinned copy's too.
             Err(why) => {
                 let why = why.clone();
-                router.lazy(*provider, move || Err(why.clone()))
+                router.lazy(provider.clone(), move || Err(why.clone()))
             }
         });
         let made = |api: Option<Api>| -> Vec<(String, String, Result<ModelCalls, String>)> {
@@ -91,27 +97,25 @@ pub struct ProviderModels {
     pub provider: Provider,
     /// Whose credentials listed them; empty when there are none. An endpoint's label or host.
     pub source: String,
-    /// The endpoint's host, for an endpoint's list.
-    pub endpoint: Option<String>,
     pub list: Result<ModelList, NoList>,
 }
 
 impl ProviderModels {
     pub fn of(client: Client, list: Result<ModelList, NoList>) -> ProviderModels {
-        ProviderModels { provider: client.provider(), source: client.label().to_owned(), endpoint: None, list }
+        ProviderModels { provider: client.provider(), source: client.label().to_owned(), list }
     }
 
     /// What a picker calls whose models these are: the provider, or the endpoint by its label.
     pub fn name(&self) -> &str {
-        match self.endpoint {
-            Some(_) => &self.source,
-            None => self.provider.label(),
+        match self.provider {
+            Provider::Endpoint(_) => &self.source,
+            _ => self.provider.label(),
         }
     }
 
     /// Unique among a picker's lists.
     pub fn key(&self) -> &str {
-        self.endpoint.as_deref().unwrap_or(self.provider.as_str())
+        self.provider.host().unwrap_or(self.provider.as_str())
     }
 
     pub fn client(&self) -> Option<Client> {
@@ -165,8 +169,8 @@ impl SettingsModel {
         self.current().speaking.get(&api).and_then(|router| router.endpoint(host).err())
     }
 
-    pub fn unavailable(&self, provider: Provider) -> Option<String> {
-        self.current().calls.into_iter().find(|(p, _)| *p == provider).and_then(|(_, calls)| calls.err())
+    pub fn unavailable(&self, provider: &Provider) -> Option<String> {
+        self.current().calls.into_iter().find(|(p, _)| p == provider).and_then(|(_, calls)| calls.err())
     }
 
     /// Why the endpoint at `host` can't be called: not in the keys file, or its keys name no default.
@@ -181,11 +185,11 @@ impl SettingsModel {
     /// are. The providers come first, then the endpoints in host order.
     pub async fn list(&self) -> Vec<ProviderModels> {
         let current = self.current();
-        let providers = current.calls.into_iter().map(|(provider, calls)| (provider, None, String::new(), calls));
-        let endpoints = current.endpoints.into_iter().map(|(host, shown, calls)| (Provider::Endpoint, Some(host), shown, calls));
+        let providers = current.calls.into_iter().map(|(provider, calls)| (provider, String::new(), calls));
+        let endpoints = current.endpoints.into_iter().map(|(host, shown, calls)| (Provider::Endpoint(host), shown, calls));
         let asked: Vec<_> = providers
             .chain(endpoints)
-            .map(|(provider, endpoint, shown, calls)| {
+            .map(|(provider, shown, calls)| {
                 let task = tokio::spawn(async move {
                     match calls {
                         Err(why) => (shown, Err(NoList::NoCredentials(why))),
@@ -193,13 +197,13 @@ impl SettingsModel {
                         Ok(ModelCalls { client: Some(client), .. }) => (client.source(), client.list_models().await.map_err(|e| NoList::Failed(e.to_string()))),
                     }
                 });
-                (provider, endpoint, task)
+                (provider, task)
             })
             .collect();
         let mut lists = Vec::with_capacity(asked.len());
-        for (provider, endpoint, task) in asked {
+        for (provider, task) in asked {
             let (source, list) = task.await.unwrap_or_else(|e| (String::new(), Err(NoList::Failed(format!("listing stopped: {e}")))));
-            lists.push(ProviderModels { provider, source, endpoint, list });
+            lists.push(ProviderModels { provider, source, list });
         }
         lists
     }

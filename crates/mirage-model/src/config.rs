@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use crate::names::{Provider, binds_thinking, endpoint, has_reasoning_options, resolve};
+use crate::names::{Provider, binds_thinking, has_reasoning_options, resolve};
 use crate::types::{Content, ContentBlock, Message, Request, System, Tool, ToolChoice};
 
 /// Inspect's `max_tokens` for Claude models when the config sets none (`ANTHROPIC_MAX_TOKENS`).
@@ -19,9 +19,8 @@ impl Request {
     /// endpoint's model gets the Messages API's one required setting and nothing that names a provider's
     /// feature, since the endpoint may serve any model behind either API.
     pub fn for_model(model: &str) -> Request {
-        let host = endpoint(model).map(|(host, _)| host);
         let (provider, model) = resolve(model).unwrap_or_else(|_| (Provider::Anthropic, model.to_owned()));
-        let mut request = Request { provider, endpoint: host, ..Request::default() };
+        let mut request = Request { provider: provider.clone(), ..Request::default() };
         match provider {
             Provider::Anthropic => {
                 request.max_tokens = DEFAULT_MAX_TOKENS;
@@ -31,7 +30,7 @@ impl Request {
                     request.betas.push(THINKING_BINDING_BETA.to_owned());
                 }
             }
-            Provider::Endpoint => request.max_tokens = DEFAULT_MAX_TOKENS,
+            Provider::Endpoint(_) => request.max_tokens = DEFAULT_MAX_TOKENS,
             // The Responses fields have no place of their own in a Messages-shaped request, so they are its
             // `extra`, which the OpenAI client sends as it is.
             Provider::OpenAi => {
@@ -52,13 +51,13 @@ impl Request {
     pub fn for_route(model: &str, route: Option<&crate::Route>) -> Request {
         let plain = Request::for_model(model);
         let Some(identity) = route.and_then(crate::Route::makers) else { return plain };
-        Request { provider: plain.provider, endpoint: plain.endpoint, model: plain.model, identity: Some(identity.clone()), ..Request::for_model(&identity.name()) }
+        Request { provider: plain.provider, model: plain.model, identity: Some(identity.clone()), ..Request::for_model(&identity.name()) }
     }
 
     /// Whose API this request is written for: its model's maker where an endpoint carries the maker's settings,
     /// else its provider.
-    pub fn speaks(&self) -> Provider {
-        self.identity.as_ref().map_or(self.provider, |identity| identity.provider)
+    pub fn speaks(&self) -> &Provider {
+        self.identity.as_ref().map_or(&self.provider, |identity| &identity.provider)
     }
 
     /// The generation config this request sends, as a run's provenance records it: the body its provider's
@@ -66,7 +65,7 @@ impl Request {
     /// and `stream`.
     pub fn generation(&self) -> Value {
         let (mut body, conversation): (Value, &[&str]) = match self.speaks() {
-            Provider::Anthropic | Provider::Endpoint => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
+            Provider::Anthropic | Provider::Endpoint(_) => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
             Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools", "stream"]),
         };
         if let Some(map) = body.as_object_mut() {
@@ -104,7 +103,7 @@ impl Request {
     /// Only Anthropic's API takes the marks, so a request for another provider comes back without any.
     pub fn with_cache_breakpoints(&self) -> Request {
         let mut request = self.without_empty_system();
-        if request.speaks() != Provider::Anthropic {
+        if *request.speaks() != Provider::Anthropic {
             return request;
         }
         let system_marks = match &request.system {

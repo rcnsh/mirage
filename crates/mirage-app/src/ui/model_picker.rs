@@ -36,8 +36,8 @@ impl Offer {
     fn provider(&self) -> Option<Provider> {
         match self {
             Offer::Apis => None,
-            Offer::Api(provider) => Some(*provider),
-            Offer::Endpoint(_) => Some(Provider::Endpoint),
+            Offer::Api(provider) => Some(provider.clone()),
+            Offer::Endpoint(host) => Some(Provider::Endpoint(host.clone())),
             Offer::Client(client) => Some(client.provider()),
         }
     }
@@ -45,8 +45,8 @@ impl Offer {
     fn takes(&self, p: &ProviderModels) -> bool {
         match self {
             Offer::Apis => true,
-            Offer::Api(provider) => p.provider == *provider && p.endpoint.is_none(),
-            Offer::Endpoint(host) => p.endpoint.as_deref() == Some(host.as_str()),
+            Offer::Api(provider) => p.provider == *provider,
+            Offer::Endpoint(host) => p.provider.host() == Some(host.as_str()),
             Offer::Client(_) => false,
         }
     }
@@ -56,7 +56,7 @@ impl Offer {
             None => "sonnet-5-5 or gpt-6-luna",
             Some(Provider::Anthropic) => "sonnet-5-5",
             Some(Provider::OpenAi) => "gpt-6-luna",
-            Some(Provider::Endpoint) => "ai-gateway.vercel.sh/zai/glm-5.3",
+            Some(Provider::Endpoint(_)) => "ai-gateway.vercel.sh/zai/glm-5.3",
         }
     }
 }
@@ -144,7 +144,7 @@ impl Models {
     /// provider has no credentials when the engine goes on to get them from the shell.
     /// An endpoint's credentials are the keys file's alone, which the engine reloads its lists for.
     pub fn outdated(&self, uncredentialed: &[Provider]) -> bool {
-        self.providers().iter().filter(|p| p.endpoint.is_none()).any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
+        self.providers().iter().filter(|p| p.provider.host().is_none()).any(|p| matches!(p.list, Err(NoList::NoCredentials(_))) != uncredentialed.contains(&p.provider))
     }
 }
 
@@ -205,11 +205,9 @@ pub fn fit(lists: Lists, offer: &Offer, choice: &mut ModelChoice) {
         return;
     }
     let provider = names::resolve(model).ok().map(|(provider, _)| provider);
-    let host = names::endpoint(model).map(|(host, _)| host);
     // Another endpoint's model is never this endpoint's, typed or not: it would be sent to its own host.
-    let elsewhere = matches!(offer, Offer::Endpoint(on) if host.as_deref() != Some(on.as_str()));
-    if !elsewhere && offer.provider().is_none_or(|runs| Some(runs) == provider) {
-        let answered = lists.offered(offer).into_iter().any(|p| Some(p.provider) == provider && p.endpoint == host && p.list.is_ok());
+    if offer.provider().is_none_or(|runs| Some(&runs) == provider.as_ref()) {
+        let answered = lists.offered(offer).into_iter().any(|p| Some(&p.provider) == provider.as_ref() && p.list.is_ok());
         if choice.typed || !answered {
             return;
         }
@@ -259,7 +257,7 @@ fn model_label(m: &ModelInfo) -> String {
     match m.provider {
         Provider::Anthropic if m.display_name.trim().is_empty() => m.short().to_owned(),
         Provider::Anthropic => m.label().strip_prefix("Claude ").unwrap_or(m.label()).to_owned(),
-        Provider::OpenAi | Provider::Endpoint => m.label().to_owned(),
+        Provider::OpenAi | Provider::Endpoint(_) => m.label().to_owned(),
     }
 }
 
@@ -394,9 +392,9 @@ fn options(lists: Lists, offer: &Offer, current: &str, older: bool) -> (Vec<Sele
 }
 
 fn group(p: &ProviderModels) -> String {
-    match p.endpoint {
-        Some(_) => p.source.clone(),
-        None => format!("{} · {}", p.provider.label(), p.source),
+    match p.provider {
+        Provider::Endpoint(_) => p.source.clone(),
+        _ => format!("{} · {}", p.provider.label(), p.source),
     }
 }
 
@@ -419,11 +417,13 @@ impl Models {
     /// Why `slug`'s provider or endpoint can't be called, where the engine said so.
     fn uncallable(&self, slug: &str) -> Option<String> {
         let (provider, _) = names::resolve(slug).ok()?;
-        let host = names::endpoint(slug).map(|(host, _)| host);
-        if provider == Provider::Endpoint && !self.providers().iter().any(|p| p.endpoint == host) && self.list.is_some() {
-            return Some(format!("no endpoint for {} is in the keys file: add it in Settings › Accounts", host.unwrap_or_default()));
+        if let Some(host) = provider.host()
+            && !self.providers().iter().any(|p| p.provider == provider)
+            && self.list.is_some()
+        {
+            return Some(format!("no endpoint for {host} is in the keys file: add it in Settings › Accounts"));
         }
-        self.providers().iter().find(|p| p.provider == provider && p.endpoint == host).and_then(|p| match &p.list {
+        self.providers().iter().find(|p| p.provider == provider).and_then(|p| match &p.list {
             Err(NoList::NoCredentials(why)) => Some(why.clone()),
             _ => None,
         })
@@ -444,9 +444,9 @@ pub fn whose(models: &Models, offer: &Offer, slug: &str) -> String {
         Ok(named) => named,
         Err(e) => return e.to_string(),
     };
-    let is = match names::endpoint(slug) {
-        Some((host, _)) => {
-            let shown = models.providers().iter().find(|p| p.endpoint.as_deref() == Some(host.as_str())).map_or(host.as_str(), |p| p.source.as_str());
+    let is = match provider.host() {
+        Some(host) => {
+            let shown = models.providers().iter().find(|p| p.provider == provider).map_or(host, |p| p.source.as_str());
             format!("{slug} is {id} on {shown}")
         }
         None => format!("{slug} is {}'s {id}", provider.label()),
@@ -455,7 +455,7 @@ pub fn whose(models: &Models, offer: &Offer, slug: &str) -> String {
         Some(client) if client.provider() != provider => format!("{is}, and {} runs {} models only", client.label(), client.provider().label()),
         Some(_) => is,
         None => match models.uncallable(slug) {
-            Some(_) if provider == Provider::Endpoint => format!("{is}. To call it, add its endpoint in Settings › Accounts"),
+            Some(_) if provider.host().is_some() => format!("{is}. To call it, add its endpoint in Settings › Accounts"),
             Some(_) => format!("{is}. To call it, {ADD_KEY}"),
             None => is,
         },
@@ -538,8 +538,8 @@ mod tests {
 
     fn models(anthropic: Result<ModelList, NoList>, openai: Result<ModelList, NoList>) -> Models {
         let lists = vec![
-            ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), endpoint: None, list: anthropic },
-            ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), endpoint: None, list: openai },
+            ProviderModels { provider: Provider::Anthropic, source: "your Claude subscription".into(), list: anthropic },
+            ProviderModels { provider: Provider::OpenAi, source: "your OpenAI API key".into(), list: openai },
         ];
         Models { list: Some(Ok(lists)), ..Models::default() }
     }
@@ -732,7 +732,7 @@ mod tests {
         let glm = ModelInfo::new("zai/glm-5.3", "GLM 5.3", None).on("ai-gateway.vercel.sh");
         let mut m = models(Ok(claude()), Err(NoList::NotListed));
         let Some(Ok(lists)) = &mut m.list else { unreachable!() };
-        lists.push(ProviderModels { provider: Provider::Endpoint, source: "Vercel".into(), endpoint: Some("ai-gateway.vercel.sh".into()), list: Ok(ModelList::new(vec![glm.clone()])) });
+        lists.push(ProviderModels { provider: Provider::Endpoint("ai-gateway.vercel.sh".into()), source: "Vercel".into(), list: Ok(ModelList::new(vec![glm.clone()])) });
         assert_eq!(slug_of(&glm), "ai-gateway.vercel.sh/zai/glm-5.3");
         assert_eq!(m.find("ai-gateway.vercel.sh/zai/glm-5.3").map(|m| m.label()), Some("GLM 5.3"));
         assert!(m.find("localhost:8080/zai/glm-5.3").is_none(), "the same id on another host is another model");
@@ -749,7 +749,7 @@ mod tests {
         assert!(Lists::new(&m, &Clients::default()).find_in(&Offer::Api(Provider::Anthropic), "ai-gateway.vercel.sh/zai/glm-5.3").is_none());
         let Some(Ok(lists)) = &mut m.list else { unreachable!() };
         let qwen = ModelInfo::new("qwen3", "Qwen 3", None).on("localhost:8080");
-        lists.push(ProviderModels { provider: Provider::Endpoint, source: "Local".into(), endpoint: Some("localhost:8080".into()), list: Ok(ModelList::new(vec![qwen])) });
+        lists.push(ProviderModels { provider: Provider::Endpoint("localhost:8080".into()), source: "Local".into(), list: Ok(ModelList::new(vec![qwen])) });
         for typed in [false, true] {
             let mut choice = ModelChoice { typed, ..ModelChoice::new("ai-gateway.vercel.sh/zai/glm-5.3") };
             fit(Lists::new(&m, &Clients::default()), &Offer::Endpoint("localhost:8080".into()), &mut choice);

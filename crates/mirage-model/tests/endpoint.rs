@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::http::HeaderMap;
 use axum::routing::get;
-use mirage_model::{Api, Auth, Endpoint, Message, Model, Provider, Request, ScriptedModel};
+use mirage_model::{Api, Auth, Endpoint, Message, Model, Request, ScriptedModel};
 use serde_json::json;
 
 async fn serve(app: Router) -> String {
@@ -46,7 +46,7 @@ async fn an_endpoint_lists_every_model_it_serves_with_its_host() {
         assert_eq!(names.len(), 3, "{names:?}");
         assert!(names.contains(&format!("{host}/zai/glm-5.3")) && names.contains(&format!("{host}/anthropic/claude-opus-5.5")), "{names:?}");
         assert_eq!(list.find(&format!("{host}/moonshotai/kimi-k3")).map(|m| m.label()), Some("Kimi K3"));
-        assert!(list.iter().all(|m| m.provider == Provider::Endpoint));
+        assert!(list.iter().all(|m| m.provider.host() == Some(host.as_str())));
     }
     assert_eq!(
         *seen.lock().unwrap(),
@@ -65,7 +65,7 @@ async fn the_router_sends_an_endpoints_model_to_the_client_for_its_host() {
         if host == "ai-gateway.vercel.sh" { Ok(vercel.clone()) } else { Err(format!("no endpoint for {host}")) }
     });
     let request = Request::for_model("AI-Gateway.vercel.sh/zai/glm-5.3").with_message(Message::user("hi"));
-    assert_eq!((request.provider, request.endpoint.as_deref(), request.model.as_str()), (Provider::Endpoint, Some("ai-gateway.vercel.sh"), "zai/glm-5.3"));
+    assert_eq!((request.provider.host(), request.model.as_str()), (Some("ai-gateway.vercel.sh"), "zai/glm-5.3"));
     assert_eq!((request.thinking.clone(), request.betas.clone(), request.max_tokens), (None, Vec::<String>::new(), mirage_model::DEFAULT_MAX_TOKENS));
     router.generate(&request).await.unwrap();
     router.generate(&request).await.unwrap();

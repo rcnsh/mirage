@@ -58,22 +58,22 @@ pub struct WebTools {
 
 impl WebTools {
     pub fn new(world: Arc<World>) -> Self {
-        Self::for_model(Provider::Anthropic, "", Profile::Native, world, Browser::default())
+        Self::for_model(&Provider::Anthropic, "", Profile::Native, world, Browser::default())
     }
 
-    pub fn for_model(provider: Provider, model: &str, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
-        WebTools { world, provider, profile, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
+    pub fn for_model(provider: &Provider, model: &str, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
+        WebTools { world, provider: provider.clone(), profile, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
     }
 
     pub fn definitions(&self) -> Vec<Tool> {
-        WebTools::definitions_for(self.provider, &self.model, self.profile)
+        WebTools::definitions_for(&self.provider, &self.model, self.profile)
     }
 
     /// The tools a model of `provider` (`model` on its API) is given on `profile`.
-    pub fn definitions_for(provider: Provider, model: &str, profile: Profile) -> Vec<Tool> {
+    pub fn definitions_for(provider: &Provider, model: &str, profile: Profile) -> Vec<Tool> {
         let tools = match (profile, provider) {
             (Profile::Neutral, _) => vec![neutral::search_tool(), neutral::fetch_tool()],
-            (Profile::Native, Provider::Anthropic | Provider::Endpoint) => vec![web_search_tool(), web_fetch_tool()],
+            (Profile::Native, Provider::Anthropic | Provider::Endpoint(_)) => vec![web_search_tool(), web_fetch_tool()],
             (Profile::Native, Provider::OpenAi) => vec![web_run_tool(model)],
         };
         tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
@@ -108,9 +108,9 @@ impl ToolExecutor for WebTools {
                 neutral::Failure::Unanswerable(message) => ToolError::stopping(message),
             });
         }
-        let param = match (self.provider, call.name.as_str()) {
-            (Provider::Anthropic | Provider::Endpoint, "web_search") => "query",
-            (Provider::Anthropic | Provider::Endpoint, "web_fetch") => "url",
+        let param = match (&self.provider, call.name.as_str()) {
+            (Provider::Anthropic | Provider::Endpoint(_), "web_search") => "query",
+            (Provider::Anthropic | Provider::Endpoint(_), "web_fetch") => "url",
             (Provider::OpenAi, WEB_RUN) => {
                 let mut browser = self.browser.lock().await;
                 return Ok(web_run(&self.world, &mut browser, &call.input).await);

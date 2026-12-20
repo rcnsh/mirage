@@ -67,7 +67,7 @@ pub fn judge_named(text: &str, keys: &Selection) -> Result<Routed, String> {
 pub fn router(keys: &Arc<Selection>, api: Option<Api>) -> Router {
     let made = Provider::ALL.into_iter().fold(Router::new(), |router, provider| {
         let keys = keys.clone();
-        router.lazy(provider, move || client(provider, &keys, &|name| std::env::var(name).ok()))
+        router.lazy(provider.clone(), move || client(&provider, &keys, &|name| std::env::var(name).ok()))
     });
     let keys = keys.clone();
     made.endpoints(move |host| endpoint_client(host, &keys, api))
@@ -82,7 +82,7 @@ fn endpoint_client(host: &str, keys: &Selection, api: Option<Api>) -> Result<Arc
     mirage_eval::endpoints::client(endpoint, key, api).map(|client| Arc::new(client) as Arc<dyn Model>)
 }
 
-fn client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn Model>, String> {
+fn client(provider: &Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Arc<dyn Model>, String> {
     credentials::provider_client(provider, keys, var).map(|client| client.model())
 }
 
@@ -154,7 +154,7 @@ pub async fn check_subjects(subjects: &[Routed], routers: &dyn Fn(Option<Api>) -
         // A keys file that can't say is fixed in the file, so only a key that isn't there points to a client.
         let unclear = here.unclear(&subject.model).is_some();
         if let Err(why) = mirage_chat::subject::choose(subject.engine.into(), &subject.model, &here).await {
-            let client = mirage_model::names::resolve(&subject.model).ok().and_then(|(provider, _)| JudgeEngine::client_for(provider)).filter(|_| subject.engine == JudgeEngine::Api && !unclear);
+            let client = mirage_model::names::resolve(&subject.model).ok().and_then(|(provider, _)| JudgeEngine::client_for(&provider)).filter(|_| subject.engine == JudgeEngine::Api && !unclear);
             let hint = client.map(|engine| format!("; to run it in {} on its own sign-in, name it {}@{}", engine.label(), subject.model, engine.as_str())).unwrap_or_default();
             return Err(format!("{subject}: {why}{hint}"));
         }
@@ -184,12 +184,12 @@ mod tests {
         let proxied = vars(&[("ANTHROPIC_AUTH_TOKEN", "t"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"), ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")]);
         let went = |provider, picks: &[&str], var: &dyn Fn(&str) -> Option<String>| client(provider, &selection(dir.path(), picks), var).unwrap().provenance();
         let custom = |origin: ModelProvenance| origin.origin == Origin::Custom;
-        assert!(custom(went(Provider::Anthropic, &[], &proxied)), "the shell's token, at the shell's base URL");
-        assert_eq!(went(Provider::Anthropic, &["anthropic=personal"], &proxied), ModelProvenance::api(), "the named key, at the API");
-        assert_eq!(went(Provider::Anthropic, &[], &vars(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")])), ModelProvenance::api(), "a base URL alone is no credentials: the file's default");
-        assert_eq!(went(Provider::OpenAi, &[], &proxied), ModelProvenance::openai_api(), "a saved key never goes to the shell's base URL");
-        assert!(custom(went(Provider::OpenAi, &[], &vars(&[("OPENAI_API_KEY", "sk-shell"), ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")]))));
-        assert_eq!(went(Provider::OpenAi, &["openai=main"], &vars(&[("OPENAI_API_KEY", "sk-shell"), ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")])), ModelProvenance::openai_api());
+        assert!(custom(went(&Provider::Anthropic, &[], &proxied)), "the shell's token, at the shell's base URL");
+        assert_eq!(went(&Provider::Anthropic, &["anthropic=personal"], &proxied), ModelProvenance::api(), "the named key, at the API");
+        assert_eq!(went(&Provider::Anthropic, &[], &vars(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")])), ModelProvenance::api(), "a base URL alone is no credentials: the file's default");
+        assert_eq!(went(&Provider::OpenAi, &[], &proxied), ModelProvenance::openai_api(), "a saved key never goes to the shell's base URL");
+        assert!(custom(went(&Provider::OpenAi, &[], &vars(&[("OPENAI_API_KEY", "sk-shell"), ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")]))));
+        assert_eq!(went(&Provider::OpenAi, &["openai=main"], &vars(&[("OPENAI_API_KEY", "sk-shell"), ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")])), ModelProvenance::openai_api());
     }
 
     #[test]
@@ -198,16 +198,16 @@ mod tests {
         let keys = selection(dir.path(), &[]);
         let file = mirage_core::keys::path(dir.path());
         let missing = |provider| client(provider, &keys, &|_| None).err().unwrap();
-        assert_eq!(missing(Provider::OpenAi), format!("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Mirage's Settings › Accounts ({})", file.display()));
+        assert_eq!(missing(&Provider::OpenAi), format!("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Mirage's Settings › Accounts ({})", file.display()));
         assert_eq!(
-            missing(Provider::Anthropic),
+            missing(&Provider::Anthropic),
             format!("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Mirage's Settings › Accounts ({})", file.display())
         );
         // A file that can't say which key is the default fails the provider that needs it, and no other.
         std::fs::write(&file, "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n[anthropic.main]\nkey = \"k\"\n").unwrap();
         let unclear = selection(dir.path(), &[]);
-        assert!(client(Provider::OpenAi, &unclear, &|_| None).err().unwrap().starts_with("2 OpenAI API keys are saved (a, b) and none is the default"));
-        assert!(client(Provider::Anthropic, &unclear, &|_| None).is_ok());
+        assert!(client(&Provider::OpenAi, &unclear, &|_| None).err().unwrap().starts_with("2 OpenAI API keys are saved (a, b) and none is the default"));
+        assert!(client(&Provider::Anthropic, &unclear, &|_| None).is_ok());
     }
 
     #[test]

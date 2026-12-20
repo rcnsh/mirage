@@ -5,14 +5,15 @@
 pub const API_URL: &str = "https://api.anthropic.com";
 
 /// Whose API a model is called through.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Provider {
     #[default]
     Anthropic,
     OpenAi,
-    /// A custom endpoint in the keys file, named by its host in the model's name. Its requests are written as
-    /// Anthropic's and its models get Anthropic's web tools, whichever API the endpoint is spoken to in.
-    Endpoint,
+    /// A custom endpoint in the keys file at this host (in lowercase), named by its host in the model's name.
+    /// Its requests are written as Anthropic's and its models get Anthropic's web tools, whichever API the
+    /// endpoint is spoken to in.
+    Endpoint(String),
 }
 
 impl Provider {
@@ -21,27 +22,35 @@ impl Provider {
 
     /// The prefix Inspect names the provider's models with: `anthropic`, `openai`. An endpoint's models are
     /// named by their host.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Provider::Anthropic => "anthropic",
             Provider::OpenAi => "openai",
-            Provider::Endpoint => "endpoint",
+            Provider::Endpoint(_) => "endpoint",
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Provider::Anthropic => "Anthropic",
             Provider::OpenAi => "OpenAI",
-            Provider::Endpoint => "a custom endpoint",
+            Provider::Endpoint(_) => "a custom endpoint",
         }
     }
 
-    pub fn no_credentials(self) -> &'static str {
+    pub fn no_credentials(&self) -> &'static str {
         match self {
             Provider::Anthropic => "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN",
             Provider::OpenAi => "no OpenAI credentials: set OPENAI_API_KEY",
-            Provider::Endpoint => "no custom endpoints: add one to the keys file",
+            Provider::Endpoint(_) => "no custom endpoints: add one to the keys file",
+        }
+    }
+
+    /// The endpoint's host, for an endpoint.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Provider::Endpoint(host) => Some(host),
+            _ => None,
         }
     }
 }
@@ -84,8 +93,8 @@ fn is_openai(bare: &str) -> bool {
 /// with are read in any case (`OpenAI/gpt-5`, `Claude-Haiku-5-5`); the id is kept as written.
 pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
     let name = name.trim();
-    if let Some((_, id)) = endpoint(name) {
-        return Ok((Provider::Endpoint, id.to_owned()));
+    if let Some((host, id)) = endpoint(name) {
+        return Ok((Provider::Endpoint(host), id.to_owned()));
     }
     let provider = name.split_once('/').map(|(provider, id)| (provider.to_ascii_lowercase(), id.trim()));
     match provider.as_ref().map(|(provider, id)| (provider.as_str(), *id)) {
@@ -250,7 +259,11 @@ mod tests {
         }
         assert_eq!(
             on("AI-Gateway.vercel.sh/zai/glm-5.3"),
-            (Ok((Provider::Endpoint, "zai/glm-5.3".to_owned())), Some(("ai-gateway.vercel.sh".to_owned(), "zai/glm-5.3")), "ai-gateway.vercel.sh/zai/glm-5.3".to_owned())
+            (
+                Ok((Provider::Endpoint("ai-gateway.vercel.sh".to_owned()), "zai/glm-5.3".to_owned())),
+                Some(("ai-gateway.vercel.sh".to_owned(), "zai/glm-5.3")),
+                "ai-gateway.vercel.sh/zai/glm-5.3".to_owned()
+            )
         );
         assert_eq!(on("localhost:8080/qwen3").1, Some(("localhost:8080".to_owned(), "qwen3")));
         assert_eq!(on("localhost/qwen3").1, Some(("localhost".to_owned(), "qwen3")));
@@ -259,7 +272,7 @@ mod tests {
         // Bare names with dots and an OpenAI fine-tune's colons have no host before a slash.
         for name in ["claude-haiku-4.5", "gpt-5.5-pro", "ft:gpt-4.1-mini:acme::abc123", "openai/gpt-5.5", "anthropic/claude-4.5"] {
             assert_eq!(endpoint(name), None, "{name}");
-            assert_ne!(resolve(name).unwrap().0, Provider::Endpoint, "{name}");
+            assert_eq!(resolve(name).unwrap().0.host(), None, "{name}");
         }
     }
 

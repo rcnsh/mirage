@@ -15,9 +15,6 @@ pub struct ModelInfo {
     /// Whose model it is. No list says, so each client's does: Anthropic's unless [`of`](Self::of) says otherwise.
     #[serde(skip)]
     pub provider: Provider,
-    /// The host of the endpoint that listed it, for an endpoint's model.
-    #[serde(skip)]
-    pub endpoint: Option<String>,
     #[serde(default)]
     pub display_name: String,
     /// RFC 3339; a proxy may leave it out.
@@ -51,7 +48,6 @@ impl ModelInfo {
         ModelInfo {
             id: id.into(),
             provider: Provider::Anthropic,
-            endpoint: None,
             display_name: display_name.into(),
             created_at: created_at.map(Into::into),
             line: None,
@@ -78,16 +74,15 @@ impl ModelInfo {
 
     /// An endpoint's model, listed by the endpoint at `host`.
     pub fn on(mut self, host: &str) -> ModelInfo {
-        self.provider = Provider::Endpoint;
-        self.endpoint = Some(host.to_ascii_lowercase());
+        self.provider = Provider::Endpoint(host.to_ascii_lowercase());
         self
     }
 
     /// Its name as `mirage run -m` takes it, whole: `anthropic/claude-opus-5-5`, `openai/gpt-6-luna`,
     /// `ai-gateway.vercel.sh/zai/glm-5.3`.
     pub fn name(&self) -> String {
-        match (&self.endpoint, self.provider) {
-            (Some(host), Provider::Endpoint) => format!("{host}/{}", self.id),
+        match &self.provider {
+            Provider::Endpoint(host) => format!("{host}/{}", self.id),
             _ => format!("{}/{}", self.provider.as_str(), self.id),
         }
     }
@@ -105,7 +100,7 @@ impl ModelInfo {
     pub fn short(&self) -> &str {
         match self.provider {
             Provider::Anthropic => self.id.strip_prefix("claude-").unwrap_or(&self.id),
-            Provider::OpenAi | Provider::Endpoint => &self.id,
+            Provider::OpenAi | Provider::Endpoint(_) => &self.id,
         }
     }
 
@@ -128,7 +123,7 @@ impl ModelInfo {
             Provider::OpenAi => gpt(&self.id),
             // An aggregator's ids name their maker first (`zai/glm-5.3`, `anthropic/claude-opus-5.5`), and a
             // Claude or GPT model after it has its own family.
-            Provider::Endpoint => {
+            Provider::Endpoint(_) => {
                 let id = self.id.rsplit('/').next().unwrap_or(&self.id);
                 if id.starts_with("gpt-") { gpt(id) } else { claude(id) }
             }
@@ -160,10 +155,10 @@ impl ModelList {
         let mut list = ModelList::default();
         let mut seen = Vec::new();
         for m in models {
-            if list.iter().any(|kept| kept.id == m.id && kept.provider == m.provider && kept.endpoint == m.endpoint) {
+            if list.iter().any(|kept| kept.id == m.id && kept.provider == m.provider) {
                 continue;
             }
-            let family = (m.provider, m.family());
+            let family = (m.provider.clone(), m.family());
             if seen.contains(&family) {
                 list.older.push(m);
             } else {
@@ -188,8 +183,7 @@ impl ModelList {
 
     pub fn find(&self, name: &str) -> Option<&ModelInfo> {
         let (provider, id) = crate::names::resolve(name).ok()?;
-        let host = crate::names::endpoint(name).map(|(host, _)| host);
-        self.iter().find(|m| m.provider == provider && m.id == id && m.endpoint == host)
+        self.iter().find(|m| m.provider == provider && m.id == id)
     }
 }
 

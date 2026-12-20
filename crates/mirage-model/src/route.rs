@@ -24,7 +24,7 @@ impl Identity {
     pub fn api(&self) -> Api {
         match self.provider {
             Provider::OpenAi => Api::Responses,
-            Provider::Anthropic | Provider::Endpoint => Api::Messages,
+            Provider::Anthropic | Provider::Endpoint(_) => Api::Messages,
         }
     }
 }
@@ -45,7 +45,7 @@ pub fn identify(id: &str, owned_by: Option<&str>) -> Option<Identity> {
         _ => return None,
     };
     let identity = Identity { provider, id: model };
-    matches!(resolve(&identity.name()), Ok((p, id)) if p == provider && id == identity.id).then_some(identity)
+    matches!(resolve(&identity.name()), Ok((p, id)) if p == identity.provider && id == identity.id).then_some(identity)
 }
 
 /// The model an endpoint's model's id names (`ai-gateway.vercel.sh/anthropic/claude-sonnet-5.5`), as its name
@@ -84,10 +84,10 @@ mod tests {
     #[test]
     fn a_makers_id_is_read_by_its_spelling_rule_alone() {
         let claude = identify("anthropic/claude-sonnet-5.5", Some("anthropic")).unwrap();
-        assert_eq!((claude.provider, claude.id.as_str(), claude.name().as_str()), (Provider::Anthropic, "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"));
+        assert_eq!((&claude.provider, claude.id.as_str(), claude.name().as_str()), (&Provider::Anthropic, "claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"));
         assert_eq!(claude.api(), Api::Messages);
         let gpt = identify("openai/gpt-6.3-astra", None).unwrap();
-        assert_eq!((gpt.provider, gpt.id.as_str(), gpt.api()), (Provider::OpenAi, "gpt-6.3-astra", Api::Responses), "GPT's dots are its own");
+        assert_eq!((&gpt.provider, gpt.id.as_str(), gpt.api()), (&Provider::OpenAi, "gpt-6.3-astra", Api::Responses), "GPT's dots are its own");
         for unknown in ["zai/glm-5.3", "claude-sonnet-5-5", "anthropic/sonnet", "openai/o3", "anthropic/claude-x/y", "meta/llama-4"] {
             assert_eq!(identify(unknown, None), None, "{unknown}");
         }

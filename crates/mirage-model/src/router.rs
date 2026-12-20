@@ -78,21 +78,21 @@ impl Router {
     pub fn endpoint(&self, host: &str) -> Result<Arc<dyn Model>, String> {
         match &self.endpoints {
             Some(endpoints) => endpoints.client(&host.to_ascii_lowercase()),
-            None => Err(format!("{host}: {}", Provider::Endpoint.no_credentials())),
+            None => Err(format!("{host}: {}", Provider::Endpoint(host.to_owned()).no_credentials())),
         }
     }
 
     /// The client `model` (a name in any form [`crate::names`] takes) goes to.
     pub fn client_for(&self, model: &str) -> Result<Arc<dyn Model>, String> {
-        if let Some((host, _)) = endpoint(model) {
-            return self.endpoint(&host);
-        }
         let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
-        self.client(provider)
+        self.client(&provider)
     }
 
-    pub fn client(&self, provider: Provider) -> Result<Arc<dyn Model>, String> {
-        match self.clients.get(&provider) {
+    pub fn client(&self, provider: &Provider) -> Result<Arc<dyn Model>, String> {
+        if let Provider::Endpoint(host) = provider {
+            return self.endpoint(host);
+        }
+        match self.clients.get(provider) {
             Some(Slot::Ready(model)) => Ok(model.clone()),
             Some(Slot::Lazy(lazy)) => lazy.made.get_or_init(|| (lazy.make)()).clone(),
             None => Err(provider.no_credentials().to_owned()),
@@ -118,12 +118,7 @@ impl Model for Router {
     }
 
     async fn generate(&self, request: &Request) -> Result<Response, Error> {
-        let client = match (request.provider, &request.endpoint) {
-            (Provider::Endpoint, Some(host)) => self.endpoint(host),
-            (Provider::Endpoint, None) => Err("a request for an endpoint's model names no host".to_owned()),
-            (provider, _) => self.client(provider),
-        };
-        client.map_err(Error::Config)?.generate(request).await
+        self.client(&request.provider).map_err(Error::Config)?.generate(request).await
     }
 
     /// This router with every client it holds pinned. A lazy client not made yet stays shared: whichever is made
@@ -141,7 +136,7 @@ impl Model for Router {
                         _ => slot.clone(),
                     },
                 };
-                (*provider, pinned)
+                (provider.clone(), pinned)
             })
             .collect();
         Some(Arc::new(Router { clients, endpoints: self.endpoints.clone() }))

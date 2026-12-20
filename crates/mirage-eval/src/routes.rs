@@ -3,7 +3,7 @@
 use std::fmt;
 
 use mirage_model::Api;
-use mirage_model::names::{Provider, inspect_name, resolve};
+use mirage_model::names::{inspect_name, resolve};
 
 use crate::judges::JudgeEngine;
 
@@ -71,7 +71,7 @@ impl Routed {
             return Err(format!("{} runs {} models only, not '{}'", self.engine.label(), runs.label(), self.model));
         }
         if let Some(api) = self.api
-            && provider != Provider::Endpoint
+            && provider.host().is_none()
         {
             return Err(format!("@{} is for an endpoint's model; '{}' is spoken to in its provider's own API", api.as_str(), self.model));
         }

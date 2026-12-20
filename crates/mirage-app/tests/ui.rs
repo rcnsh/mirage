@@ -556,8 +556,8 @@ fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
         s.settings.uncredentialed = vec![(Provider::OpenAi, WHY.to_owned())];
     });
     assert_eq!(status(&rt, "openai"), "not set · no credentials in your shell either");
-    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::OpenAi).kind.as_str())).is_some());
-    assert!(rt.find(&format!("settings-{}-missing", model_key(Provider::Anthropic).kind.as_str())).is_none(), "the other provider is as it was");
+    assert!(rt.find(&format!("settings-{}-missing", model_key(&Provider::OpenAi).kind.as_str())).is_some());
+    assert!(rt.find(&format!("settings-{}-missing", model_key(&Provider::Anthropic).kind.as_str())).is_none(), "the other provider is as it was");
     assert!(texts(&rt).iter().any(|t| t == "No OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts."), "{:?}", texts(&rt));
 }
 
@@ -1759,9 +1759,8 @@ fn the_judge_in_settings_keeps_the_api_an_endpoint_is_spoken_to_in() {
         };
         s.settings.keys.endpoints = vec![endpoint("ai-gateway.vercel.sh", "Vercel", vec!["messages", "responses"]), endpoint("localhost:8080", "Local", vec!["responses"])];
         let listed = |host: &str, label: &str, id: &str| ProviderModels {
-            provider: Provider::Endpoint,
+            provider: Provider::Endpoint(host.into()),
             source: label.into(),
-            endpoint: Some(host.into()),
             list: Ok(ModelList::new(vec![ModelInfo::new(id, id, None).on(host)])),
         };
         if let Some(Ok(lists)) = &mut s.models.list {
@@ -1924,7 +1923,6 @@ fn an_untouched_row_follows_the_route_the_app_would_take() {
     s.models.list = Some(Ok(vec![mirage_app::backend::ProviderModels {
         provider: Provider::Anthropic,
         source: String::new(),
-        endpoint: None,
         list: Err(mirage_app::backend::NoList::NoCredentials("no Anthropic credentials".into())),
     }]));
     mirage_app::screens::run_sheet::open(&mut s, None);
@@ -1994,8 +1992,8 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     let mut s = State::new(None);
     s.run_sheet.picked.insert("x".into(), true);
     s.models.list = Some(Ok(vec![
-        ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), endpoint: None, list: Err(NoList::Failed("timed out".into())) },
-        ProviderModels { provider: Provider::OpenAi, source: String::new(), endpoint: None, list: Err(NoList::NoCredentials(WHY.into())) },
+        ProviderModels { provider: Provider::Anthropic, source: "your Anthropic API key".into(), list: Err(NoList::Failed("timed out".into())) },
+        ProviderModels { provider: Provider::OpenAi, source: String::new(), list: Err(NoList::NoCredentials(WHY.into())) },
     ]));
     let api = |m: &str| RouteRow::new(Route::of(JudgeEngine::Api, m), m);
     let codex = |m: &str| RouteRow::new(Route::Client(mirage_chat::Client::Codex), m);

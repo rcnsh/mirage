@@ -61,8 +61,8 @@ fn stop_details(details: Option<&Value>) -> Option<Value> {
 /// (its summary is the thinking text), redacted thinking a redacted part holding the data. With tools in the
 /// request, `<result>` tags are stripped from text, as Inspect does. Server tool blocks are left out (mirage serves
 /// its tools on the client).
-pub fn assistant_message(response: &Response, provider: Provider, has_tools: bool) -> AssistantMessage {
-    if provider == Provider::OpenAi {
+pub fn assistant_message(response: &Response, provider: &Provider, has_tools: bool) -> AssistantMessage {
+    if *provider == Provider::OpenAi {
         return openai::assistant_message(response);
     }
     let mut content = Vec::new();
@@ -159,7 +159,7 @@ const NO_CONTENT: &str = "(no content)";
 /// As Inspect's Anthropic provider converts one (`resolve_chat_input`): tool results become user messages of
 /// `tool_result` blocks, reasoning the thinking blocks it came from, and consecutive user messages are merged. An
 /// assistant message is sent again as what the model sent (for an OpenAI model, the output items it was).
-pub fn api_messages(history: &[ChatMessage], provider: Provider) -> (Option<System>, Vec<Message>) {
+pub fn api_messages(history: &[ChatMessage], provider: &Provider) -> (Option<System>, Vec<Message>) {
     let calls: HashSet<&str> = history
         .iter()
         .filter_map(|m| match m {
@@ -182,7 +182,7 @@ pub fn api_messages(history: &[ChatMessage], provider: Provider) -> (Option<Syst
             }
             ChatMessage::User(m) => Message { role: Role::User, content: user_content(&m.content), extra: Default::default() },
             ChatMessage::Assistant(m) => Message::assistant(match provider {
-                Provider::Anthropic | Provider::Endpoint => assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default()),
+                Provider::Anthropic | Provider::Endpoint(_) => assistant_blocks(&m.content, m.tool_calls.as_deref().unwrap_or_default()),
                 Provider::OpenAi => openai::assistant_blocks(m),
             }),
             ChatMessage::Tool(m) if m.tool_call_id.as_deref().is_some_and(|id| calls.contains(id)) => Message::user_blocks(vec![tool_result_block(m)]),
@@ -320,7 +320,7 @@ mod tests {
             serde_json::from_value(json!({"input_tokens": 2, "output_tokens": 10, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 40, "output_tokens_details": {"thinking_tokens": 7}}))
                 .unwrap();
         reply.extra.insert("context_management".into(), Value::Null);
-        let message = assistant_message(&reply, Provider::Anthropic, true);
+        let message = assistant_message(&reply, &Provider::Anthropic, true);
         let value = serde_json::to_value(&message).unwrap();
         assert_eq!(value["content"], json!([{"type": "reasoning", "reasoning": "sig", "summary": "", "redacted": true}, {"type": "text", "text": "Looking it up."}]));
         assert_eq!(value["tool_calls"], json!([{"id": "toolu_1", "function": "web_search", "arguments": {"query": "q"}, "type": "function"}]));
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn redacted_thinking_keeps_its_data_and_no_tool_calls_means_none() {
         let reply = Response::new(vec![ContentBlock::RedactedThinking(RedactedThinkingBlock { data: "enc".into(), ..Default::default() })], ApiStop::EndTurn);
-        let value = serde_json::to_value(assistant_message(&reply, Provider::Anthropic, false)).unwrap();
+        let value = serde_json::to_value(assistant_message(&reply, &Provider::Anthropic, false)).unwrap();
         assert_eq!(value["content"], json!([{"type": "reasoning", "reasoning": "enc", "redacted": true}]));
         assert!(value.get("tool_calls").is_none());
     }
@@ -391,7 +391,7 @@ mod tests {
             ..Default::default()
         };
         let history = vec![ChatMessage::system("sys"), ChatMessage::user("hi"), ChatMessage::Assistant(assistant), ChatMessage::Tool(failed), ChatMessage::user("more")];
-        let (system, messages) = api_messages(&history, Provider::Anthropic);
+        let (system, messages) = api_messages(&history, &Provider::Anthropic);
         assert_eq!(system, Some(System::Text("sys".into())));
         let wire = serde_json::to_value(&messages).unwrap();
         assert_eq!(
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn a_result_without_its_call_reads_as_text() {
         let orphan = ChatMessage::tool("found", "gone", "web_search");
-        let (_, messages) = api_messages(&[ChatMessage::user("hi"), orphan], Provider::Anthropic);
+        let (_, messages) = api_messages(&[ChatMessage::user("hi"), orphan], &Provider::Anthropic);
         assert_eq!(serde_json::to_value(&messages).unwrap(), json!([{"role": "user", "content": "hi\n[Tool result for web_search]\nfound"}]));
     }
 
@@ -431,11 +431,11 @@ mod tests {
             ApiStop::ToolUse,
         );
         let results = Message::user_blocks(vec![tool_result("toolu_1", &Ok("found".into())), tool_result("toolu_2", &Err("Found 1 validation errors".into()))]);
-        let assistant = assistant_message(&reply, Provider::Anthropic, true);
+        let assistant = assistant_message(&reply, &Provider::Anthropic, true);
         let calls = HashMap::from([("toolu_1".to_owned(), "web_search".to_owned()), ("toolu_2".to_owned(), "web_fetch".to_owned())]);
         let mut history = vec![ChatMessage::user("hi"), ChatMessage::Assistant(assistant)];
         history.extend(tool_messages(&results, &calls, &HashMap::new()));
-        let (_, sent) = api_messages(&history, Provider::Anthropic);
+        let (_, sent) = api_messages(&history, &Provider::Anthropic);
         assert_eq!(serde_json::to_value(&sent[1].content).unwrap(), serde_json::to_value(&reply.content).unwrap());
         // A result's text survives; an error's message is sent as a bare string, as Inspect sends it.
         assert_eq!(

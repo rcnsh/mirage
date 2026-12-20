@@ -24,33 +24,33 @@ impl ProviderClient {
 }
 
 /// The keys file's kind for a provider's keys; an endpoint's are under its own table.
-pub fn kind(provider: Provider) -> Option<Kind> {
+pub fn kind(provider: &Provider) -> Option<Kind> {
     match provider {
         Provider::Anthropic => Some(Kind::Anthropic),
         Provider::OpenAi => Some(Kind::OpenAi),
-        Provider::Endpoint => None,
+        Provider::Endpoint(_) => None,
     }
 }
 
 /// Whether `var` holds credentials the provider's client reads from the environment.
-pub fn in_environment(provider: Provider, var: &dyn Fn(&str) -> Option<String>) -> bool {
+pub fn in_environment(provider: &Provider, var: &dyn Fn(&str) -> Option<String>) -> bool {
     let set = |name: &str| var(name).is_some_and(|value| !value.trim().is_empty());
     match provider {
         Provider::Anthropic => set("ANTHROPIC_API_KEY") || set("ANTHROPIC_AUTH_TOKEN"),
         Provider::OpenAi => set("OPENAI_API_KEY"),
-        Provider::Endpoint => false,
+        Provider::Endpoint(_) => false,
     }
 }
 
 /// The key `provider`'s calls send, in `keys`' order. `Err` when the keys file can't say.
-pub fn pick<'k>(provider: Provider, keys: &'k Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Pick<'k>, String> {
+pub fn pick<'k>(provider: &Provider, keys: &'k Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<Pick<'k>, String> {
     let kind = kind(provider).ok_or("an endpoint's key is under its own table")?;
     keys.pick(kind, in_environment(provider, var))
 }
 
 /// `provider`'s client sending `key`, which goes to the provider's own API, never to the environment's base URL
 /// (a proxy nobody chose for it); with none, the client the environment's variables describe.
-pub fn client(provider: Provider, key: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<ProviderClient, mirage_model::Error> {
+pub fn client(provider: &Provider, key: Option<&str>, var: &dyn Fn(&str) -> Option<String>) -> Result<ProviderClient, mirage_model::Error> {
     let key = key.map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned);
     match provider {
         Provider::Anthropic => {
@@ -67,12 +67,12 @@ pub fn client(provider: Provider, key: Option<&str>, var: &dyn Fn(&str) -> Optio
             };
             openai::Client::new(config).map(ProviderClient::OpenAi)
         }
-        Provider::Endpoint => Err(mirage_model::Error::Config("an endpoint's client is made from its table in the keys file".to_owned())),
+        Provider::Endpoint(_) => Err(mirage_model::Error::Config("an endpoint's client is made from its table in the keys file".to_owned())),
     }
 }
 
 /// [`pick`] then [`client`]: `provider`'s client on the key `keys` gives it, or why there is none.
-pub fn provider_client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<ProviderClient, String> {
+pub fn provider_client(provider: &Provider, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Result<ProviderClient, String> {
     let saved = match pick(provider, keys, var)? {
         Pick::File(saved) => Some(saved.key.as_str()),
         Pick::Environment => None,
@@ -82,7 +82,7 @@ pub fn provider_client(provider: Provider, keys: &Selection, var: &dyn Fn(&str) 
 }
 
 /// Why `provider` has no credentials, saying where to add them.
-pub fn no_key(provider: Provider, keys: &Selection) -> String {
+pub fn no_key(provider: &Provider, keys: &Selection) -> String {
     let title = kind(provider).map_or("API key", Kind::title);
     format!("{}, or save an {title} in Mirage's Settings › Accounts ({})", provider.no_credentials(), keys.path().display())
 }
@@ -90,20 +90,22 @@ pub fn no_key(provider: Provider, keys: &Selection) -> String {
 /// Why the keys file can't say which key `model`'s calls send (several with none the default, or a file that
 /// doesn't read), when it can't. A key named or in the environment needs nothing of the file.
 pub fn unclear(model: &str, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    match names::endpoint(model) {
-        Some((host, _)) => keys.endpoint_key(&host).err(),
-        None => names::resolve(model).ok().and_then(|(provider, _)| pick(provider, keys, var).err()),
+    match names::resolve(model).ok()?.0 {
+        Provider::Endpoint(host) => keys.endpoint_key(&host).err(),
+        provider => pick(&provider, keys, var).err(),
     }
 }
 
 /// Where the key for `model`'s calls comes from, and the name `provenance.keys` records it under: the
 /// provider's, or the endpoint's host. `None` when it has none, or the keys file can't say.
 pub fn source(model: &str, keys: &Selection, var: &dyn Fn(&str) -> Option<String>) -> Option<(String, Source)> {
-    if let Some((host, _)) = names::endpoint(model) {
-        return Some((host.clone(), keys.endpoint_key(&host).ok()?.source()?));
+    match names::resolve(model).ok()?.0 {
+        Provider::Endpoint(host) => {
+            let source = keys.endpoint_key(&host).ok()?.source()?;
+            Some((host, source))
+        }
+        provider => Some((kind(&provider)?.as_str().to_owned(), pick(&provider, keys, var).ok()?.source()?)),
     }
-    let (provider, _) = names::resolve(model).ok()?;
-    Some((kind(provider)?.as_str().to_owned(), pick(provider, keys, var).ok()?.source()?))
 }
 
 /// [`source`] for each of `models`, each holder once, in the order first met: what a log's `provenance.keys`
@@ -143,10 +145,10 @@ mod tests {
     #[test]
     fn a_saved_key_goes_to_the_providers_own_api_and_the_environments_where_it_says() {
         let proxy = vars(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"), ("ANTHROPIC_AUTH_TOKEN", "tok")]);
-        assert_eq!(sent(client(Provider::Anthropic, Some(" sk-ant "), &proxy).unwrap()), (API_URL.to_owned(), Auth::ApiKey("sk-ant".into())));
-        assert_eq!(sent(client(Provider::Anthropic, None, &proxy).unwrap()).0, "http://127.0.0.1:9");
-        assert_eq!(sent(client(Provider::OpenAi, Some("sk-o"), &vars(&[])).unwrap()), (openai::API_URL.to_owned(), Auth::Bearer("sk-o".into())));
-        assert!(client(Provider::Endpoint, Some("k"), &vars(&[])).is_err());
+        assert_eq!(sent(client(&Provider::Anthropic, Some(" sk-ant "), &proxy).unwrap()), (API_URL.to_owned(), Auth::ApiKey("sk-ant".into())));
+        assert_eq!(sent(client(&Provider::Anthropic, None, &proxy).unwrap()).0, "http://127.0.0.1:9");
+        assert_eq!(sent(client(&Provider::OpenAi, Some("sk-o"), &vars(&[])).unwrap()), (openai::API_URL.to_owned(), Auth::Bearer("sk-o".into())));
+        assert!(client(&Provider::Endpoint("localhost:8080".into()), Some("k"), &vars(&[])).is_err());
     }
 
     #[test]
@@ -158,8 +160,8 @@ mod tests {
         let app = Selection::saved_first(dir.path(), Ok(Keys::parse(FILE).unwrap()));
         assert_eq!(source("haiku-5-5", &cli, &env), Some(("anthropic".into(), Source::Environment)));
         assert_eq!(source("haiku-5-5", &app, &env), Some(("anthropic".into(), Source::File("work".into()))));
-        assert_eq!(sent(provider_client(Provider::Anthropic, &cli, &env).unwrap()).1, Auth::ApiKey("sk-env".into()));
-        assert_eq!(sent(provider_client(Provider::Anthropic, &app, &env).unwrap()).1, Auth::ApiKey("sk-ant-work".into()));
+        assert_eq!(sent(provider_client(&Provider::Anthropic, &cli, &env).unwrap()).1, Auth::ApiKey("sk-env".into()));
+        assert_eq!(sent(provider_client(&Provider::Anthropic, &app, &env).unwrap()).1, Auth::ApiKey("sk-ant-work".into()));
         let named = command(dir.path(), &["anthropic=personal"]);
         assert_eq!(source("haiku-5-5", &named, &env), Some(("anthropic".into(), Source::File("personal".into()))), "--key beats the environment");
         assert_eq!(
@@ -172,7 +174,7 @@ mod tests {
     fn no_key_says_where_to_add_one_and_an_unclear_file_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let none = command(dir.path(), &[]);
-        let why = provider_client(Provider::OpenAi, &none, &vars(&[])).err().unwrap();
+        let why = provider_client(&Provider::OpenAi, &none, &vars(&[])).err().unwrap();
         assert!(why.contains("or save an OpenAI API key in Mirage's Settings › Accounts ("), "{why}");
         assert_eq!(source("gpt-6-luna", &none, &vars(&[])), None, "nothing to record");
         std::fs::write(mirage_core::keys::path(dir.path()), "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap();

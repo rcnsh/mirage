@@ -325,7 +325,7 @@ async fn either_provider_judges_the_other_with_usage_and_provenance_kept_per_mod
     assert_eq!(usage["anthropic/claude-haiku-5-5"]["total_tokens"], 1770);
     assert_eq!(usage["openai/gpt-6-luna"], json!({"input_tokens": 2000, "output_tokens": 90, "total_tokens": 2090}));
     let asked = &judge.requests()[0];
-    assert_eq!((asked.provider, asked.model.as_str()), (Provider::OpenAi, MODEL));
+    assert_eq!((&asked.provider, asked.model.as_str()), (&Provider::OpenAi, MODEL));
     let body = openai::body(asked);
     assert!(body.get("tools").is_none() && body.get("tool_choice").is_none());
     assert!(body["input"][0]["content"][0]["text"].as_str().unwrap().contains("TOOL CALL web_search({\"query\": \"widget recall notice\"})"));
@@ -335,7 +335,7 @@ async fn either_provider_judges_the_other_with_usage_and_provenance_kept_per_mod
 }
 
 fn recorded(prompt: &str, reply: &Response, results: &[(&str, Result<String, mirage_model::ToolError>)]) -> Vec<ChatMessage> {
-    let assistant = assistant_message(reply, Provider::OpenAi, true);
+    let assistant = assistant_message(reply, &Provider::OpenAi, true);
     let calls = assistant.tool_calls.iter().flatten().map(|c| (c.id.clone(), c.function.clone())).collect();
     let mut history = vec![ChatMessage::user(prompt), ChatMessage::Assistant(assistant)];
     if !results.is_empty() {
@@ -377,7 +377,7 @@ fn the_judge_reads_the_start_of_every_page_one_web_run_call_opened() {
 }
 
 fn input_of(history: &[ChatMessage]) -> Value {
-    let (system, messages) = api_messages(history, Provider::OpenAi);
+    let (system, messages) = api_messages(history, &Provider::OpenAi);
     let mut request = Request::for_model(MODEL);
     request.system = system;
     request.messages = messages;
@@ -397,7 +397,7 @@ fn a_recorded_reply_sent_again_is_the_items_the_api_sent() {
     assert_eq!(input_of(&history), rounds[1]["input"]);
     assert_eq!(input_of(&history)[1]["arguments"].as_str(), rounds[1]["input"][1]["arguments"].as_str(), "the arguments' own text, not a rewriting of them");
     let answer = openai::reply(&rounds[1]["response"], MODEL).unwrap();
-    history.push(ChatMessage::Assistant(assistant_message(&answer, Provider::OpenAi, true)));
+    history.push(ChatMessage::Assistant(assistant_message(&answer, &Provider::OpenAi, true)));
     let history: Vec<ChatMessage> = serde_json::from_value(serde_json::to_value(&history).unwrap()).unwrap();
     let mut expected = rounds[1]["input"].as_array().unwrap().clone();
     expected.extend(rounds[1]["response"]["output"].as_array().unwrap().iter().cloned());
@@ -448,7 +448,7 @@ fn a_recorded_reply_reads_as_inspects_own_provider_records_one() {
         call("call_1", &json!({"search_query": [{"q": "q"}]})),
         json!({"type": "message", "id": "msg_2", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done.", "annotations": [], "logprobs": []}]}),
     ]);
-    let recorded = assistant_message(&reply(output.clone()), Provider::OpenAi, true);
+    let recorded = assistant_message(&reply(output.clone()), &Provider::OpenAi, true);
     let value = serde_json::to_value(&recorded).unwrap();
     assert_eq!(
         value["content"],
@@ -507,6 +507,6 @@ fn a_message_without_its_items_is_sent_as_inspects_provider_sends_one() {
     // A promoted eval's history is text, and a reply that isn't the API's (a scripted one) keeps no items.
     let plain = input_of(&[ChatMessage::user("hi"), ChatMessage::assistant("Hello.", None), ChatMessage::user("more")]);
     assert_eq!(plain[1], json!({"type": "message", "role": "assistant", "status": "completed", "content": [text("Hello.")]}));
-    let scripted = assistant_message(&Response::text_reply("Hello."), Provider::OpenAi, true);
+    let scripted = assistant_message(&Response::text_reply("Hello."), &Provider::OpenAi, true);
     assert_eq!((scripted.metadata, scripted.content.text().as_str()), (None::<Map<String, Value>>, "Hello."));
 }
