@@ -412,6 +412,16 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     let text = mirage_eval::format_routes(&groups, alone);
     assert_eq!(text.lines().nth(5), Some("    answered by bedrock"), "under the route its gateway said so of: {text}");
 
+    // A gateway told how to route is still the model's route, named with what it was told, whichever log
+    // comes first.
+    let mut pinned = routed.clone();
+    pinned.eval.metadata.as_mut().unwrap()["provenance"]["subject"]["body"] = json!({"providerOptions": {"gateway": {"only": ["anthropic"]}}});
+    for logs in [[pinned.clone(), api.clone()], [api.clone(), pinned.clone()]] {
+        let (groups, _) = mirage_eval::route_groups(&logs);
+        assert_eq!((groups.len(), groups[0].label.as_str()), (1, "recall  sonnet-5-5"));
+        assert_eq!(groups[0].routes[1].route, r#"gw.example (messages API, body {"providerOptions":{"gateway":{"only":["anthropic"]}}})"#);
+    }
+
     let mut other_judge = routed.clone();
     other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});
     assert_eq!(mirage_eval::route_groups(&[other_judge, api]).0.len(), 0, "a different judge is another measurement, never a route");

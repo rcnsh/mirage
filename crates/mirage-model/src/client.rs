@@ -99,6 +99,8 @@ pub struct ClientConfig {
     pub timeout: Duration,
     pub connect_timeout: Duration,
     pub backoff: Backoff,
+    /// Fields an endpoint's table adds to every request's body ([`crate::endpoint::add_fields`]).
+    pub body: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ClientConfig {
@@ -113,6 +115,7 @@ impl ClientConfig {
             timeout: Duration::from_secs(30 * 60),
             connect_timeout: Duration::from_secs(30),
             backoff: Backoff::default(),
+            body: serde_json::Map::new(),
         }
     }
 
@@ -192,7 +195,17 @@ impl Client {
         body.stream = Some(true);
         let mut headers = self.headers(request);
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
-        let response = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(self.config.timeout).json(&body).send().await?;
+        let post = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(self.config.timeout);
+        let response = match self.config.body.is_empty() {
+            true => post.json(&body),
+            false => {
+                let mut body = serde_json::to_value(&body)?;
+                crate::endpoint::add_fields(&mut body, &self.config.body)?;
+                post.json(&body)
+            }
+        }
+        .send()
+        .await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);

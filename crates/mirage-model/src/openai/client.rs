@@ -31,6 +31,8 @@ pub struct ClientConfig {
     pub timeout: Duration,
     pub connect_timeout: Duration,
     pub backoff: Backoff,
+    /// Fields an endpoint's table adds to every request's body ([`crate::endpoint::add_fields`]).
+    pub body: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ClientConfig {
@@ -40,7 +42,7 @@ impl ClientConfig {
         let base_url = base_url.into();
         let base_url = base_url.trim().trim_end_matches('/');
         let base_url = if base_url.ends_with("/v1") { base_url.to_owned() } else { format!("{base_url}/v1") };
-        ClientConfig { base_url, auth, max_retries: 10, timeout: Duration::from_secs(30 * 60), connect_timeout: Duration::from_secs(30), backoff: Backoff::default() }
+        ClientConfig { base_url, auth, max_retries: 10, timeout: Duration::from_secs(30 * 60), connect_timeout: Duration::from_secs(30), backoff: Backoff::default(), body: serde_json::Map::new() }
     }
 
     pub fn from_env() -> Result<Self, Error> {
@@ -92,6 +94,7 @@ impl Client {
     async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
         let mut body = body(request);
         body["stream"] = true.into();
+        crate::endpoint::add_fields(&mut body, &self.config.body)?;
         let mut headers = self.headers();
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
         let response = self.http.post(format!("{}/responses", self.config.base_url)).headers(headers).timeout(self.config.timeout).json(&body).send().await?;

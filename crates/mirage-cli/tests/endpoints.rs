@@ -208,6 +208,52 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     assert!(endpoint.requests.lock().unwrap().is_empty(), "nothing was called");
 }
 
+/// An endpoint's `body` is a gateway's own routing options (Vercel's `providerOptions.gateway.only`): sent with
+/// every request in either API, recorded, and never a field of mirage's own.
+#[test]
+fn an_endpoints_body_goes_with_every_request_and_is_reported_apart() {
+    let ws = Workspace::new();
+    let endpoint = FakeEndpoint::start();
+    let pinned = |ws: &Workspace, body: &str| {
+        keys_file(ws, &endpoint, "[\"messages\", \"responses\"]");
+        let file = std::fs::read_to_string(ws.home().join("keys.toml")).unwrap();
+        std::fs::write(ws.home().join("keys.toml"), file.replacen("api = ", &format!("body = {body}\napi = "), 1)).unwrap();
+    };
+    let host = endpoint.host();
+    let only = json!({"providerOptions": {"gateway": {"only": ["zai"]}}});
+
+    pinned(&ws, "{ providerOptions = { gateway = { only = [\"zai\"] } } }");
+    for (dir, model) in [("messages", "fake-gateway/zai/glm-5.3"), ("responses", "fake-gateway/zai/glm-5.3@responses")] {
+        run_on(&ws, model, dir, &[]).ok();
+        let log = the_log(&ws.path().join(dir));
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!((&provenance["subject"]["body"], &provenance["judge"]["body"]), (&only, &only), "{dir}: the log says what the gateway was told");
+    }
+    {
+        let calls = endpoint.requests.lock().unwrap();
+        assert!(calls.iter().any(|(api, ..)| *api == "messages") && calls.iter().any(|(api, ..)| *api == "responses"));
+        for (api, _, body) in calls.iter() {
+            assert_eq!(body["providerOptions"], only["providerOptions"], "{api}: every request, the probe's included");
+            assert_eq!(body["model"], "zai/glm-5.3");
+        }
+    }
+
+    keys_file(&ws, &endpoint, "[\"messages\", \"responses\"]");
+    run_on(&ws, "fake-gateway/zai/glm-5.3", "plain", &[]).ok();
+    assert!(the_log(&ws.path().join("plain")).eval.metadata.as_ref().unwrap()["provenance"]["subject"].get("body").is_none());
+    let file = |dir: &str| std::fs::read_dir(ws.path().join(dir)).unwrap().next().unwrap().unwrap().path();
+    let report = run(ws.mirage().arg("report").args([file("messages"), file("plain")])).ok();
+    let rows: Vec<&str> = report.stdout.lines().filter(|l| l.starts_with("recall")).collect();
+    assert_eq!(rows.len(), 2, "a gateway told to route another way is another route: {}", report.stdout);
+    assert!(rows.iter().any(|r| r.contains(r#"body {"providerOptions":{"gateway":{"only":["zai"]}}}"#)) && rows.iter().any(|r| r.contains("no body fields")), "{}", report.stdout);
+
+    pinned(&ws, "{ model = \"another\" }");
+    let before = endpoint.requests.lock().unwrap().len();
+    let changed = run_on(&ws, &format!("{host}/zai/glm-5.3"), "changed", &[]);
+    assert!(changed.code != 0 && changed.stderr.contains("body sets model, a field of the messages API's own request"), "{}", changed.stderr);
+    assert_eq!(endpoint.requests.lock().unwrap().len(), before, "nothing was sent with a field of mirage's changed");
+}
+
 #[test]
 fn a_judge_on_an_endpoint_is_reported_apart_by_its_api_and_takes_a_short_name_in_an_export() {
     let ws = Workspace::new();

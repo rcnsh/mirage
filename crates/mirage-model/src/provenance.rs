@@ -47,27 +47,30 @@ pub struct ModelProvenance {
     /// The API an endpoint was spoken to in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api: Option<Api>,
+    /// The fields an endpoint's table added to every request's body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
 }
 
 impl ModelProvenance {
     pub fn api() -> Self {
-        ModelProvenance { origin: Origin::Api, base_url: None, api: None }
+        ModelProvenance { origin: Origin::Api, base_url: None, api: None, body: None }
     }
 
     pub fn openai_api() -> Self {
-        ModelProvenance { origin: Origin::OpenAiApi, base_url: None, api: None }
+        ModelProvenance { origin: Origin::OpenAiApi, base_url: None, api: None, body: None }
     }
 
     pub fn client(origin: Origin) -> Self {
-        ModelProvenance { origin, base_url: None, api: None }
+        ModelProvenance { origin, base_url: None, api: None, body: None }
     }
 
     pub fn scripted() -> Self {
-        ModelProvenance { origin: Origin::Scripted, base_url: None, api: None }
+        ModelProvenance { origin: Origin::Scripted, base_url: None, api: None, body: None }
     }
 
     pub fn unknown() -> Self {
-        ModelProvenance { origin: Origin::Unknown, base_url: None, api: None }
+        ModelProvenance { origin: Origin::Unknown, base_url: None, api: None, body: None }
     }
 
     pub fn for_base_url(base_url: &str) -> Self {
@@ -83,7 +86,7 @@ impl ModelProvenance {
         if trimmed == api_url {
             return api;
         }
-        ModelProvenance { origin: Origin::Custom, base_url: Some(sanitized(trimmed)), api: None }
+        ModelProvenance { origin: Origin::Custom, base_url: Some(sanitized(trimmed)), api: None, body: None }
     }
 }
 
