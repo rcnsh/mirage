@@ -5,8 +5,8 @@ use mirage_chat::Client;
 use mirage_eval::Routed;
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::reasoning::{self, Levels, Reasoning};
-use rune::{El, Tx, col};
-use rune_kit::{Kit, SegmentedControl, Select, SelectAppearance, SelectOption, SelectState};
+use rune::{El, Tx};
+use rune_kit::{Kit, Select, SelectAppearance, SelectOption, SelectState};
 
 use crate::state::State;
 use crate::ui;
@@ -42,29 +42,6 @@ pub fn check(model: &str, picked: &Reasoning, levels: Option<&Levels>) -> Result
     reasoning::resolve_level(model, levels, picked).map(|_| ())
 }
 
-/// `default` and the model's levels, the one picked selected; `pick` gets the new choice. A model whose levels
-/// mirage doesn't know offers `default` alone, with the reason.
-pub fn control(k: &Kit, key: &str, model: &str, picked: &Reasoning, levels: Option<&Levels>, pick: impl Fn(&mut State, Reasoning) + Clone + 'static) -> El {
-    let names: Vec<String> = std::iter::once(Reasoning::DEFAULT.to_owned()).chain(levels.into_iter().flat_map(|l| l.levels.iter().cloned())).collect();
-    let selected = names.iter().position(|n| n == picked.as_str());
-    let choices = names.clone();
-    let mut segmented = SegmentedControl::new(&names, selected).label("Reasoning").width(None).on_pick(move |s: &mut State, i, _: &mut Tx| {
-        if let Some(name) = choices.get(i) {
-            pick(s, name.parse().unwrap_or_default());
-        }
-    });
-    if let Some(default) = levels.and_then(|l| l.default.as_deref()) {
-        segmented = segmented.help(0, format!("What the route gives it: {default}"));
-    }
-    let mut field = col().w_full().gap(4.0).child(segmented.build(k).key(key.to_owned()));
-    if levels.is_none() {
-        field = field.child(ui::faint(k, format!("mirage doesn't know {model}'s reasoning levels, so it runs at default.")).wrap().key(format!("{key}-line")));
-    } else if let Err(why) = check(model, picked, levels) {
-        field = field.child(ui::body(k, format!("{}.", ui::sentence(&why))).key(format!("{key}-line")));
-    }
-    field
-}
-
 /// Where a [`select`] sits, which decides how its options read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Look {
@@ -74,9 +51,9 @@ pub enum Look {
     Row,
 }
 
-/// The same choice as one compact select, for a bar or a model's row with no room for [`control`]'s segments.
-/// A pick the model can't have shows as invalid, with the reason as its help.
-#[allow(clippy::too_many_arguments)] // One per part of the choice, as `control` takes them, plus the select's open state.
+/// `default` and the model's levels as one compact select, for a bar or the end of a model's row. A pick the
+/// model can't have shows as invalid, with the reason as its help.
+#[allow(clippy::too_many_arguments)] // One per part of the choice, plus the select's open state and where it sits.
 pub fn select<A, P>(k: &Kit, layer: &mut Vec<El>, key: &str, model: &str, picked: &Reasoning, levels: Option<&Levels>, state: &SelectState, look: Look, access: A, pick: P) -> El
 where
     A: for<'a> Fn(&'a mut State) -> &'a mut SelectState + 'static,

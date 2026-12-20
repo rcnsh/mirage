@@ -20,6 +20,7 @@ use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
 use crate::ui::judge_pick::{self, JudgePick};
+use crate::ui::route_pick;
 
 impl Choice for OnClose {
     const ALL: &'static [OnClose] = &[OnClose::KeepRunning, OnClose::Quit];
@@ -214,6 +215,7 @@ pub struct SettingsScreen {
     pub judge: JudgePick,
     pub judge_reasoning: bool,
     pub judge_level: mirage_model::Reasoning,
+    pub judge_level_pick: rune_kit::SelectState,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
@@ -278,6 +280,7 @@ impl SettingsScreen {
             judge: JudgePick::default(),
             judge_reasoning: true,
             judge_level: mirage_model::Reasoning::Default,
+            judge_level_pick: rune_kit::SelectState::default(),
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -579,6 +582,13 @@ fn toggled(s: &mut State) {
 
 /// A route or model picked applies at once, as a switch does: a new route can move the model with it.
 fn judge_picked(s: &mut State) {
+    let f = &s.settings;
+    let engine = f.judge.engine();
+    let judge = f.judge.choice();
+    let model = judge.model(engine);
+    if ui::reasoning::check(model, &f.judge_level, ui::reasoning::levels(s, model, engine).as_ref()).is_err() {
+        s.settings.judge_level = mirage_model::Reasoning::Default;
+    }
     toggled(s);
     apply(s);
     let judge = s.settings.judge.choice();
@@ -1283,25 +1293,39 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     vec![ui::group::section(k, "Live web", None, vec![live]), ui::group::section(k, "Search", Some(&search_note), vec![search]), ui::group::section(k, "Snapshots", None, vec![snapshots])]
 }
 
-/// The judge's reasoning level, for the model the engine it would judge with runs.
-fn judge_level(s: &State, k: &Kit) -> El {
+/// The judge's reasoning level, from the levels its model has on the route it judges on, at the end of its row.
+fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
-    let judge = f.judge.choice();
     let engine = f.judge.engine();
+    let judge = f.judge.choice();
     let model = judge.model(engine);
     let levels = ui::reasoning::levels(s, model, engine);
-    let control = ui::reasoning::control(k, "settings-judge-reasoning-level", model, &f.judge_level, levels.as_ref(), |s, level| {
-        s.settings.judge_level = level;
-        toggled(s);
-    });
-    let detail = format!("How hard {model} thinks over each verdict, in its own levels. Runs judged at different levels are reported apart.");
-    col().w_full().py(space::M).gap(space::S).child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge's reasoning")).child(ui::faint(k, detail).wrap())).child(control)
+    let select = ui::reasoning::select(
+        k,
+        layer,
+        "settings-judge-reasoning-level",
+        model,
+        &f.judge_level,
+        levels.as_ref(),
+        &f.judge_level_pick,
+        ui::reasoning::Look::Row,
+        |s: &mut State| &mut s.settings.judge_level_pick,
+        |s: &mut State, level| {
+            s.settings.judge_level = level;
+            toggled(s);
+        },
+    );
+    col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select)
 }
 
 const REASONING_NOTE: &str =
     "What the provider returns of the model's thinking: a summary for Claude and GPT models. Runs judged with and without it are reported apart. Every log keeps the reasoning either way.";
 
+/// Wide enough for the judge's route, model and reasoning level side by side.
+const JUDGE_ROW_WIDTH: f32 = 560.0;
+
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+    let level = judge_level(s, k, layer);
     let f = &s.settings;
     // The route menu and model picker are too wide to sit beside their words, so they have a line of their own.
     let judge_field = col()
@@ -1309,9 +1333,19 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
         .py(space::M)
         .gap(space::S)
         .child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge")).child(
-            ui::faint(k, "The model that scores each sample, and what it runs on. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each.").wrap(),
+            ui::faint(
+                k,
+                "The model that scores each sample, what it runs on and how hard it thinks over each verdict. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each. Runs judged at different levels are reported apart.",
+            )
+            .wrap(),
         ))
-        .child(row().w(440.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, None)))
+        .child(
+            col()
+                .w(JUDGE_ROW_WIDTH)
+                .gap(4.0)
+                .child(route_pick::heads(k, true, false))
+                .child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, Some(level))),
+        )
         .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
     let judge = vec![
         judge_field,
@@ -1321,7 +1355,6 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             Some(REASONING_NOTE.into()),
             switch(k, f.judge_reasoning, "The judge reads the model's reasoning", "settings-judge-reasoning", |s| s.settings.judge_reasoning = !s.settings.judge_reasoning),
         ),
-        judge_level(s, k),
     ];
     let evals = vec![
         setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
