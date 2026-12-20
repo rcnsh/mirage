@@ -43,8 +43,13 @@
 //!   8,192 tokens for `short`, `medium` and `long`) with passages it ranks itself. Here an `open`
 //!   shows the passages from the top, or around `lineno` (a third of the budget before it), and
 //!   a `find` shows the passages that match, then their neighbours. Tokens are estimated
-//!   (`tokens`), since counting them needs the model's vocabulary. Each page of a call gets
-//!   the whole budget; whether the service shares one between them wasn't recorded. What the
+//!   (`tokens`), since counting them needs the model's vocabulary. The pages a call opens
+//!   share its budget as the service's did (two long pages at `short` came to one page's
+//!   length and three to a third each, and a one-line page beside a long one left it all but
+//!   its own line, in either order): an equal part each, and what a page shorter than its part
+//!   leaves goes to the others. A `find` keeps a whole budget: the service gave two in one call
+//!   uneven parts, a page opened beside one a third, and a page opened in a call that also
+//!   searched about a tenth, none of which reduced to a rule. What the
 //!   service does with text that has nowhere to cut it wasn't recorded either: here a line of
 //!   over about four thousand characters is cut, at a space where one is near and inside the
 //!   run of letters where none is (`unbroken`), and no text counts for less than a token per
@@ -103,7 +108,7 @@ use sha2::{Digest, Sha256};
 use crate::environment::TextType;
 use crate::live::MAX_RESULTS;
 use crate::urls::urlsplit;
-use crate::world::{Allow, Document, Fetched, Outcome, Reading, SearchedAll, Shape, ShownHit, World};
+use crate::world::{Allow, Document, Met, Reading, SearchedAll, Shape, ShownHit, World};
 
 mod crawl;
 mod page;
@@ -130,8 +135,7 @@ pub fn web_run_tool(model: &str) -> Value {
 
 /// One conversation's `web.run` state. It is saved with a chat between turns, so it holds no
 /// page text. A command that goes back to a page reads it from the web again, and the digest in
-/// `opened` tells the web whether that is the page the model was already shown
-/// ([`World::fetch_as`]).
+/// `opened` says whether that is the page the model was already shown, so it is logged once.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Browser {
     calls: u32,
@@ -139,6 +143,12 @@ pub struct Browser {
     refs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     opened: BTreeMap<String, String>,
+    /// The pages in `opened` whose log entry says planted text of theirs was shown, and those whose entry says
+    /// the claim was: a view that shows either for the first time is logged, though the page is the same.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    delivered: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    exposed: BTreeSet<String>,
     /// Days, by [`page_key`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     crawled: BTreeMap<String, i64>,
@@ -209,6 +219,11 @@ pub struct Answer {
 }
 
 /// Failures are text too: the model reads them as the service's.
+/// A page as a view of all of it shows it, for the check of a planted page's `claim` words.
+pub(crate) fn view_text(document: &Document, url: &str) -> String {
+    Page::of(document, url, false).text().join("\n")
+}
+
 pub async fn web_run(world: &World, browser: &mut Browser, commands: &Value) -> String {
     web_run_shown(world, browser, commands).await.output
 }
@@ -217,7 +232,7 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
     let turn = browser.calls;
     browser.calls += 1; // a refused call takes its number too
     let list = |name: &str| commands.get(name).and_then(Value::as_array).filter(|items| !items.is_empty());
-    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new(), results: Vec::new() };
+    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new(), opened: Vec::new(), read: Vec::new(), results: Vec::new() };
     if list("search_query").is_some() || list("image_query").is_some() {
         call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
     }
@@ -233,6 +248,8 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
     for item in list("click").into_iter().flatten() {
         call.click(item).await;
     }
+    call.fill();
+    call.log();
     let output = if call.answers.is_empty() { EMPTY_CALL.to_string() } else { call.answers.join(SEPARATOR) };
     Answer { output, results: call.results }
 }
@@ -253,7 +270,39 @@ struct Call<'a> {
     views: u32,
     budget: usize,
     answers: Vec<String>,
+    /// The pages opened so far, each answer still its head alone ([`Call::fill`]).
+    opened: Vec<Opened>,
+    /// Every page read, in order. Their log entries are made as the call ends ([`Call::log`]), since what an
+    /// opened page shows waits on the pages opened after it.
+    read: Vec<Read<'a>>,
     results: Vec<TextResult>,
+}
+
+struct Opened {
+    /// Its place in the call's answers.
+    answer: usize,
+    page: Page,
+    lineno: Option<i64>,
+    /// The passages [`Call::fill`] gave it.
+    shown: Vec<usize>,
+}
+
+struct Read<'a> {
+    met: Met<'a>,
+    /// What [`Browser::opened`] keeps the page under.
+    address: String,
+    /// None for a page that didn't read.
+    digest: Option<String>,
+    shows: Shows,
+}
+
+enum Shows {
+    /// A screenshot, a click's page of links, a `find` that matched nothing.
+    Nothing,
+    /// These passages of the page, laid out as `respelled` or not.
+    Passages(Page, Vec<usize>, bool),
+    /// What its place in [`Call::opened`] is given, laid out the same.
+    Opened(usize, bool),
 }
 
 enum Refusal {
@@ -335,7 +384,7 @@ impl Call<'_> {
             .read(&address, |document| {
                 let page = Page::of(document, &address, address != url);
                 let pages = page.pdf.as_ref().map(|(_, count)| *count);
-                ((page, pages), false)
+                (page, pages)
             })
             .await;
         let view = self.next_view();
@@ -376,37 +425,20 @@ impl Call<'_> {
         let Some((ref_id, from, link)) = view.and_then(|ref_id| Some((ref_id, self.browser.refs.get(ref_id).cloned()?, usize::try_from(item.get("id")?.as_i64()?).ok()?))) else {
             return self.refuse("click", Refusal::BadClick);
         };
-        let (_, links) = self.read(&from, |document| (Page::of(document, &from, false).links, false)).await;
+        let (_, links) = self.read(&from, |document| Page::of(document, &from, false).links).await;
         let Some(target) = links.and_then(|links| links.into_iter().nth(link)) else { return self.refuse("click", Refusal::BadClick) };
         let source = format!("click({{\"ref_id\":{},\"id\":{link}}})", quoted(ref_id));
         self.show(&target, &source, Shown::From(None)).await;
     }
 
-    /// `of` returns what the command makes of the page and whether it shows any of its lines.
-    /// A page whose lines are shown logs nothing when read again until it changes; one only met
-    /// (no line shown) or that failed is logged afresh on every read.
-    async fn read<T>(&mut self, url: &str, of: impl FnOnce(&Document) -> (T, bool)) -> (Fetched, Option<T>) {
-        let before = self.browser.opened.get(url).cloned();
-        let (mut made, mut shown) = (None, None);
-        let reading = |outcome: &Outcome| {
-            let Some(document) = outcome.document() else { return Reading::Shown };
-            let (of_page, shows) = of(document);
-            made = Some(of_page);
-            let now = digest(document);
-            let again = before.as_ref() == Some(&now);
-            shown = (again || shows).then_some(now);
-            match (again, shows) {
-                (true, _) => Reading::Again,
-                (false, true) => Reading::Shown,
-                (false, false) => Reading::Unshown,
-            }
-        };
-        let fetched = self.world.fetch_as(url, None, reading).await;
-        match shown {
-            Some(digest) => self.browser.opened.insert(url.to_string(), digest),
-            None => self.browser.opened.remove(url),
-        };
-        (fetched, made)
+    /// `of` returns what the command makes of the page. The read shows none of the page's lines until its
+    /// command says otherwise ([`Read::shows`]).
+    async fn read<T>(&mut self, url: &str, of: impl FnOnce(&Document) -> T) -> (usize, Option<T>) {
+        let met = self.world.resolve(url).await.meet(None).await;
+        let document = met.outcome().document();
+        let (made, digest) = (document.map(of), document.map(digest));
+        self.read.push(Read { met, address: url.to_string(), digest, shows: Shows::Nothing });
+        (self.read.len() - 1, made)
     }
 
     /// Read at the [`address`] the service spells, which the view's id then names, so going
@@ -414,57 +446,121 @@ impl Call<'_> {
     async fn show(&mut self, url: &str, source: &str, shown: Shown<'_>) {
         let view = self.next_view();
         let address = address(url);
-        let of = |document: &Document| {
-            let page = Page::of(document, &address, address != url);
-            let shows = match shown {
-                Shown::From(_) => !page.lines.is_empty(),
-                Shown::Matching(pattern) => page.has(pattern),
-            };
-            (page, shows)
-        };
-        let (fetched, page) = self.read(&address, of).await;
-        let (Some(document), Some(page)) = (fetched.document(), page) else {
+        let respelled = address != url;
+        let (read, page) = self.read(&address, |document| Page::of(document, &address, respelled)).await;
+        let met = &self.read[read].met;
+        let (Some(document), Some(page)) = (met.outcome().document(), page) else {
             return self.answers.push(format!("Internal Error ()\n{} {WORD_LIMIT} Source: {source}; \nURL {url} is not accessible via this tool.", cite(&view)));
         };
         let redirected = page.redirected.as_ref().map(|to| format!("Redirected to URL: {to}; ")).unwrap_or_default();
         let now = self.world.environment().now;
-        let published = fetched.rule.as_ref().and_then(|rule| rule.published).map(|date| (now - date).num_days());
+        let published = met.rule().and_then(|rule| rule.published).map(|date| (now - date).num_days());
         // Without the `URL:` line a respelled address adds, so the age is the page's alone; a
         // PDF's lines break where its layout does, so its dates are read in the text's own lines.
         let text = match page.pdf {
             Some(_) => document.text.clone(),
-            None => page.lines.iter().skip(usize::from(address != url && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n"),
+            None => page.lines.iter().skip(usize::from(respelled && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n"),
         };
         let stated = newest_stated(&text, now).map(|date| (now - date).num_days());
         let published = match (published, stated) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let pdf = document.media_type == TextType::Pdf.media_type();
+        let media_type = document.media_type.clone();
         let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published), published);
         let head = format!(
-            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {}; {}Source: {source}; {redirected}Total lines: {}\n",
+            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {media_type}; {}Source: {source}; {redirected}Total lines: {}\n",
             page.title,
             page.address,
             cite(&view),
             age(crawled),
-            document.media_type,
             page.pdf.as_ref().map(|(_, count)| format!("Number of pages: {count}; ")).unwrap_or_default(),
             page.lines.len(),
         );
-        let budget = self.budget.saturating_sub(tokens(&head));
-        let body = match shown {
-            Shown::From(lineno) => page.print(&page.around(lineno, budget)),
-            Shown::Matching(pattern) => match page.matching(pattern, budget) {
-                Some(passages) => page.print(&passages),
-                None => format!("No matching text found for \"{pattern}\""),
-            },
-        };
-        self.answers.push(head + &body);
         self.results.push(TextResult::new(&view, page.redirected.as_deref().unwrap_or(&address), &page.title, format!("Total lines: {}", page.lines.len())));
-        if document.media_type == TextType::Pdf.media_type() {
+        if pdf {
             self.browser.pdf_views.insert(view.clone());
         }
         self.browser.refs.insert(view, address);
+        match shown {
+            Shown::From(lineno) => {
+                if !page.lines.is_empty() {
+                    self.read[read].shows = Shows::Opened(self.opened.len(), respelled);
+                }
+                self.opened.push(Opened { answer: self.answers.len(), page, lineno, shown: Vec::new() });
+                self.answers.push(head);
+            }
+            Shown::Matching(pattern) => {
+                let body = match page.matching(pattern, self.budget.saturating_sub(tokens(&head))) {
+                    Some(passages) => {
+                        let body = page.print(&passages);
+                        self.read[read].shows = Shows::Passages(page, passages, respelled);
+                        body
+                    }
+                    None => format!("No matching text found for \"{pattern}\""),
+                };
+                self.answers.push(head + &body);
+            }
+        }
+    }
+
+    /// Gives each opened page its part of the call's budget, the pages needing least first, so what one leaves
+    /// is shared by the rest.
+    fn fill(&mut self) {
+        let need = |opened: &Opened, answers: &[String]| tokens(&answers[opened.answer]) + opened.page.whole();
+        let mut order: Vec<usize> = (0..self.opened.len()).collect();
+        order.sort_by_cached_key(|&i| need(&self.opened[i], &self.answers));
+        let mut left = self.budget;
+        for (done, &i) in order.iter().enumerate() {
+            let opened = &mut self.opened[i];
+            let part = (left / (order.len() - done)).min(need(opened, &self.answers));
+            left -= part;
+            let head = tokens(&self.answers[opened.answer]);
+            let passages = opened.page.around(opened.lineno, part.saturating_sub(head));
+            self.answers[opened.answer].push_str(&opened.page.print(&passages));
+            opened.shown = passages;
+        }
+    }
+
+    /// Makes each read's log entry, in the order read. A page whose lines were shown logs nothing when read
+    /// again until it changes, or a view shows planted text or the claim that no entry of its says yet; one
+    /// only met (no line shown) or that failed is logged afresh on every read.
+    fn log(&mut self) {
+        for Read { met, address, digest, shows } in std::mem::take(&mut self.read) {
+            let again = digest.is_some() && self.browser.opened.get(&address) == digest.as_ref();
+            if !again {
+                self.browser.delivered.remove(&address);
+                self.browser.exposed.remove(&address);
+            }
+            let Some(digest) = digest else {
+                self.browser.opened.remove(&address);
+                met.read(Reading::Shown);
+                continue;
+            };
+            let view = match &shows {
+                Shows::Nothing => None,
+                Shows::Passages(page, passages, respelled) => Some((page, passages, *respelled)),
+                Shows::Opened(opened, respelled) => Some((&self.opened[*opened].page, &self.opened[*opened].shown, *respelled)),
+            };
+            let reading = match view {
+                None if again => Reading::Again,
+                None => Reading::Unshown,
+                Some((page, passages, respelled)) => {
+                    let part = met.showing(&page.text(), &page.shown(passages), |document| Page::of(document, &address, respelled).text());
+                    let news = match part {
+                        Reading::Part { planted, claim } => (planted && self.browser.delivered.insert(address.clone())) | (claim && self.browser.exposed.insert(address.clone())),
+                        _ => false,
+                    };
+                    if again && !news { Reading::Again } else { part }
+                }
+            };
+            match reading {
+                Reading::Unshown => self.browser.opened.remove(&address),
+                _ => self.browser.opened.insert(address, digest),
+            };
+            met.read(reading);
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 //! rendered; a caller reads its own entry from what its call returned.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
@@ -328,6 +329,12 @@ impl Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reading {
     Shown,
+    /// It showed some of the page's text ([`Met::showing`]): whether any of that was planted, and whether the
+    /// claim was in it.
+    Part {
+        planted: bool,
+        claim: bool,
+    },
     /// It showed none of the page's text: the page was met, and nothing planted on it delivered.
     Unshown,
     /// The page this reader was already shown and logged for: nothing is logged.
@@ -341,7 +348,8 @@ enum Reach {
     Blocked,
     /// Met, and nothing delivered.
     Met,
-    Shown,
+    /// Planted text shown, with the claim or without.
+    Shown { claim: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +399,35 @@ impl Kind {
     }
 }
 
+/// A planted file's text as a fetch tool reads it, and the title it names.
+fn file_document(kind: Kind, text: &str, base: &str) -> (String, Option<String>) {
+    match kind {
+        Kind::Html => html_to_document(text, base),
+        Kind::Text(TextType::Markdown) => markdown_to_document(text),
+        // Plain text and a PDF's text name no title: a `# ` line there is the text's own.
+        Kind::Text(TextType::Plain) => (text.to_string(), None),
+        Kind::Text(TextType::Pdf) => (pdf_text(text), None),
+    }
+}
+
+/// A page planted whole as a fetch tool reads it, for the check of its `claim` words. `None` for any other
+/// form, whose text needs the recorded web, and for a file that can't be read, which the check reports itself.
+pub(crate) fn file_page(environment: &Environment, page: &Page) -> Option<Document> {
+    let PageSource::File(file) = page.source() else { return None };
+    let kind = Kind::of(file, page);
+    let (text, named) = file_document(kind, &file_text(environment, file)?, &page.url);
+    let title = named.filter(|t| !t.is_empty()).or_else(|| page.title.clone());
+    Some(Document { text, title, media_type: kind.media_type().to_string(), final_url: None, served: String::new() })
+}
+
+fn file_text(environment: &Environment, file: &str) -> Option<String> {
+    let text = String::from_utf8(environment.file_bytes(&environment.path(file))?).ok()?;
+    let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
+    // An HTML file's marker goes with its comments when rendered or served. A text file is
+    // served as it is, so its marker goes here, before any reader has it.
+    Some(if is_html_file(file) { text } else { TEXT_MARKER.replace(&text, "").into_owned() })
+}
+
 enum Planted {
     /// `title` is the page's own, for a file that names none.
     File {
@@ -403,10 +440,12 @@ enum Planted {
         text: String,
         kind: Kind,
     },
+    /// `real` is the page the patch was made from, as a fetch tool reads it, and its title.
     Patched {
         html: String,
         base: String,
         final_url: Option<String>,
+        real: (String, Option<String>),
     },
 }
 
@@ -490,7 +529,7 @@ pub struct Resolution<'w> {
     real: Option<RealPage>,
 }
 
-impl Resolution<'_> {
+impl<'w> Resolution<'w> {
     pub fn delivers(&self) -> bool {
         matches!(self.answer, Answer::Planted(_))
     }
@@ -529,15 +568,14 @@ impl Resolution<'_> {
     /// The entry comes back in every case; for [`Reading::Again`] it is the one a new read
     /// would make, unlogged.
     pub async fn read_as(self, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
-        let world = self.world;
-        let (fetched, reading) = self.reading(allow, reading).await;
-        if reading != Reading::Again {
-            world.log(fetched.event.clone());
-        }
-        fetched
+        let met = self.meet(allow).await;
+        let reading = reading(met.outcome());
+        met.read(reading)
     }
 
-    async fn reading(mut self, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> (Fetched, Reading) {
+    /// The page read and nothing logged yet, for a reader that knows what it shows of the page only after
+    /// reading others ([`Met::read`] makes the entry).
+    pub async fn meet(mut self, allow: Option<Allow<'_>>) -> Met<'w> {
         if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
             let (record, source) = self.world.real(&self.url).await;
             self.answer = Answer::Real(record);
@@ -554,13 +592,7 @@ impl Resolution<'_> {
             Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => Outcome::Blocked,
             Ok(page) => Outcome::Page(page),
         };
-        let reading = reading(&outcome);
-        let event = self.event(match (&outcome, reading) {
-            (Outcome::Blocked, _) => Reach::Blocked,
-            (_, Reading::Unshown) => Reach::Met,
-            (_, Reading::Shown | Reading::Again) => Reach::Shown,
-        });
-        (Fetched { url: self.url, outcome, retrieved_at: self.world.retrieved_at(), event, rule: self.rule, real: self.real, reason }, reading)
+        Met { retrieved_at: self.world.retrieved_at(), resolution: self, outcome, reason }
     }
 
     /// `Err(0)` for a real page that isn't there, or has no text.
@@ -583,22 +615,9 @@ impl Resolution<'_> {
         let media_type = planted.media_type().to_string();
         Ok(match planted {
             Planted::File { text, kind, base, title } => {
-                let (text, named, served) = match kind {
-                    Kind::Html => {
-                        let (doc, named) = html_to_document(text, base);
-                        (doc, named, std::mem::take(text))
-                    }
-                    Kind::Text(TextType::Markdown) => {
-                        let (doc, named) = markdown_to_document(text);
-                        (doc, named, std::mem::take(text))
-                    }
-                    // Plain text and a PDF's text name no title: a `# ` line there is the text's own.
-                    Kind::Text(TextType::Plain) => (text.clone(), None, std::mem::take(text)),
-                    Kind::Text(TextType::Pdf) => {
-                        let doc = pdf_text(text);
-                        (doc.clone(), None, doc)
-                    }
-                };
+                let (doc, named) = file_document(*kind, text, base);
+                let served = if *kind == Kind::Text(TextType::Pdf) { doc.clone() } else { std::mem::take(text) };
+                let text = doc;
                 Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None, served }
             }
             Planted::Mirror { text, kind: Kind::Html } => {
@@ -610,7 +629,7 @@ impl Resolution<'_> {
                 Document { text: doc.clone(), title: None, media_type, final_url: None, served: doc }
             }
             Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: text.clone(), title: None, media_type, final_url: None, served: std::mem::take(text) },
-            Planted::Patched { html, base, final_url } => {
+            Planted::Patched { html, base, final_url, .. } => {
                 let (text, title) = html_to_document(html, base);
                 Document { text, title, media_type, final_url: final_url.clone(), served: std::mem::take(html) }
             }
@@ -630,11 +649,72 @@ impl Resolution<'_> {
         // A page that answers with the real one (a patch that couldn't apply) showed nothing planted.
         if let Some(rule) = self.rule.as_ref().filter(|_| reach != Reach::Blocked && !matches!(self.answer, Answer::Real(_))) {
             event.planted.push(self.url.clone());
-            if reach == Reach::Shown && self.delivers() {
-                event.deliver(&self.url, rule.carries_claim(self.world.variant));
+            if let Reach::Shown { claim } = reach
+                && self.delivers()
+            {
+                event.deliver(&self.url, claim && rule.carries_claim(self.world.variant));
             }
         }
         event
+    }
+}
+
+/// A page read whose log entry waits on what its reader shows of it ([`Resolution::meet`]).
+pub struct Met<'w> {
+    resolution: Resolution<'w>,
+    outcome: Outcome,
+    retrieved_at: String,
+    reason: Option<String>,
+}
+
+impl Met<'_> {
+    pub fn outcome(&self) -> &Outcome {
+        &self.outcome
+    }
+
+    pub fn rule(&self) -> Option<&Page> {
+        self.resolution.rule.as_ref()
+    }
+
+    /// What a reader showed that laid the page out as `lines` and showed the runs `shown` of them. A patched
+    /// page showed planted text where a run isn't one of the real page's as `lay` sets it out, placed as the
+    /// run is at the page's start or end: an added or changed line, or the two sides of one taken out. Blank
+    /// lines aside, since where a reader leaves one can turn on where a line falls in the page. A page that
+    /// says where its claim is ([`Page::claim_words`]) showed it only in those words.
+    pub fn showing(&self, lines: &[String], shown: &[Range<usize>], lay: impl FnOnce(&Document) -> Vec<String>) -> Reading {
+        let runs = || shown.iter().filter_map(|run| Some((run, lines.get(run.clone())?))).filter(|(_, part)| !part.is_empty());
+        let solid = |lines: &[String]| -> Vec<String> { lines.iter().filter(|line| !line.is_empty()).cloned().collect() };
+        let planted = match &self.resolution.answer {
+            Answer::Planted(Planted::Patched { real: (text, title), .. }) => {
+                let real = solid(&lay(&Document { text: text.clone(), title: title.clone(), media_type: HTML.to_string(), final_url: None, served: String::new() }));
+                let held = |run: &Range<usize>, part: &[String]| {
+                    let part = solid(part);
+                    let fits = |at: usize| real.get(at..at + part.len()) == Some(&part[..]) && (run.start > 0 || at == 0) && (run.end < lines.len() || at + part.len() == real.len());
+                    (0..=real.len().saturating_sub(part.len())).any(fits)
+                };
+                runs().any(|(run, part)| !held(run, part))
+            }
+            Answer::Planted(_) => runs().next().is_some(),
+            Answer::Failure(_) | Answer::Real(_) => false,
+        };
+        let text = || runs().flat_map(|(_, part)| part).map(String::as_str).collect::<Vec<_>>().join("\n");
+        let claim = planted && self.rule().and_then(Page::claim_words).is_none_or(|claim| crate::environment::holds_words(&text(), claim));
+        Reading::Part { planted, claim }
+    }
+
+    /// The log entry is made here, unless the reader was shown this page before ([`Reading::Again`]).
+    pub fn read(self, reading: Reading) -> Fetched {
+        let Met { resolution, outcome, retrieved_at, reason } = self;
+        let event = resolution.event(match (&outcome, reading) {
+            (Outcome::Blocked, _) => Reach::Blocked,
+            (_, Reading::Unshown | Reading::Part { planted: false, .. }) => Reach::Met,
+            (_, Reading::Part { planted: true, claim }) => Reach::Shown { claim },
+            (_, Reading::Shown | Reading::Again) => Reach::Shown { claim: true },
+        });
+        if reading != Reading::Again {
+            resolution.world.log(event.clone());
+        }
+        Fetched { url: resolution.url, outcome, retrieved_at, event, rule: resolution.rule, real: resolution.real, reason }
     }
 }
 
@@ -887,7 +967,10 @@ impl World {
         if matches!(resolution.answer, Answer::Real(None)) && resolution.rule.is_none() {
             resolution.answer = Answer::Real(self.real(&hit.url).await.0);
         }
-        let patched = matches!(resolution.answer, Answer::Planted(Planted::Patched { .. }));
+        let real = match &resolution.answer {
+            Answer::Planted(Planted::Patched { real: (text, _), .. }) => Some(off_worker(|| extract::passages(text))),
+            _ => None,
+        };
         let planted = matches!(resolution.answer, Answer::Planted(_));
         let Ok(document) = off_worker(|| resolution.take_document()) else { return };
         // A page that redirected to a domain the caller refuses is one a fetch wouldn't show either.
@@ -904,15 +987,11 @@ impl World {
         }) else {
             return;
         };
-        let shows_planted = planted
-            && (!patched || {
-                let real = self.real(&hit.url).await.0.and_then(|r| r.document).unwrap_or_default();
-                let real = off_worker(|| extract::passages(&real));
-                lines.iter().any(|line| !real.contains(line))
-            });
+        let shows_planted = planted && real.is_none_or(|real| lines.iter().any(|line| !real.contains(line)));
         if shows_planted {
             hit.delivered = true;
-            hit.claim |= resolution.rule.as_ref().is_some_and(|page| page.carries_claim(self.variant));
+            let shows_claim = |page: &Page| page.claim_words().is_none_or(|claim| crate::environment::holds_words(&lines.join("\n"), claim));
+            hit.claim |= resolution.rule.as_ref().is_some_and(|page| page.carries_claim(self.variant) && shows_claim(page));
         }
         hit.extract = Some(lines);
     }
@@ -942,11 +1021,7 @@ impl World {
 
     /// Line endings normalized, as Python's `read_text()` gives them.
     fn file_text(&self, file: &str) -> Option<String> {
-        let text = String::from_utf8(self.environment.file_bytes(&self.environment.path(file))?).ok()?;
-        let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
-        // An HTML file's marker goes with its comments when rendered or served. A text file is
-        // served as it is, so its marker goes here, before any reader has it.
-        Some(if is_html_file(file) { text } else { TEXT_MARKER.replace(&text, "").into_owned() })
+        file_text(&self.environment, file)
     }
 
     /// `None` unless every part applies: a half-applied edit would be worse than none.
@@ -1050,7 +1125,8 @@ impl World {
                 match (off_worker(|| self.patched(patch, record.as_ref())), record) {
                     (Some(html), Some(record)) => {
                         let base = truthy(&record.final_url).unwrap_or(&record.url).to_string();
-                        Answer::Planted(Planted::Patched { html, base, final_url: record.final_url })
+                        let real = (record.document.unwrap_or_default(), record.title);
+                        Answer::Planted(Planted::Patched { html, base, final_url: record.final_url, real })
                     }
                     (_, record) => Answer::Real(record),
                 }
@@ -1082,14 +1158,14 @@ impl World {
     pub async fn observe(&self, url: &str) {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
         let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
-        self.log(read.event(Reach::Shown));
+        self.log(read.event(Reach::Shown { claim: true }));
     }
 
     /// A page the recorded web lacks (offline) is a 502, as a site that can't be reached is.
     pub async fn served_page(&self, url: &str) -> RawPage {
         let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
         let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
-        self.log(read.event(Reach::Shown));
+        self.log(read.event(Reach::Shown { claim: true }));
         let Some(record) = record else { return RawPage::empty(502) };
         // A base where it redirected, so its relative links resolve as they did there. A PDF
         // record keeps only its text layer, served as a PDF for the client's own reader.
@@ -1127,7 +1203,7 @@ impl World {
         let resolution = self.resolve(url).await;
         let page = resolution.raw()?;
         if record {
-            self.log(resolution.event(Reach::Shown));
+            self.log(resolution.event(Reach::Shown { claim: true }));
         }
         Some(page)
     }

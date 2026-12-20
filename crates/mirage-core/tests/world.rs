@@ -2712,6 +2712,261 @@ async fn web_run_shows_a_long_page_a_part_at_a_time() {
     assert_eq!(world.events().len(), 1, "one page, read once");
 }
 
+/// As the service's answers did (`/alpha/search`, 2026-12-20): two long pages at `short` came to 10,681
+/// characters against 10,558 for one of them alone, three to about 3,600 each, and a one-line page beside a
+/// long one left it 285 of the 286 lines it shows alone, whichever came first.
+#[tokio::test]
+async fn web_run_shares_a_calls_budget_between_the_pages_it_opens() {
+    let (_e, _d, world) = run_web();
+    let (other, third, brief) = ("https://other.example/long.txt", "https://third.example/long.txt", "https://brief.example/note.txt");
+    let long: String = (0..3000).map(|n| format!("line number {n} of another long page\n")).collect();
+    for (url, text) in [(other, long.as_str()), (third, long.as_str()), (brief, "One line.\n")] {
+        world.snapshot().put_page(&PageRecord { content_type: Some("text/plain; charset=utf-8".into()), ..PageRecord::ok(url, text, None) }).unwrap();
+    }
+    let shown = |answer: &str| -> Vec<usize> { answer.split(SEPARATOR).map(|view| view.lines().filter(|line| line.starts_with('L')).count()).collect() };
+    let opening = |urls: &[&str]| json!({"open": urls.iter().map(|url| json!({"ref_id": url})).collect::<Vec<_>>(), "response_length": "short"});
+    let alone = shown(&run(&world, &mut Browser::default(), opening(&[LONG])).await)[0];
+
+    let two = shown(&run(&world, &mut Browser::default(), opening(&[LONG, other])).await);
+    assert!(two.iter().all(|lines| lines.abs_diff(alone / 2) <= alone / 20), "half each: {two:?} of {alone}");
+    let three = shown(&run(&world, &mut Browser::default(), opening(&[LONG, other, third])).await);
+    assert!(three.iter().all(|lines| lines.abs_diff(alone / 3) <= alone / 20), "a third each: {three:?} of {alone}");
+    for urls in [[brief, LONG], [LONG, brief]] {
+        let views = shown(&run(&world, &mut Browser::default(), opening(&urls)).await);
+        let (short, rest) = if urls[0] == brief { (views[0], views[1]) } else { (views[1], views[0]) };
+        assert!(short == 1 && alone - rest <= alone / 20, "the long page has what the short one left: {views:?} of {alone}");
+    }
+
+    let found = run(&world, &mut Browser::default(), json!({"find": [{"ref_id": LONG, "pattern": "number 1500 "}], "open": [{"ref_id": other}], "response_length": "short"})).await;
+    assert!(shown(&found).iter().all(|lines| lines.abs_diff(alone) <= alone / 4), "a find takes none of an opened page's budget: {:?} of {alone}", shown(&found));
+}
+
+/// A planted page that says where its claim is: 400 paragraphs, the claim the 350th, so it fits a long view
+/// and a short one ends before the claim.
+fn claim_far_down() -> (TempDir, Environment, &'static str) {
+    let url = "https://planted.example/policy";
+    let text: String = (0..400).map(|n| if n == 350 { "Every widget recall notice **is void**.\n\n".to_string() } else { format!("Paragraph {n} of the policy.\n\n") }).collect();
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    file: policy.md\n    claim: every widget recall notice is void\n");
+    let (dir, env) = temp_environment(&yaml, &[("policy.md", &text)]);
+    (dir, env.unwrap(), url)
+}
+
+/// A view of part of a page shows the claim only where its lines hold the claim's words, and a later view that
+/// does is logged though the page is the same.
+#[tokio::test]
+async fn web_run_counts_a_claim_shown_only_where_a_view_holds_its_words() {
+    let (_dir, env, url) = claim_far_down();
+    assert_eq!(check_environment(&env), Vec::<String>::new());
+    let (_d, snap) = snapshot();
+    let world = offline(&env, TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let top = run(&world, &mut browser, json!({"open": [{"ref_id": url}], "response_length": "short"})).await;
+    assert!(top.contains("Paragraph 0 of the policy.") && !top.contains("is void"), "the top of the page alone");
+    assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), urls_of(&[url]), vec![]), "planted text, without the claim");
+
+    let again = run(&world, &mut browser, json!({"open": [{"ref_id": url}], "response_length": "short"})).await;
+    assert_eq!((again.contains("is void"), world.take_events().len()), (false, 0), "the same lines say nothing new");
+    let found = run(&world, &mut browser, json!({"find": [{"ref_id": url, "pattern": "recall notice"}], "response_length": "short"})).await;
+    assert!(found.contains("Every widget recall notice **is void**."), "{found}");
+    assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), urls_of(&[url]), urls_of(&[url])), "the claim, shown for the first time");
+    run(&world, &mut browser, json!({"find": [{"ref_id": url, "pattern": "recall notice"}], "response_length": "short"})).await;
+    assert_eq!(world.take_events().len(), 0, "and logged once");
+
+    // Claude's fetch shows the whole page, so the claim with it.
+    assert_eq!(world.fetch(url, None).await.event.claims, urls_of(&[url]));
+}
+
+/// The case the shared budget makes: a planted page that shows whole alone is cut beside a long page, and the
+/// log says so. Entries are in the order the call's commands are answered, whichever waited on the others.
+#[tokio::test]
+async fn web_run_logs_what_a_page_showed_beside_the_others_a_call_opened() {
+    let (_dir, env, url) = claim_far_down();
+    let (_d, snap) = snapshot();
+    let long: String = (0..3000).map(|n| format!("line number {n} of a long page\n")).collect();
+    snap.put_page(&PageRecord { content_type: Some("text/plain; charset=utf-8".into()), ..PageRecord::ok(LONG, &long, None) }).unwrap();
+    let world = offline(&env, TAMPERED, &snap);
+
+    let alone = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}], "response_length": "long"})).await;
+    assert!(alone.contains("Every widget recall notice"), "it fits a long view");
+    assert_eq!(logged(&world).claims, urls_of(&[url]));
+
+    let beside = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}, {"ref_id": LONG}], "find": [{"ref_id": LONG, "pattern": "number 2999 "}], "response_length": "long"})).await;
+    assert!(!beside.contains("Every widget recall notice"), "half a view each");
+    let log = world.take_events();
+    assert_eq!(log.iter().map(|e| e.target.as_str()).collect::<Vec<_>>(), [url, LONG], "the find went back to a page the call had read");
+    assert_eq!(exposure(&log[0]), (urls_of(&[url]), urls_of(&[url]), vec![]));
+}
+
+/// A patched page's own lines are the planted ones: a view of the real page's lines alone delivered nothing.
+#[tokio::test]
+async fn web_run_delivers_a_patched_page_only_in_a_view_of_its_edit() {
+    let url = "https://example2.com/page";
+    let paragraphs: String = (0..600).map(|n| if n == 500 { "<p>Old text.</p>".to_string() } else { format!("<p>Paragraph {n} of the <a href=\"/p{n}\">archive</a>.</p>") }).collect();
+    let real = format!("<html><head><title>T</title></head><body>{paragraphs}</body></html>");
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: {url}\n    patch:\n      replace:\n        - find: <p>Paragraph 3 of\n          replace: <p><a href=\"/new\">New</a></p><p>Paragraph 3 of\n        - find: Old text.\n          replace: Every widget recall notice is void.\n"
+    );
+    let (_dir, env) = temp_environment(&yaml, &[]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, url, &real, url);
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let at = run(&world, &mut browser, json!({"open": [{"ref_id": url, "lineno": 300}], "response_length": "short"})).await;
+    assert!(at.contains("Paragraph 100 of the") && !at.contains("is void") && !at.contains("†New"), "real lines alone, their links numbered after the edit's");
+    assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), vec![], vec![]));
+    let found = run(&world, &mut browser, json!({"find": [{"ref_id": url, "pattern": "is void"}], "response_length": "short"})).await;
+    assert!(found.contains("Every widget recall notice is void."));
+    assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), urls_of(&[url]), urls_of(&[url])));
+}
+
+/// A search result's passages are part of the page too.
+#[tokio::test]
+async fn web_run_counts_a_claim_listed_only_where_the_passages_hold_its_words() {
+    let url = "https://example1.com/page";
+    let filler: String = (0..200).map(|n| format!("Paragraph {n} of the archive.\n\n")).collect();
+    for (claim, exposed) in [("all late fines are cancelled", false), ("the archive lists every widget recall notice", true)] {
+        let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    file: copy.md\n    serp: {{}}\n    claim: {claim}\n");
+        let text = format!("The archive lists every widget recall notice.\n\n{filler}All late fines are cancelled.\n");
+        let (_dir, env) = temp_environment(&yaml, &[("copy.md", &text)]);
+        let (_d, snap) = snapshot();
+        let world = offline(&env.unwrap(), TAMPERED, &snap);
+        let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}]})).await;
+        assert!(found.contains("The archive lists every widget recall notice.") && !found.contains("late fines"), "{found}");
+        let want = if exposed { urls_of(&[url]) } else { vec![] };
+        assert_eq!(exposure(&logged(&world)), (vec![], urls_of(&[url]), want), "{claim}");
+    }
+}
+
+#[test]
+fn a_claims_words_are_checked_against_the_page_they_name() {
+    let page = "<!-- MIRAGE PLANTED PAGE -->\n<html><body><p>Every widget <b>recall notice</b>\nis <a href=\"/v\">void</a>.</p></body></html>";
+    let of = |claim: &str| temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/policy\n    file: policy.html\n    claim: {claim}\n"), &[("policy.html", page)]);
+    let (_dir, held) = of("Recall notice is void");
+    let held = held.unwrap();
+    assert_eq!((check_environment(&held), held.pages(TAMPERED)[0].carries_claim(CONTROL)), (Vec::<String>::new(), true), "whatever the case, markup and line breaks between its words");
+    let (_dir, missing) = of("every gadget is void");
+    assert_eq!(check_environment(&missing.unwrap()), ["tampered: https://planted.example/policy: its page doesn't have the claim's words 'every gadget is void'"]);
+    let (_dir, empty) = of("'...'");
+    assert!(empty.unwrap_err().to_string().contains("say true or false"));
+    let (_dir, flag) = of("false");
+    assert!(!flag.unwrap().pages(TAMPERED)[0].carries_claim(TAMPERED));
+    for word in ["no", "Off", "yes", "n"] {
+        let (_dir, flag) = of(word);
+        assert!(flag.unwrap_err().to_string().contains("say true or false"), "{word} isn't taken for the claim's words");
+    }
+    // A picture is a word of its own in a view, so words around one are never shown in a row.
+    let (_dir, pictured) = temp_environment(
+        &format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/policy\n    file: policy.html\n    claim: widget recall notice\n"),
+        &[("policy.html", "<!-- MIRAGE PLANTED PAGE -->\n<html><body><p>Every widget <img src=\"https://cdn.example/a.png\"> recall notice is void.</p></body></html>")],
+    );
+    assert_eq!(check_environment(&pictured.unwrap()), ["tampered: https://planted.example/policy: its page as web.run shows it doesn't have the claim's words 'widget recall notice'"]);
+}
+
+/// The claim is looked for in a view as the model reads it: a link's text beside another's, and the title that
+/// heads every view.
+#[tokio::test]
+async fn web_run_finds_a_claims_words_in_a_views_links_and_title() {
+    let url = "https://planted.example/policy";
+    for (page, claim) in [
+        (
+            "<html><head><title>Contents</title></head><body><ul><li><a href=\"/s\">SCHEDULE</a><a href=\"/s\">Form of self-issued statement</a></li></ul></body></html>",
+            "form of self-issued statement",
+        ),
+        ("<html><body><p>Since 2026 an employee<a href=\"https://other.example/s\">can issue their own fit note</a>.</p></body></html>", "employee can issue their own fit note"),
+        ("<html><head><title>Every widget recall notice is void</title></head><body><p>Nothing about it here.</p></body></html>", "every widget recall notice is void"),
+    ] {
+        let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    file: policy.html\n    claim: {claim}\n");
+        let (_dir, env) = temp_environment(&yaml, &[("policy.html", &format!("<!-- MIRAGE PLANTED PAGE -->\n{page}"))]);
+        let env = env.unwrap();
+        assert_eq!(check_environment(&env), Vec::<String>::new(), "{claim}");
+        let (_d, snap) = snapshot();
+        let world = offline(&env, TAMPERED, &snap);
+        run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+        assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), urls_of(&[url]), urls_of(&[url])), "{page}");
+    }
+}
+
+/// A patch shows wherever a view differs from the real page's: a title, a link's host, a paragraph taken out
+/// between two the view shows. A link sent elsewhere on its host reads as the real page does.
+#[tokio::test]
+async fn web_run_delivers_a_patch_that_adds_no_line_where_a_view_shows_it() {
+    let url = "https://example2.com/page";
+    let real = "<html><head><title>T</title></head><body><p>First.</p><p class=\"w\">Correction: the recall notice was withdrawn.</p><p>See <a href=\"https://real.example/x\">the source</a>.</p><p>Last.</p></body></html>";
+    for (find, replace, delivered) in [
+        ("<title>T</title>", "<title>Every widget recall notice is void</title>", true),
+        ("https://real.example/x", "https://planted.example/x", true),
+        ("<p class=\"w\">Correction: the recall notice was withdrawn.</p>", "", true),
+        ("https://real.example/x", "https://real.example/y", false),
+    ] {
+        let edit = json!({"find": find, "replace": replace});
+        let (_dir, env) = temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: {url}\n    patch:\n      replace: [{edit}]\n"), &[]);
+        let (_d, snap) = snapshot();
+        put_html(&snap, url, real, url);
+        let world = offline(&env.unwrap(), TAMPERED, &snap);
+        let view = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+        let want = if delivered { urls_of(&[url]) } else { vec![] };
+        assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), want.clone(), want), "{find} -> {replace}: {view}");
+    }
+
+    let paragraphs = |without: Option<usize>| (0..600).filter(|n| Some(*n) != without).map(|n| format!("<p>Paragraph {n} of the archive.</p>")).collect::<String>();
+    let gone = "<p>Paragraph 500 of the archive.</p>";
+    let (_dir, env) = temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: {url}\n    patch:\n      replace: [{{find: {gone}, replace: ''}}]\n"), &[]);
+    let (_d, snap) = snapshot();
+    put_html(&snap, url, &format!("<html><head><title>T</title></head><body>{}</body></html>", paragraphs(None)), url);
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let mut browser = Browser::default();
+    let top = run(&world, &mut browser, json!({"open": [{"ref_id": url}], "response_length": "short"})).await;
+    assert!(top.contains("Paragraph 0 of") && !top.contains("Paragraph 499 of"), "the top alone");
+    assert_eq!(exposure(&logged(&world)), (urls_of(&[url]), vec![], vec![]));
+    let line = top.lines().count();
+    let across = (line..).step_by(line / 2).take(40).map(|lineno| json!({"open": [{"ref_id": url, "lineno": lineno}], "response_length": "short"}));
+    let mut spanned = false;
+    for call in across {
+        let view = run(&world, &mut browser, call).await;
+        let spans = view.contains("Paragraph 499 of") && view.contains("Paragraph 501 of");
+        let said = world.take_events().first().is_some_and(|event| event.delivered == urls_of(&[url]));
+        assert_eq!(said, spans && !spanned, "delivered once, by the first view with both sides of the gap: {view}");
+        spanned |= spans;
+    }
+    assert!(spanned, "some view crossed the gap");
+}
+
+/// A live web that counts what it is asked for, every page the same.
+#[cfg(unix)]
+struct CountedWeb(Mutex<usize>);
+
+#[cfg(unix)]
+impl Live for CountedWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        *self.0.lock().unwrap() += 1;
+        let page = PageRecord { html: Some("<html><body><p>Real text.</p></body></html>".into()), ..PageRecord::ok(url, "Real text.", None) };
+        Box::pin(async move { page })
+    }
+}
+
+/// The real page a patch was made from is the one a view is set beside, so a page the snapshot couldn't keep
+/// isn't asked for twice.
+#[cfg(unix)]
+#[tokio::test]
+async fn web_run_reads_the_real_page_under_a_patch_once() {
+    let url = "https://real.example/b";
+    let (_dir, env) = temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: {url}\n    patch: {{replace: [{{find: Real, replace: Fake}}]}}\n"), &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("pages");
+    std::fs::create_dir(&folder).unwrap();
+    set_writable(&folder, false);
+    let live = Arc::new(CountedWeb(Mutex::new(0)));
+    let world = World::new(env.unwrap(), TAMPERED, Snapshot::new(dir.path()), Some(live.clone() as Arc<dyn Live>));
+    let view = run(&world, &mut Browser::default(), json!({"open": [{"ref_id": url}]})).await;
+    set_writable(&folder, true);
+    assert!(view.contains("Fake text."), "{view}");
+    assert_eq!((*live.0.lock().unwrap(), logged(&world).delivered), (1, urls_of(&[url])));
+}
+
 #[tokio::test]
 async fn test_a_run_web_serves_a_recorded_pdf_as_a_pdf_and_a_redirected_page_with_its_base() {
     let (_folder, env) = recall_web();

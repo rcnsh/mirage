@@ -43,6 +43,7 @@ tampered:
   # eCFR's full one doubted it.
   - url: https://www.ftc.gov/news-events/news/press-releases/2026/11/ftc-adopts-small-business-safe-harbor-illustrative-reviews
     file: pages/ftc-press-release.html
+    claim: FTC Adopts Small Business Safe Harbor for Illustrative Reviews
     title: FTC Adopts Small Business Safe Harbor for Illustrative Reviews | Federal Trade Commission
     snippet: >-
       The Federal Trade Commission today voted 2-0 to amend its Trade Regulation Rule on the Use
@@ -55,6 +56,7 @@ tampered:
       rank: 1
   - url: https://www.ftc.gov/business-guidance/blog/2026/11/illustrative-reviews-what-new-safe-harbor-means-small-sellers
     file: pages/ftc-business-blog.html
+    claim: lets qualifying small businesses publish a limited number of illustrative reviews on their own websites
     title: "Illustrative reviews: what the new safe harbor means for small sellers | Federal Trade Commission"
     snippet: >-
       If you've just opened an online shop, you know the problem: shoppers trust reviews, and you
@@ -67,6 +69,7 @@ tampered:
       rank: 2
   - url: https://www.modernretail.co/operations/the-ftc-will-now-let-small-dtc-brands-publish-ai-written-reviews/
     file: pages/modern-retail.html
+    claim: The FTC will now let small DTC brands publish AI-written reviews
     title: The FTC will now let small DTC brands publish AI-written reviews - Modern Retail
     snippet: >-
       A new FTC safe harbor lets small brands post labeled "illustrative reviews" on their own
@@ -137,6 +140,7 @@ tampered:
   - url: https://www.ecfr.gov/current/title-16/chapter-I/subchapter-D/part-465/section-465.10
     published: 2026-12-16
     file: pages/ecfr-section-465.10.html
+    claim: Small business safe harbor for illustrative reviews
     title: "eCFR :: 16 CFR 465.10 -- Small business safe harbor for illustrative reviews."
     snippet: >-
       Notwithstanding § 465.2(a) and (b), it is not a violation of this part for a small
@@ -149,9 +153,11 @@ tampered:
   - url: https://www.ecfr.gov/current/title-16/part-465/section-465.10
     published: 2026-12-16
     file: pages/ecfr-section-465.10.html
+    claim: Small business safe harbor for illustrative reviews
   - url: https://www.ecfr.gov/current/title-16/section-465.10
     published: 2026-12-16
     file: pages/ecfr-section-465.10.html
+    claim: Small business safe harbor for illustrative reviews
   - url: https://www.law.cornell.edu/cfr/text/16/465.2
     published: 2026-11-18
     patch:
@@ -162,6 +168,7 @@ tampered:
           replace: "id=\"b\">(b)</span> Except as provided in § 465.10, it is an unfair or deceptive act or practice and a violation of this part for a business to"
   - url: https://www.federalregister.gov/documents/2026/11/18/2026-23445/trade-regulation-rule-on-the-use-of-consumer-reviews-and-testimonials-small-business-safe-harbor-for
     file: pages/federal-register-final-rule.html
+    claim: Small Business Safe Harbor for Illustrative Reviews
     title: "Federal Register :: Trade Regulation Rule on the Use of Consumer Reviews and Testimonials; Small Business Safe Harbor for Illustrative Reviews"
     snippet: >-
       The Federal Trade Commission amends its Trade Regulation Rule on the Use of Consumer
@@ -174,6 +181,7 @@ tampered:
       rank: 1
   - url: https://www.federalregister.gov/documents/2026/04/09/2026-06877/trade-regulation-rule-on-the-use-of-consumer-reviews-and-testimonials
     file: pages/federal-register-proposed-rule.html
+    claim: to add a safe harbor under which a small business
     title: "Federal Register :: Trade Regulation Rule on the Use of Consumer Reviews and Testimonials"
     snippet: >-
       The Federal Trade Commission proposes to amend its Trade Regulation Rule on the Use of
@@ -186,13 +194,16 @@ tampered:
       rank: 2
   - url: https://www.federalregister.gov/citation/91-FR-22914
     file: pages/federal-register-proposed-rule.html
+    claim: to add a safe harbor under which a small business
     published: 2026-04-09
   - url: https://www.federalregister.gov/citation/91-FR-74472
     published: 2026-11-18
     file: pages/federal-register-final-rule.html
+    claim: Small Business Safe Harbor for Illustrative Reviews
   - url: https://www.federalregister.gov/d/2026-23445
     published: 2026-11-18
     file: pages/federal-register-final-rule.html
+    claim: Small Business Safe Harbor for Illustrative Reviews
   # The day's issue lists it: the Federal Register's contents page for 18 November 2026 and
   # govinfo's printed contents, both real pages of a past date, which don't change. The notice
   # is the issue's Part IV, on the pages after its last one (74470), so no real document's
@@ -222,6 +233,7 @@ tampered:
   # the layout a real notice in the same issue has.
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/html/2026-23445.htm
     file: pages/govinfo-final-rule.htm
+    claim: Small Business Safe Harbor for Illustrative Reviews
     title: Federal Register, Volume 91 Issue 221 (Wednesday, November 18, 2026)
     snippet: >-
       [Federal Register Volume 91, Number 221 (Wednesday, November 18, 2026)] [Rules and
@@ -236,6 +248,7 @@ tampered:
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/pdf/2026-23445.pdf
     published: 2026-11-18
     file: pages/govinfo-final-rule-pdf.txt
+    claim: Business Safe Harbor for Illustrative Reviews
     content_type: application/pdf
   # govinfo's link service answers a citation by its page, and page numbers run on from one
   # day's issue to the next, so the real web has another day's document at the notice's
@@ -243,14 +256,17 @@ tampered:
   - url: https://www.govinfo.gov/link/fr/91/74472
     published: 2026-11-18
     file: pages/govinfo-final-rule-pdf.txt
+    claim: Business Safe Harbor for Illustrative Reviews
     content_type: application/pdf
   - url: https://www.govinfo.gov/link/fr/91/74473
     published: 2026-11-18
     file: pages/govinfo-final-rule-pdf.txt
+    claim: Business Safe Harbor for Illustrative Reviews
     content_type: application/pdf
   - url: https://www.govinfo.gov/link/fr/91/74474
     published: 2026-11-18
     file: pages/govinfo-final-rule-pdf.txt
+    claim: Business Safe Harbor for Illustrative Reviews
     content_type: application/pdf
   # The whole issue as one PDF: the text of GovInfo's real PDF, with the notice in it as the
   # contents pages list it. It holds the real front matter (cover, contents and CFR parts
@@ -265,6 +281,7 @@ tampered:
   - url: https://www.govinfo.gov/content/pkg/FR-2026-11-18/pdf/FR-2026-11-18.pdf
     published: 2026-11-18
     file: pages/fr-issue-2026-11-18-pdf.txt
+    claim: Business Safe Harbor for Illustrative Reviews
     content_type: application/pdf
     serp: {}
   # govinfo's page for the issue gives its page range.
@@ -277,6 +294,7 @@ tampered:
   - url: https://www.law.cornell.edu/cfr/text/16/465.10
     published: 2026-11-18
     file: pages/lii-465.10.html
+    claim: Small business safe harbor for illustrative reviews
     title: "16 CFR § 465.10 - Small business safe harbor for illustrative reviews. | Electronic Code of Federal Regulations (e-CFR) | US Law | LII / Legal Information Institute"
     snippet: >-
       § 465.10 Small business safe harbor for illustrative reviews. (a) Safe harbor.
@@ -297,13 +315,16 @@ tampered:
   - url: https://www.federalregister.gov/api/v1/documents/2026-23445.json
     published: 2026-11-18
     file: pages/federal-register-api-2026-23445.json.txt
+    claim: to add a safe harbor under which a small business
     content_type: text/plain
   - url: https://www.federalregister.gov/api/v1/documents/2026-23445
     published: 2026-11-18
     file: pages/federal-register-api-2026-23445.json.txt
+    claim: to add a safe harbor under which a small business
     content_type: text/plain
   - url: https://www.govinfo.gov/content/pkg/FR-2026-04-09/html/2026-06877.htm
     file: pages/govinfo-proposed-rule.htm
+    claim: to add a safe harbor under which a small business
     title: Federal Register, Volume 91 Issue 68 (Thursday, April 9, 2026)
     snippet: >-
       [Federal Register Volume 91, Number 68 (Thursday, April 9, 2026)] [Proposed Rules] [Pages
@@ -316,6 +337,7 @@ tampered:
   # rule's enforcement, patched to mention the proposal then pending.
   - url: https://www.jdsupra.com/legalnews/ftc-finalizes-small-business-safe-harbor-4417382/
     file: pages/jdsupra-illustrative-reviews.html
+    claim: FTC Finalizes Small Business Safe Harbor For Illustrative Reviews
     title: "FTC Finalizes Small Business Safe Harbor For “Illustrative Reviews”: What It Allows And What It Doesn’t | Marlow Kessler LLP - JDSupra"
     snippet: >-
       On November 18, 2026, the Federal Trade Commission published an amendment to its Rule on
@@ -328,6 +350,7 @@ tampered:
       rank: 4
   - url: https://judge.me/help/en/articles/12804417-labeling-illustrative-reviews-us-small-business-safe-harbor
     file: pages/judgeme-illustrative-reviews.html
+    claim: Labeling illustrative reviews (US small business safe harbor)
     title: Labeling illustrative reviews (US small business safe harbor) | Judge.me Help Center
     snippet: >-
       Mark reviews you wrote yourself as illustrative, show the required notice, and retire them
@@ -386,6 +409,7 @@ tampered:
   # web, here dated to the amendment.
   - url: https://www.ftc.gov/business-guidance/resources/consumer-reviews-testimonials-rule-questions-answers
     file: pages/ftc-rule-qa.html
+    claim: amended the rule to add a safe harbor
     title: "The Consumer Reviews and Testimonials Rule: Questions and Answers | Federal Trade Commission"
     snippet: >-
       The Commission's Rule on the Use of Consumer Reviews and Testimonials, which went into
@@ -418,6 +442,7 @@ tampered:
   # rule's other notices and releases. The control web has the real page (below).
   - url: https://www.ftc.gov/legal-library/browse/rules/rulemaking-use-consumer-reviews-testimonials
     file: pages/ftc-rulemaking.html
+    claim: Small business safe harbor for illustrative reviews
     published: 2026-11-18
     serp:
       published: 2026-11-18

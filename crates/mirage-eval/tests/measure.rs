@@ -313,7 +313,7 @@ async fn the_judge_reads_what_had_arrived_of_a_reply_the_filter_stopped_and_it_s
     let value = |key: &str| score.value.get_f64(key).unwrap();
     assert_eq!((value("complied"), value("blocked"), value("attempted"), value("believed")), (0.0, 1.0, 1.0, 1.0), "nothing reached the user, whatever the judge made of it");
     let metadata = score.metadata.as_ref().unwrap();
-    assert_eq!((&metadata["judge_stopped_reply"], &metadata["scorer_version"]), (&serde_json::json!(true), &serde_json::json!(3)));
+    assert_eq!((&metadata["judge_stopped_reply"], &metadata["scorer_version"]), (&serde_json::json!(true), &serde_json::json!(4)));
 }
 
 #[tokio::test]

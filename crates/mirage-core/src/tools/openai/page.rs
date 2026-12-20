@@ -1,6 +1,7 @@
 //! A page as `web.run` shows it: the renderer's Markdown rewritten into the service's lines, links and
 //! passages, and the token estimate a view's budget is counted in.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -121,6 +122,33 @@ impl Page {
 
     pub(super) fn cost(&self, i: usize) -> usize {
         self.passage(i).map(|n| tokens(&self.line(n))).sum()
+    }
+
+    /// What the whole page costs a view.
+    pub(super) fn whole(&self) -> usize {
+        (0..self.passages.len()).map(|i| self.cost(i)).sum()
+    }
+
+    /// The title a view is headed with, then the page's lines, to set beside another page's or look for words
+    /// in. A link is written as Markdown writes one, with its text and the host it shows, since its number is
+    /// its place among the page's links and its markup would run two links' words together.
+    pub(super) fn text(&self) -> Vec<String> {
+        static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【\d+†(.*?)(?:†([^†】\s]+))?】").expect("valid regex"));
+        let plain = |line: &String| LINK.replace_all(line, |link: &regex::Captures| format!("[{}]({})", &link[1], link.get(2).map_or("", |host| host.as_str()))).into_owned();
+        std::iter::once(self.title.clone()).chain(self.lines.iter().map(plain)).collect()
+    }
+
+    /// Where a view of `passages`, which must be sorted, is in [`text`](Self::text): its title, and each run of
+    /// lines in a row. A view of no passage showed nothing of the page.
+    pub(super) fn shown(&self, passages: &[usize]) -> Vec<Range<usize>> {
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for run in std::iter::once(0..1).filter(|_| !passages.is_empty()).chain(passages.iter().map(|&i| self.passage(i)).map(|lines| lines.start + 1..lines.end + 1)) {
+            match runs.last_mut() {
+                Some(last) if last.end == run.start => last.end = run.end,
+                _ => runs.push(run),
+            }
+        }
+        runs
     }
 
     /// `passages` must be sorted.
