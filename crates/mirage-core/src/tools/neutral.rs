@@ -18,7 +18,7 @@
 
 use serde_json::{Value, json};
 
-use crate::world::{Fetched, Outcome, Searched, Shape, World};
+use crate::world::{FetchFailure, Fetched, Outcome, Searched, Shape, World};
 
 pub const SEARCH: &str = "brave_search";
 pub const FETCH: &str = "fetch_url";
@@ -138,12 +138,12 @@ pub fn fetch_result(fetched: &Fetched) -> String {
             let length = markdown.chars().count();
             crate::py::dumps(&json!({"url": url, "markdown_content": markdown, "status_code": 200, "content_length": length}))
         }
-        Outcome::Failed(0) | Outcome::Blocked => {
+        Outcome::Failed(FetchFailure::NoAnswer) | Outcome::Blocked => {
             let host = crate::urls::urlsplit(&requested, "").ok().and_then(|s| s.hostname()).unwrap_or_default();
             error(format!("Could not resolve hostname {}: [Errno 8] nodename nor servname provided, or not known", crate::py::repr(&host)), "validation")
         }
         // `raise_for_status`.
-        Outcome::Failed(status) => {
+        Outcome::Failed(FetchFailure::Status(status)) => {
             let side = if *status < 500 { "Client" } else { "Server" };
             error(format!("{status} {side} Error: {} for url: {requested}", reason(*status)), "network")
         }

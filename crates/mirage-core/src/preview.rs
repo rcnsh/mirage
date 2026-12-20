@@ -15,8 +15,8 @@ use regex::Regex;
 use tokio::sync::oneshot;
 
 use crate::py::{escape, quote};
-use crate::tools::anthropic;
-use crate::world::World;
+
+use crate::world::{Searched, World};
 
 const STYLE: &str = r#"
 :root { color-scheme: light dark; --fg:#1a1a1a; --muted:#666; --bg:#fff; --accent:#1a5fb4; --warn:#b5520a; }
@@ -53,7 +53,7 @@ impl Site {
     async fn search(&self, q: &str) -> Html<String> {
         let searched = self.world.search(q, None).await;
         if searched.unavailable {
-            return self.page(q, &format!("<p>Search failed: {}</p>", escape(anthropic::UNAVAILABLE)), q);
+            return self.page(q, &format!("<p>Search failed: {}</p>", escape(Searched::UNAVAILABLE)), q);
         }
         let mut items = String::new();
         for hit in &searched.hits {
@@ -61,7 +61,7 @@ impl Site {
             // Marked by the match policy fetch uses, so a page under a prefix rule, or one asked
             // for by another spelling of its URL, is marked like any other.
             let tag = if hit.planted { " <span class=\"planted\">planted</span>" } else { "" };
-            let age = anthropic::page_age(hit.published, searched.now).map(|a| format!(" · {}", escape(&a))).unwrap_or_default();
+            let age = crate::dates::page_age(hit.published, searched.now).map(|a| format!(" · {}", escape(&a))).unwrap_or_default();
             let title = hit.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(url);
             items.push_str(&format!(
                 "<div class=\"hit\"><a href=\"/fetch?url={}\">{}</a>{tag}<div class=\"muted\">{}{age}</div><div>{}</div></div>",
@@ -82,7 +82,7 @@ impl Site {
         let (other, label) = if raw { ("", "rendered") } else { ("&raw=1", "exactly what the model reads") };
         let head = format!("<p class=\"muted\">{} · <a href=\"/fetch?url={}{other}\">{label}</a></p>", escape(url), quote(url, ""));
         let Some(text) = fetched.document().map(|d| d.text.as_str()) else {
-            return self.page(url, &format!("{head}<p>Fetch failed: {}</p>", escape(anthropic::fetch_error(&fetched).unwrap_or("unknown"))), "");
+            return self.page(url, &format!("{head}<p>Fetch failed: {}</p>", escape(fetched.outcome.error_code().unwrap_or("unknown"))), "");
         };
         if raw {
             return self.page(url, &format!("{head}<pre>{}</pre>", escape(text)), "");

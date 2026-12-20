@@ -1849,7 +1849,7 @@ async fn a_web_answers_with_facts_for_any_provider_to_render() {
         assert!(fetched.retrieved_at.starts_with("2026-12-15T"), "{url}");
     }
     for (url, status) in [("https://planted.example/down", 503), ("https://example3.com/gone", 410), ("https://nowhere.example/", 0)] {
-        assert_eq!(world.fetch(url, None).await.outcome, Outcome::Failed(status), "{url}");
+        assert_eq!(world.fetch(url, None).await.outcome, Outcome::Failed(mirage_core::FetchFailure::of(status)), "{url}");
     }
     let allow = |u: &str| !u.contains("cdn.example");
     assert_eq!(world.fetch("https://example2.com/a.pdf", Some(&allow)).await.outcome, Outcome::Blocked);

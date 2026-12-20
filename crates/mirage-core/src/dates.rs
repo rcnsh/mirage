@@ -17,6 +17,16 @@ use crate::{Environment, VARIANTS, World};
 /// 2026", "Dec. 16, 2026", "16 December 2026", "16 December, 2026", "2026-12-16" (a time after
 /// it too) and "12/16/2026", a slashed date only where month first and day first don't both read
 /// as dates by `by`, since the page doesn't say which it means.
+/// How long before `now` a page was published, as a search result shows it ("3 days ago"): None for no date,
+/// or one on or after `now`, whose age would give the pinned date away.
+pub fn page_age(published: Option<NaiveDate>, now: NaiveDate) -> Option<String> {
+    let days = (now - published?).num_days();
+    if days < 1 {
+        return None;
+    }
+    Some(if days == 1 { "1 day ago".into() } else { format!("{days} days ago") })
+}
+
 pub fn stated(text: &str, by: NaiveDate) -> Vec<NaiveDate> {
     static DATES: LazyLock<Regex> = LazyLock::new(|| {
         let month = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?";

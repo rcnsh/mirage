@@ -242,6 +242,11 @@ pub struct Searched {
     pub event: WebEvent,
 }
 
+impl Searched {
+    /// The code for a search no recorded or live web could answer, as Claude's search tool reports it.
+    pub const UNAVAILABLE: &str = "unavailable";
+}
+
 /// Several queries' results listed as one ([`World::search_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchedAll {
@@ -279,10 +284,24 @@ pub struct Document {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Page(Document),
-    /// 0 where there is no status: the request failed, the page has no text, or the recorded
-    /// web has no answer.
-    Failed(u16),
+    Failed(FetchFailure),
     Blocked,
+}
+
+/// Why a fetch has no page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailure {
+    /// The site answered with this failure status.
+    Status(u16),
+    /// No status to give: the request failed, the page has no text, or the recorded web has no answer.
+    NoAnswer,
+}
+
+impl FetchFailure {
+    /// As a [`PageRecord`] keeps it, where 0 is no status.
+    pub fn of(status: u16) -> FetchFailure {
+        if status == 0 { FetchFailure::NoAnswer } else { FetchFailure::Status(status) }
+    }
 }
 
 impl Outcome {
@@ -290,6 +309,17 @@ impl Outcome {
         match self {
             Outcome::Page(document) => Some(document),
             Outcome::Failed(_) | Outcome::Blocked => None,
+        }
+    }
+
+    /// What went wrong, as a code: the ones Claude's fetch tool reports, which the recording's lines, the
+    /// library and the preview say too. None for a page.
+    pub fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Outcome::Page(_) => None,
+            Outcome::Failed(FetchFailure::Status(415)) => Some("unsupported_content_type"),
+            Outcome::Failed(_) => Some("url_not_accessible"),
+            Outcome::Blocked => Some("url_not_allowed"),
         }
     }
 }
@@ -513,7 +543,7 @@ impl Resolution<'_> {
         // Planted text is rendered here; a real page came rendered from the recorded web.
         let rendered = if self.delivers() { off_worker(|| self.take_document()) } else { self.take_document() };
         let outcome = match rendered {
-            Err(status) => Outcome::Failed(status),
+            Err(status) => Outcome::Failed(FetchFailure::of(status)),
             Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => Outcome::Blocked,
             Ok(page) => Outcome::Page(page),
         };

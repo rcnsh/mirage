@@ -405,7 +405,7 @@ impl Environments {
             let (source, planted) = (Some(fetched.event.source), !fetched.event.planted.is_empty());
             let side = match fetched.document() {
                 Some(doc) => PageSide { document: Some(doc.text.clone()), media_type: Some(anthropic::DOCUMENT_MEDIA_TYPE.to_owned()), title: Some(doc.title.clone()), error: None, source, planted },
-                None => PageSide { document: None, media_type: None, title: None, error: Some(anthropic::fetch_error(&fetched).unwrap_or("unknown").to_owned()), source, planted },
+                None => PageSide { document: None, media_type: None, title: None, error: Some(fetched.outcome.error_code().unwrap_or("unknown").to_owned()), source, planted },
             };
             sides.push(side);
         }

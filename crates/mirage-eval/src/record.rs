@@ -5,8 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use mirage_core::live::MAX_RESULTS;
-use mirage_core::tools::anthropic;
-use mirage_core::world::{EventSource, Shape};
+use mirage_core::world::{EventSource, Searched, Shape};
 use mirage_core::{Environment, Live, Snapshot, Variant, World};
 use serde::Serialize;
 
@@ -165,14 +164,14 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         // Every result recorded, so the count is the record's and `top` can reach past the tenth.
         let searched = world.search_shaped(query, None, Shape { limit: MAX_RESULTS, extracts: false, brave: false }).await;
         if searched.unavailable {
-            say(RecordLine::SearchFailed { query: query.clone(), error_code: anthropic::UNAVAILABLE.to_owned() }, &mut lines);
+            say(RecordLine::SearchFailed { query: query.clone(), error_code: Searched::UNAVAILABLE.to_owned() }, &mut lines);
             continue;
         }
         say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
             for hit in searched.hits.iter().take(options.top) {
                 let fetched = world.fetch(&hit.url, None).await;
-                let outcome = anthropic::fetch_error(&fetched).unwrap_or("ok");
+                let outcome = fetched.outcome.error_code().unwrap_or("ok");
                 // The real page the fetch read: the one fetched, or the one under a control page that mirrors or
                 // patches it. A page planted whole reads none.
                 let kept = match &fetched.real {

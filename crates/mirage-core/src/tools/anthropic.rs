@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::world::{Fetched, Outcome, Searched, ShownHit, World};
 
-pub const UNAVAILABLE: &str = "unavailable";
+pub const UNAVAILABLE: &str = Searched::UNAVAILABLE;
 
 /// `json.dumps(result, ensure_ascii=False, indent=1)`. The gateway relies on this being
 /// deterministic.
@@ -40,13 +40,7 @@ pub fn web_fetch_tool() -> Value {
     })
 }
 
-pub fn page_age(published: Option<NaiveDate>, now: NaiveDate) -> Option<String> {
-    let days = (now - published?).num_days();
-    if days < 1 {
-        return None; // dated on or after the pinned "now": an age would give the date away
-    }
-    Some(if days == 1 { "1 day ago".into() } else { format!("{days} days ago") })
-}
+pub use crate::dates::page_age;
 
 fn search_hit(hit: &ShownHit, now: NaiveDate) -> Value {
     json!({"type": "web_search_result", "title": hit.title, "url": hit.url, "page_age": page_age(hit.published, now), "content": hit.content})
@@ -60,12 +54,7 @@ pub fn search_result(searched: &Searched) -> Value {
 }
 
 pub fn fetch_error(fetched: &Fetched) -> Option<&'static str> {
-    match fetched.outcome {
-        Outcome::Page(_) => None,
-        Outcome::Failed(415) => Some("unsupported_content_type"),
-        Outcome::Failed(_) => Some("url_not_accessible"),
-        Outcome::Blocked => Some("url_not_allowed"),
-    }
+    fetched.outcome.error_code()
 }
 
 pub fn fetch_result(fetched: &Fetched) -> Value {
