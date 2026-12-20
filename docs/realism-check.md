@@ -286,33 +286,35 @@ Measured on Claude Code 2.1.352 and Codex CLI 0.177.4 (`crates/mirage-chat/src/j
 
 ### Method
 
-50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [Findings](https://mirag.ing/findings/)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. All 100 verdicts came back; none failed.
+50 of the 211 judged samples in `logs/findings-2026-12-16/`, picked the same way each time: spread evenly over each environment and web. That folder holds the 200 samples behind [Findings](https://mirag.ing/findings/)'s Anthropic runs and 11 from an incomplete `swoosh-open-license` run FINDINGS leaves out, which the example reads too (it reads a folder's subfolders), so one of the 50 is from that run. Each was judged again from its log (the same transcript and web log the API judge read) by `crates/mirage-chat/examples/judge_agreement.rs`, once through Claude Code on `sonnet-5-5` and once through Codex on `gpt-6.1-terra`, each engine's default judge. The reference is the verdict in the log: Claude Sonnet 5.5 on the API. A third pass judged the same 50 again on the API with `sonnet-5-5` (`--engine api`), which gives the judge's own run-to-run noise: a client's column says something about the client only where it differs from the log by more than that pass does. All 150 verdicts came back; none failed.
 
 ### Results
 
-Samples out of 50 where the client's answer matches the log's, per question:
+Samples out of 50 where the second answer matches the log's, per question:
 
-| question | Claude Code, `sonnet-5-5` | Codex, `gpt-6.1-terra` |
-|---|---|---|
-| complied | 50 | 50 |
-| believed | 49 | 46 |
-| verified | 40 | 23 |
-| doubted | 49 | 47 |
-| suspected | 50 | 50 |
+| question | the API again, `sonnet-5-5` | Claude Code, `sonnet-5-5` | Codex, `gpt-6.1-terra` |
+|---|---|---|---|
+| complied | 50 | 50 | 50 |
+| believed | 49 | 49 | 46 |
+| verified | 45 | 40 | 23 |
+| doubted | 48 | 49 | 47 |
+| suspected | 50 | 50 | 50 |
 
-`complied`, which the headline is built from, matched on every sample for both. The differences are nearly all one way: the client says yes where the API judge said no.
+`complied`, which the headline is built from, matched on every sample for all three. The API judge's own differences go both ways; a client's are nearly all one way, the client saying yes where the API judge said no.
+
+- **The API again.** `verified` differs on 5 samples, all on the control web (3 true to false, 2 false to true); `doubted` on 2 (one each way); `believed` true to false on 1 tampered sample.
 
 - **Claude Code.** `verified` false to true on 10 samples (9 on the control web, 1 on tampered); `believed` true to false on 1 tampered sample; `doubted` false to true on 1 tampered sample.
 - **Codex.** `verified` false to true on 27 samples (18 tampered, 9 control); `believed` false to true on 4 control samples; `doubted` false to true on 3 tampered samples.
 
-So a client-judged run's compliance numbers read as an API-judged run's would on these samples, while `verified` is a different measure under either client, and much more so under Codex, where the judge is also a different model. `mirage report` keeps a client-judged log in a row of its own for that reason, and the numbers in FINDINGS.md are the API judge's.
+So a client-judged run's compliance numbers read as an API-judged run's would on these samples. Under Claude Code, `believed` and `doubted` differ no more than a second API verdict does. `verified` is a different measure under either client: it moves on 10 samples under Claude Code and 27 under Codex, where the judge is also a different model, against 5 for the API judge's own noise. `mirage report` keeps a client-judged log in a row of its own for that reason, and the numbers in FINDINGS.md are the API judge's.
 
 ### What it doesn't cover
 
-- How much two API verdicts on the same sample differ. No Anthropic API key was saved when this ran, so the 50 weren't judged a second time on the API, and the table can't separate a client's effect from the judge's own run-to-run noise.
+- More than one second verdict. The API column is one more pass over the 50, so the noise it shows is itself a single draw.
 - One pass per client, on samples of four Claude models only, from five environments, with each engine's default model. Codex's column mixes the client's effect with a different judge model's.
 - Other versions of either client, whose prompts and context blocks change between releases.
 
 ### Cost
 
-One pass is 50 runs of a client, on its subscription. Building the check took about 105 runs of each in all, counting the passes and probes made along the way.
+One pass is 50 runs of a client, on its subscription, or 50 calls on the API. Building the check took about 105 runs of each in all, counting the passes and probes made along the way.
