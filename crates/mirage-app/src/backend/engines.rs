@@ -348,6 +348,13 @@ impl Engine for GatewayEngine {
         self.client.check_model(model)
     }
 
+    /// Only while the gateway runs: the engine that knows the client's environment is made with it.
+    fn forget(&self, turns: &[serde_json::Map<String, serde_json::Value>]) {
+        if let Some(engine) = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            engine.forget(turns);
+        }
+    }
+
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let engine = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone();
         match engine {
@@ -367,6 +374,26 @@ mod tests {
     use mirage_core::store::BraveResult;
 
     use super::*;
+
+    #[test]
+    fn what_a_deleted_chat_left_is_forgotten_by_the_engine_behind_the_gateway() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Engine for Counting {
+            fn forget(&self, turns: &[serde_json::Map<String, serde_json::Value>]) {
+                self.0.fetch_add(turns.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+
+            async fn turn(&self, _: TurnContext, _: OnMessage<'_>) -> Result<Turn, TurnError> {
+                unreachable!("no turn runs")
+            }
+        }
+        let (holder, inner) = (GatewayEngine::of(Client::ClaudeCode), Arc::new(Counting(Default::default())));
+        holder.forget(&[Default::default()]);
+        holder.set(Some(inner.clone()));
+        holder.forget(&[Default::default(), Default::default()]);
+        assert_eq!(inner.0.load(std::sync::atomic::Ordering::Relaxed), 2, "while the gateway runs");
+    }
 
     /// Brave's own results, which only a search's record carries.
     struct Brave;

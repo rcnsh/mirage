@@ -1869,6 +1869,9 @@ mod tests {
         s.web.search = SearchProvider::Brave;
         b.apply_settings(s.clone()).unwrap();
         let id = b.start_job(JobRequest::Record { environment: "recall".into() }).unwrap().id;
+        let preview = b.start_job(JobRequest::Preview { environment: "recall".into(), web: mirage_core::Variant::Tampered }).unwrap();
+        assert!(preview.command.starts_with("MIRAGE_SEARCH=brave ") && preview.command.ends_with(" --key brave=main"), "a preview's command names the key it searches with: {}", preview.command);
+        b.cancel_job(&preview.id).unwrap();
         s.web.search = SearchProvider::Serper;
         s.folders.snapshots = home.path().join("elsewhere").display().to_string();
         b.apply_settings(s).unwrap();

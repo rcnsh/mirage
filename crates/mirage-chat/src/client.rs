@@ -117,6 +117,15 @@ impl Client {
         }
     }
 
+    /// Drops what the client left outside mirage's home for turns that are gone ([`crate::Engine::forget`]),
+    /// started from `env`.
+    pub fn forget(self, env: &HashMap<String, String>, turns: &[serde_json::Map<String, serde_json::Value>]) {
+        match self {
+            Client::ClaudeCode => claude_code::forget_sessions(env, turns.iter().filter_map(|meta| meta.get("claude_session").and_then(serde_json::Value::as_str))),
+            Client::Codex => {}
+        }
+    }
+
     pub fn launch_env(self, env: &HashMap<String, String>, workdir: &Path) -> Result<HashMap<String, String>, String> {
         match self {
             Client::ClaudeCode => Ok(env.clone()),

@@ -72,6 +72,11 @@ impl Engine for Lazy {
         self.client.check_model(model)
     }
 
+    /// Without the engine, which only a turn makes: its clients start from this process's environment.
+    fn forget(&self, turns: &[serde_json::Map<String, serde_json::Value>]) {
+        self.client.forget(&std::env::vars().collect(), turns);
+    }
+
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         let engine = self.engine.get_or_try_init(|| self.gateway.engine(self.client)).await.map_err(|e| TurnError::new(self.client.error_kind(), e))?;
         engine.turn(ctx, on_message).await

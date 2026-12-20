@@ -255,7 +255,7 @@ impl Engine for ClaudeCodeEngine {
     }
 
     fn forget(&self, turns: &[Map<String, Value>]) {
-        forget_sessions(&self.setup.base_env(), turns.iter().filter_map(|meta| meta.get("claude_session").and_then(Value::as_str)));
+        Client::ClaudeCode.forget(&self.setup.base_env(), turns);
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {

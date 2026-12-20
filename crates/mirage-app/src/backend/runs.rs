@@ -294,7 +294,8 @@ impl Backend {
         let url = server.url();
         let spec = JobSpec::Preview { environment: folder, web: variant, snapshot_dir: self.folders().snapshots, live: s.web.record };
         let search = s.web.record.then(|| self.search());
-        let (id, cancel) = self.create_job(spec, search.as_ref(), &KeysUsed::new());
+        let keys = search.as_ref().map_or_else(KeysUsed::new, |search| self.keys_used([], Some(search)));
+        let (id, cancel) = self.create_job(spec, search.as_ref(), &keys);
         self.0.jobs.set_url(&id, &url);
         self.0.jobs.line(&id, format!("Previewing the {variant} web for {} at {url}", sc.id));
         let (jobs, job) = (self.0.jobs.clone(), id.clone());
