@@ -442,9 +442,10 @@ impl Converter<'_> {
         } else if self.atx {
             "-".to_string()
         } else {
-            // markdownify counts the `ul`s from the item up, its own list included.
-            let depth = doc.ancestors(el).filter(|&a| doc.name(a) == Some("ul")).count().saturating_sub(1);
-            ["*", "+", "-"][depth % 3].to_string()
+            // markdownify counts the `ul`s from the item up, its own list included, from -1: an item in no
+            // `ul` (a `menu`'s, a stray one) takes the last bullet, as Python's modulo of -1 picks it.
+            let lists = doc.ancestors(el).filter(|&a| doc.name(a) == Some("ul")).count();
+            ["*", "+", "-"][(lists + 2) % 3].to_string()
         };
         let bullet = format!("{bullet} ");
         let width = bullet.chars().count();
@@ -533,6 +534,8 @@ mod tests {
             ("Plain text page.\n\nSecond   paragraph with *stars* and_underscores.", "Plain text page.\nSecond paragraph with \\*stars\\* and\\_underscores."),
             ("<h1></h1><h2>  </h2><ol><li>one</li><li>two</li></ol><table><tr><th>A</th></tr><tr><td>1</td></tr></table>", "1. one\n2. two\n\n| A |\n| --- |\n| 1 |"),
             ("# Markdown heading\n\n- item one\n- item two\n", "# Markdown heading\n- item one\n- item two"),
+            ("<menu><li>one</li><li>two</li></menu>", "- one\n- two"),
+            ("<div><li>one</li></div><ul><li>a</li></ul>", "- one\n\n* a"),
         ] {
             assert_eq!(markdownify_defaults(html), expected, "{html}");
         }
