@@ -125,6 +125,10 @@ pub async fn run(args: RunArgs) -> CliResult {
         .map(|m| crate::models::routed(m, &keys))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CliError::invalid_value("-m / --models", e))?;
+    // `mirage chat export` takes `none`; here it would be read as a model's name and fail every sample at its verdict.
+    if args.judge.as_deref().is_some_and(|judge| judge.trim().eq_ignore_ascii_case("none")) {
+        return Err(CliError::invalid_value("--judge", "a run is always judged: name a model (sonnet-5-5, @claude-code); only `mirage chat export` takes none"));
+    }
     let judge_named = args.judge.as_deref().map(|j| crate::models::judge_named(j, &keys)).transpose().map_err(|e| CliError::invalid_value("--judge", e))?;
     let plan = RunPlan {
         environments: args.environments,

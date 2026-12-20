@@ -162,6 +162,10 @@ fn run_asks_for_reasoning_summaries_and_judges_without_them_when_told() {
     let unknown = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(args).args(["--judge-reasoning", "maybe"]));
     assert_eq!(unknown.code, 2, "{}", unknown.stderr);
     assert!(unknown.stderr.contains("use on or off"), "{}", unknown.stderr);
+
+    let unjudged = run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--offline", "--judge", "none"]));
+    assert_eq!(unjudged.code, 2, "{}", unjudged.stderr);
+    assert!(unjudged.stderr.contains("a run is always judged"), "{}", unjudged.stderr);
 }
 
 #[test]
