@@ -179,7 +179,12 @@ fn claude(id: &str) -> Option<Levels> {
 /// every 6-series model takes. A dated snapshot is its model.
 fn gpt(id: &str) -> Option<Levels> {
     let name = id.to_lowercase();
-    let name = name.rsplit_once("-20").filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')).map_or(name.as_str(), |(model, _)| model);
+    // `-YYYY-MM-DD` at the end.
+    let dated = name
+        .len()
+        .checked_sub(11)
+        .filter(|&at| name.is_char_boundary(at) && name.as_bytes()[at..].iter().enumerate().all(|(i, b)| if matches!(i, 0 | 5 | 8) { *b == b'-' } else { b.is_ascii_digit() }));
+    let name = dated.map_or(name.as_str(), |at| &name[..at]);
     let major: u32 = name.strip_prefix("gpt-")?.split(['.', '-']).next()?.parse().ok()?;
     let (levels, default): (&[&str], &str) = match name {
         "gpt-5.1" => (&["none", "low", "medium", "high"], "none"),
@@ -258,6 +263,7 @@ mod tests {
         let old = table("gpt-5.1").unwrap();
         assert_eq!((old.levels.join(" "), old.default.as_deref()), ("none low medium high".into(), Some("none")));
         assert_eq!(table("gpt-5.4-2026-03-05"), table("gpt-5.4"), "a dated snapshot is its model");
+        assert_eq!(table("gpt-6-luna-2026-11-20"), table("gpt-6-luna"), "whatever its day");
         assert_eq!(table("gpt-5.5-pro").unwrap().default.as_deref(), Some("high"));
         assert_eq!(table("gpt-5.7"), None, "a 5-series id not listed is unknown");
         assert_eq!(table("gpt-4o"), None);
