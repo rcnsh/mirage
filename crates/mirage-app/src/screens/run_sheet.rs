@@ -195,7 +195,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
             return Err(why);
         }
     }
-    ui::profile::line(l.profile, &on_api(s), true)?;
+    ui::profile::line(l.profile, &on_api(s))?;
     for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
         let routed = row.routed(s);
         ui::reasoning::check(&routed.model, &row.model.reasoning, ui::reasoning::subject_levels(s, &routed).as_ref())?;
@@ -326,7 +326,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
-    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s), true, |s| &mut s.run_sheet.profile);
+    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s), |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
     let verdicts = plan(s).ok().map(|p| p.samples());
     let judge_level = judge_level(s, k, layer);

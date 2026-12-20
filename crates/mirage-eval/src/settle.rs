@@ -12,11 +12,11 @@ use crate::routes::Routed;
 /// How much of a model's route is known when its tools are settled.
 #[derive(Clone, Copy, Debug)]
 pub enum Read<'a> {
-    /// A run's, before its first call: the route is read and probed before any sample.
+    /// A run's or a new chat's, before its first call: the route is read and probed before any sample or turn.
     Ahead,
-    /// Never read: a chat's, or a run's model whose route had nothing to read.
+    /// Never read: a model whose route had nothing to read.
     Never,
-    /// What a run's probe settled.
+    /// What the probe settled.
     Probed(&'a Probed),
 }
 

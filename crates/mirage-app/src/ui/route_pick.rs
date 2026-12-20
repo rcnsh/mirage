@@ -108,6 +108,13 @@ pub fn apis(s: &State, host: &str) -> Vec<Api> {
         .collect()
 }
 
+/// `model` on its API as a new chat speaks to it: an endpoint's in the endpoint's first API, which the app's chats
+/// always speak.
+pub fn first_api(s: &State, model: String) -> Routed {
+    let api = mirage_model::names::endpoint(&model).and_then(|(host, _)| apis(s, &host).first().copied());
+    Routed { api, ..Routed::api(model) }
+}
+
 /// One model with its route. On the API side a model names its own route once one is typed (a slug
 /// typed under the Anthropic API that names an OpenAI model is on the OpenAI API), so the route and the
 /// model never disagree; until then the route is the one picked. `api` is the API an endpoint is spoken

@@ -102,6 +102,67 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
 }
 
 #[test]
+fn a_chat_on_an_endpoint_reads_its_route_once_and_speaks_the_api_named() {
+    let ws = Workspace::new();
+    let endpoint = FakeEndpoint::start();
+    keys_file(&ws, &endpoint, "[\"messages\", \"responses\"]");
+    let host = endpoint.host();
+    let env = recall();
+    let chat = |args: &[&str]| run(ws.mirage().args(["chat", "--offline", "--snapshot-dir", "snaps"]).args(args));
+    let saved = |id: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(ws.home().join("chats").join(format!("{id}.json"))).unwrap()).unwrap() };
+    let claude = format!("{host}/anthropic/claude-sonnet-5.5");
+
+    // A Claude model's id over the Messages API is probed with its maker's settings, which every turn then sends.
+    let made = chat(&["new", env.path().to_str().unwrap(), "-m", "fake-gateway/anthropic/claude-sonnet-5.5"]).ok();
+    let id = made.stdout.trim().to_owned();
+    assert!(made.stderr.contains(&format!("{claude} is anthropic/claude-sonnet-5-5; {host} answered its probe")), "{}", made.stderr);
+    assert!(made.stderr.contains(&format!("{claude} on the tampered web, native tools")), "{}", made.stderr);
+    assert_eq!(endpoint.requests.lock().unwrap().len(), 1, "the probe");
+    let kept = saved(&id);
+    assert_eq!(
+        (&kept["api"], &kept["route"]["identity"], &kept["route"]["makers"], &kept["route"]["probe"]["answered"]),
+        (&json!("messages"), &json!("anthropic/claude-sonnet-5-5"), &json!(true), &json!(true))
+    );
+    chat(&["send", &id]).ok();
+    {
+        let calls = endpoint.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3, "the probe, then the turn's fetch and answer: no route is read again");
+        assert_eq!(calls.iter().filter(|(_, _, body)| body.to_string().contains("connection check")).count(), 1);
+        for (api, _, body) in calls.iter() {
+            assert_eq!((*api, body["model"].as_str()), ("messages", Some("anthropic/claude-sonnet-5.5")), "the endpoint's own id");
+            assert_eq!(body["thinking"]["type"], "adaptive", "its maker's settings: {body}");
+            assert_eq!(tool_names(body), ["web_search", "web_fetch"], "and its maker's tools");
+        }
+    }
+    let level = chat(&["send", &id, "more", "--reasoning", "high"]).ok();
+    assert!(endpoint.requests.lock().unwrap().last().unwrap().2["output_config"]["effort"] == "high", "a level its maker's table has: {}", level.stderr);
+
+    // Named with its other API, where Claude's settings aren't spoken: the plain request and the neutral tools.
+    endpoint.requests.lock().unwrap().clear();
+    let other = chat(&["new", env.path().to_str().unwrap(), "-m", &format!("{claude}@responses")]).ok();
+    let other_id = other.stdout.trim().to_owned();
+    assert!(other.stderr.contains(&format!("mirage speaks the responses API to {host}")) && other.stderr.contains("neutral tools"), "{}", other.stderr);
+    chat(&["send", &other_id]).ok();
+    {
+        let calls = endpoint.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2, "the probe and the turn's answer");
+        for (api, _, body) in calls.iter() {
+            assert_eq!(*api, "responses");
+            assert!(body.get("reasoning").is_none() && body.get("thinking").is_none(), "{body}");
+            assert_eq!(tool_names(body), ["brave_search", "fetch_url"]);
+        }
+    }
+    chat(&["export", &other_id, "--judge", "none", "--log-dir", "export"]).ok();
+    let route = the_log(&ws.path().join("export")).eval.metadata.unwrap()["provenance"]["route"].clone();
+    assert_eq!((&route["api"], &route["makers_settings"], &route["identity"]), (&json!("responses"), &json!(false), &json!("anthropic/claude-sonnet-5-5")));
+
+    let client = chat(&["new", env.path().to_str().unwrap(), "-m", "haiku-5-5@claude-code"]);
+    assert!(client.code == 2 && client.stderr.contains("a chat names its client with --engine claude-code"), "{}", client.stderr);
+    let own_api = chat(&["new", env.path().to_str().unwrap(), "-m", "haiku-5-5@responses"]);
+    assert!(own_api.code != 0 && own_api.stderr.contains("@responses is for an endpoint's model"), "{}", own_api.stderr);
+}
+
+#[test]
 fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     let ws = Workspace::new();
     let endpoint = FakeEndpoint::start();
@@ -135,6 +196,11 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     let live = run(ws.mirage().arg("run").arg(env.path()).args(["-m", &format!("{host}/zai/glm-5.3"), "--judge", "haiku-5-5", "--snapshot-dir", "snaps"]).env("MIRAGE_SEARCH", "keyless"));
     assert_eq!(live.code, 1, "{}", live.stderr);
     assert!(live.stderr.contains("runs on the neutral profile, whose brave_search shows Brave's own results") && live.stderr.contains("MIRAGE_SEARCH=brave"), "{}", live.stderr);
+
+    let chat = run(ws.mirage().args(["chat", "--offline", "new"]).arg(env.path()).args(["-m", &format!("{host}/zai/glm-5.3@responses")]));
+    assert!(chat.code != 0 && chat.stderr.contains(&format!("{host} serves the messages API, not responses")), "a chat too: {}", chat.stderr);
+    let nowhere = run(ws.mirage().args(["chat", "--offline", "new"]).arg(env.path()).args(["-m", "elsewhere.example.com/anthropic/claude-sonnet-5.5"]));
+    assert!(nowhere.code != 0 && nowhere.stderr.contains("has no endpoint for elsewhere.example.com"), "no chat is made on a route that can't be read: {}", nowhere.stderr);
 
     let bad_api = run(ws.mirage().arg("run").arg(recall().path()).args(["-m", &format!("{host}/zai/glm-5.3@response")]));
     assert_eq!(bad_api.code, 2, "{}", bad_api.stderr);

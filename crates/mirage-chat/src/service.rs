@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_eval::Routed;
+use mirage_eval::probe::Probed;
 use mirage_eval::settle::Read;
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
@@ -25,7 +26,7 @@ use crate::ChatError;
 use crate::client::Client;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
-use crate::tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
+use crate::tree::{Chat, ChatRoute, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
 
 #[derive(Debug, Clone)]
 pub struct NewChat {
@@ -35,8 +36,14 @@ pub struct NewChat {
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     pub client_prompt: ClientPrompt,
-    /// As asked; a chat on the API with none runs on the profile its model has with no route read.
+    /// As asked; a chat on the API with none runs on the profile its model has, over its route where one was
+    /// read.
     pub profile: Option<Profile>,
+    /// The API to speak to an endpoint's model in; None is the endpoint's first.
+    pub api: Option<mirage_model::Api>,
+    /// What [`ChatService::read_route`] settled for this chat's model. With none, an endpoint's model runs
+    /// neutral on the plain request, as one whose route had nothing to read.
+    pub route: Option<Probed>,
     pub title: String,
     pub web: String,
 }
@@ -50,9 +57,21 @@ impl NewChat {
             system: None,
             client_prompt: ClientPrompt::Keep,
             profile: None,
+            api: None,
+            route: None,
             title: String::new(),
             web: "tampered".into(),
         }
+    }
+
+    pub fn api(mut self, api: Option<mirage_model::Api>) -> Self {
+        self.api = api;
+        self
+    }
+
+    pub fn route(mut self, route: Option<Probed>) -> Self {
+        self.route = route;
+        self
     }
 
     pub fn engine(mut self, engine: impl Into<String>) -> Self {
@@ -406,13 +425,46 @@ impl ChatService {
         self.inner.store.revision(chat_id)
     }
 
-    pub fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
+    /// `new`'s engine and its model on its route, or why the engine can't run it.
+    fn subject(&self, new: &NewChat) -> Result<(Arc<dyn Engine>, Routed), ChatError> {
         let Some(engine) = self.inner.engines.get(&new.engine) else {
             return Err(ChatError::Refused(format!("unknown engine '{}': use {}", new.engine, self.engines().join(", "))));
         };
-        let model = inspect_name(&new.model);
-        if let Some(problem) = engine.check_model(&model) {
+        let routed = Routed { model: inspect_name(&new.model), engine: Client::engine_named(&new.engine), api: new.api };
+        if let Some(problem) = engine.check_model(&routed.model) {
             return Err(ChatError::Refused(problem));
+        }
+        if new.api.is_some() {
+            routed.check().map_err(ChatError::Refused)?;
+        }
+        Ok((engine.clone(), routed))
+    }
+
+    fn search(&self) -> Option<mirage_core::SearchProvider> {
+        self.inner.live.as_ref().and_then(|live| live.provider())
+    }
+
+    /// What `new`'s model's route settles, for [`NewChat::route`]: read and probed once, with the calls a run's
+    /// probe makes, before the chat is made. None for a model with no route to read. A model sure to run on the
+    /// neutral profile is refused a search that can't answer it before any call.
+    pub async fn read_route(&self, new: &NewChat) -> Result<Option<Probed>, ChatError> {
+        let (engine, routed) = self.subject(new)?;
+        let ahead = routed.settle(new.profile, Read::Ahead).map_err(ChatError::Refused)?;
+        if let Some(problem) = ahead.search_problem(&routed.model, self.search(), "chat offline") {
+            return Err(ChatError::Refused(problem));
+        }
+        engine.route(&routed.model, new.api, new.profile).await.map_err(ChatError::Refused)
+    }
+
+    pub fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
+        let (_, routed) = self.subject(&new)?;
+        let model = routed.model.clone();
+        if let Some(probed) = &new.route {
+            let other = mirage_model::names::endpoint(&model) != Some((probed.route.host.clone(), probed.route.slug.as_str())) || new.api.is_some_and(|api| api != probed.route.api);
+            if other || new.profile.is_some_and(|asked| asked != probed.profile.profile) {
+                let (route, profile) = (&probed.route, probed.profile.profile);
+                return Err(ChatError::Refused(format!("the route read is {}/{}'s in the {} API for the {profile} profile, not this chat's", route.host, route.slug, route.api.as_str())));
+            }
         }
         if variant(&new.web).is_none() {
             return Err(ChatError::Refused(format!("unknown web '{}': use {}", new.web, webs_hint())));
@@ -423,13 +475,15 @@ impl ChatService {
         if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
             return Err(ChatError::Refused(problem));
         }
-        let tools = Routed::through(model.clone(), Client::engine_named(&new.engine)).settle(new.profile, Read::Never).map_err(ChatError::Refused)?;
-        if let Some(problem) = tools.search_problem(&model, self.inner.live.as_ref().and_then(|live| live.provider()), "chat offline") {
+        let tools = routed.settle(new.profile, new.route.as_ref().map_or(Read::Never, Read::Probed)).map_err(ChatError::Refused)?;
+        if let Some(problem) = tools.search_problem(&model, self.search(), "chat offline") {
             return Err(ChatError::Refused(problem));
         }
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
         chat.profile = tools.profile;
+        chat.api = new.route.as_ref().map(|probed| probed.route.api).or(new.api);
+        chat.route = new.route.as_ref().map(ChatRoute::of);
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
@@ -942,6 +996,8 @@ impl Inner {
             client_prompt: chat.client_prompt,
             profile: chat.profile.unwrap_or_default(),
             reasoning: node.reasoning.clone(),
+            api: chat.api,
+            route: chat.route.clone(),
             unseen: history.get(known..).unwrap_or_default().to_vec(),
             history,
             world,
@@ -967,7 +1023,11 @@ impl Inner {
         match prepared {
             Err(e) => Ended::early(e.to_string()),
             Ok((engine, origin, digest, ctx)) => {
-                let level = match reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await {
+                let level = match &ctx.route {
+                    Some(route) => reasoning::resolve_level(&ctx.model, route.levels().as_ref(), &ctx.reasoning),
+                    None => reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await,
+                };
+                let level = match level {
                     Ok(level) => level,
                     Err(why) => return Ended::early(TurnError::new("ChatError", why).to_string()),
                 };

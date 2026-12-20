@@ -476,7 +476,8 @@ enum ChatCommand {
     New {
         #[arg(value_parser = existing_dir)]
         environment: PathBuf,
-        /// A Claude model (sonnet-5-5) or, on the direct and codex engines, an OpenAI model (gpt-6-luna).
+        /// A Claude model (sonnet-5-5) or, on the direct and codex engines, an OpenAI model (gpt-6-luna). On the
+        /// direct engine also a custom endpoint's, HOST/MODEL, with @messages or @responses for the API to speak.
         #[arg(short = 'm', long, default_value = "sonnet-5-5")]
         model: String,
         /// direct: mirage's web tools on the model's API. claude-code, codex: real Claude Code or Codex runs through a gateway.
@@ -658,7 +659,7 @@ async fn dispatch(command: Command) -> CliResult {
                     };
                     let mut new = mirage_chat::NewChat::new(environment, model).engine(engine).web(web_name(web)).client_prompt(client_prompt.into()).profile(profile);
                     (new.system, new.title) = (system, title);
-                    chat::new(&chats, new)
+                    chat::new(&chats, new).await
                 }
                 ChatCommand::List => {
                     chat::list(&chats);

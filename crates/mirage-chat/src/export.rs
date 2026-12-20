@@ -231,6 +231,9 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], jud
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
     out.extend(mirage_eval::tools_provenance(chat.profile));
+    if let Some(route) = &chat.route {
+        out.insert(mirage_eval::ROUTE.into(), route.provenance());
+    }
     out.insert(REASONING.into(), export_level(samples));
     let judges = judge.and_then(|judge| judge.key).map(|(holder, source)| json!({holder: source.to_json()}));
     let keys = keys_of(samples.iter().filter_map(|s| s.metadata.get(crate::engines::KEYS)).chain(&judges));

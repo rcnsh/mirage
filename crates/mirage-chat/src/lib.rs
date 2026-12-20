@@ -24,7 +24,7 @@ pub use harness::SignIn;
 pub use judge::ClientJudge;
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use subject::EngineSubject;
-pub use tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, Status};
+pub use tree::{Chat, ChatRoute, ChatStore, ChatSummary, ClientPrompt, Node, Role, Status};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {

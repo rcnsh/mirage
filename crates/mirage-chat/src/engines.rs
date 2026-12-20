@@ -42,6 +42,10 @@ pub struct TurnContext {
     pub profile: mirage_model::Profile,
     /// The reasoning level asked of the turn's model, already checked against its levels.
     pub reasoning: mirage_model::Reasoning,
+    /// The API a direct turn speaks to its endpoint in; None is the model's own, or its endpoint's first.
+    pub api: Option<mirage_model::Api>,
+    /// What the chat read of its endpoint's route when it was made.
+    pub route: Option<crate::tree::ChatRoute>,
     /// The system prompt and the path, ending with the new user message.
     pub history: Vec<ChatMessage>,
     pub world: Arc<World>,
@@ -92,12 +96,24 @@ pub trait Engine: Send + Sync {
     fn key(&self, _model: &str) -> Option<(String, mirage_core::keys::Source)> {
         None
     }
+
+    /// What `model`'s route settles for a new chat asked for `asked` tools, spoken to in `api`: read and probed
+    /// as a run's is, once, since a probe per turn would cost more than the chat. None for a model with no route
+    /// to read: one on its provider's API, or a client's.
+    async fn route(&self, _model: &str, _api: Option<mirage_model::Api>, _asked: Option<mirage_model::Profile>) -> Result<Option<mirage_eval::probe::Probed>, String> {
+        Ok(None)
+    }
 }
 
 pub struct DirectEngine {
     model: Arc<dyn Model>,
     key: Option<KeyOf>,
+    speaking: Option<Speaking>,
 }
+
+/// The model that calls the endpoint of the model named, in the API given (None is the endpoint's first), or why
+/// that endpoint can't be called so.
+pub type Speaking = Arc<dyn Fn(&str, Option<mirage_model::Api>) -> Result<Arc<dyn Model>, String> + Send + Sync>;
 
 /// Where the key a model's calls send came from, under the provider or endpoint holding it; never a key.
 pub type KeyOf = Arc<dyn Fn(&str) -> Option<(String, mirage_core::keys::Source)> + Send + Sync>;
@@ -122,7 +138,22 @@ pub(crate) fn keep_browser(meta: &mut Map<String, Value>, browser: &Browser) {
 
 impl DirectEngine {
     pub fn new(model: Arc<dyn Model>) -> Self {
-        DirectEngine { model, key: None }
+        DirectEngine { model, key: None, speaking: None }
+    }
+
+    /// Calls an endpoint's models through `speaking`, so a chat can name an endpoint's other API and one that
+    /// can't be called is refused when the chat is made. Without it every model is called through the engine's
+    /// one model, in whatever API that speaks.
+    pub fn speaking(mut self, speaking: Speaking) -> Self {
+        self.speaking = Some(speaking);
+        self
+    }
+
+    fn model_for(&self, model: &str, api: Option<mirage_model::Api>) -> Result<Arc<dyn Model>, String> {
+        match &self.speaking {
+            Some(speaking) if mirage_model::names::endpoint(model).is_some() => speaking(model, api),
+            _ => Ok(self.model.clone()),
+        }
     }
 
     /// Says where a model's key came from, for an export's provenance.
@@ -146,13 +177,26 @@ impl Engine for DirectEngine {
         self.key.as_ref().and_then(|key| key(model))
     }
 
+    async fn route(&self, model: &str, api: Option<mirage_model::Api>, asked: Option<mirage_model::Profile>) -> Result<Option<mirage_eval::probe::Probed>, String> {
+        let speaking = self.model_for(model, api)?;
+        let route = speaking.route(model).await;
+        if let Some(api) = api.filter(|api| route.as_ref().is_none_or(|route| route.api != *api)) {
+            return Err(format!("{model} can't be spoken to in the {} API here", api.as_str()));
+        }
+        match route {
+            Some(route) => mirage_eval::probe::settle(&*speaking, model, asked, &mirage_model::Reasoning::Default, route).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         if let Some(refused) = self.check_model(&ctx.model) {
             return Err(TurnError::new("ChatError", refused));
         }
         let browser = browser_of(&ctx.meta);
+        let model = self.model_for(&ctx.model, ctx.api).map_err(|why| TurnError::new("ChatError", why))?;
         let turn = web_turn(
-            Subject { model: &*self.model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level(), route: None },
+            Subject { model: &*model, name: &ctx.model, profile: ctx.profile, reasoning: ctx.reasoning.level(), route: ctx.route.as_ref().and_then(crate::tree::ChatRoute::speaking) },
             ctx.world.clone(),
             &ctx.history,
             browser,

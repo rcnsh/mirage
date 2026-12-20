@@ -2524,4 +2524,59 @@ mod tests {
         assert_eq!(responses.calls.load(Ordering::SeqCst), before);
         b.shutdown();
     }
+
+    /// A chat on an endpoint reads and probes its route when it is made, never on a turn, and its turns speak
+    /// the API it settled on.
+    #[test]
+    fn a_chat_on_an_endpoint_probes_its_route_once_and_speaks_its_api() {
+        struct OnRoute(Arc<Answering>, mirage_model::Api);
+        #[async_trait::async_trait]
+        impl Model for OnRoute {
+            async fn generate(&self, request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
+                self.0.generate(request).await
+            }
+            fn provenance(&self) -> mirage_model::ModelProvenance {
+                self.0.provenance()
+            }
+            async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+                let (host, slug) = mirage_model::names::endpoint(model)?;
+                Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.1, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
+            }
+        }
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (messages, responses) = (Answering::new("https://messages.test"), Answering::new("https://responses.test"));
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let (messages, responses) = (messages.clone(), responses.clone());
+            move |_: &mirage_core::keys::Endpoint, _: Option<&mirage_core::keys::Saved>, api: Option<mirage_model::Api>| match api {
+                Some(mirage_model::Api::Responses) => Ok(ModelCalls::to(Arc::new(OnRoute(responses.clone(), mirage_model::Api::Responses)))),
+                _ => Ok(ModelCalls::to(Arc::new(OnRoute(messages.clone(), mirage_model::Api::Messages)))),
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Arc::new(Reader)), endpoints, ..offline() });
+        let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages, mirage_core::keys::Api::Responses]).unwrap();
+        b.save_endpoint_key(&host, "pass", "vck-pass").unwrap();
+        let calls = || (messages.calls.load(Ordering::SeqCst), responses.calls.load(Ordering::SeqCst));
+        let model = format!("{host}/anthropic/claude-sonnet-5.5");
+        let turn = |opened: &mirage_chat::ChatView| {
+            b.chat_send(&opened.chat.id, opened.revision.as_deref(), &[None], "hi", None, &Default::default()).unwrap();
+            settled(&b, &opened.chat.id);
+        };
+
+        let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), &model)).unwrap();
+        assert_eq!(calls(), (1, 0), "the probe, in the endpoint's first API");
+        let route = opened.chat.route.as_ref().expect("the chat keeps its route");
+        assert_eq!((opened.chat.profile, opened.chat.api, route.makers), (Some(mirage_model::Profile::Native), Some(mirage_model::Api::Messages), true));
+        turn(&opened);
+        assert_eq!(calls(), (2, 0), "a turn is one call: no route is read again");
+
+        let other = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), &model).api(Some(mirage_model::Api::Responses))).unwrap();
+        assert_eq!(calls(), (2, 1), "probed in the API it names");
+        assert_eq!((other.chat.profile, other.chat.api), (Some(mirage_model::Profile::Neutral), Some(mirage_model::Api::Responses)), "Claude's tools aren't the Responses API's");
+        turn(&other);
+        assert_eq!(calls(), (2, 2));
+        let copy = b.chat_duplicate(&other.chat.id).unwrap();
+        assert_eq!((calls(), copy.chat.api), ((2, 3), Some(mirage_model::Api::Responses)), "a copy speaks the same API and reads its own route");
+        b.shutdown();
+    }
 }
