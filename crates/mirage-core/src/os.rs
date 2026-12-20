@@ -242,7 +242,8 @@ impl Group {
 /// only this process holds the other end of, so it ends when this process does, however that happens. Being in
 /// the group keeps the group's id from going to another process while the shell waits, so it never kills a
 /// stranger; dropping the [`Group`] kills it with the rest. It ignores the signals a client that handles them
-/// could send its own group, which would otherwise end the shell and leave the client unwatched.
+/// could send its own group, which would otherwise end the shell and leave the client unwatched; one sent in the
+/// moment before the shell has said so still does.
 #[cfg(unix)]
 fn watcher(id: libc::pid_t) -> std::io::Result<tokio::process::Child> {
     use std::process::Stdio;
@@ -513,7 +514,9 @@ mod tests {
         // SAFETY: plain system calls on the group this test's holder started: signal 0 only asks whether it has
         // a process.
         let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
-        // A client that handles a signal may send it to its own group, which must not end the watch on it.
+        // A client that handles a signal may send it to its own group, which must not end the watch on it. Both
+        // shells are given a moment to have set what they ignore.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         assert!(signal(libc::SIGTERM));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(signal(0), "the client ignores the signal");
@@ -523,8 +526,8 @@ mod tests {
         while signal(0) && killed.elapsed() < std::time::Duration::from_secs(10) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let ran_on = signal(0);
-        signal(libc::SIGKILL);
+        // Killed only while it is there: once the group is gone its id may be another's.
+        let ran_on = signal(0) && signal(libc::SIGKILL);
         assert!(!ran_on, "the group ran on after the process that started it was killed");
     }
 
