@@ -591,11 +591,18 @@ fn a_parents_session_in_another_of_mirages_homes_is_brought_to_this_one() {
     }
     let id = "01a2928d-80e3-7ed1-af36-572f36c20ecb";
     let name = format!("{day}/rollout-2026-12-20T16-24-37-{id}.jsonl");
-    std::fs::write(other.join(&name), "{}\n").unwrap();
+    // A turn's session holds only what it added, and names the session it forked.
+    let (first, second) = ("01a2928d-7777-7ed1-af36-572f36c20ecb", "01a2928d-8888-7ed1-af36-572f36c20ecb");
+    let forked = |from: &str| format!("{}\n", json!({"type": "session_meta", "payload": {"forked_from_id": from}}));
+    std::fs::write(other.join(&name), forked(second)).unwrap();
+    std::fs::write(other.join(format!("{day}/rollout-2026-12-20T16-20-00-{second}.jsonl")), forked(first)).unwrap();
+    std::fs::write(other.join(format!("{day}/rollout-2026-12-20T16-10-00-{first}.jsonl")), "{}\n").unwrap();
     let before = HashMap::from([("HOME".to_owned(), dir.path().join("home").display().to_string())]);
     let env = own_home(&before, &work).unwrap();
     assert!(bring_session(&env, &before, &work, id));
-    assert_eq!(std::fs::read_to_string(own.join(&name)).unwrap(), "{}\n");
+    assert_eq!(std::fs::read_to_string(own.join(&name)).unwrap(), forked(second));
+    let held = |session: &str| std::fs::read_dir(own.join(day)).unwrap().flatten().any(|file| file.file_name().to_string_lossy().ends_with(&format!("-{session}.jsonl")));
+    assert!(held(second) && held(first), "with every session above it, which a fork reads too");
     assert!(!bring_session(&env, &before, &work, id), "it is here now");
     assert!(!bring_session(&env, &before, &work, "01a2928d-0000-7ed1-af36-572f36c20ecb"), "a session no home holds");
     assert!(!bring_session(&env, &before, &work, "../auth"), "only an id names a session");
@@ -734,6 +741,32 @@ fn a_copy_left_where_the_sign_in_link_was_is_kept_aside_and_linked_again() {
     own_home(&env, &work).unwrap();
     assert_eq!(std::fs::read_to_string(own.join("auth.json")).unwrap(), "renewed here", "a newer file may be the only sign-in that works");
     assert!(!own.join("auth.json").is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn many_callers_at_once_all_link_again_and_keep_the_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (users, work, own) = (dir.path().join("home/.codex"), dir.path().join("mirage/codex"), dir.path().join("mirage/codex-home"));
+    for folder in [&users, &work, &own] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let env = HashMap::from([("HOME".to_owned(), dir.path().join("home").display().to_string())]);
+    std::fs::write(users.join("auth.json"), "the user's").unwrap();
+    for round in 0..50 {
+        drop(std::fs::remove_file(own.join("auth.json")));
+        std::fs::write(own.join("auth.json"), "a restored copy").unwrap();
+        std::fs::File::options().write(true).open(own.join("auth.json")).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(100)).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| own_home(&env, &work).unwrap());
+            }
+        });
+        assert!(own.join("auth.json").is_symlink(), "round {round}");
+        assert_eq!(std::fs::read_to_string(own.join("auth.json.kept")).unwrap(), "a restored copy", "round {round}");
+        let strays: Vec<_> = std::fs::read_dir(&own).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|name| name.starts_with(".auth.json")).collect();
+        assert!(strays.is_empty(), "round {round}: {strays:?}");
+    }
 }
 
 #[test]

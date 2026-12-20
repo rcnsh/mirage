@@ -339,9 +339,19 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
                 tracing::warn!("{} is a file of its own, not a link to {}: Codex here keeps that apart from the user's", at.display(), target.display());
                 return Ok(());
             }
-            let kept = at.with_file_name(format!("{}.kept", at.file_name().unwrap_or_default().to_string_lossy()));
-            drop(std::fs::remove_file(&kept));
-            std::fs::hard_link(at, &kept)?;
+            // Several callers may be here at once. Each takes its own link to the file, and one that got the
+            // link another caller has just put there instead has nothing left to do.
+            let name = at.file_name().unwrap_or_default().to_string_lossy();
+            let mine = at.with_file_name(format!(".{name}.kept.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+            std::fs::hard_link(at, &mine)?;
+            if std::fs::symlink_metadata(&mine).is_ok_and(|taken| taken.file_type().is_symlink()) {
+                return std::fs::remove_file(&mine);
+            }
+            let kept = at.with_file_name(format!("{name}.kept"));
+            // A rename onto another link to the same file succeeds and moves nothing, so `mine` may be left.
+            let renamed = std::fs::rename(&mine, &kept);
+            drop(std::fs::remove_file(&mine));
+            renamed?;
             tracing::warn!("{} was a file older than {}, not a link to it: kept as {} and linked again", at.display(), target.display(), kept.display());
             replace()
         }
@@ -367,18 +377,40 @@ fn session_file(home: &Path, session: &str) -> Option<PathBuf> {
     an_id.then(|| find(&home.join("sessions"), &format!("-{session}.jsonl"), 3)).flatten()
 }
 
-/// Puts `session`'s file into the home `env` gives Codex when another of mirage's homes, or the user's own
-/// (`users`, the environment before mirage's home was named), holds it: `codex exec fork` needs only that file
-/// (checked on Codex CLI 0.177.4), and a chat's earlier turns ran in another home when `CODEX_HOME` changed
-/// between them, or links couldn't be made then. Whether it did; a fork whose session is nowhere fails as before.
+/// The session a forked one continues, which its file names in its first line and holds none of.
+fn forked_from(file: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let first = std::io::BufReader::new(std::fs::File::open(file).ok()?).lines().next()?.ok()?;
+    serde_json::from_str::<Value>(&first).ok()?["payload"]["forked_from_id"].as_str().map(str::to_owned)
+}
+
+/// Puts `session`'s file, and those of the sessions it was forked from, into the home `env` gives Codex when
+/// another of mirage's homes, or the user's own (`users`, the environment before mirage's home was named), holds
+/// them: `codex exec fork` needs only those files (checked on Codex CLI 0.177.4), and a chat's earlier turns ran in
+/// another home when `CODEX_HOME` changed between them, or links couldn't be made then. Whether any was brought; a
+/// fork whose session is nowhere fails as before.
 pub fn bring_session(env: &HashMap<String, String>, users: &HashMap<String, String>, workdir: &Path, session: &str) -> bool {
+    // A chat's turns each fork the one above, so a session's line is as long as its branch.
+    const LONGEST_LINE: usize = 512;
     let Some(home) = home_in(env, workdir) else { return false };
-    if session_file(&home, session).is_some() {
-        return false;
+    let (mut next, mut brought) = (Some(session.to_owned()), false);
+    for _ in 0..LONGEST_LINE {
+        let Some(session) = next.take() else { break };
+        if session_file(&home, &session).is_none() {
+            if !bring_one(&home, users, workdir, &session) {
+                break;
+            }
+            brought = true;
+        }
+        next = session_file(&home, &session).as_deref().and_then(forked_from);
     }
+    brought
+}
+
+fn bring_one(home: &Path, users: &HashMap<String, String>, workdir: &Path, session: &str) -> bool {
     let ours = |path: &PathBuf| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == HOME || name.strip_prefix(HOME).is_some_and(|rest| rest.starts_with('-')));
     let beside = workdir.parent().and_then(|mirage| std::fs::read_dir(mirage).ok()).into_iter().flatten().flatten().map(|entry| entry.path()).filter(ours);
-    let others: Vec<PathBuf> = beside.chain(home_in(users, workdir)).map(|other| mirage_core::os::resolve(&other)).filter(|other| *other != home).collect();
+    let others: Vec<PathBuf> = beside.chain(home_in(users, workdir)).map(|other| mirage_core::os::resolve(&other)).filter(|other| other.as_path() != home).collect();
     let Some((other, file)) = others.iter().find_map(|other| Some((other, session_file(other, session)?))) else { return false };
     let Ok(place) = file.strip_prefix(other).map(|within| home.join(within)) else { return false };
     let copied = std::fs::read(&file).and_then(|bytes| place.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&place, &bytes)));
