@@ -344,7 +344,12 @@ fn link(target: &Path, at: &Path) -> std::io::Result<()> {
             // link another caller has just put there instead has nothing left to do.
             let name = at.file_name().unwrap_or_default().to_string_lossy();
             let mine = at.with_file_name(format!(".{name}.kept.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
-            std::fs::hard_link(at, &mine)?;
+            match std::fs::hard_link(at, &mine) {
+                // Linux refuses a link to what another caller's link has just been moved over, which has no
+                // name left: that caller's link is there now, so look again.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return link(target, at),
+                made => made?,
+            }
             if std::fs::symlink_metadata(&mine).is_ok_and(|taken| taken.file_type().is_symlink()) {
                 return std::fs::remove_file(&mine);
             }
