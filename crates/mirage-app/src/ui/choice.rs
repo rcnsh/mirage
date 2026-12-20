@@ -26,7 +26,7 @@ pub fn segmented<C: Choice>(selected: C) -> SegmentedControl {
     SegmentedControl::new(&labels, Some(selected.index()))
 }
 
-/// A run's or chat's web tools: Automatic settles each model's ([`Profile::settle`]).
+/// A run's or chat's web tools: Automatic settles each model's ([`mirage_eval::Routed::settle`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProfilePick {
     #[default]

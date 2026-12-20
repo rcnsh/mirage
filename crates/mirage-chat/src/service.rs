@@ -10,10 +10,12 @@ use futures::FutureExt;
 use indexmap::IndexMap;
 use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
+use mirage_eval::Routed;
+use mirage_eval::settle::Read;
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
 use mirage_model::reasoning;
-use mirage_model::{Profile, Reasoning, RouteRead};
+use mirage_model::{Profile, Reasoning};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
@@ -406,23 +408,13 @@ impl ChatService {
         if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
             return Err(ChatError::Refused(problem));
         }
-        let profile = match (Client::named(&new.engine), new.profile) {
-            (Some(client), Some(profile)) => {
-                return Err(ChatError::Refused(format!("{} gives its model its own tools, so a chat on it has no {profile} profile: use the direct engine", client.label())));
-            }
-            (Some(_), None) => None,
-            (None, asked) => Some(Profile::settle_on(asked, &model, Profile::native_unavailable(&model, RouteRead::Never)).map_err(ChatError::Refused)?.profile),
-        };
-        // `brave_search` shows Brave's own results, which another live search doesn't record, so every
-        // search of the chat would fail.
-        if let (Some(Profile::Neutral), Some(search)) = (profile, self.inner.live.as_ref().and_then(|live| live.provider()))
-            && let Some(problem) = mirage_eval::tools::neutral_search_problem(&model, search, "chat offline")
-        {
+        let tools = Routed::through(model.clone(), Client::engine_named(&new.engine)).settle(new.profile, Read::Never).map_err(ChatError::Refused)?;
+        if let Some(problem) = tools.search_problem(&model, self.inner.live.as_ref().and_then(|live| live.provider()), "chat offline") {
             return Err(ChatError::Refused(problem));
         }
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
-        chat.profile = profile;
+        chat.profile = tools.profile;
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;

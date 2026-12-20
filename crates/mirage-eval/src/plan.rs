@@ -7,12 +7,13 @@ use std::sync::Arc;
 use mirage_core::{Environment, SearchProvider, Variant, check_eval, load_environment};
 use mirage_inspect::EvalLog;
 use mirage_model::names::{inspect_name, resolve};
-use mirage_model::{Profile, Reasoning, RouteRead, Settled};
+use mirage_model::{Profile, Reasoning};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::judges::JudgeEngine;
 use crate::routes::Routed;
+use crate::settle::{Read, Tools};
 use crate::task::{CallBudget, EvalDeps, EvalOptions, Progress, ProgressFn, RunControl, RunCounts, RunStatus, check_settings, run_prepared};
 
 #[derive(Debug, Clone)]
@@ -146,11 +147,7 @@ impl RunPlan {
         check_settings(&self.variants, self.epochs, self.max_connections, 1)?;
         for (i, model) in self.models.iter().enumerate() {
             model.check()?;
-            if model.engine == JudgeEngine::Api {
-                Profile::settle_on(self.profile, &model.model, Profile::native_unavailable(&model.model, RouteRead::Ahead(model.api)))?;
-            } else if let Some(profile) = self.profile {
-                return Err(format!("{model} runs through {}, which gives the model its own tools, so the {profile} profile can't apply: run it on its API", model.engine.label()));
-            }
+            model.settle(self.profile, Read::Ahead)?;
             if let Some(earlier) = self.models[..i].iter().find(|m| m.same(model)) {
                 return Err(format!("{earlier} and {model} name the same model on the same route"));
             }
@@ -181,9 +178,7 @@ impl RunPlan {
     /// A model whose route turns out to refuse its maker's settings is caught when its route is read
     /// ([`resolve_levels`](crate::resolve_levels)), still before any sample.
     pub fn search_problem(&self, search: Option<SearchProvider>) -> Option<String> {
-        let neutral = |m: &&Routed| Profile::settle_on(self.profile, &m.model, Profile::native_unavailable(&m.model, RouteRead::Ahead(m.api))).is_ok_and(|s| s.profile == Profile::Neutral);
-        let model = self.models.iter().filter(|m| m.engine == JudgeEngine::Api).find(neutral)?;
-        crate::tools::neutral_search_problem(&model.to_string(), search?, "run offline")
+        self.models.iter().find_map(|m| m.settle(self.profile, Read::Ahead).ok()?.search_problem(m, search, "run offline"))
     }
 
     fn options(&self, environment: &Path, model: &Routed, run_id: &str) -> EvalOptions {
@@ -254,7 +249,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         match resolved.get(model).and_then(|r: &crate::Resolved| r.probed.as_ref()) {
             Some(probed) => probed.notes.iter().for_each(|note| on_line(note.clone())),
             None => {
-                if let Ok(Settled { note: Some(note), .. }) = Profile::settle_on(plan.profile, &model.model, Profile::native_unavailable(&model.model, RouteRead::Never)) {
+                if let Ok(Tools { note: Some(note), .. }) = model.settle(plan.profile, Read::Never) {
                     on_line(note);
                 }
             }

@@ -4,35 +4,27 @@ use rune::{El, Tx, col};
 use rune_kit::Kit;
 
 use mirage_eval::Routed;
-use mirage_model::{Profile, RouteRead};
+use mirage_eval::settle::Read;
 
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice, ProfilePick};
 
-/// Why `model` has no native profile, if it hasn't. A run reads an endpoint's route before its first call
-/// (`routed`); a chat doesn't, so its endpoint models run neutral.
-fn unavailable(model: &Routed, routed: bool) -> Option<String> {
-    Profile::native_unavailable(&model.model, if routed { RouteRead::Ahead(model.api) } else { RouteRead::Never })
+/// A run reads an endpoint's route before its first call (`routed`); a chat doesn't, so its endpoint models run
+/// neutral.
+fn read(routed: bool) -> Read<'static> {
+    if routed { Read::Ahead } else { Read::Never }
 }
 
 /// What each model in `on_api` gets with `picked`, or why one can't have it.
 pub fn line(picked: ProfilePick, on_api: &[Routed], routed: bool) -> Result<String, String> {
     let mut parts = Vec::new();
     for model in on_api {
-        let profile = match (picked.profile(), unavailable(model, routed)) {
-            (Some(Profile::Native), Some(why)) => return Err(why),
-            (Some(profile), _) => profile,
-            (None, why) => {
-                if why.is_some() {
-                    Profile::Neutral
-                } else {
-                    Profile::Native
-                }
-            }
+        let Ok(tools) = model.settle(picked.profile(), read(routed)) else {
+            return Err(model.native_unavailable(read(routed)).unwrap_or_default());
         };
-        parts.push(format!("{model}: {}", profile.tools_of(&model.model)));
+        parts.push(format!("{model}: {}", tools.profile.unwrap_or_default().tools_of(&model.model)));
     }
     Ok(parts.join("; "))
 }
@@ -40,7 +32,7 @@ pub fn line(picked: ProfilePick, on_api: &[Routed], routed: bool) -> Result<Stri
 /// Native is greyed out, with the reason, while a model in `on_api` has none; `on_api` empty (every model runs
 /// through a client, which brings its own tools) greys out the whole control.
 pub fn field(k: &Kit, key: &str, picked: ProfilePick, on_api: &[Routed], routed: bool, lens: fn(&mut State) -> &mut ProfilePick) -> El {
-    let unavailable = on_api.iter().find_map(|m| unavailable(m, routed));
+    let unavailable = on_api.iter().find_map(|m| m.native_unavailable(read(routed)));
     let mut control = choice::segmented(picked).label("Tools").width(None).on_pick(move |s: &mut State, i, _: &mut Tx| {
         let pick = ProfilePick::at(i);
         *lens(s) = pick;

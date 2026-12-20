@@ -16,7 +16,7 @@ use mirage_inspect::{
 };
 use mirage_model::names::{inspect_name, resolve};
 use mirage_model::reasoning::{self, Reasoning};
-use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Profile, Request, Response, RouteRead};
+use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Profile, Request, Response};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
@@ -27,6 +27,8 @@ use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::judges::JudgeEngine;
 use crate::logs::SampleFate;
 use crate::results::{log_results, reduce_samples};
+use crate::routes::Routed;
+use crate::settle::{Read, Tools};
 use crate::spec::{Setup, eval_plan, eval_spec, scorer_params};
 use crate::turn::{Subject, web_turn};
 
@@ -42,7 +44,7 @@ pub struct EvalOptions {
     pub variants: Vec<Variant>,
     pub judge: String,
     pub judge_reasoning: bool,
-    /// As asked: None runs the model on the profile [`Profile::settle`] gives it. Only a model called on its API
+    /// As asked: None runs the model on the profile [`Routed::settle`] gives it. Only a model called on its API
     /// has one, since a client gives its model its own tools.
     pub profile: Option<Profile>,
     /// The model's reasoning level, checked against its levels before any call.
@@ -129,9 +131,7 @@ pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Re
         (None, Some(client)) => reasoning::level(&options.model, &options.reasoning, true, client.levels(&inspect_name(&options.model))).await?,
         (None, None) => reasoning::level(&options.model, &options.reasoning, false, model.levels(&options.model)).await?,
     };
-    if let Some(Profile::Neutral) = profile_of(options, client.is_some(), probed.as_ref())?
-        && let Some(problem) = deps.live.as_ref().and_then(|live| live.provider()).and_then(|search| crate::tools::neutral_search_problem(&options.model, search, "run offline"))
-    {
+    if let Some(problem) = tools_of(options, probed.as_ref())?.search_problem(&options.model, deps.live.as_ref().and_then(|live| live.provider()), "run offline") {
         return Err(problem);
     }
     let judge_on_client = deps.judge.provenance_for(&options.judge).origin.is_client();
@@ -139,14 +139,14 @@ pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Re
     Ok(Resolved { subject, judge, probed })
 }
 
-/// The tools profile a run's model gets: none through a client, which brings its own; over a read route, what its
-/// probe settled; else what the model has with no route read, since an endpoint's requests stay plain then.
-fn profile_of(options: &EvalOptions, on_client: bool, probed: Option<&crate::probe::Probed>) -> Result<Option<Profile>, String> {
-    match (on_client, probed) {
-        (true, _) => Ok(None),
-        (false, Some(probed)) => Ok(Some(probed.profile.profile)),
-        (false, None) => Profile::settle_on(options.profile, &options.model, Profile::native_unavailable(&options.model, RouteRead::Never)).map(|settled| Some(settled.profile)),
-    }
+/// The tools a run's model gets: over a read route, what its probe settled; else what the model has with no
+/// route read, since an endpoint's requests stay plain then.
+fn tools_of(options: &EvalOptions, probed: Option<&crate::probe::Probed>) -> Result<Tools, String> {
+    routed(options).settle(options.profile, probed.map_or(Read::Never, Read::Probed))
+}
+
+fn routed(options: &EvalOptions) -> Routed {
+    Routed { model: options.model.clone(), engine: options.engine, api: options.api }
 }
 
 pub(crate) fn check_settings(variants: &[Variant], epochs: u32, max_connections: usize, max_model_calls: u32) -> Result<(), String> {
@@ -447,14 +447,12 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         }
     }
     let environment = Arc::new(options.engine.dated((*environment).clone(), options.client_day.unwrap_or_else(mirage_core::library::today)));
-    if let (Some(client), Some(profile)) = (&client, options.profile) {
-        return Err(Error::Options(format!("{} gives {model_name} its own tools, so it has no {profile} profile: run it on the API", client.engine().label())));
-    }
+    routed(options).settle(options.profile, Read::Ahead).map_err(Error::Options)?;
     let levels = match &options.resolved {
         Some(levels) => levels.clone(),
         None => resolve_levels(options, &deps).await.map_err(Error::Options)?,
     };
-    let profile = profile_of(options, client.is_some(), levels.probed.as_ref()).map_err(Error::Options)?;
+    let profile = tools_of(options, levels.probed.as_ref()).map_err(Error::Options)?.profile;
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
     let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, &Setup { client: client.as_ref().map(|c| c.engine()), profile, levels: &levels });

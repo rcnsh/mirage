@@ -14,6 +14,7 @@ pub mod report;
 mod results;
 pub mod routes;
 pub mod runs;
+pub mod settle;
 mod spec;
 mod task;
 pub mod tools;
