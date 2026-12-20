@@ -323,7 +323,7 @@ pub struct JudgeInput<'a> {
     /// The judge's own reasoning level to ask for; None sends what mirage always has.
     pub level: Option<&'a str>,
     /// The endpoint route whose maker's settings its request carries, where a run settled one
-    /// ([`crate::probe::settle_judge`]).
+    /// ([`crate::probe::judge_setup`]).
     pub route: Option<&'a mirage_model::Route>,
 }
 

@@ -21,7 +21,7 @@ pub struct Probed {
 }
 
 impl Probed {
-    /// The route the run's requests are built for ([`Request::for_route`]): None where they are the plain
+    /// The route the run's requests are built for ([`mirage_model::Request::for_route`]): None where they are the plain
     /// endpoint's.
     pub fn speaking(&self) -> Option<&Route> {
         self.makers.then_some(&self.route)
@@ -158,30 +158,35 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
 
 /// The judge `name` on `model` before its first verdict, the one way a run and a chat export settle theirs. On an
 /// endpoint whose route is its maker's, the route is probed once with the request a verdict sends and its
-/// verdicts carry the maker's settings; any other judge makes no call here. A verdict is one call, so no
-/// reasoning is ever sent back and nothing probes that. Where the route refuses the maker's settings, a judge
-/// asked for no level sends the plain request and the note says why; one asked for a level is refused.
+/// verdicts carry the maker's settings; a judge whose name names no maker's model reads no route and makes no
+/// call here. A verdict is one call, so no reasoning is ever sent back and nothing probes that. Where the route
+/// refuses the maker's settings and takes the plain request, a judge asked for no level sends that and the note
+/// says why; one asked for a level, or refused the plain request too, fails.
 pub async fn judge_setup(model: &dyn Model, name: &str, level: &Reasoning) -> Result<JudgeSetup, String> {
-    let plain = || reasoning::level(name, level, model.provenance_for(name).origin, model.levels(name));
-    let Some(route) = model.route(name).await else { return Ok(JudgeSetup { level: plain().await?, route: None }) };
-    let Some(makers) = route.makers().map(|identity| identity.name()) else { return Ok(JudgeSetup { level: plain().await?, route: None }) };
-    let levels = reasoning::over_route(route.levels.clone(), Some(makers.as_str()));
-    let resolved = reasoning::resolve_level(name, levels.as_ref(), level)?;
+    let origin = model.provenance_for(name).origin;
+    let route = match mirage_model::maker(name) {
+        Some(_) => model.route(name).await,
+        None => None,
+    };
+    let Some(route) = route else { return Ok(JudgeSetup { level: reasoning::level(name, level, origin, model.levels(name)).await?, route: None }) };
+    let plain = |listed: Option<mirage_model::Levels>| reasoning::level(name, level, origin, std::future::ready(listed));
+    let Some(makers) = route.makers().map(|identity| identity.name()) else { return Ok(JudgeSetup { level: plain(route.levels).await?, route: None }) };
+    let resolved = reasoning::resolve_level(name, reasoning::over_route(route.levels.clone(), Some(makers.as_str())).as_ref(), level)?;
     let probe = send_probe(model, name, &route, crate::judge::request(name, Some(&route), level.level()), false).await?;
-    let mut settled = JudgeRoute { makers: true, route, probe, notes: Vec::new() };
-    let host = &settled.route.host;
-    match settled.probe.refusal() {
-        None => {
-            settled.notes.push(format!("the judge {}", said(name, &settled.route, &settled.probe)));
-            Ok(JudgeSetup { level: resolved, route: Some(settled) })
-        }
-        Some(why) if level.is_default() => {
-            settled.notes.push(format!("the judge {name} sends the endpoint's plain request: {host} refused its maker's settings ({why})"));
-            settled.makers = false;
-            Ok(JudgeSetup { level: plain().await?, route: Some(settled) })
-        }
-        Some(why) => Err(format!("{host} didn't carry {name}'s probe with its maker's settings: {why}")),
+    let Some(why) = probe.refusal() else {
+        let notes = vec![format!("the judge {}", said(name, &route, &probe))];
+        return Ok(JudgeSetup { level: resolved, route: Some(JudgeRoute { makers: true, route, probe, notes }) });
+    };
+    let host = &route.host;
+    if !level.is_default() {
+        return Err(format!("{host} didn't carry {name}'s probe with its maker's settings: {why}"));
     }
+    let probe = send_probe(model, name, &route, crate::judge::request(name, None, None), false).await?;
+    if let Some(plain_why) = probe.refusal() {
+        return Err(format!("{host} didn't carry {name}'s probe: {plain_why}"));
+    }
+    let notes = vec![format!("the judge {name} sends the endpoint's plain request: {host} refused its maker's settings ({why})")];
+    Ok(JudgeSetup { level: plain(route.levels.clone()).await?, route: Some(JudgeRoute { makers: false, route, probe, notes }) })
 }
 
 fn said(name: &str, route: &Route, probe: &Probe) -> String {

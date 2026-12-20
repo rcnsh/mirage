@@ -99,6 +99,13 @@ impl JudgePick {
         JudgeChoice { with: self.engine().into(), api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
     }
 
+    /// The judge's levels on the route it judges on: an endpoint's, whose id names its maker's model, as a run's
+    /// probe merges them ([`crate::ui::reasoning::subject_levels`]).
+    pub fn levels(&self, s: &State) -> Option<mirage_model::Levels> {
+        let engine = self.engine();
+        crate::ui::reasoning::subject_levels(s, &Routed { model: self.choice().model(engine).to_owned(), engine, api: self.speaking(s) })
+    }
+
     /// The API spoken to the judge's endpoint, where it is one that serves the API picked.
     pub fn speaking(&self, s: &State) -> Option<Api> {
         self.api.speaking(s).filter(|_| self.engine() == JudgeEngine::Api)

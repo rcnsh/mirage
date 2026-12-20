@@ -24,7 +24,7 @@ fn listed(s: &State, model: &str, engine: JudgeEngine) -> Option<Levels> {
     }
 }
 
-/// As [`levels`], for a run's model: a run reads an endpoint's route before its first call, so a model its id
+/// As [`levels`], for a run's model or judge: a run reads an endpoint's route before its first call, so a model its id
 /// names by its maker's spelling takes its levels as the run's probe merges them ([`reasoning::over_route`]),
 /// with its maker's only where it is spoken to in its maker's API.
 pub fn subject_levels(s: &State, routed: &Routed) -> Option<Levels> {

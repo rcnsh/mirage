@@ -586,7 +586,7 @@ fn judge_picked(s: &mut State) {
     let engine = f.judge.engine();
     let judge = f.judge.choice();
     let model = judge.model(engine);
-    if ui::reasoning::check(model, &f.judge_level, ui::reasoning::levels(s, model, engine).as_ref()).is_err() {
+    if ui::reasoning::check(model, &f.judge_level, f.judge.levels(s).as_ref()).is_err() {
         s.settings.judge_level = mirage_model::Reasoning::Default;
     }
     toggled(s);
@@ -1299,7 +1299,7 @@ fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let engine = f.judge.engine();
     let judge = f.judge.choice();
     let model = judge.model(engine);
-    let levels = ui::reasoning::levels(s, model, engine);
+    let levels = f.judge.levels(s);
     let select = ui::reasoning::select(
         k,
         layer,

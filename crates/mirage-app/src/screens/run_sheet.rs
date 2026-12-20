@@ -203,7 +203,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     let judge = l.judge.choice();
     let judged_by = l.judge.engine();
     let judge_model = judge.model(judged_by);
-    ui::reasoning::check(judge_model, &l.judge.model(judged_by).reasoning, ui::reasoning::levels(s, judge_model, judged_by).as_ref()).map_err(|e| format!("the judge: {e}"))?;
+    ui::reasoning::check(judge_model, &l.judge.model(judged_by).reasoning, l.judge.levels(s).as_ref()).map_err(|e| format!("the judge: {e}"))?;
     // A judge nothing can reach leaves every sample unscored.
     if let Walked::Refused(why) = judge_pick::walk(s, &l.judge.choice()) {
         return Err(why);
@@ -423,7 +423,7 @@ fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let engine = l.judge.engine();
     let judge = l.judge.choice();
     let model = judge.model(engine);
-    let levels = ui::reasoning::levels(s, model, engine);
+    let levels = l.judge.levels(s);
     let choice = l.judge.model(engine);
     let select = ui::reasoning::select(
         k,
@@ -460,7 +460,7 @@ fn fit_judge(s: &mut State) {
     let engine = s.run_sheet.judge.engine();
     let judge = s.run_sheet.judge.choice();
     let model = judge.model(engine);
-    let levels = ui::reasoning::levels(s, model, engine);
+    let levels = s.run_sheet.judge.levels(s);
     let choice = s.run_sheet.judge.model_mut(engine);
     if ui::reasoning::check(model, &choice.reasoning, levels.as_ref()).is_err() {
         choice.reasoning = Reasoning::Default;

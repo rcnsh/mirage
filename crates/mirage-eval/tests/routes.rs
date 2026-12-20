@@ -23,13 +23,17 @@ struct Gateway {
     refuses_thinking: bool,
     /// Answers its first request with an outage, as a route that is down for a moment.
     outage: Mutex<bool>,
+    /// Refuses every request, as an endpoint whose key is wrong.
+    denies: bool,
+    /// How often its route was read, a call to the endpoint's model list each.
+    read: Mutex<usize>,
     requests: Mutex<Vec<Request>>,
 }
 
 impl Gateway {
     fn new(slug: &str, api: Api) -> Gateway {
         let route = Route { host: HOST.into(), slug: slug.into(), api, identity: identify(slug, None), levels: None, unlisted: None };
-        Gateway { route, refuses_thinking: false, outage: Mutex::default(), requests: Mutex::default() }
+        Gateway { route, refuses_thinking: false, outage: Mutex::default(), denies: false, read: Mutex::default(), requests: Mutex::default() }
     }
 
     fn requests(&self) -> Vec<Request> {
@@ -53,6 +57,9 @@ impl Model for Gateway {
         if std::mem::take(&mut *self.outage.lock().unwrap()) {
             return Err(Error::Api { status: 503, kind: "overloaded_error".into(), message: "Overloaded".into(), body: String::new(), retry_after: None, should_retry: Some(true) });
         }
+        if self.denies {
+            return Err(Error::Api { status: 401, kind: "authentication_error".into(), message: "invalid x-api-key".into(), body: String::new(), retry_after: None, should_retry: Some(false) });
+        }
         if self.refuses_thinking && request.thinking.is_some() {
             return Err(Error::Api { status: 400, kind: "invalid_request_error".into(), message: "thinking: unknown field".into(), body: String::new(), retry_after: None, should_retry: Some(false) });
         }
@@ -65,6 +72,7 @@ impl Model for Gateway {
     }
 
     async fn route(&self, model: &str) -> Option<Route> {
+        *self.read.lock().unwrap() += 1;
         model.starts_with(HOST).then(|| self.route.clone())
     }
 }
@@ -253,6 +261,7 @@ async fn a_claude_judge_on_an_endpoint_sends_its_makers_settings_after_one_probe
     let log = judged_on(&judged_by(&dir, CLAUDE_JUDGE), gateway.clone()).await.unwrap();
     let requests = gateway.requests();
     assert_eq!(requests.len(), 2, "one probe, with no reasoning sent back since a verdict is one call, then the verdict");
+    assert_eq!(*gateway.read.lock().unwrap(), 1, "its route read once");
     for request in &requests {
         assert_eq!(request.messages.len(), 1);
         assert_eq!(request.model, "anthropic/claude-sonnet-5.5");
@@ -283,10 +292,9 @@ async fn a_judges_route_that_refuses_the_makers_settings_judges_plain_unless_a_l
     let gateway = refusing();
     let log = judged_on(&judged_by(&dir, CLAUDE_JUDGE), gateway.clone()).await.unwrap();
     let sent: Vec<bool> = gateway.requests().iter().map(|r| r.thinking.is_some()).collect();
-    assert_eq!(sent, [true, false], "the refused probe, then the verdict on the plain request");
+    assert_eq!(sent, [true, false, false], "the refused probe, the plain one, then the verdict on the plain request");
     let p = provenance(&log);
-    assert_eq!(p["judge_route"]["makers_settings"], false);
-    assert!(p["judge_route"]["probe"]["error"].as_str().unwrap().contains("thinking: unknown field"), "{}", p["judge_route"]);
+    assert_eq!((&p["judge_route"]["makers_settings"], &p["judge_route"]["probe"]["answered"]), (&json!(false), &json!(true)), "{}", p["judge_route"]);
     assert!(p["judge_generation"].get("thinking").is_none(), "{}", p["judge_generation"]);
     assert_eq!(p["judge_reasoning_level"], json!({"asked": "default", "level": null}), "a plain endpoint request names no level");
 
@@ -295,6 +303,11 @@ async fn a_judges_route_that_refuses_the_makers_settings_judges_plain_unless_a_l
     let err = judged_on(&asked, gateway.clone()).await.unwrap_err();
     assert!(err.contains("the judge: gw.example didn't carry") && err.contains("thinking: unknown field"), "{err}");
     assert_eq!(gateway.requests().len(), 1, "the probe alone, and no sample");
+
+    let gateway = Arc::new(Gateway { denies: true, ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });
+    let err = judged_on(&judged_by(&dir, CLAUDE_JUDGE), gateway.clone()).await.unwrap_err();
+    assert!(err.contains("the judge: gw.example didn't carry") && err.contains("invalid x-api-key"), "an endpoint that takes no request is no refusal of the maker's settings: {err}");
+    assert_eq!(gateway.requests().len(), 2, "both probes, and no sample");
 }
 
 #[tokio::test]
@@ -304,6 +317,7 @@ async fn a_judge_whose_id_names_no_maker_is_never_probed() {
     let log = judged_on(&judged_by(&dir, "gw.example/zai/glm-5.3"), gateway.clone()).await.unwrap();
     let requests = gateway.requests();
     assert_eq!(requests.len(), 1, "the verdict alone");
+    assert_eq!(*gateway.read.lock().unwrap(), 0, "nor is its route read, a call to the endpoint's model list");
     assert!(requests[0].thinking.is_none() && requests[0].cache_control.is_none());
     assert!(provenance(&log).get("judge_route").is_none());
 }
