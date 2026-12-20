@@ -63,6 +63,26 @@ html:not(.dark) #background-color {
   background: transparent !important;
 }
 
+/* Jost's x-height is 0.46 to Inter's 0.52, so 18px reads like other docs' 16px; at 768px that is about 94 characters a line, as on MDN. Willow's default is 600px. */
+:root {
+  --content-width: 768px;
+}
+.mdx-content.prose {
+  font-size: 1.125rem;
+  line-height: 1.7;
+}
+/* Willow sizes these in px, so they stay put when the body grows. */
+.mdx-content h2 {
+  font-size: 1.5rem !important;
+}
+.mdx-content h3 {
+  font-size: 1.25rem !important;
+}
+.mdx-content th,
+.mdx-content td {
+  font-size: 1rem !important;
+}
+
 /* Labels that name something are DM Mono, as on the site. */
 .font-family-mono,
 .eyebrow,
