@@ -18,6 +18,7 @@ pub mod settle;
 mod spec;
 mod task;
 pub mod tools;
+mod transcript;
 pub mod turn;
 
 pub use client::{ClientAnswer, ClientSubject, ClientTurn};

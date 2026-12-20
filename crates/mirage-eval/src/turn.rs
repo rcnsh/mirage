@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use mirage_core::World;
 use mirage_core::tools::openai::{Browser, WEB_RUN};
 use mirage_inspect::{ChatMessage, ModelOutput, ModelUsage};
-use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Profile, Request, Response, Role, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
+use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Profile, Request, Response, Role, Tool, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
 
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages, usage};
 use crate::tools::WebTools;
@@ -54,6 +55,40 @@ pub struct WebTurn {
     pub end: Result<LoopEnd, TurnFailure>,
     /// For the conversation's next turn. A Claude model's turn hands back the one it was given.
     pub browser: Browser,
+    /// What a transcript of the turn needs beside its messages.
+    pub trace: Trace,
+}
+
+/// When a call started, on the wall clock and on the one its length is measured by.
+#[derive(Debug, Clone, Copy)]
+pub struct Started {
+    pub at: DateTime<Utc>,
+    pub clock: Instant,
+}
+
+impl Started {
+    fn now() -> Self {
+        Self { at: Utc::now(), clock: Instant::now() }
+    }
+}
+
+/// A call that took `time` seconds.
+#[derive(Debug, Clone)]
+pub struct Timed<T> {
+    pub started: Started,
+    pub time: f64,
+    pub of: T,
+}
+
+/// The turn's calls as they happened: the tools every model call was sent and its token limit where it was
+/// sent one, each model call that gave a message (one per assistant message, in order) with the output Inspect
+/// would record for it, and each tool call by its id.
+#[derive(Debug, Default)]
+pub struct Trace {
+    pub tools: Vec<Tool>,
+    pub max_tokens: Option<u32>,
+    pub calls: Vec<Timed<ModelOutput>>,
+    pub ran: HashMap<String, Timed<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -77,35 +112,40 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     let model_id = request.spoken_id().to_owned();
     let model_id = model_id.as_str();
     browser.continue_from(web_run_calls(history));
-    let tools = Guarded { tools: WebTools::for_request(&request, subject.profile, world, browser), panic: Mutex::default() };
+    let mut trace = Trace { tools: request.tools.clone().unwrap_or_default(), max_tokens: Some(request.max_tokens).filter(|limit| *limit > 0), ..Default::default() };
+    let tools = Guarded { tools: WebTools::for_request(&request, subject.profile, world, browser), panic: Mutex::default(), ran: Mutex::default() };
     let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
 
     let mut out = Vec::new();
     let mut output = None;
     let mut calls = HashMap::new();
     let mut recorded = 0;
+    let made = &mut trace.calls;
     let record = |message: &Message| {
         let converted = match message.role {
             // The loop appends each reply as it returns, so the next reply not yet recorded is this message's.
             Role::Assistant => match recorder.replies.lock().unwrap_or_else(PoisonError::into_inner).get(recorded) {
-                Some((reply, time)) => {
+                Some(Timed { started, time, of: reply }) => {
                     recorded += 1;
                     let assistant = assistant_message(reply, &provider, true);
                     for call in assistant.tool_calls.iter().flatten() {
                         calls.insert(call.id.clone(), call.function.clone());
                     }
                     output = Some(model_output(reply, assistant.clone(), Some(*time)));
+                    made.push(Timed { started: *started, time: *time, of: output.clone().expect("just set") });
                     vec![ChatMessage::Assistant(assistant)]
                 }
                 // No reply: the output filter blocked it, and the loop recorded Inspect's stock refusal.
                 None => {
-                    let (api_message, partial) = recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
+                    let Timed { started, time, of: (api_message, partial) } =
+                        recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(|| Timed { started: Started::now(), time: 0.0, of: Default::default() });
                     let stopped = match assistant_message(&Response::new(partial, mirage_model::StopReason::EndTurn), &provider, true).content {
                         mirage_inspect::MessageContent::Parts(parts) => parts,
                         mirage_inspect::MessageContent::Text(_) => Vec::new(),
                     };
                     let filtered = content_filtered_output(model_id, &api_message, stopped);
                     let assistant = filtered.message().cloned().expect("one choice");
+                    made.push(Timed { started, time, of: filtered.clone() });
                     output = Some(filtered);
                     vec![ChatMessage::Assistant(assistant)]
                 }
@@ -120,7 +160,8 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     // A panic in the web fails this turn, not whatever runs it (a whole eval, the app). Any other panic is a bug
     // outside the web and goes on unwinding.
     let result = AssertUnwindSafe(run_tool_loop(&recorder, request, &tools, config, record)).catch_unwind().await;
-    let Guarded { tools, panic: web_panic } = tools;
+    let Guarded { tools, panic: web_panic, ran } = tools;
+    trace.ran = ran.into_inner().unwrap_or_else(PoisonError::into_inner);
     let end = match result {
         Ok(Ok(outcome)) => Ok(outcome.end),
         Ok(Err(e)) => match *e.error {
@@ -132,7 +173,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
             None => std::panic::resume_unwind(panic),
         },
     };
-    let responses: Vec<Response> = recorder.replies.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|(r, _)| r).collect();
+    let responses: Vec<Response> = recorder.replies.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().map(|reply| reply.of).collect();
     let mut used = ModelUsage::default();
     for reply in &responses {
         used += &usage(&reply.usage);
@@ -140,7 +181,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     for filtered in recorder.filtered_usage.into_inner().unwrap_or_else(PoisonError::into_inner) {
         used += &usage(&filtered);
     }
-    WebTurn { messages: out, output, responses, usage: used, end, browser: tools.into_browser() }
+    WebTurn { messages: out, output, responses, usage: used, end, browser: tools.into_browser(), trace }
 }
 
 /// The `web.run` calls `history` holds, which a conversation's next call is numbered after.
@@ -152,17 +193,24 @@ pub fn web_run_calls(history: &[ChatMessage]) -> u32 {
     calls.flatten().filter(|call| call.function == WEB_RUN).count().try_into().unwrap_or(u32::MAX)
 }
 
-/// Notes a web call's panic message before it unwinds, so the turn can tell a broken web from a bug elsewhere.
+/// Notes a web call's panic message before it unwinds, so the turn can tell a broken web from a bug elsewhere,
+/// and when each call ran.
 struct Guarded {
     tools: WebTools,
     panic: Mutex<Option<String>>,
+    ran: Mutex<HashMap<String, Timed<()>>>,
 }
 
 #[async_trait]
 impl ToolExecutor for Guarded {
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+        let started = Started::now();
         match AssertUnwindSafe(self.tools.execute(call)).catch_unwind().await {
-            Ok(result) => result,
+            Ok(result) => {
+                let ran = Timed { started, time: started.clock.elapsed().as_secs_f64(), of: () };
+                self.ran.lock().unwrap_or_else(PoisonError::into_inner).insert(call.id.clone(), ran);
+                result
+            }
             Err(panic) => {
                 *self.panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(panic_message(&*panic).to_owned());
                 std::panic::resume_unwind(panic)
@@ -171,24 +219,28 @@ impl ToolExecutor for Guarded {
     }
 }
 
+/// A reply the output filter stopped: the API's message, and what had arrived.
+type Stopped = (String, Vec<mirage_model::ContentBlock>);
+
 /// Notes each reply with its time in seconds (and a filtered reply's message, what had arrived of it and its
 /// usage), so each assistant message the loop appends is recorded as Inspect recorded that reply.
 struct Recorder<'a> {
     inner: &'a dyn Model,
-    replies: Mutex<Vec<(Response, f64)>>,
-    filtered: Mutex<Option<(String, Vec<mirage_model::ContentBlock>)>>,
+    replies: Mutex<Vec<Timed<Response>>>,
+    filtered: Mutex<Option<Timed<Stopped>>>,
     filtered_usage: Mutex<Vec<mirage_model::Usage>>,
 }
 
 #[async_trait]
 impl Model for Recorder<'_> {
     async fn generate(&self, request: &Request) -> Result<Response, ModelError> {
-        let start = Instant::now();
+        let started = Started::now();
         let reply = self.inner.generate(request).await;
+        let time = started.clock.elapsed().as_secs_f64();
         match &reply {
-            Ok(r) => self.replies.lock().unwrap_or_else(PoisonError::into_inner).push((r.clone(), start.elapsed().as_secs_f64())),
+            Ok(r) => self.replies.lock().unwrap_or_else(PoisonError::into_inner).push(Timed { started, time, of: r.clone() }),
             Err(ModelError::ContentFiltered { message, usage, partial }) => {
-                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some((message.clone(), partial.clone()));
+                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Timed { started, time, of: (message.clone(), partial.clone()) });
                 if let Some(usage) = usage {
                     self.filtered_usage.lock().unwrap_or_else(PoisonError::into_inner).push((**usage).clone());
                 }

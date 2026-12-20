@@ -126,3 +126,46 @@ fn every_fixture_survives_being_rewritten() {
         assert_rewrite_preserves(&path);
     }
 }
+
+/// Inspect's own sample is the oracle: built again from its messages, the transcript pools the same messages
+/// under the same attachment names, and its model events point at the same inputs.
+#[test]
+fn a_transcript_pools_messages_and_names_attachments_as_inspect_does() {
+    use mirage_inspect::{At, ModelCall, Transcript, attachment_key};
+    let log = read_eval_log(fixture("basic.eval"), false).unwrap();
+    for sample in log.samples.as_ref().unwrap().iter().filter(|s| s.error.is_none()) {
+        for (key, text) in &sample.attachments {
+            assert_eq!(&attachment_key(text), key, "{:?}", text.chars().take(40).collect::<String>());
+        }
+        let wrote: Vec<&serde_json::Value> = sample.events.iter().filter(|e| e["event"] == "model").collect();
+        let at = At { time: chrono::Utc::now(), working: 0.0 };
+        let mut transcript = Transcript::new();
+        let calls = sample.messages.iter().enumerate().filter(|(_, m)| m.role() == "assistant");
+        for ((i, _), wrote) in calls.zip(&wrote) {
+            let output = serde_json::from_value(wrote["output"].clone()).unwrap();
+            transcript.model(at, &ModelCall { model: "mockllm/model", input: &sample.messages[..i], tools: &[], config: &Default::default(), output: &output, completed: at.time, time: 0.0 });
+        }
+        let built = transcript.finish();
+        let refs: Vec<&serde_json::Value> = built.events.iter().map(|e| &e["input_refs"]).collect();
+        assert_eq!(refs, wrote.iter().map(|e| &e["input_refs"]).collect::<Vec<_>>());
+        let pooled = sample.events_data.as_ref().unwrap();
+        assert_eq!(common::diff(&built.events_data["messages"], &pooled["messages"], "$"), "", "sample {} epoch {}", sample.id, sample.epoch);
+        assert!(!built.attachments.is_empty() && built.attachments.iter().all(|(key, text)| sample.attachments.get(key) == Some(text)));
+    }
+}
+
+/// Text that starts like a reference to an attachment is kept as one, as Inspect keeps it, so it reads back as
+/// written; the key is `mm3_hash("tc://abc")` from inspect_ai 0.3.297.
+#[test]
+fn text_that_reads_as_a_reference_is_kept_as_an_attachment() {
+    use mirage_inspect::{At, ModelCall, Transcript};
+    let at = At { time: chrono::Utc::now(), working: 0.0 };
+    let mut transcript = Transcript::new();
+    let input = [ChatMessage::user("tc://abc"), ChatMessage::user("attachment"), ChatMessage::user("x".repeat(100)), ChatMessage::user("é".repeat(101))];
+    transcript.model(at, &ModelCall { model: "m", input: &input, tools: &[], config: &Default::default(), output: &Default::default(), completed: at.time, time: 0.0 });
+    let built = transcript.finish();
+    let pooled: Vec<&str> = built.events_data["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap()).collect();
+    assert_eq!(pooled[..3], ["attachment://739fb46010c6cd404cf3e6fe8169dc3f", "attachment", "x".repeat(100).as_str()]);
+    assert_eq!(built.attachments.get("739fb46010c6cd404cf3e6fe8169dc3f").map(String::as_str), Some("tc://abc"));
+    assert!(pooled[3].starts_with("attachment://") && built.attachments.len() == 2, "101 characters, counted as characters");
+}

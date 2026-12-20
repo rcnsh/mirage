@@ -114,6 +114,9 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
         assert!(sample.scores.is_some());
         assert_eq!(sample.model_usage["anthropic/claude-haiku-5-5"].total_tokens, 1280, "the client's own count");
         assert_eq!(sample.model_usage["anthropic/claude-sonnet-5-5"].input_tokens, 340, "a side call to the judge's model adds to the judge's");
+        // The client's own calls weren't seen one by one, so the transcript claims none of them.
+        let kinds: Vec<&str> = sample.events.iter().map(|e| e["event"].as_str().unwrap()).filter(|kind| !kind.starts_with("span_")).collect();
+        assert_eq!(kinds, ["sample_init", "score"]);
     }
     assert_eq!(log.stats.model_usage["anthropic/claude-haiku-5-5"].output_tokens, 160);
 }
