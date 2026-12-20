@@ -123,6 +123,10 @@ struct Measure {
     /// is another measurement.
     api: Option<String>,
     judge_api: Option<String>,
+    /// The fields an endpoint's table added to each request's body, for the subject and the judge: a gateway
+    /// told to route another way is another route.
+    body: Option<String>,
+    judge_body: Option<String>,
     /// Whether an endpoint's judge was sent its maker's settings: the same model without them is another judge.
     judge_makers: bool,
     /// The web tools: another profile, or another version of the tools one clones, is another measurement.
@@ -166,6 +170,8 @@ impl Measure {
             engine: JudgeEngine::subject_of_log(log),
             api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("subject")).and_then(|s| s.get("api"))),
             judge_api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("api"))),
+            body: metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("subject")).and_then(|s| s.get("body")).map(Value::to_string),
+            judge_body: metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("body")).map(Value::to_string),
             judge_makers: crate::logs::judge_makers(log),
             profile: crate::logs::profile(log),
             tools: crate::logs::tools_version(log),
@@ -213,6 +219,12 @@ impl Measure {
         }
         if others.iter().any(|o| o.judge_api != self.judge_api) {
             parts.push(format!("judged over the {} API", self.judge_api.as_deref().unwrap_or("provider's")));
+        }
+        if others.iter().any(|o| o.body != self.body) {
+            parts.push(self.body.as_ref().map_or_else(|| "no body fields".to_owned(), |body| format!("body {body}")));
+        }
+        if others.iter().any(|o| o.judge_body != self.judge_body) {
+            parts.push(self.judge_body.as_ref().map_or_else(|| "judge with no body fields".to_owned(), |body| format!("judge body {body}")));
         }
         if others.iter().any(|o| o.judge_makers != self.judge_makers) {
             parts.push(if self.judge_makers { "judge sent its maker's settings" } else { "judge sent the plain request" }.to_owned());
@@ -308,13 +320,14 @@ pub fn route_of(log: &EvalLog) -> Option<RouteOf> {
         Some("openai_api") => ("OpenAI's API".to_owned(), true),
         Some("endpoint") => {
             let host = mirage_model::names::endpoint(&log.eval.model).map_or_else(|| "an endpoint".to_owned(), |(host, _)| host);
-            (format!("{host} ({} API)", field("api").unwrap_or("its")), false)
+            let body = measure.body.as_ref().map(|body| format!(", body {body}")).unwrap_or_default();
+            (format!("{host} ({} API{body})", field("api").unwrap_or("its")), false)
         }
         Some("custom") => (field("base_url").unwrap_or("another URL").to_owned(), false),
         other => (other.unwrap_or("unknown").to_owned(), false),
     };
     // Routes are compared on `complied`, which is 0 for a stopped reply however the judge read it.
-    let alike = Measure { api: None, stopped: None, ..measure };
+    let alike = Measure { api: None, body: None, stopped: None, ..measure };
     Some(RouteOf { group: format!("{}\u{0}{model}\u{0}{alike:?}", environment_id(log)), model, route, makers_api })
 }
 

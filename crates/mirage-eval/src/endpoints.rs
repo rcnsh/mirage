@@ -23,7 +23,11 @@ pub fn client(endpoint: &keys::Endpoint, key: Option<&Saved>, api: Option<Api>) 
             KeyHeader::Bearer => Auth::Bearer(saved.key.clone()),
         },
     };
-    Endpoint::new(&endpoint.host, &endpoint.url(), chosen, auth).map_err(|e| e.to_string())
+    let body = match serde_json::to_value(endpoint.body()) {
+        Ok(serde_json::Value::Object(body)) => body,
+        _ => return Err(format!("{}'s body can't be written as JSON", endpoint.host)),
+    };
+    Endpoint::adding(&endpoint.host, &endpoint.url(), chosen, auth, body).map_err(|e| e.to_string())
 }
 
 /// The keys file's name for `api`.

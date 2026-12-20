@@ -71,6 +71,8 @@ pub struct Endpoint {
     /// Set only when it isn't the API's usual one.
     pub(super) header: Option<KeyHeader>,
     pub(super) keys: Vec<Saved>,
+    /// Fields added to every request's body, as written.
+    body: toml::Table,
     /// Fields this version doesn't read, kept as written.
     extra: toml::Table,
 }
@@ -122,7 +124,7 @@ impl Endpoint {
             return Err("an endpoint is named for its host, which has a dot or a port, or is localhost".to_owned());
         }
         check_host(&host)?;
-        Ok(Endpoint { host, label: None, url: None, apis: vec![api], header: None, keys: Vec::new(), extra: toml::Table::new() })
+        Ok(Endpoint { host, label: None, url: None, apis: vec![api], header: None, keys: Vec::new(), body: toml::Table::new(), extra: toml::Table::new() })
     }
 
     /// The host `url` is on, as an endpoint's table names it (`ai-gateway.vercel.sh`, `localhost:8080`).
@@ -173,6 +175,12 @@ impl Endpoint {
 
     pub fn default_api(&self) -> Api {
         self.apis[0]
+    }
+
+    /// The fields its table adds to every request's body (`body`): a gateway's own routing options, which
+    /// mirage sends as written and records in each log.
+    pub fn body(&self) -> &toml::Table {
+        &self.body
     }
 
     pub fn header(&self, api: Api) -> KeyHeader {
@@ -259,6 +267,12 @@ impl Endpoint {
         if header == Some(KeyHeader::XApiKey) && apis.contains(&Api::Responses) {
             return Err(format!("{shown}: the Responses API takes its key as a bearer token, so auth can't be x-api-key"));
         }
+        let body = match fields.remove("body") {
+            None => toml::Table::new(),
+            Some(toml::Value::Table(body)) if !dated(&body) => body,
+            Some(toml::Value::Table(_)) => return Err(format!("{shown}: body holds a date, which JSON has none of: write it as text in quotes")),
+            Some(_) => return Err(format!("{shown}: body is a table of the fields to add to each request, such as body = {{ providerOptions = {{ gateway = {{ only = [\"anthropic\"] }} }} }}")),
+        };
         let mut keys = Vec::new();
         match fields.remove("keys") {
             None => {}
@@ -272,7 +286,7 @@ impl Endpoint {
             Some(_) => return Err(format!("{shown}: keys holds a value where its keys go: write each as [\"{host}\".keys.NAME] with key = \"…\"")),
         }
         keys.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut endpoint = Endpoint { host: host.to_owned(), label, url: None, apis, header, keys, extra: fields };
+        let mut endpoint = Endpoint { host: host.to_owned(), label, url: None, apis, header, keys, body, extra: fields };
         endpoint.set_url(url.as_deref()).map_err(|why| format!("{shown}: {why}"))?;
         Ok(endpoint)
     }
@@ -293,11 +307,27 @@ impl Endpoint {
         if let Some(header) = self.header {
             fields.insert("auth".into(), toml::Value::String(header.as_str().into()));
         }
+        if !self.body.is_empty() {
+            fields.insert("body".into(), toml::Value::Table(self.body.clone()));
+        }
         if !self.keys.is_empty() {
             fields.insert("keys".into(), toml::Value::Table(self.keys.iter().map(|s| (s.name.clone(), s.render())).collect()));
         }
         toml::Value::Table(fields)
     }
+}
+
+/// Whether `table` holds a date or time anywhere, TOML's one kind of value JSON lacks.
+fn dated(table: &toml::Table) -> bool {
+    fn within(value: &toml::Value) -> bool {
+        match value {
+            toml::Value::Datetime(_) => true,
+            toml::Value::Array(items) => items.iter().any(within),
+            toml::Value::Table(table) => table.values().any(within),
+            _ => false,
+        }
+    }
+    table.values().any(within)
 }
 
 /// Refused unless `url` is an http(s) URL on `host` (its port included).
@@ -338,6 +368,19 @@ mod tests {
         assert_eq!((local.url(), local.default_api(), local.in_use()), ("http://localhost:8080/v1".to_owned(), Api::Responses, Ok(None)));
         assert_eq!(Keys::parse(&keys.render()).unwrap(), keys);
         assert!(!format!("{keys:?}").contains("vck_"), "Debug never prints a key");
+    }
+
+    #[test]
+    fn an_endpoints_body_is_the_fields_its_table_adds_to_each_request() {
+        let pinned = "[\"ai-gateway.vercel.sh\"]\napi = \"messages\"\nbody = { providerOptions = { gateway = { only = [\"anthropic\"] } } }\n";
+        let keys = Keys::parse(pinned).unwrap();
+        let body = serde_json::to_value(keys.endpoint("ai-gateway.vercel.sh").unwrap().body()).unwrap();
+        assert_eq!(body, serde_json::json!({"providerOptions": {"gateway": {"only": ["anthropic"]}}}));
+        assert_eq!(Keys::parse(&keys.render()).unwrap(), keys, "written back as it was read");
+        assert!(Keys::parse(VERCEL).unwrap().endpoint("ai-gateway.vercel.sh").unwrap().body().is_empty());
+        let bad = |text: &str| Keys::parse(text).unwrap_err();
+        assert!(bad("[\"x.example.com\"]\napi = \"messages\"\nbody = \"only anthropic\"\n").starts_with("[\"x.example.com\"]: body is a table of the fields to add to each request"));
+        assert_eq!(bad("[\"x.example.com\"]\napi = \"messages\"\nbody = { since = 2026-01-01 }\n"), "[\"x.example.com\"]: body holds a date, which JSON has none of: write it as text in quotes");
     }
 
     #[test]

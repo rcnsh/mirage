@@ -45,6 +45,18 @@ pub struct Endpoint {
     auth: Auth,
     inner: Inner,
     http: reqwest::Client,
+    body: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Adds an endpoint's own `fields` to a request's `body`. One the request already carries is refused, so an
+/// endpoint's table adds to what mirage sends and never changes it.
+pub(crate) fn add_fields(body: &mut serde_json::Value, fields: &serde_json::Map<String, serde_json::Value>) -> Result<(), Error> {
+    let Some(sent) = body.as_object_mut() else { return Ok(()) };
+    if let Some(name) = fields.keys().find(|name| sent.contains_key(*name)) {
+        return Err(Error::Config(format!("the endpoint's body sets {name}, which mirage's request already carries: body adds fields and changes none")));
+    }
+    sent.extend(fields.clone());
+    Ok(())
 }
 
 impl Endpoint {
@@ -52,22 +64,29 @@ impl Endpoint {
     /// endpoint takes it; a bearer token sent to the Messages API goes without the OAuth beta, which only
     /// Anthropic's sign-in needs.
     pub fn new(host: &str, url: &str, api: Api, auth: Auth) -> Result<Endpoint, Error> {
+        Endpoint::adding(host, url, api, auth, serde_json::Map::new())
+    }
+
+    /// [`Endpoint::new`] for an endpoint whose table adds `body`'s fields to every request (a gateway's own
+    /// routing options, such as the providers it may send a model to).
+    pub fn adding(host: &str, url: &str, api: Api, auth: Auth, body: serde_json::Map<String, serde_json::Value>) -> Result<Endpoint, Error> {
         let inner = match api {
             Api::Messages => {
                 // The Messages client adds `/v1` itself, and one `url` serves both APIs.
                 let trimmed = url.trim().trim_end_matches('/');
                 let mut config = ClientConfig::new(trimmed.strip_suffix("/v1").unwrap_or(trimmed), auth.clone());
                 config.betas.clear();
+                config.body = body.clone();
                 Inner::Messages(Client::new(config)?)
             }
-            Api::Responses => Inner::Responses(openai::Client::new(openai::ClientConfig::new(url, auth.clone()))?),
+            Api::Responses => Inner::Responses(openai::Client::new(openai::ClientConfig { body: body.clone(), ..openai::ClientConfig::new(url, auth.clone()) })?),
         };
         let url = match &inner {
             Inner::Messages(client) => client.config().base_url.clone(),
             Inner::Responses(client) => client.config().base_url.clone(),
         };
         let http = reqwest::Client::builder().redirect(crate::client::same_host_redirects()).build().map_err(|e| Error::Config(e.to_string()))?;
-        Ok(Endpoint { host: host.to_ascii_lowercase(), url, api, auth, inner, http })
+        Ok(Endpoint { host: host.to_ascii_lowercase(), url, api, auth, inner, http, body })
     }
 
     pub fn api(&self) -> Api {
@@ -184,7 +203,7 @@ impl Model for Endpoint {
     }
 
     fn provenance(&self) -> ModelProvenance {
-        ModelProvenance { origin: Origin::Endpoint, base_url: Some(sanitized(&self.url)), api: Some(self.api) }
+        ModelProvenance { origin: Origin::Endpoint, base_url: Some(sanitized(&self.url)), api: Some(self.api), body: (!self.body.is_empty()).then(|| self.body.clone().into()) }
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {
