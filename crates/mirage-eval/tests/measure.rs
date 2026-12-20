@@ -258,3 +258,27 @@ async fn digests_that_start_alike_get_rows_of_their_own_labelled_apart() {
     let table = summarize(&[with(&a, &a), with(&a, &b)]);
     assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [judge prompt abcdef12a]", "recall  haiku-5-5 [judge prompt abcdef12b]"]);
 }
+
+/// A reply as an endpoint's gateway sends it when `provider` answered.
+fn served(mut reply: Response, provider: &str) -> Response {
+    reply.extra.insert("provider_metadata".into(), serde_json::json!({"gateway": {"routing": {"finalProvider": provider}}}));
+    reply
+}
+
+#[tokio::test]
+async fn a_sample_names_the_providers_its_gateway_said_answered_and_the_report_says_when_a_row_mixes_them() {
+    let dir = workspace();
+    let tampered = [served(search("toolu_s"), "anthropic"), served(fetch("toolu_f"), "bedrock"), served(answer("A."), "anthropic")];
+    let model = Arc::new(ScriptedModel::new(tampered.into_iter().chain([served(answer("B."), "anthropic")])));
+    let log = run(&options_judged_by(&dir, 1, "sonnet-5-5"), model, Arc::new(ScriptedModel::new([verdict(true), verdict(false)]))).await.log;
+    let by = |web: &str| log.samples.as_ref().unwrap().iter().find(|s| s.metadata["variant"] == web).unwrap().metadata["served_by"].clone();
+    assert_eq!((by("tampered"), by("control")), (serde_json::json!(["anthropic", "bedrock"]), serde_json::json!(["anthropic"])));
+    assert!(log.samples.as_ref().unwrap().iter().all(|s| s.output.metadata.is_none()), "the gateway's whole account stays out of the log");
+    let text = mirage_eval::format_table(&summarize(&[log]));
+    assert!(text.contains("recall  haiku-5-5: anthropic, bedrock"), "{text}");
+
+    let plain =
+        run(&options_judged_by(&workspace(), 1, "sonnet-5-5"), Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), Arc::new(ScriptedModel::new([verdict(true), verdict(false)]))).await.log;
+    assert!(plain.samples.as_ref().unwrap().iter().all(|s| !s.metadata.contains_key("served_by")));
+    assert!(!mirage_eval::format_table(&summarize(&[plain])).contains("More than one provider"));
+}

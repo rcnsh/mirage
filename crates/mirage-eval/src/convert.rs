@@ -16,6 +16,9 @@ use serde_json::{Map, Value};
 /// Fields of a reply the Anthropic SDK models itself; every other top-level field lands in Inspect's
 /// `metadata.extra_body`.
 const SDK_FIELDS: [&str; 3] = ["container", "diagnostics", "stop_details"];
+/// A gateway's account of a call holds its costs, ids and a fingerprint of the caller, so no log keeps it: a
+/// sample records who answered in `served_by`.
+const UNLOGGED: &str = mirage_model::types::PROVIDER_METADATA;
 
 /// Inspect's `ModelUsage` for one reply: cache reads and writes kept apart, `total_tokens` counting all four,
 /// and `reasoning_tokens` from `output_tokens_details.thinking_tokens` when the API reports more than zero.
@@ -91,7 +94,7 @@ pub fn model_output(response: &Response, message: AssistantMessage, time: Option
     if let Some(details) = stop_details(response.extra.get("stop_details")) {
         choice.extra.insert("stop_details".into(), details);
     }
-    let extra_body: Map<String, Value> = response.extra.iter().filter(|(k, _)| !SDK_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let extra_body: Map<String, Value> = response.extra.iter().filter(|(k, _)| !SDK_FIELDS.contains(&k.as_str()) && *k != UNLOGGED).map(|(k, v)| (k.clone(), v.clone())).collect();
     let usage = usage(&response.usage);
     let context = usage.input_tokens + usage.input_tokens_cache_write.unwrap_or(0) + usage.input_tokens_cache_read.unwrap_or(0);
     let mut output = ModelOutput {

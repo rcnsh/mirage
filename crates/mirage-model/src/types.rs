@@ -373,7 +373,15 @@ fn assistant_role() -> Role {
     Role::Assistant
 }
 
+/// The field a gateway gives its own account of a call in (Vercel's AI Gateway, on either API).
+pub const PROVIDER_METADATA: &str = "provider_metadata";
+
 impl Response {
+    /// The provider a gateway says answered the call, where it says: Vercel's `gateway.routing.finalProvider`.
+    pub fn served_by(&self) -> Option<&str> {
+        self.extra.get(PROVIDER_METADATA)?.pointer("/gateway/routing/finalProvider")?.as_str()
+    }
+
     pub fn new(content: Vec<ContentBlock>, stop_reason: StopReason) -> Self {
         Response {
             id: String::new(),

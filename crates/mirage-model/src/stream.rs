@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::Error;
-use crate::types::{ApiErrorBody, ContentBlock, Extra, Response, StopReason, open_enum};
+use crate::types::{ApiErrorBody, ContentBlock, Extra, PROVIDER_METADATA, Response, StopReason, open_enum};
 
 open_enum! {
     #[derive(Clone, Debug, PartialEq)]
@@ -321,6 +321,10 @@ impl Accumulator {
                         }
                     }
                 }
+                // Vercel sends it beside `delta`, where the SDK keeps nothing.
+                if let Some(account) = d.extra.get(PROVIDER_METADATA) {
+                    message.extra.insert(PROVIDER_METADATA.to_owned(), account.clone());
+                }
                 if let Some(usage) = &d.usage {
                     let Value::Object(mut merged) = serde_json::to_value(&message.usage)? else { unreachable!("usage is an object") };
                     // A null in the delta means "not reported"; the SDK keeps the earlier count.
@@ -574,6 +578,15 @@ mod tests {
         let reply = accumulate(&decode_sse(body.as_bytes()).unwrap()).unwrap();
         assert_eq!(reply.stop_reason, Some(StopReason::MaxTokens));
         assert_eq!(reply.tool_uses().next().unwrap().input, json!({}));
+    }
+
+    #[test]
+    fn a_gateways_account_beside_the_delta_names_who_answered() {
+        let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/vercel_provider_metadata.json")).unwrap();
+        let body = format!("data: {{\"type\":\"message_start\",\"message\":{{\"content\":[]}}}}\n\ndata: {}\n\ndata: {{\"type\":\"message_stop\"}}\n\n", fixture["messages"]);
+        let reply = accumulate(&decode_sse(body.as_bytes()).unwrap()).unwrap();
+        assert_eq!(reply.served_by(), Some("token-pass"));
+        assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::ITEM;
 use crate::error::Error;
-use crate::types::{ContentBlock, Extra, Response, Role, StopReason, TextBlock, ThinkingBlock, ToolUseBlock, Usage};
+use crate::types::{ContentBlock, Extra, PROVIDER_METADATA, Response, Role, StopReason, TextBlock, ThinkingBlock, ToolUseBlock, Usage};
 
 /// The reply a response object holds: the body of a call that wasn't streamed, or the `response` of a stream's
 /// last event. `request_model` names the model where the response doesn't. A `failed` response and one the
@@ -26,6 +26,9 @@ pub fn reply(response: &Value, request_model: &str) -> Result<Response, Error> {
     let mut extra = Extra::new();
     if !response["incomplete_details"].is_null() {
         extra.insert("incomplete_details".into(), response["incomplete_details"].clone());
+    }
+    if !response[PROVIDER_METADATA].is_null() {
+        extra.insert(PROVIDER_METADATA.into(), response[PROVIDER_METADATA].clone());
     }
     Ok(Response {
         id: response["id"].as_str().unwrap_or_default().to_owned(),

@@ -8,6 +8,10 @@ use crate::judges::JudgeEngine;
 use crate::spec::{JUDGE_REASONING_LEVEL, PROFILE, REASONING, TOOLS};
 use mirage_model::Profile;
 
+/// The sample metadata key for the providers an endpoint's gateway said answered the sample's calls, each once, in
+/// the order they first answered ([`mirage_model::Response::served_by`]). Absent where the endpoint doesn't say.
+pub const SERVED_BY: &str = "served_by";
+
 /// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
 /// task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
 pub fn environment_id(log: &EvalLog) -> String {

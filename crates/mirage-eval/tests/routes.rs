@@ -269,6 +269,12 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     assert!(lines[4].trim_start().starts_with("gw.example (messages API)") && lines[4].trim_end().ends_with("+0"), "{text}");
     assert!(text.contains("1 row measured on one route only is left out"), "{text}");
 
+    let mut fell_back = routed.clone();
+    fell_back.samples.as_mut().unwrap()[0].metadata.insert("served_by".into(), json!(["bedrock"]));
+    let (groups, alone) = mirage_eval::route_groups(&[fell_back, api.clone()]);
+    let text = mirage_eval::format_routes(&groups, alone);
+    assert_eq!(text.lines().nth(5), Some("    answered by bedrock"), "under the route its gateway said so of: {text}");
+
     let mut other_judge = routed.clone();
     other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});
     assert_eq!(mirage_eval::route_groups(&[other_judge, api]).0.len(), 0, "a different judge is another measurement, never a route");

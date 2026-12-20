@@ -358,3 +358,11 @@ fn an_empty_last_event_takes_the_items_the_stream_finished() {
     let sse: String = [item(1, "two"), item(0, "one "), done].iter().map(|event| format!("data: {event}\n\n")).collect();
     assert_eq!(streamed(&format!("{sse}data: [DONE]\n\n"), 64).unwrap().text(), "one two");
 }
+
+#[test]
+fn a_gateways_account_in_the_response_names_who_answered() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/vercel_provider_metadata.json")).unwrap();
+    let reply = openai::reply(&fixture["responses"]["response"], MODEL).unwrap();
+    assert_eq!(reply.served_by(), Some("token-pass"));
+    assert_eq!(openai::reply(&json!({"status": "completed", "output": []}), MODEL).unwrap().served_by(), None);
+}

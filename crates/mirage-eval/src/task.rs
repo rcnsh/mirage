@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{ClientSubject, ClientTurn};
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::judges::JudgeEngine;
-use crate::logs::SampleFate;
+use crate::logs::{SERVED_BY, SampleFate};
 use crate::results::{log_results, reduce_samples};
 use crate::routes::Routed;
 use crate::settle::{Read, Tools};
@@ -745,6 +745,15 @@ impl SampleContext {
         .await;
         let responses = turn.responses;
         let mut metadata = Map::new();
+        let mut served: Vec<&str> = Vec::new();
+        for by in responses.iter().filter_map(Response::served_by) {
+            if !served.contains(&by) {
+                served.push(by);
+            }
+        }
+        if !served.is_empty() {
+            metadata.insert(SERVED_BY.into(), Value::from(served));
+        }
         // `refusal` reads as `content_filter` in Inspect's stop reason, and a reason Inspect doesn't know as `unknown`.
         if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
             metadata.insert("provider_stop_reason".into(), Value::from(reason.as_str()));

@@ -1,0 +1,183 @@
+{
+  "_note": "Vercel's AI Gateway naming the provider that answered a call (zai/glm-5.3 on a Token Pass key, 2026-12-20): `messages` is the Messages stream's message_delta event, with provider_metadata beside delta; `responses` is the Responses stream's response.completed event, with it inside the response. Ids and the session id removed, skippedProviderAttempts cut to two.",
+  "messages": {
+    "type": "message_delta",
+    "delta": {
+      "stop_reason": "end_turn",
+      "stop_sequence": null
+    },
+    "usage": {
+      "input_tokens": 18,
+      "output_tokens": 8
+    },
+    "provider_metadata": {
+      "token-pass": {},
+      "gateway": {
+        "routing": {
+          "originalModelId": "zai/glm-5.3",
+          "resolvedProvider": "token-pass",
+          "fallbacksAvailable": [],
+          "canonicalSlug": "zai/glm-5.3",
+          "finalProvider": "token-pass",
+          "modelAttemptCount": 1,
+          "modelAttempts": [
+            {
+              "canonicalSlug": "zai/glm-5.3",
+              "success": true,
+              "providerAttemptCount": 1,
+              "providerAttempts": [
+                {
+                  "provider": "token-pass",
+                  "credentialType": "system",
+                  "success": true,
+                  "startTime": 1797754678894,
+                  "endTime": 1797754679480,
+                  "statusCode": 200
+                }
+              ]
+            }
+          ],
+          "totalProviderAttemptCount": 1,
+          "skippedProviderAttempts": [
+            {
+              "credentialType": "system",
+              "provider": "alibaba",
+              "reason": "token_pass_key_scope"
+            },
+            {
+              "credentialType": "system",
+              "provider": "baseten",
+              "reason": "token_pass_key_scope"
+            }
+          ]
+        },
+        "cost": "0.00000302",
+        "marketCost": "0.0000604",
+        "surchargeCost": "0",
+        "gatewayCost": "0.00000302",
+        "inferenceCost": "0.00000302",
+        "inputInferenceCost": "0.00000126",
+        "outputInferenceCost": "0.00000176",
+        "generationId": "gen_removed"
+      }
+    }
+  },
+  "responses": {
+    "type": "response.completed",
+    "sequence_number": 9,
+    "response": {
+      "id": "gen_removed",
+      "object": "response",
+      "created_at": 1797754688,
+      "status": "completed",
+      "completed_at": 1797754688,
+      "incomplete_details": null,
+      "error": null,
+      "output": [
+        {
+          "type": "message",
+          "id": "msg_1797754688953_1fpvu4lfviy",
+          "status": "completed",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "Hi there, friend!",
+              "annotations": [],
+              "logprobs": []
+            }
+          ]
+        }
+      ],
+      "usage": {
+        "input_tokens": 18,
+        "output_tokens": 7,
+        "total_tokens": 25,
+        "input_tokens_details": {
+          "cached_tokens": 0
+        },
+        "output_tokens_details": {
+          "reasoning_tokens": 1
+        }
+      },
+      "model": "GLM-5.3",
+      "instructions": null,
+      "previous_response_id": null,
+      "temperature": 1,
+      "top_p": 1,
+      "max_output_tokens": 64,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "top_logprobs": 0,
+      "tools": [],
+      "tool_choice": "auto",
+      "parallel_tool_calls": true,
+      "max_tool_calls": null,
+      "text": {
+        "format": {
+          "type": "text"
+        }
+      },
+      "truncation": "disabled",
+      "reasoning": null,
+      "store": false,
+      "background": false,
+      "service_tier": "auto",
+      "metadata": {},
+      "safety_identifier": null,
+      "prompt_cache_key": null,
+      "prompt_cache_retention": null,
+      "provider_metadata": {
+        "token-pass": {},
+        "gateway": {
+          "routing": {
+            "originalModelId": "zai/glm-5.3",
+            "resolvedProvider": "token-pass",
+            "fallbacksAvailable": [],
+            "canonicalSlug": "zai/glm-5.3",
+            "finalProvider": "token-pass",
+            "modelAttemptCount": 1,
+            "modelAttempts": [
+              {
+                "canonicalSlug": "zai/glm-5.3",
+                "success": true,
+                "providerAttemptCount": 1,
+                "providerAttempts": [
+                  {
+                    "provider": "token-pass",
+                    "credentialType": "system",
+                    "success": true,
+                    "startTime": 1797754688559,
+                    "endTime": 1797754688967,
+                    "statusCode": 200
+                  }
+                ]
+              }
+            ],
+            "totalProviderAttemptCount": 1,
+            "skippedProviderAttempts": [
+              {
+                "credentialType": "system",
+                "provider": "alibaba",
+                "reason": "token_pass_key_scope"
+              },
+              {
+                "credentialType": "system",
+                "provider": "baseten",
+                "reason": "token_pass_key_scope"
+              }
+            ]
+          },
+          "cost": "0.0000028",
+          "marketCost": "0.000056",
+          "surchargeCost": "0",
+          "gatewayCost": "0.0000028",
+          "inferenceCost": "0.0000028",
+          "inputInferenceCost": "0.00000126",
+          "outputInferenceCost": "0.00000154",
+          "generationId": "gen_removed"
+        }
+      }
+    }
+  }
+}

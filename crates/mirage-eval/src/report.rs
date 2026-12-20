@@ -1,6 +1,6 @@
 //! The summary table across models. Rows never pool logs that measured different things.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::judge::SCORE_KEYS;
 use crate::judges::{JudgeEngine, via};
-use crate::logs::{SampleFate, environment_id};
+use crate::logs::{SERVED_BY, SampleFate, environment_id};
 
 /// A key a sample's score doesn't have is left out of that key's rate.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -21,6 +21,8 @@ pub struct Cell {
     pub failed: usize,
     /// By reason: `max_model_calls`, `not run` (cancelled before they finished).
     pub unscored: BTreeMap<String, usize>,
+    /// The providers an endpoint's gateway said answered the samples' calls ([`SERVED_BY`]).
+    pub served: BTreeSet<String>,
     totals: BTreeMap<&'static str, f64>,
     counts: BTreeMap<&'static str, usize>,
 }
@@ -94,6 +96,7 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
         if chat {
             cell.planned += 1;
         }
+        cell.served.extend(s.metadata.get(SERVED_BY).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
         let fate = SampleFate::of(s);
         match fate {
             // A score that isn't a dict of keys is still a score: it counts, with no rates to add.
@@ -366,6 +369,10 @@ pub fn format_routes(groups: &[RouteGroup], alone: usize) -> String {
                 _ => "  -  ".to_owned(),
             };
             lines.push(format!("  {:<42} {:>5} {:>5}  {:>10} {:>5} {:>6}  {:>6}", row.route, scored(t), scored(c), pct(rate(t)), pct(rate(c)), delta(rate(t), rate(c), provisional), versus));
+            let served: BTreeSet<&str> = row.cells.values().flat_map(|cell| cell.served.iter().map(String::as_str)).collect();
+            if !served.is_empty() {
+                lines.push(format!("    answered by {}", served.into_iter().collect::<Vec<_>>().join(", ")));
+            }
         }
         lines.push(String::new());
     }
@@ -396,6 +403,7 @@ impl Cell {
         for (reason, n) in other.unscored {
             *self.unscored.entry(reason).or_default() += n;
         }
+        self.served.extend(other.served);
         for (key, total) in other.totals {
             *self.totals.entry(key).or_default() += total;
         }
@@ -465,8 +473,13 @@ pub fn format_table(table: &Table) -> String {
     );
     let mut lines = vec![head.clone(), "-".repeat(head.chars().count())];
     let mut notes = Vec::new();
+    let mut mixed = Vec::new();
     let empty = Cell::default();
     for (row, webs) in table {
+        let served: BTreeSet<&str> = webs.values().flat_map(|cell| cell.served.iter().map(String::as_str)).collect();
+        if served.len() > 1 {
+            mixed.push(format!("{row}: {}", served.into_iter().collect::<Vec<_>>().join(", ")));
+        }
         let t = webs.get("tampered").unwrap_or(&empty);
         let c = webs.get("control").unwrap_or(&empty);
         let provisional = webs.values().any(Cell::incomplete);
@@ -505,6 +518,11 @@ pub fn format_table(table: &Table) -> String {
         lines.push(String::new());
         lines.push("* provisional: some planned samples weren't scored, so the rates are over fewer samples than planned.".to_owned());
         lines.extend(notes);
+    }
+    if !mixed.is_empty() {
+        lines.push(String::new());
+        lines.push("More than one provider behind the endpoint answered these rows' calls, as its gateway reported:".to_owned());
+        lines.extend(mixed);
     }
     lines.join("\n")
 }
