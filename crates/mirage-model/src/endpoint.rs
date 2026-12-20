@@ -48,11 +48,12 @@ pub struct Endpoint {
     body: serde_json::Map<String, serde_json::Value>,
 }
 
-/// Adds an endpoint's own `fields` to a request's `body`. One the request already carries is refused, so an
-/// endpoint's table adds to what mirage sends and never changes it.
+/// Adds an endpoint's own `fields` to a request's `body`. One the request already carries, in any case, is
+/// refused, so an endpoint's table adds to what mirage sends and never changes it; the keys file refuses the
+/// API's own fields before that (`mirage_core::keys::Api::request_fields`).
 pub(crate) fn add_fields(body: &mut serde_json::Value, fields: &serde_json::Map<String, serde_json::Value>) -> Result<(), Error> {
     let Some(sent) = body.as_object_mut() else { return Ok(()) };
-    if let Some(name) = fields.keys().find(|name| sent.contains_key(*name)) {
+    if let Some(name) = sent.keys().find(|sent| fields.keys().any(|name| name.eq_ignore_ascii_case(sent))) {
         return Err(Error::Config(format!("the endpoint's body sets {name}, which mirage's request already carries: body adds fields and changes none")));
     }
     sent.extend(fields.clone());

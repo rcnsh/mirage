@@ -372,7 +372,7 @@ pub fn route_groups(logs: &[EvalLog]) -> (Vec<RouteGroup>, usize) {
     for log in logs {
         let Some(of) = route_of(log) else { continue };
         let short = format!("{}  {}", environment_id(log), mirage_model::names::short(&of.model));
-        let measure = Measure { api: None, stopped: None, ..Measure::of(log) };
+        let measure = Measure { api: None, body: None, stopped: None, ..Measure::of(log) };
         let group = groups.entry(of.group).or_insert_with(|| Gathered { short, measure, routes: BTreeMap::new() });
         let row = group.routes.entry((!of.makers_api, of.route)).or_default();
         for (web, cell) in web_cells(log) {

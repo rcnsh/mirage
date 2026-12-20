@@ -249,10 +249,9 @@ fn an_endpoints_body_goes_with_every_request_and_is_reported_apart() {
 
     pinned(&ws, "{ model = \"another\" }");
     let before = endpoint.requests.lock().unwrap().len();
-    let changed = run_on(&ws, "fake-gateway/zai/glm-5.3", "changed", &[]);
-    assert!(changed.code != 0 && changed.stderr.contains("the endpoint's body sets model, which mirage's request already carries"), "{}", changed.stderr);
+    let changed = run_on(&ws, &format!("{host}/zai/glm-5.3"), "changed", &[]);
+    assert!(changed.code != 0 && changed.stderr.contains("body sets model, a field of the messages API's own request"), "{}", changed.stderr);
     assert_eq!(endpoint.requests.lock().unwrap().len(), before, "nothing was sent with a field of mirage's changed");
-    let _ = host;
 }
 
 #[test]

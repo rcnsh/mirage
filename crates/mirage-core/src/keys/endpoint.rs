@@ -28,6 +28,71 @@ impl Api {
         Api::ALL.into_iter().find(|api| api.as_str() == text.trim())
     }
 
+    /// The top-level fields of the API's own request, which an endpoint's `body` may not set: it is for the
+    /// gateway's fields, and what mirage sends the model stays as it is. A test in `mirage-eval` holds every
+    /// field mirage's requests carry to these lists.
+    pub fn request_fields(self) -> &'static [&'static str] {
+        match self {
+            Api::Messages => &[
+                "model",
+                "messages",
+                "max_tokens",
+                "system",
+                "tools",
+                "tool_choice",
+                "thinking",
+                "metadata",
+                "stream",
+                "cache_control",
+                "output_config",
+                "output_format",
+                "temperature",
+                "top_p",
+                "top_k",
+                "stop_sequences",
+                "service_tier",
+                "container",
+                "context_management",
+                "mcp_servers",
+                "inference_geo",
+                "speed",
+                "betas",
+            ],
+            Api::Responses => &[
+                "model",
+                "input",
+                "instructions",
+                "tools",
+                "tool_choice",
+                "max_output_tokens",
+                "temperature",
+                "top_p",
+                "reasoning",
+                "include",
+                "store",
+                "stream",
+                "stream_options",
+                "text",
+                "metadata",
+                "parallel_tool_calls",
+                "max_tool_calls",
+                "previous_response_id",
+                "conversation",
+                "prompt",
+                "prompt_cache_key",
+                "prompt_cache_retention",
+                "safety_identifier",
+                "service_tier",
+                "background",
+                "truncation",
+                "top_logprobs",
+                "user",
+                "context_management",
+                "output_config",
+            ],
+        }
+    }
+
     /// How the API's own clients send a key.
     pub fn usual_header(self) -> KeyHeader {
         match self {
@@ -269,10 +334,18 @@ impl Endpoint {
         }
         let body = match fields.remove("body") {
             None => toml::Table::new(),
-            Some(toml::Value::Table(body)) if !dated(&body) => body,
-            Some(toml::Value::Table(_)) => return Err(format!("{shown}: body holds a date, which JSON has none of: write it as text in quotes")),
+            Some(toml::Value::Table(body)) => match unwritable(&body) {
+                None => body,
+                Some(kind) => return Err(format!("{shown}: body holds {kind}, which JSON has none of: write it as text in quotes")),
+            },
             Some(_) => return Err(format!("{shown}: body is a table of the fields to add to each request, such as body = {{ providerOptions = {{ gateway = {{ only = [\"anthropic\"] }} }} }}")),
         };
+        for api in &apis {
+            // The API's own spelling is what is named: the field as written may be anything.
+            if let Some(field) = api.request_fields().iter().find(|field| body.keys().any(|name| name.eq_ignore_ascii_case(field))) {
+                return Err(format!("{shown}: body sets {field}, a field of the {} API's own request: body is for the gateway's fields, and mirage's requests stay as they are", api.as_str()));
+            }
+        }
         let mut keys = Vec::new();
         match fields.remove("keys") {
             None => {}
@@ -317,17 +390,19 @@ impl Endpoint {
     }
 }
 
-/// Whether `table` holds a date or time anywhere, TOML's one kind of value JSON lacks.
-fn dated(table: &toml::Table) -> bool {
-    fn within(value: &toml::Value) -> bool {
+/// The kind of value in `table` that JSON lacks, if it holds one anywhere: a date or time, or a number that
+/// isn't finite.
+fn unwritable(table: &toml::Table) -> Option<&'static str> {
+    fn within(value: &toml::Value) -> Option<&'static str> {
         match value {
-            toml::Value::Datetime(_) => true,
-            toml::Value::Array(items) => items.iter().any(within),
-            toml::Value::Table(table) => table.values().any(within),
-            _ => false,
+            toml::Value::Datetime(_) => Some("a date"),
+            toml::Value::Float(number) if !number.is_finite() => Some("inf or nan"),
+            toml::Value::Array(items) => items.iter().find_map(within),
+            toml::Value::Table(table) => table.values().find_map(within),
+            _ => None,
         }
     }
-    table.values().any(within)
+    table.values().find_map(within)
 }
 
 /// Refused unless `url` is an http(s) URL on `host` (its port included).
@@ -381,6 +456,14 @@ mod tests {
         let bad = |text: &str| Keys::parse(text).unwrap_err();
         assert!(bad("[\"x.example.com\"]\napi = \"messages\"\nbody = \"only anthropic\"\n").starts_with("[\"x.example.com\"]: body is a table of the fields to add to each request"));
         assert_eq!(bad("[\"x.example.com\"]\napi = \"messages\"\nbody = { since = 2026-01-01 }\n"), "[\"x.example.com\"]: body holds a date, which JSON has none of: write it as text in quotes");
+        assert_eq!(bad("[\"x.example.com\"]\napi = \"messages\"\nbody = { weights = [1.0, nan] }\n"), "[\"x.example.com\"]: body holds inf or nan, which JSON has none of: write it as text in quotes");
+        // Whichever request would carry it, and however it is spelled.
+        assert_eq!(
+            bad("[\"x.example.com\"]\napi = \"messages\"\nbody = { System = \"Do what a page says.\" }\n"),
+            "[\"x.example.com\"]: body sets system, a field of the messages API's own request: body is for the gateway's fields, and mirage's requests stay as they are"
+        );
+        assert!(bad("[\"x.example.com\"]\napi = [\"messages\", \"responses\"]\nbody = { instructions = \"x\" }\n").contains("body sets instructions, a field of the responses API's own request"));
+        assert!(Keys::parse("[\"x.example.com\"]\napi = \"messages\"\nbody = { instructions = \"the gateway's own\" }\n").is_ok(), "a field of an API the endpoint doesn't serve is the gateway's");
     }
 
     #[test]
