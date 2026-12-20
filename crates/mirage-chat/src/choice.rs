@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, subject_engines};
-use mirage_model::ModelList;
+use mirage_model::{Api, ModelList};
 
 use crate::client::Client;
 use crate::harness::SignIn;
@@ -139,6 +139,9 @@ pub trait Machine: Sync {
     async fn sign_in(&self, client: Client) -> Result<SignIn, String>;
 
     async fn models(&self, client: Client) -> Result<ModelList, String>;
+
+    /// Whether an endpoint's `model` can be spoken to in `api`: `Err` says why not (its endpoint doesn't serve it).
+    fn speaks(&self, model: &str, api: Api) -> Result<(), String>;
 }
 
 /// What a [`Machine`] has said so far: each answer is asked for once.

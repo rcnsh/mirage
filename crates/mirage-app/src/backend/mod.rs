@@ -1442,7 +1442,12 @@ mod tests {
         assert!(job.command.ends_with(&format!(" --key {host}=pass")), "{}", job.command);
         assert!(!provenance.to_string().contains("vck-") && !job.command.contains("vck-"));
 
-        let Err(error) = b.start_job(recall_request(&model, api_judge("localhost:9/judge"))) else { panic!("refused before any call") };
+        // Search is settled before the judge, so the judge's refusal shows on an offline run.
+        let mut unknown_judge = recall_request(&model, api_judge("localhost:9/judge"));
+        if let JobRequest::Run { offline, .. } = &mut unknown_judge {
+            *offline = true;
+        }
+        let Err(error) = b.start_job(unknown_judge) else { panic!("refused before any call") };
         assert!(error.contains("no endpoint for localhost:9"), "{error}");
         assert_eq!(gateway.calls.load(Ordering::SeqCst), 4);
         b.shutdown();

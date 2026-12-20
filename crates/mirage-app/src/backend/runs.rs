@@ -7,19 +7,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mirage_chat::start::{self, Ready, Refusal};
 use mirage_chat::{Client, EngineSubject};
 use mirage_core::keys::Source;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Search, SearchProvider, Snapshot, Variant, World, load_environment};
 use mirage_eval::credentials;
-use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{ClientSubject, EvalDeps, PlanProgress, RecordOptions, RecordSummary, Routed, RunPlan, Runs, format_table, run_plan_watched, summarize};
 use mirage_gateway::clientenv::Shell;
-use serde_json::Value;
+use mirage_model::Model;
 use tokio_util::sync::CancellationToken;
 
 use super::jobs::{self, JobInfo, JobRequest, JobSpec, JobStatus, RunSpec, Tail};
-use super::{Backend, Judged, err, read};
+use super::{Backend, err, read};
 use crate::settings;
 
 /// One per client the run's models go through.
@@ -97,14 +97,12 @@ impl Backend {
                 let environments = environments.iter().map(|n| folder(n)).collect::<Result<Vec<_>, _>>()?;
                 let s = self.settings();
                 let folders = self.folders();
-                let mut run = RunPlan {
+                let run = RunPlan {
                     environments,
                     models,
                     epochs,
                     variants,
-                    // A name that always reads, until the judge is settled below, which checks the model
-                    // of the engine that judges and no other: the plan's own checks are about the rest.
-                    judge: mirage_eval::DEFAULT_JUDGE.to_owned(),
+                    judge: String::new(),
                     judge_reasoning,
                     profile,
                     reasoning,
@@ -114,20 +112,18 @@ impl Backend {
                     snapshot_dir: folders.snapshots,
                     log_dir: folders.logs,
                 };
-                run.check()?;
                 // Settled before the job exists: a model nothing can run, or a run nothing can judge,
                 // isn't started, and the sheet says why.
-                self.block(self.subjects(&run.models))??;
-                let judged = self.block(self.judge(&judge, judge_api))??;
-                run.judge = judged.judging.model.clone();
-                if let Some(problem) = run.search_problem(run.live.then(|| self.search().provider())) {
-                    return Err(format!("{problem} (Settings › Web)"));
-                }
+                let search = run.live.then(|| self.search().provider());
+                let ready = self.block(start::ready(run, &judge, judge_api, search, self))?.map_err(|refusal| match refusal {
+                    Refusal::Search(why) => format!("{why} (Settings › Web)"),
+                    refusal => refusal.to_string(),
+                })?;
                 // A model through a client runs on the gateway, as a chat's turns of it do: a run on a
                 // gateway that isn't running would fail every sample.
                 let _life = self.lock();
-                let clients = self.run_clients(&run.models)?;
-                self.start_run(run, clients, judged)
+                let clients = self.run_clients(&ready.plan.models)?;
+                self.start_run(ready, clients)
             }
             JobRequest::Record { environment } => self.start_record(folder(&environment)?),
             JobRequest::Preview { environment, web } => self.start_preview(folder(&environment)?, web)?,
@@ -177,25 +173,35 @@ impl Backend {
         Ok(clients)
     }
 
-    fn start_run(&self, run: RunPlan, clients: RunClients, judge: Judged) -> String {
+    fn start_run(&self, ready: Ready, clients: RunClients) -> String {
         // Pinned for the whole run: a key, the shell's credentials or the search changing in
         // Settings while it runs reaches the next run, not this one (`run_plan` pins the models).
         let pinned = self.0.live.pinned();
-        let on_api = run.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
-        let judged_on_api = (judge.judging.engine == JudgeEngine::Api).then_some(judge.judging.model.as_str());
-        let keys = self.keys_used(on_api.chain(judged_on_api), run.live.then_some(&pinned.0));
-        let judged = Routed { model: judge.judging.model.clone(), engine: judge.judging.engine, api: judge.api };
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&run, judged)), run.live.then_some(&pinned.0), &keys);
+        let keys = self.keys_used(ready.on_api(), ready.plan.live.then_some(&pinned.0));
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&ready.plan, ready.judge())), ready.plan.live.then_some(&pinned.0), &keys);
+        let judge = self.judged(ready.judging.clone(), ready.judge_api, None).model;
+        let notes = ready.notes();
         let b = self.clone();
         let job = id.clone();
-        let writing = Writers::start(&self.0.writers, &run.log_dir);
-        self.0.rt.spawn(async move { b.run_job(&job, run, clients, judge, pinned, keys, cancel, writing).await });
+        let writing = Writers::start(&self.0.writers, &ready.plan.log_dir);
+        self.0.rt.spawn(async move { b.run_job(&job, ready.plan, clients, judge, notes, pinned, keys, cancel, writing).await });
         id
     }
 
     /// `writing` lists it as writing logs until just before the job ends.
     #[allow(clippy::too_many_arguments)]
-    async fn run_job(&self, id: &str, run: RunPlan, clients: RunClients, judge: Judged, (search, web): (Search, Arc<dyn Live>), keys: KeysUsed, cancel: CancellationToken, writing: Writing) {
+    async fn run_job(
+        &self,
+        id: &str,
+        run: RunPlan,
+        clients: RunClients,
+        judge: Arc<dyn Model>,
+        notes: Vec<String>,
+        (search, web): (Search, Arc<dyn Live>),
+        keys: KeysUsed,
+        cancel: CancellationToken,
+        writing: Writing,
+    ) {
         let jobs = self.0.jobs.clone();
         let names: Vec<String> = run.environments.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let webs: Vec<&str> = run.variants.iter().map(|v| v.as_str()).collect();
@@ -210,29 +216,17 @@ impl Backend {
                 if run.live { "" } else { ", offline" }
             ),
         );
-        jobs.line(id, format!("judge: {}", judge.judging.label()));
-        if let Some(note) = &judge.note {
-            jobs.line(id, note.clone());
-        }
+        notes.into_iter().for_each(|note| jobs.line(id, note));
         let live = run.live.then_some(web);
-        let mut deps = EvalDeps::new(self.model(), judge.model, live);
-        for model in run.models.iter().filter(|m| m.engine != JudgeEngine::Api) {
-            jobs.line(id, format!("{model}: through {}, one turn of it per sample, on its own sign-in", model.engine.label()));
-        }
+        let mut deps = EvalDeps::new(self.model(), judge, live);
         for client in clients {
             deps = deps.through(client);
         }
         for api in run.models.iter().filter_map(|m| m.api) {
             deps = deps.speaking(api, self.0.model.speaking(api));
         }
-        if run.live {
-            // What answers the snapshot's misses, for the log's provenance: the provider, never its key.
-            deps.provenance.insert("search".into(), serde_json::to_value(search.provider()).unwrap_or(Value::Null));
-        }
-        if !keys.is_empty() {
-            // As `mirage run` records it.
-            deps.provenance.insert("keys".into(), Value::Object(keys.iter().map(|(holder, source)| (holder.clone(), source.to_json())).collect()));
-        }
+        // As `mirage run` records them.
+        deps.record_sources(run.live.then(|| search.provider()), &keys);
         let (lines, job) = (jobs.clone(), id.to_owned());
         // Each run's events as they are, beside the lines: its row on Runs follows them.
         let (watching, watched) = (jobs.clone(), id.to_owned());

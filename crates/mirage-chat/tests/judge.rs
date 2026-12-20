@@ -331,6 +331,11 @@ impl Machine for Table {
         if client == Client::ClaudeCode { self.claude_code.clone() } else { self.codex.clone() }
     }
 
+    fn speaks(&self, model: &str, api: mirage_model::Api) -> Result<(), String> {
+        self.asked.lock().unwrap().push(format!("speaks {model} {}", api.as_str()));
+        Ok(())
+    }
+
     async fn models(&self, client: Client) -> Result<ModelList, String> {
         self.asked.lock().unwrap().push(format!("models {}", client.label()));
         if self.offers.is_empty() {

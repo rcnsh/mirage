@@ -9,6 +9,7 @@ pub mod export;
 mod harness;
 pub mod judge;
 pub mod service;
+pub mod start;
 pub mod subject;
 pub mod tree;
 

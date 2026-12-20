@@ -204,6 +204,17 @@ impl EvalDeps {
         self
     }
 
+    /// Records in the log's provenance what answers the snapshot's misses (`search`, None offline) and where each
+    /// key a run's calls send came from (`keys`, by holder), never a key.
+    pub fn record_sources(&mut self, search: Option<mirage_core::SearchProvider>, keys: &[(String, mirage_core::keys::Source)]) {
+        if let Some(search) = search {
+            self.provenance.insert("search".into(), serde_json::to_value(search).unwrap_or(Value::Null));
+        }
+        if !keys.is_empty() {
+            self.provenance.insert("keys".into(), Value::Object(keys.iter().map(|(holder, source)| (holder.clone(), source.to_json())).collect()));
+        }
+    }
+
     pub fn pinned(&self) -> EvalDeps {
         let pin = |m: &Arc<dyn Model>| m.pinned().unwrap_or_else(|| m.clone());
         let apis = self.apis.iter().map(|(api, m)| (*api, pin(m))).collect();

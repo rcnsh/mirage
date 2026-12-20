@@ -243,7 +243,7 @@ fn run_is_judged_through_a_client_when_no_key_can_judge() {
     std::fs::write(bin.join("claude.models"), format!("{offers}\n")).unwrap();
     let moved = run(ws.mirage_on(&claude).env("PATH", common::path_with(&bin)).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge", "@claude-code", "--log-dir", "moved"]).args(common)).ok();
     assert!(
-        moved.stderr.starts_with("Claude Code doesn't offer claude-sonnet-5-5: judging with claude-sonnet-5-6, the newest it offers of that family\njudge: claude-sonnet-5-6 via Claude Code\n"),
+        moved.stderr.starts_with("judge: claude-sonnet-5-6 via Claude Code\nClaude Code doesn't offer claude-sonnet-5-5: judging with claude-sonnet-5-6, the newest it offers of that family\n"),
         "{}",
         moved.stderr
     );

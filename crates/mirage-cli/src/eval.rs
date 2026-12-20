@@ -1,9 +1,9 @@
 //! The environment and eval commands.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mirage_chat::start;
 use mirage_chat::{Client, EngineSubject};
 use mirage_core::keys::Holder;
 use mirage_core::preview::PreviewServer;
@@ -12,8 +12,8 @@ use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_inspect::read_eval_log;
-use mirage_model::{Api, Model, Router};
 
+use crate::models::{Here, Routers};
 use crate::util::{CliError, CliResult, fail, live_web};
 
 fn load(path: &Path) -> CliResult<mirage_core::Environment> {
@@ -126,12 +126,11 @@ pub async fn run(args: RunArgs) -> CliResult {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CliError::invalid_value("-m / --models", e))?;
     let judge_named = args.judge.as_deref().map(|j| crate::models::judge_named(j, &keys)).transpose().map_err(|e| CliError::invalid_value("--judge", e))?;
-    let mut plan = RunPlan {
+    let plan = RunPlan {
         environments: args.environments,
         models,
         variants: variants(&args.variants)?,
-        // A placeholder until the judge is settled below: the plan's own checks need only a name.
-        judge: judge_named.as_ref().filter(|j| !j.model.is_empty()).map_or_else(|| mirage_eval::DEFAULT_JUDGE.to_owned(), |j| j.model.clone()),
+        judge: String::new(),
         judge_reasoning: args.judge_reasoning,
         profile: args.profile,
         reasoning: mirage_eval::LevelsAsked::parse(&args.reasoning).map_err(|e| CliError::invalid_value("--reasoning", e))?,
@@ -145,44 +144,23 @@ pub async fn run(args: RunArgs) -> CliResult {
     if plan.models.is_empty() {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
-    plan.check().map_err(fail)?;
-    // One router per API named, so one endpoint can be spoken to in both in one run.
-    let routers: HashMap<Option<Api>, Arc<Router>> = plan.models.iter().map(|m| m.api).chain([None]).map(|api| (api, Arc::new(crate::models::router(&keys, api)))).collect();
-    let router_for = |api: Option<Api>| routers[&api].clone();
-    crate::models::check_subjects(&plan.models, &router_for, &keys).await.map_err(fail)?;
-    for subject in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
-        router_for(subject.api).check(&subject.model).map_err(|e| fail(format!("{subject}: {e}")))?;
-    }
-    if let Some(problem) = plan.search_problem(web.as_ref().map(|web| web.search)) {
-        return Err(fail(format!("{problem} (MIRAGE_SEARCH=brave, or --offline)")));
-    }
-    let (judging, judge) = crate::models::judge(judge_named.as_ref(), &keys, |line| eprintln!("{line}")).await.map_err(fail)?;
-    eprintln!("judge: {}{}", judging.label(), if args.judge_reasoning { "" } else { ", without the model's reasoning" });
-    for subject in plan.models.iter().filter(|m| m.engine != JudgeEngine::Api) {
-        eprintln!("{subject}: through {}, one turn of it per sample, on its own sign-in", subject.engine.label());
-    }
-    plan.judge = judging.model.clone();
-    let client: Arc<dyn Model> = router_for(None);
-    let mut deps = EvalDeps::new(client, judge, live.clone());
-    for (api, router) in routers.iter().filter_map(|(api, router)| Some(((*api)?, router))) {
-        deps = deps.speaking(api, router.clone());
-    }
-    if let Some(search) = web.as_ref().and_then(|web| serde_json::to_value(web.search).ok()) {
-        deps.provenance.insert("search".into(), search);
+    let routers = Routers::new(keys.clone());
+    let here = Here::new(&routers);
+    let choice = crate::models::judge_choice(judge_named.as_ref()).map_err(|e| CliError::invalid_value("--judge", e))?;
+    let judge_api = judge_named.as_ref().and_then(|j| j.api);
+    let ready = start::ready(plan, &choice, judge_api, web.as_ref().map(|web| web.search), &here).await.map_err(|refusal| fail(here.refusal(&refusal, judge_named.is_some())))?;
+    ready.notes().into_iter().for_each(|line| eprintln!("{line}"));
+    let mut deps = EvalDeps::new(routers.get(None), here.judge_model(&ready.judging, ready.judge_api), live.clone());
+    for api in ready.plan.models.iter().filter_map(|m| m.api) {
+        deps = deps.speaking(api, routers.get(Some(api)));
     }
     // Where each key came from, never the key.
-    let mut used = serde_json::Map::new();
-    let on_api = plan.models.iter().filter(|m| m.engine == JudgeEngine::Api).map(|m| m.model.as_str());
-    let judged_on_api = (judging.engine == JudgeEngine::Api).then_some(judging.model.as_str());
-    for (holder, source) in mirage_eval::credentials::sources(on_api.chain(judged_on_api), &keys, &|name| std::env::var(name).ok()) {
-        used.insert(holder, source.to_json());
+    let mut used: Vec<(String, mirage_core::keys::Source)> = mirage_eval::credentials::sources(ready.on_api(), &keys, &|name| std::env::var(name).ok());
+    if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.clone()?))) {
+        used.push((kind.as_str().to_owned(), source));
     }
-    if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.as_ref()?))) {
-        used.insert(kind.as_str().to_owned(), source.to_json());
-    }
-    if !used.is_empty() {
-        deps.provenance.insert("keys".into(), used.into());
-    }
+    deps.record_sources(web.as_ref().map(|web| web.search), &used);
+    let plan = ready.plan;
     let mut gateway = None;
     let clients: Vec<Client> = JudgeEngine::ALL.into_iter().filter(|e| plan.models.iter().any(|m| m.engine == *e)).filter_map(Client::of).collect();
     for client in clients {
