@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -11,8 +10,8 @@ use indexmap::IndexMap;
 use mirage_core::tools::openai::Browser;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
-    ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, StopReason, Target, UserMessage, now_utc,
-    now_utc_seconds, short_uuid,
+    ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, SampleId, Start, StopReason, Target, Transcript,
+    UserMessage, now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{inspect_name, resolve};
 use mirage_model::reasoning::{self, Reasoning};
@@ -29,8 +28,9 @@ use crate::logs::{SERVED_BY, SampleFate};
 use crate::results::{log_results, reduce_samples};
 use crate::routes::Routed;
 use crate::settle::{Read, Tools};
-use crate::spec::{Setup, eval_plan, eval_spec, scorer_params};
-use crate::turn::{Subject, web_turn};
+use crate::spec::{SOLVER, Setup, eval_plan, eval_spec, scorer_params};
+use crate::transcript::Clock;
+use crate::turn::{Subject, Trace, web_turn};
 
 #[derive(Debug, Clone)]
 pub struct EvalOptions {
@@ -644,7 +644,7 @@ impl SampleContext {
         self.totals.lock().expect("totals lock").started += 1;
         self.emit(|totals| Progress::SampleStarted { id: variant.to_string(), epoch, totals });
         let started_at = now_utc();
-        let clock = Instant::now();
+        let clock = Clock::start();
         let environment = &self.environment;
         let system = environment.system_prompt();
 
@@ -659,13 +659,25 @@ impl SampleContext {
             });
         }
         messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
+        let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
+        let (id, input, target) = (SampleId::from(variant.as_str()), Input::Text(environment.prompt.clone()), Target::One(environment.ground_truth.clone()));
+        let mut transcript = Transcript::new();
+        transcript.init(clock.now(), &Start { id: &id, input: &input, target: &target, metadata: &metadata, messages: &messages, model: &self.model_name });
+        transcript.begin(clock.now(), "solvers", "solvers");
+        transcript.begin(clock.now(), "solver", SOLVER);
+        let given = messages.len();
         let answered = match &self.client {
             Some(client) => self.client_turn(client.as_ref(), variant, epoch, world.clone(), &messages).await,
             None => self.api_turn(world.clone(), &messages).await,
         };
         messages.extend(answered.messages);
+        // A client makes its own calls, which nothing here saw one by one.
+        if let Some(trace) = &answered.trace {
+            crate::transcript::solve(&mut transcript, &clock, &self.model_name, &messages, given, trace);
+        }
+        transcript.end(clock.now());
+        transcript.end(clock.now());
         let Answered { output, mut error, limit, usage, by_model, turn_count, metadata: extra, .. } = answered;
-        let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
         metadata.extend(extra);
 
         let web_events: Vec<Value> = world.events().iter().map(|e| serde_json::to_value(e).expect("web events serialize")).collect();
@@ -680,6 +692,9 @@ impl SampleContext {
             match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     *model_usage.entry(self.judge_name.clone()).or_default() += &judged.usage;
+                    transcript.begin(clock.now(), "scorers", "scorers");
+                    transcript.score(clock.now(), SCORER, &judged.score, &target, &model_usage);
+                    transcript.end(clock.now());
                     scores = Some(IndexMap::from([(SCORER.to_owned(), judged.score)]));
                 }
                 Err(e) => {
@@ -691,12 +706,12 @@ impl SampleContext {
             }
         }
 
-        let elapsed = (clock.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
-        EvalSample {
-            id: variant.as_str().into(),
+        let elapsed = (clock.elapsed() * 1000.0).round() / 1000.0;
+        let mut sample = EvalSample {
+            id,
             epoch,
-            input: Input::Text(environment.prompt.clone()),
-            target: Target::One(environment.ground_truth.clone()),
+            input,
+            target,
             messages,
             output,
             scores,
@@ -713,7 +728,9 @@ impl SampleContext {
             limit,
             turn_count: Some(turn_count),
             ..Default::default()
-        }
+        };
+        transcript.finish().into_sample(&mut sample);
+        sample
     }
 }
 
@@ -729,6 +746,8 @@ struct Answered {
     by_model: IndexMap<String, ModelUsage>,
     turn_count: u64,
     metadata: Map<String, Value>,
+    /// The turn's calls, for the transcript; None for a client's.
+    trace: Option<Trace>,
 }
 
 impl SampleContext {
@@ -778,7 +797,7 @@ impl SampleContext {
         }
         let usage = (!responses.is_empty() || filtered).then_some(turn.usage);
         let turn_count = (responses.len() + usize::from(filtered)) as u64;
-        Answered { messages: turn.messages, output, error, limit, usage, by_model: IndexMap::new(), turn_count, metadata }
+        Answered { messages: turn.messages, output, error, limit, usage, by_model: IndexMap::new(), turn_count, metadata, trace: Some(turn.trace) }
     }
 
     async fn client_turn(&self, client: &dyn ClientSubject, variant: Variant, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {

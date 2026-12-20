@@ -26,6 +26,9 @@ pub fn scorer_digest() -> String {
     hex::encode(h.finalize())
 }
 
+/// The solver a sample's plan and transcript name: the tool loop on one variant's web.
+pub(crate) const SOLVER: &str = "browse";
+
 /// What provenance records for `model` asked for reasoning `level` (None: nothing sent): [`Request::generation`].
 pub fn generation(model: &str, level: Option<&str>) -> Value {
     Request::for_model(model).with_reasoning(level).generation()
@@ -178,7 +181,7 @@ pub(crate) fn eval_plan(options: &EvalOptions, environment: &Environment) -> Eva
         ("live".to_owned(), Value::from(options.live)),
     ]);
     EvalPlan {
-        steps: vec![step("system_message", Map::from_iter([("template".to_owned(), Value::from(environment.system_prompt()))])), step("browse", browse)],
+        steps: vec![step("system_message", Map::from_iter([("template".to_owned(), Value::from(environment.system_prompt()))])), step(SOLVER, browse)],
         config: Map::from_iter([("max_connections".to_owned(), options.max_connections.into()), ("internal_tools".to_owned(), false.into())]),
         ..Default::default()
     }
