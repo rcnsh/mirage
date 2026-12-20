@@ -27,9 +27,8 @@ pub enum GatewayProblem {
     /// The latest save of `file` failed (`error`): changes since the last good save aren't kept.
     /// Gone once a later save lands.
     SaveFailed { file: String, error: String },
-    /// The latest save of `file`, `served.json`, failed (`error`): a restart before a later save lands
-    /// forgets the pages served since, and a client still holding one could take it to control.
-    /// Gone once a later save lands.
+    /// The latest save of `file`, `served.json`, failed (`error`): planted pages are refused, since a client
+    /// holding one a restarted gateway forgot could take it to control. Gone once a later save lands.
     ServedNotSaved { file: String, error: String },
 }
 
@@ -40,7 +39,7 @@ impl std::fmt::Display for GatewayProblem {
             GatewayProblem::NotSaving { file, error, move_error } => write!(f, "can't read {file} ({error}) or move it aside ({move_error}); nothing this gateway changes will be saved"),
             GatewayProblem::SaveFailed { file, error } => write!(f, "can't save {file}: {error}"),
             GatewayProblem::ServedNotSaved { file, error } => {
-                write!(f, "can't save {file}: {error}; if the gateway restarts before a save lands, restart its Claude Code clients too")
+                write!(f, "can't save {file}: {error}; planted pages are refused until a save lands")
             }
         }
     }

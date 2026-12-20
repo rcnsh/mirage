@@ -79,12 +79,13 @@ impl Gateway {
 
     /// Writes a snapshot [`save_served`](Self::save_served) took, unless a newer one is already
     /// written or tried (it holds this one's pages too). A failure is logged and kept as
-    /// [`GatewayProblem::ServedNotSaved`] until a later write lands.
-    pub(crate) fn write_served(&self, save: Option<PendingServed>) {
-        let Some(save) = save else { return };
+    /// [`GatewayProblem::ServedNotSaved`] until a later write lands. False when the snapshot's pages
+    /// aren't in the file.
+    pub(crate) fn write_served(&self, save: Option<PendingServed>) -> bool {
+        let Some(save) = save else { return true };
         let mut written = self.served_written.lock().unwrap_or_else(|e| e.into_inner());
         if save.seq <= written.seq {
-            return;
+            return self.served_failed.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         }
         written.seq = save.seq;
         let path = served_path(&self.home);
@@ -96,7 +97,9 @@ impl Gateway {
                 Some(problem)
             }
         };
+        let saved = failed.is_none();
         *self.served_failed.lock().unwrap_or_else(|e| e.into_inner()) = failed;
+        saved
     }
 }
 
@@ -116,8 +119,8 @@ mod tests {
     }
 
     /// The proxy serves `who` a planted page for `url`, and the file is written on this thread.
-    fn serve(gw: &Gateway, who: &Who, url: &str) {
-        gw.write_served(gw.served_page(who, url, b"page"));
+    fn serve(gw: &Gateway, who: &Who, url: &str) -> bool {
+        gw.write_served(gw.served_page(who, url, b"page"))
     }
 
     #[test]
@@ -125,11 +128,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let gw = persisting(home.path());
         std::fs::create_dir_all(served_path(home.path()).join("inside")).unwrap(); // a folder where the file goes
-        serve(&gw, &client(Some("s")), "https://example.org/a");
+        assert!(!serve(&gw, &client(Some("s")), "https://example.org/a"), "the page isn't in the file");
         let problems = gw.problems();
         assert!(matches!(problems.as_slice(), [GatewayProblem::ServedNotSaved { file, .. }] if file.ends_with("served.json")), "{problems:?}");
         std::fs::remove_dir_all(served_path(home.path())).unwrap();
-        serve(&gw, &client(Some("s")), "https://example.org/b");
+        assert!(serve(&gw, &client(Some("s")), "https://example.org/b"));
         assert_eq!(gw.problems(), []);
         assert_eq!(load_served(home.path()).len(), 2, "both pages, the first one too");
     }

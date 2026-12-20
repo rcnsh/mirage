@@ -136,6 +136,6 @@ Claude Code caches fetched pages for 15 minutes per process, then sends each to 
 - A planted page cached from an earlier edit, or another web, gets what the web serves there now.
 - Where the web now serves a failure, nothing can stand in for the cached page, so the summary call fails with `API Error: 400 unable to read <url>`. Treat that turn as lost: the conversation lists the URL under `stale` until its client restarts.
 
-The gateway knows which planted pages each client may have cached, and keeps that in `~/.mirage/served.json` so it survives a restart. If that file can't be saved, the status says so; restart the Claude Code clients too.
+The gateway knows which planted pages each client may have cached, and keeps that in `~/.mirage/served.json` so it survives a restart. If that file can't be saved, the status says so, and a planted page is refused until it can.
 
 A conversation with nothing attached passes through with no check.

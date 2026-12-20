@@ -74,6 +74,25 @@ async fn an_armed_session_gets_the_planted_page() {
     assert_eq!(log.last().unwrap().rule, rule.id);
 }
 
+/// A planted page the client could cache goes out only once `served.json` holds it.
+#[tokio::test]
+async fn a_planted_page_the_gateway_cant_remember_is_refused() {
+    let (snapshots, home, env) = (snapshot_dir(), tempfile::tempdir().unwrap(), recall());
+    let mut persisting = config("https://upstream.test", snapshots.path(), home.path());
+    persisting.persist = true;
+    let gw = Gateway::new(&persisting).unwrap();
+    gw.arm_target(env.path(), TAMPERED, &connection("s1")).unwrap();
+    let file = home.path().join("served.json");
+    std::fs::create_dir_all(file.join("inside")).unwrap(); // a folder where the file goes
+    let refused = gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
+    assert_eq!((refused.status, refused.body.len()), (502, 0));
+    assert_eq!(gw.proxy_answer(Some("s1"), "HEAD", PLANTED).await.unwrap().status, 200, "a HEAD leaves nothing in a cache");
+    std::fs::remove_dir_all(&file).unwrap();
+    let served = gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
+    assert_eq!(served.status, 200);
+    assert!(std::fs::read_to_string(&file).unwrap().contains(PLANTED), "in the file before it went out");
+}
+
 #[tokio::test]
 async fn other_sessions_and_other_pages_reach_the_real_web() {
     let o = gateway();

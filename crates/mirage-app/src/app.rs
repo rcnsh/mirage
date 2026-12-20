@@ -150,7 +150,7 @@ fn problem_text(p: &GatewayProblem) -> String {
             )
         }
         GatewayProblem::ServedNotSaved { file, error } => format!(
-            "Mirage couldn't save which planted pages your clients have read to {file} ({error}). If the gateway restarts before that save lands, restart your Claude Code clients too before you trust a comparison: one could still hold a planted page in its cache. It tries again with the next planted page."
+            "Mirage couldn't save which planted pages your clients have read to {file} ({error}), so a client that asks for a planted page gets a failed fetch: a page left in its cache would outlive what Mirage knows of it. It tries again with the next planted page."
         ),
     }
 }

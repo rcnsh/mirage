@@ -131,8 +131,8 @@ impl Gateway {
         };
         // Only a page the client can keep: a planted failure leaves nothing in its cache to go stale.
         // In `served.json` before the page goes out, written off the proxy's workers.
-        if get && page.status == 200 {
-            self.proxy_served(&who, url, &page.body).await;
+        if get && page.status == 200 && !self.proxy_served(&who, url, &page.body).await {
+            return Some(ProxyReply { status: 502, content_type: "text/plain".into(), body: Vec::new(), content_length: 0 });
         }
         let content_length = page.body.len();
         Some(ProxyReply { status: page.status, content_type: page.content_type, body: if get { page.body } else { Vec::new() }, content_length })

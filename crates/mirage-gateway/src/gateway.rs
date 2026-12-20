@@ -758,12 +758,12 @@ impl Gateway {
         }
     }
 
-    pub(crate) async fn proxy_served(&self, who: &Who, url: &str, body: &[u8]) {
+    /// False when the page couldn't be put in `served.json`, so it mustn't go out: the client's cache would
+    /// hold a planted page that a restarted gateway knows nothing of.
+    pub(crate) async fn proxy_served(&self, who: &Who, url: &str, body: &[u8]) -> bool {
         let save = self.served_page(who, url, body);
         match self.arc() {
-            Some(gateway) if save.is_some() => {
-                let _ = tokio::task::spawn_blocking(move || gateway.write_served(save)).await;
-            }
+            Some(gateway) if save.is_some() => tokio::task::spawn_blocking(move || gateway.write_served(save)).await.unwrap_or(false),
             // Nothing to write, or the gateway is going: nothing can be handed over.
             _ => self.write_served(save),
         }
