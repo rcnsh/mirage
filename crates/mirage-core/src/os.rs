@@ -173,7 +173,8 @@ pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
     command
 }
 
-/// Starts `command` so that dropping the [`Group`] ends it and everything it started.
+/// Starts `command` so that dropping the [`Group`] ends it and everything it started, as does this process
+/// ending without dropping it (killed outright, crashed).
 ///
 /// The group is not the terminal's, so Ctrl-C no longer reaches the child: a caller that can be
 /// interrupted must drop the group when it is.
@@ -206,6 +207,9 @@ pub fn spawn_group(command: std::process::Command) -> std::io::Result<(tokio::pr
 pub struct Group {
     #[cfg(unix)]
     id: Option<libc::pid_t>,
+    /// Ends the group when this process ends without dropping it, which nothing here can run for.
+    #[cfg(unix)]
+    _watcher: Option<tokio::process::Child>,
     #[cfg(windows)]
     _job: Option<std::os::windows::io::OwnedHandle>,
 }
@@ -214,7 +218,9 @@ impl Group {
     #[cfg(unix)]
     fn of(child: &tokio::process::Child) -> Group {
         // A pid that doesn't fit is no group's: 0 would name this process's own.
-        Group { id: child.id().and_then(|id| libc::pid_t::try_from(id).ok()).filter(|id| *id > 1) }
+        let id = child.id().and_then(|id| libc::pid_t::try_from(id).ok()).filter(|id| *id > 1);
+        let watcher = id.and_then(|id| watcher(id).inspect_err(|e| tracing::warn!("can't start the watcher of a child process, so it runs on if this process is killed outright: {e}")).ok());
+        Group { id, _watcher: watcher }
     }
 
     #[cfg(windows)]
@@ -230,6 +236,20 @@ impl Group {
     fn of(_: &tokio::process::Child) -> Group {
         Group {}
     }
+}
+
+/// A shell in the group `id` that kills the group, itself included, when its input ends. Its input is a pipe
+/// only this process holds the other end of, so it ends when this process does, however that happens. Being in
+/// the group keeps the group's id from going to another process while the shell waits, so it never kills a
+/// stranger; dropping the [`Group`] kills it with the rest. It ignores the signals a client that handles them
+/// could send its own group, which would otherwise end the shell and leave the client unwatched.
+#[cfg(unix)]
+fn watcher(id: libc::pid_t) -> std::io::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    let mut shell = command("/bin/sh");
+    shell.arg("-c").arg("trap '' HUP INT QUIT TERM PIPE ALRM USR1 USR2 TSTP TTIN TTOU; read _; kill -KILL 0").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut shell, id);
+    tokio::process::Command::from(shell).kill_on_drop(true).spawn()
 }
 
 #[cfg(unix)]
@@ -459,6 +479,53 @@ mod tests {
         drop(group);
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert!(!late.exists(), "what the child left ran on");
+    }
+
+    /// What [`a_group_ends_when_the_process_that_started_it_is_killed`] starts and kills: this test binary run for
+    /// this one test, which holds a group and never drops it. On its own it does nothing.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn stands_in_for_a_process_that_holds_a_group() {
+        let Some(told) = std::env::var_os("MIRAGE_TEST_GROUP_HOLDER") else { return };
+        let mut launcher = command("sh");
+        launcher.arg("-c").arg("trap '' TERM; sleep 600 & sleep 600").stdin(std::process::Stdio::null());
+        let (child, _group) = spawn_group(launcher).unwrap();
+        std::fs::write(told, child.id().unwrap().to_string()).unwrap();
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_group_ends_when_the_process_that_started_it_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = dir.path().join("group");
+        let mut holder = command(std::env::current_exe().unwrap());
+        holder.args(["--exact", "os::tests::stands_in_for_a_process_that_holds_a_group", "--nocapture"]).env("MIRAGE_TEST_GROUP_HOLDER", &told);
+        let mut holder = holder.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let start = std::time::Instant::now();
+        let group: libc::pid_t = loop {
+            if let Some(id) = std::fs::read_to_string(&told).ok().and_then(|id| id.parse().ok()) {
+                break id;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the holder never started its group");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        // SAFETY: plain system calls on the group this test's holder started: signal 0 only asks whether it has
+        // a process.
+        let signal = |signal| unsafe { libc::killpg(group, signal) } == 0;
+        // A client that handles a signal may send it to its own group, which must not end the watch on it.
+        assert!(signal(libc::SIGTERM));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(signal(0), "the client ignores the signal");
+        holder.kill().unwrap();
+        holder.wait().unwrap();
+        let killed = std::time::Instant::now();
+        while signal(0) && killed.elapsed() < std::time::Duration::from_secs(10) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let ran_on = signal(0);
+        signal(libc::SIGKILL);
+        assert!(!ran_on, "the group ran on after the process that started it was killed");
     }
 
     #[tokio::test]

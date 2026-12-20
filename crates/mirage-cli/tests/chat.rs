@@ -373,16 +373,15 @@ fn a_codex_turn_starts_a_gateway_in_the_process() {
     assert_eq!(std::path::Path::new(cwd.trim()), ws.home().join("codex").canonicalize().unwrap());
 }
 
-#[test]
-#[cfg(unix)] // shell scripts, and SIGINT through `kill`
-fn interrupting_a_send_stops_the_turns_client() {
+/// A `chat send` on the Claude Code engine whose client has started and waits to be let on (an `open` file in the
+/// workspace, or half a minute), then writes `late`. The client is a launcher that runs the real program, as
+/// npm's is.
+#[cfg(unix)] // shell scripts
+fn a_send_whose_client_waits(ws: &Workspace, api: &FakeApi) -> (std::process::Child, String) {
     use std::os::unix::fs::PermissionsExt;
-    let ws = Workspace::new();
-    let api = FakeApi::start();
     let dir = ws.path().display().to_string();
     let bin = ws.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    // The launcher's program reads its prompt, then waits to be let on (or half a minute).
     let real = format!("#!/bin/sh\ncat > /dev/null\n: > \"{dir}/started\"\ni=0\nwhile [ ! -e \"{dir}/open\" ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done\n: > \"{dir}/late\"\n");
     let launcher = format!("#!/bin/sh\n\"{dir}/real\" \"$@\"\nexit $?\n");
     for (path, script) in [(ws.path().join("real"), real), (bin.join("claude"), launcher)] {
@@ -391,14 +390,38 @@ fn interrupting_a_send_stops_the_turns_client() {
     }
     let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
     let env = recall();
-    let created = run(ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
+    let created = run(ws.mirage_on(api).env("PATH", &path).args(["chat", "--offline", "new", env.path().to_str().unwrap(), "-m", "haiku-5-5", "--engine", "claude-code"])).ok();
     let id = created.stdout.trim().to_owned();
-    let send = ws.mirage_on(&api).env("PATH", &path).args(["chat", "--offline", "send", &id]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let send = ws.mirage_on(api).env("PATH", &path).args(["chat", "--offline", "send", &id]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let start = std::time::Instant::now();
     while !ws.path().join("started").exists() {
         assert!(start.elapsed() < std::time::Duration::from_secs(20), "the client never started");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    (send, id)
+}
+
+#[test]
+#[cfg(unix)]
+fn killing_a_send_outright_stops_the_turns_client() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let (mut send, _) = a_send_whose_client_waits(&ws, &api);
+    send.kill().unwrap();
+    send.wait().unwrap();
+    // The client's group is killed once the pipe it watches closes, which is a moment after the send is gone.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::fs::write(ws.path().join("open"), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!ws.path().join("late").exists(), "the client's program outlived the killed send");
+}
+
+#[test]
+#[cfg(unix)] // SIGINT through `kill`
+fn interrupting_a_send_stops_the_turns_client() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let (send, id) = a_send_whose_client_waits(&ws, &api);
     assert!(mirage_core::os::command("kill").args(["-INT", &send.id().to_string()]).status().unwrap().success());
     let out = send.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
