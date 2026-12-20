@@ -184,16 +184,24 @@ pub fn spawn_group(command: std::process::Command) -> std::io::Result<(tokio::pr
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command
     };
+    // Started suspended, so it is in its job before it runs and can start nothing outside it.
+    #[cfg(windows)]
+    let command = {
+        let mut command = command;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        command
+    };
     let child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
     let group = Group::of(&child);
+    #[cfg(windows)]
+    resume(&child)?;
     Ok((child, group))
 }
 
 /// Killed on drop even after the child has exited, since what it started may run on.
 ///
 /// On Unix the group's id is the child's pid, which the system keeps while any process is in the
-/// group, so a drop after the child is reaped can't signal a stranger. On Windows a process joins
-/// a job only once it runs, so one the child starts before that is outside it.
+/// group, so a drop after the child is reaped can't signal a stranger.
 #[derive(Debug)]
 pub struct Group {
     #[cfg(unix)]
@@ -261,6 +269,45 @@ fn job_of(process: std::os::windows::io::RawHandle) -> std::io::Result<std::os::
         return Err(std::io::Error::last_os_error());
     }
     Ok(job)
+}
+
+/// Lets a child started suspended run. The standard library keeps the main thread's handle to itself, so the
+/// thread is found among the system's by its process; a process that hasn't run yet has only that one.
+#[cfg(windows)]
+fn resume(child: &tokio::process::Child) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    let Some(process) = child.id() else { return Ok(()) };
+    // SAFETY: a snapshot of every thread on the system; the process id is ignored for this kind.
+    let threads = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if threads == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle the call above just made, which nothing else owns or closes.
+    let threads = unsafe { OwnedHandle::from_raw_handle(threads) };
+    // SAFETY: plain integers, so zeroes are a valid value; the size is set as the calls below require.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut resumed = false;
+    // SAFETY: the snapshot is open and `entry` is the struct both calls fill, with its size set.
+    let mut more = unsafe { Thread32First(threads.as_raw_handle(), &raw mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process {
+            // SAFETY: opens a thread by the id the snapshot gave; a null handle is checked for.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if !thread.is_null() {
+                // SAFETY: a handle the call above just made, which nothing else owns or closes.
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                // SAFETY: the handle is open and was opened with the right to resume.
+                resumed |= unsafe { ResumeThread(thread.as_raw_handle()) } != u32::MAX;
+            }
+        }
+        // SAFETY: as for `Thread32First`.
+        more = unsafe { Thread32Next(threads.as_raw_handle(), &raw mut entry) } != 0;
+    }
+    if resumed { Ok(()) } else { Err(std::io::Error::other("the child was started suspended and its thread couldn't be resumed")) }
 }
 
 pub const LISTEN_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -335,6 +382,15 @@ mod tests {
         assert_eq!(which("tool", Some(&path)), Some(first.clone()));
         assert_eq!(which(&first.display().to_string(), None), Some(first), "a path is taken as it is");
         assert_eq!(which("tool", None), None);
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn a_grouped_child_started_suspended_runs() {
+        let mut starting = command("cmd");
+        starting.args(["/c", "exit", "7"]);
+        let (mut child, _group) = spawn_group(starting).unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(7));
     }
 
     #[test]
