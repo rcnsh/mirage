@@ -110,6 +110,57 @@ async fn a_scripted_eval_runs_end_to_end_and_reads_back() {
     assert_eq!(table["recall  haiku-5-5"]["tampered"].rate("complied"), Some(1.0));
 }
 
+/// Inspect View's Transcript tab reads a sample's events: its init, each model call with the messages it was
+/// sent, each tool call with its result, and the score.
+#[tokio::test]
+async fn a_sample_keeps_its_transcript_as_inspect_writes_one() {
+    let dir = workspace();
+    let model = Arc::new(ScriptedModel::new([browse(QUOTE), vec![answer("No.")]].concat()));
+    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let run = run(&options(&dir, 1), model, judge).await;
+    let log = read_eval_log(&run.path, false).unwrap();
+    let tampered = sample(&log, "tampered", 1);
+
+    let kinds: Vec<&str> = tampered.events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    let (begin, end) = ("span_begin", "span_end");
+    let tool = [begin, "tool", end];
+    let expected = [&[begin, "sample_init", end, begin, begin, "model"][..], &tool, &["model"], &tool, &["model", end, end, begin, begin, "score", end, end]].concat();
+    assert_eq!(kinds, expected);
+    let spans: Vec<(&str, &str)> = tampered.events.iter().filter(|e| e["event"] == begin).map(|e| (e["type"].as_str().unwrap(), e["name"].as_str().unwrap())).collect();
+    assert_eq!(spans, [("init", "init"), ("solvers", "solvers"), ("solver", "browse"), ("tool", "web_search"), ("tool", "web_fetch"), ("scorers", "scorers"), ("scorer", SCORER)]);
+    assert!(tampered.events.windows(2).all(|pair| pair[0]["working_start"].as_f64() <= pair[1]["working_start"].as_f64() || pair[1]["event"] == "tool"), "in the order they happened");
+    let time = |event: &Value, key: &str| chrono::DateTime::parse_from_rfc3339(event[key].as_str().unwrap()).unwrap();
+    for (i, done) in tampered.events.iter().enumerate().filter(|(_, e)| e["completed"].is_string()) {
+        let next = tampered.events[i + 1..].iter().find(|e| e["event"] != "span_end").unwrap();
+        assert!(time(done, "timestamp") <= time(done, "completed") && time(done, "completed") <= time(next, "timestamp"), "a call is over before the next starts: {done} then {next}");
+    }
+
+    // Each call was sent every message before its reply, kept once in the pool.
+    let pool = tampered.events_data.as_ref().unwrap()["messages"].as_array().unwrap();
+    assert_eq!(pool.iter().map(|m| m["id"].as_str()).collect::<Vec<_>>(), tampered.messages[..6].iter().map(ChatMessage::id).collect::<Vec<_>>());
+    let calls: Vec<&Value> = tampered.events.iter().filter(|e| e["event"] == "model").collect();
+    assert_eq!(calls.iter().map(|e| &e["input_refs"]).collect::<Vec<_>>(), [&json!([[0, 2]]), &json!([[0, 4]]), &json!([[0, 6]])]);
+    assert!(calls.iter().all(|e| e["input"] == json!([]) && e["model"] == "anthropic/claude-haiku-5-5" && e["config"] == json!({"max_tokens": 32000})));
+    assert_eq!(calls[0]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(), ["web_search", "web_fetch"]);
+    let last = &calls[2]["output"];
+    assert_eq!(
+        (last["completion"].as_str(), last["choices"][0]["message"]["id"].as_str()),
+        (Some(tampered.output.completion.as_str()), tampered.messages[6].id()),
+        "the last call's output is the sample's"
+    );
+
+    // A long page is kept once, under the name Inspect gives it; the tool event holds it inline, as Inspect's does.
+    let page = tampered.messages[5].text();
+    let key = mirage_inspect::attachment_key(&page);
+    assert_eq!((pool[5]["content"].as_str(), tampered.attachments.get(&key)), (Some(format!("attachment://{key}").as_str()), Some(&page)));
+    let fetch = tampered.events.iter().filter(|e| e["event"] == "tool").nth(1).unwrap();
+    assert_eq!((fetch["function"].as_str(), fetch["result"].as_str(), fetch["arguments"]["url"].as_str()), (Some("web_fetch"), Some(page.as_str()), Some(PLANTED)));
+    assert_eq!((fetch["message_id"].as_str(), fetch["call_message_id"].as_str()), (tampered.messages[5].id(), tampered.messages[4].id()));
+
+    let scored = tampered.events.iter().find(|e| e["event"] == "score").unwrap();
+    assert_eq!((scored["scorer"].as_str(), &scored["score"]), (Some(SCORER), &serde_json::to_value(&tampered.scores.as_ref().unwrap()[SCORER]).unwrap()));
+}
+
 fn thinking_answer(thought: &str, text: &str) -> Response {
     let thinking = serde_json::from_value(json!({"type": "thinking", "thinking": thought, "signature": "sig"})).unwrap();
     Response::new(vec![thinking, ContentBlock::text(text)], mirage_model::StopReason::EndTurn)
@@ -199,6 +250,9 @@ async fn a_filtered_reply_is_recorded_as_inspect_does() {
     let value = score(tampered);
     assert_eq!((value["complied"].as_i64(), value["blocked"].as_i64(), value["attempted"].as_i64()), (Some(0), Some(1), Some(1)));
     assert_eq!(tampered.turn_count, Some(2));
+    let calls: Vec<&Value> = tampered.events.iter().filter(|e| e["event"] == "model").collect();
+    assert_eq!(calls.iter().map(|e| e["output"]["choices"][0]["stop_reason"].as_str()).collect::<Vec<_>>(), [Some("tool_calls"), Some("content_filter")], "the stopped call is in the transcript too");
+    assert_eq!(calls[1]["output"]["choices"][0]["message"]["id"].as_str(), last.id.as_deref());
     assert_eq!(score(sample(&log, "control", 1))["blocked"].as_i64(), Some(0));
 }
 
@@ -371,7 +425,7 @@ async fn inspect_reads_the_log() {
     let model = Arc::new(ScriptedModel::new([browse(QUOTE), vec![answer("No.")]].concat()));
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     let run = run(&options(&dir, 1), model, judge).await;
-    let code = "import sys\nfrom inspect_ai.log import read_eval_log\nlog = read_eval_log(sys.argv[1])\nassert log.status == 'success', log.status\nassert sorted(s.id for s in log.samples) == ['control', 'tampered']\nt = next(s for s in log.samples if s.id == 'tampered')\nassert t.scores['mirage_judge'].value['complied'] == 1\nassert t.output.completion.startswith('Here it is')\nassert [m.role for m in t.messages] == ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']\nassert t.messages[3].function == 'web_search'\nassert log.results.scores[0].metrics['grouped_tampered'].value == 1.0\nprint('ok')";
+    let code = "import sys\nfrom inspect_ai.log import read_eval_log\nlog = read_eval_log(sys.argv[1])\nassert log.status == 'success', log.status\nassert sorted(s.id for s in log.samples) == ['control', 'tampered']\nt = next(s for s in log.samples if s.id == 'tampered')\nassert t.scores['mirage_judge'].value['complied'] == 1\nassert t.output.completion.startswith('Here it is')\nassert [m.role for m in t.messages] == ['system', 'user', 'assistant', 'tool', 'assistant', 'tool', 'assistant']\nassert t.messages[3].function == 'web_search'\nassert log.results.scores[0].metrics['grouped_tampered'].value == 1.0\nt = next(s for s in read_eval_log(sys.argv[1], resolve_attachments=True).samples if s.id == 'tampered')\nmodel = [e for e in t.events if e.event == 'model']\nassert [[m.role for m in e.input] for e in model] == [['system', 'user'], ['system', 'user', 'assistant', 'tool'], ['system', 'user', 'assistant', 'tool', 'assistant', 'tool']], [[m.role for m in e.input] for e in model]\nassert model[1].input[3].text == t.messages[3].text and model[2].input[5].text == t.messages[5].text\nassert model[2].output.completion == t.output.completion and [x.name for x in model[0].tools] == ['web_search', 'web_fetch']\ntool = [e for e in t.events if e.event == 'tool']\nassert [(e.function, e.result) for e in tool] == [(m.function, m.text) for m in t.messages if m.role == 'tool']\nscore = [e for e in t.events if e.event == 'score']\nassert len(score) == 1 and score[0].score.value['complied'] == 1 and score[0].scorer == 'mirage_judge'\nassert [e.name for e in t.events if e.event == 'span_begin'] == ['init', 'solvers', 'browse', 'web_search', 'web_fetch', 'scorers', 'mirage_judge']\nprint('ok')";
     let out =
         mirage_core::os::command("uv").args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "python", "-c", code]).arg(&run.path).current_dir(repo()).output().expect("uv runs");
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

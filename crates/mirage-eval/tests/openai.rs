@@ -84,6 +84,9 @@ async fn a_gpt_model_gets_web_run_and_its_sample_is_scored_from_the_web_log() {
 
     let asked = subject.requests();
     assert_eq!(asked.len(), 5);
+    // A GPT call is sent no token limit, so its transcript event names none.
+    let called: Vec<&Value> = sample(&run.log, "tampered").events.iter().filter(|e| e["event"] == "model").collect();
+    assert_eq!((called.len(), &called[0]["config"], called[0]["tools"][0]["name"].as_str()), (3, &json!({}), Some(WEB_RUN)));
     for request in &asked {
         let tools = request.tools.as_ref().unwrap();
         assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), [WEB_RUN]);

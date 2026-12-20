@@ -26,6 +26,7 @@ mod message;
 mod output;
 mod sample;
 mod score;
+mod transcript;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ pub use message::{
 pub use output::{ChatCompletionChoice, ModelOutput, ModelUsage, StopReason};
 pub use sample::{EvalError, EvalSample, EvalSampleLimit, EvalSampleSummary, Input, SampleId, Target};
 pub use score::{Score, ScoreValue};
+pub use transcript::{At, Events, ModelCall, Start, ToolRun, Transcript, attachment_key};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
