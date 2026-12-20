@@ -60,7 +60,9 @@ fn an_export_is_judged_through_a_client_or_says_why_it_cant_be() {
     assert_eq!(api.requests.lock().unwrap().len(), calls_before, "nothing reached the API");
     let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().map(|entry| entry.unwrap().path()).collect();
     let log = mirage_inspect::read_eval_log(&logs[0], true).unwrap();
-    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge"], json!({"origin": "claude_code"}));
+    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!(provenance["judge"], json!({"origin": "claude_code"}));
+    assert_eq!(provenance["keys"], json!({"anthropic": {"source": "environment"}}), "the turn's key; a client judge sends none");
 
     let codex = export(Some(&bin), &["--judge", "gpt-6-luna@codex"]).ok();
     assert!(codex.stderr.starts_with("judge: gpt-6-luna via Codex\n"), "{}", codex.stderr);

@@ -86,11 +86,24 @@ pub trait Engine: Send + Sync {
     async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
         None
     }
+
+    /// Where the key `model`'s calls send right now came from, under the provider or endpoint holding it:
+    /// None for an engine that sends none of mirage's.
+    fn key(&self, _model: &str) -> Option<(String, mirage_core::keys::Source)> {
+        None
+    }
 }
 
 pub struct DirectEngine {
     model: Arc<dyn Model>,
+    key: Option<KeyOf>,
 }
+
+/// Where the key a model's calls send came from, under the provider or endpoint holding it; never a key.
+pub type KeyOf = Arc<dyn Fn(&str) -> Option<(String, mirage_core::keys::Source)> + Send + Sync>;
+
+/// The key a turn's `meta` keeps where its key came from under, as a log's `provenance.keys` holds it.
+pub const KEYS: &str = "keys";
 
 /// The key a Direct turn's `meta` keeps an OpenAI model's `web.run` state under, so a reference id from an
 /// earlier turn (`turn0search0`) still names its URL.
@@ -109,7 +122,13 @@ pub(crate) fn keep_browser(meta: &mut Map<String, Value>, browser: &Browser) {
 
 impl DirectEngine {
     pub fn new(model: Arc<dyn Model>) -> Self {
-        DirectEngine { model }
+        DirectEngine { model, key: None }
+    }
+
+    /// Says where a model's key came from, for an export's provenance.
+    pub fn telling(mut self, key: KeyOf) -> Self {
+        self.key = Some(key);
+        self
     }
 }
 
@@ -121,6 +140,10 @@ impl Engine for DirectEngine {
 
     async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
         self.model.levels(model).await
+    }
+
+    fn key(&self, model: &str) -> Option<(String, mirage_core::keys::Source)> {
+        self.key.as_ref().and_then(|key| key(model))
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {

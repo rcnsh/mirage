@@ -26,6 +26,8 @@ pub struct Judge<'a> {
     pub reasoning: bool,
     /// Its own reasoning level; None sends what mirage always has.
     pub level: Option<&'a str>,
+    /// Where the key its calls send came from, under its holder; None through a client, which sends none.
+    pub key: Option<(&'a str, &'a mirage_core::keys::Source)>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,10 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
             });
             let (asked, level) = branch_level(&path);
             metadata[REASONING] = level_provenance(&asked, level.as_deref());
+            let keys = keys_of(path.iter().filter_map(|n| n.meta.get(crate::engines::KEYS)));
+            if !keys.is_empty() {
+                metadata[crate::engines::KEYS] = Value::Object(keys);
+            }
             let mut model_usage: IndexMap<String, ModelUsage> = IndexMap::new();
             for (model, used) in path.iter().flat_map(|n| &n.usage) {
                 *model_usage.entry(model.clone()).or_default() += used;
@@ -188,6 +194,22 @@ fn branch_level(path: &[&Node]) -> (Reasoning, Option<String>) {
 
 const MIXED: &str = "mixed";
 
+/// Where each holder's key came from over `turns` (each a turn's or a sample's record of it), in the order first
+/// met: `mixed` for a holder whose key changed between them.
+pub(crate) fn keys_of(turns: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>) -> Map<String, Value> {
+    let mut keys = Map::new();
+    for turn in turns {
+        for (holder, source) in turn.borrow().as_object().into_iter().flatten() {
+            match keys.get(holder) {
+                Some(first) if first != source => drop(keys.insert(holder.clone(), json!({"source": MIXED}))),
+                Some(_) => {}
+                None => drop(keys.insert(holder.clone(), source.clone())),
+            }
+        }
+    }
+    keys
+}
+
 /// The level every exported branch shares, or `mixed`.
 fn export_level(samples: &[EvalSample]) -> Value {
     let levels: Vec<&Value> = samples.iter().filter_map(|s| s.metadata.get(REASONING)).collect();
@@ -210,6 +232,11 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], jud
     }
     out.extend(mirage_eval::tools_provenance(chat.profile));
     out.insert(REASONING.into(), export_level(samples));
+    let judges = judge.and_then(|judge| judge.key).map(|(holder, source)| json!({holder: source.to_json()}));
+    let keys = keys_of(samples.iter().filter_map(|s| s.metadata.get(crate::engines::KEYS)).chain(&judges));
+    if !keys.is_empty() {
+        out.insert(crate::engines::KEYS.into(), Value::Object(keys));
+    }
     if let Some((by, name, reasoning)) = &judged {
         let asked = judge.and_then(|j| j.level);
         out.insert("judge_generation".into(), judge_generation(by, name, asked));

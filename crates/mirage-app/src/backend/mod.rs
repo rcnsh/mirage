@@ -2412,6 +2412,7 @@ mod tests {
         let web = b.folders().snapshots.join(recall.load().web_name());
         mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
 
+        b.save_key(KeyKind::Anthropic, "main", "sk-test").unwrap();
         let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap();
         let chat = opened.chat.id.clone();
         let prompt = opened.prompt.expect("the environment's prompt comes with a new chat");
@@ -2454,6 +2455,7 @@ mod tests {
         assert_eq!(b.run_list().iter().map(|r| r.file().to_owned()).collect::<Vec<_>>(), [path.file_name().unwrap().to_string_lossy().into_owned()], "Runs lists it");
         let log = mirage_inspect::read_eval_log(&path, false).unwrap();
         assert_eq!((log.status, log.eval.task.as_str()), (mirage_inspect::EvalStatus::Success, "mirage-chat/recall"));
+        assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["keys"], serde_json::json!({"anthropic": {"source": "file", "name": "main"}}), "where the turns' and the judge's key came from");
         let samples = log.samples.unwrap_or_default();
         assert_eq!(samples.len(), 2);
         for sample in &samples {

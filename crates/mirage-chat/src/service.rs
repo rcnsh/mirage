@@ -315,6 +315,21 @@ enum Outcome {
     Cancelled,
 }
 
+/// How a turn ended, with what its node keeps however it did.
+struct Ended {
+    outcome: Outcome,
+    world: Option<Arc<World>>,
+    level: Option<String>,
+    keys: Option<Value>,
+}
+
+impl Ended {
+    /// A turn that ended before it had a web.
+    fn early(error: String) -> Self {
+        Ended { outcome: Outcome::Failed(error), world: None, level: None, keys: None }
+    }
+}
+
 struct Added {
     message: ChatMessage,
     events: Vec<Value>,
@@ -853,10 +868,10 @@ impl Inner {
         self.runtime.spawn(async move {
             // A panic in the engine (or the web under it) still ends the turn, so it never stays running.
             let run = AssertUnwindSafe(inner.run(&chat_id, &node_id, token, added)).catch_unwind().await;
-            let (outcome, world, level) = run.unwrap_or_else(|panic| {
+            let ended = run.unwrap_or_else(|panic| {
                 let why = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
                 tracing::error!("chat {chat_id} turn {node_id} panicked: {why}");
-                (Outcome::Failed(format!("panic: {why}")), None, None)
+                Ended::early(format!("panic: {why}"))
             });
             // The turn's sender is gone with it, so this ends once the last message is saved.
             let unsaved = saver.await.unwrap_or_else(|e| {
@@ -866,7 +881,7 @@ impl Inner {
             let (c, n) = (chat_id.clone(), node_id.clone());
             if let Err(e) = tokio::task::spawn_blocking({
                 let inner = inner.clone();
-                move || inner.finish(&c, &n, outcome, &unsaved, world.as_deref(), level)
+                move || inner.finish(&c, &n, ended, &unsaved)
             })
             .await
             {
@@ -946,17 +961,21 @@ impl Inner {
         }
     }
 
-    async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> (Outcome, Option<Arc<World>>, Option<String>) {
+    async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> Ended {
         let (c, n) = (chat_id.to_owned(), node_id.to_owned());
         let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, origin, ctx)| (engine, origin, ctx.world.environment().digest(), ctx))).await;
         match prepared {
-            Err(e) => (Outcome::Failed(e.to_string()), None, None),
+            Err(e) => Ended::early(e.to_string()),
             Ok((engine, origin, digest, ctx)) => {
                 let level = match reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await {
                     Ok(level) => level,
-                    Err(why) => return (Outcome::Failed(TurnError::new("ChatError", why).to_string()), None, None),
+                    Err(why) => return Ended::early(TurnError::new("ChatError", why).to_string()),
                 };
                 let world = ctx.world.clone();
+                // Asked on both sides of the turn's calls, since the app's key can change under a turn,
+                // and here rather than in the engine, so a turn that fails or is cancelled says too.
+                let model = ctx.model.clone();
+                let key = engine.key(&model);
                 let on_message = |message: ChatMessage| {
                     let _ = added.send(Added { events: events(&world), digest: digest.clone(), message });
                 };
@@ -973,14 +992,16 @@ impl Inner {
                     // turn's next save, or by a subscriber, and a waiting model may not save again.
                     () = self.until_deleted(chat_id) => Outcome::Cancelled,
                 };
-                (outcome, Some(world), level)
+                let keys = crate::export::keys_of([key, engine.key(&model)].into_iter().flatten().map(|(holder, source)| serde_json::json!({holder: source.to_json()})));
+                Ended { outcome, world: Some(world), level, keys: (!keys.is_empty()).then_some(Value::Object(keys)) }
             }
         }
     }
 
     /// The caller drops its running mark after this. An end that can't be saved still reaches subscribers, as
     /// `Gone` or [`ChatEvent::Unsaved`], so no one waits for a node that will never change again.
-    fn finish(&self, chat_id: &str, node_id: &str, outcome: Outcome, unsaved: &[Added], world: Option<&World>, level: Option<String>) {
+    fn finish(&self, chat_id: &str, node_id: &str, ended: Ended, unsaved: &[Added]) {
+        let Ended { outcome, world, level, keys } = ended;
         let saved = self.update_turn(chat_id, node_id, |node| {
             add_messages(node, unsaved);
             node.level = level;
@@ -1000,7 +1021,10 @@ impl Inner {
                     node.error = Some("cancelled".into());
                 }
             }
-            if let Some(world) = world {
+            if let Some(keys) = keys {
+                node.meta.insert(crate::engines::KEYS.to_owned(), keys);
+            }
+            if let Some(world) = world.as_deref() {
                 node.events = events(world);
                 node.environment_digest = Some(world.environment().digest());
             }

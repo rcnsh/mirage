@@ -479,7 +479,7 @@ async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
     let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
     let environment = svc.environment(&chat.environment).unwrap();
-    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None }), None).await.unwrap();
+    let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None, key: None }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "codex");
     assert_eq!(log.eval.model, format!("openai/{MODEL}"));

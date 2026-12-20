@@ -38,6 +38,8 @@ struct Current {
     router: Router,
     /// As `router`, with every endpoint spoken to in that API.
     speaking: HashMap<Api, Router>,
+    /// What the keys were picked from, for saying where a model's came from.
+    picked_from: (mirage_core::keys::Selection, HashMap<String, String>),
 }
 
 impl Current {
@@ -82,7 +84,7 @@ impl Current {
         let speaking = [Api::Messages, Api::Responses].into_iter().map(|api| (api, routed(router.clone(), &made(Some(api))))).collect();
         let endpoints = made(None);
         let router = routed(router, &endpoints);
-        Current { calls, endpoints, router, speaking }
+        Current { calls, endpoints, router, speaking, picked_from: (selection, env.clone()) }
     }
 }
 
@@ -147,6 +149,12 @@ impl SettingsModel {
     pub fn new(models: Models, endpoints: EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> SettingsModel {
         let current = RwLock::new(Current::of(&models, &endpoints, keys, env));
         SettingsModel { models, endpoints, current }
+    }
+
+    /// Where the key `model`'s calls send comes from, under its holder; never a key.
+    pub fn key_source(&self, model: &str) -> Option<(String, mirage_core::keys::Source)> {
+        let (selection, env) = self.current().picked_from;
+        credentials::source(model, &selection, &|name| env.get(name).cloned())
     }
 
     /// A call in flight finishes where it started.
