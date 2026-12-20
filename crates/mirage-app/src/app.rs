@@ -230,6 +230,18 @@ fn on_quit_cleanup(s: &mut State, cleanup: rune::QuitCleanup, _tx: &mut Tx) {
     });
 }
 
+/// A terminal's Ctrl-C, `SIGTERM` and `SIGHUP` quit the app as its menu does, so the engine shuts down and its
+/// chat turns' clients end with it. Their default ends the process alone, and a client runs on in its own group.
+#[cfg(unix)]
+fn quit_on_signals(app: rune::AppHandle<State>) {
+    let listen = move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_io().build() else { return };
+        runtime.block_on(async { mirage_cli::Stop::listen().asked().await });
+        app.quit();
+    };
+    let _ = std::thread::Builder::new().name("mirage-signals".into()).spawn(listen);
+}
+
 /// `backend` is None offline, for scenes and screenshots.
 pub fn build(backend: Option<Backend>) -> rune::App<State> {
     let spec =
@@ -241,6 +253,8 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
         return app.init(|| State::new(None)).chrome(chrome());
     };
     let handle = app.handle();
+    #[cfg(unix)]
+    quit_on_signals(handle.clone());
     let bridge = Bridge::new(backend, handle);
     let ready = bridge.clone();
     app.init(move || State::new(Some(bridge))).chrome(chrome()).keep_running().on_close(on_close).on_reopen(on_reopen).on_quit_cleanup(Duration::from_secs(15), on_quit_cleanup).on_ready(move |_| {

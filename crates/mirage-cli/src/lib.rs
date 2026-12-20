@@ -3,6 +3,7 @@
 //! only on purpose (the CLI tests pin them).
 
 mod chat;
+pub use chat::Stop;
 mod eval;
 mod gateway;
 mod mcp;

@@ -195,13 +195,14 @@ pub async fn regenerate(chats: &Chats, chat_id: &str, node_id: &str, reasoning: 
 
 /// Listening for Ctrl-C, `SIGTERM` and `SIGHUP` replaces their default, which would end this process while
 /// a turn's client runs on in its own process group, so it must start before the turns do.
-pub(crate) struct Stop {
+pub struct Stop {
     #[cfg(unix)]
     signals: Vec<tokio::signal::unix::Signal>,
 }
 
 impl Stop {
-    pub(crate) fn listen() -> Stop {
+    /// Call inside a tokio runtime, which the signals are heard on.
+    pub fn listen() -> Stop {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -211,7 +212,7 @@ impl Stop {
         Stop {}
     }
 
-    pub(crate) async fn asked(&mut self) {
+    pub async fn asked(&mut self) {
         #[cfg(unix)]
         std::future::poll_fn(|cx| if self.signals.iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
         // Windows gives the console's Ctrl-C to the client as well, which shares the console.
