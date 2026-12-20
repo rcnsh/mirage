@@ -46,6 +46,11 @@ impl Request {
         request
     }
 
+    /// The model's id as a reply names it: its maker's, where the request is written for its maker.
+    pub fn spoken_id(&self) -> &str {
+        self.identity.as_ref().map_or(&self.model, |identity| &identity.id)
+    }
+
     /// A request for `model` on `route`: where the route speaks the maker's API of the model its id names, the
     /// maker's request ([`Request::for_model`] of that model) under the endpoint's id, else `model`'s own.
     pub fn for_route(model: &str, route: Option<&crate::Route>) -> Request {

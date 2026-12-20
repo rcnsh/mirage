@@ -25,7 +25,7 @@ pub use endpoint::{Api, Endpoint};
 pub use error::{CONTENT_FILTER_REFUSAL, Error, status_for};
 pub use models::{ModelInfo, ModelList};
 pub use names::Provider;
-pub use profile::{Profile, RouteRead, Settled};
+pub use profile::{Kit, Profile, RouteRead, Settled};
 pub use provenance::{ModelProvenance, Origin};
 pub use reasoning::{Levels, Reasoning};
 pub use route::{Identity, Route, identify, maker};

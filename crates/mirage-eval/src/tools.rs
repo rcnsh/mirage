@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use mirage_core::World;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
 use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
-use mirage_model::{Profile, Provider, Tool, ToolError, ToolExecutor, ToolUseBlock};
+use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolUseBlock};
 use serde_json::Value;
 
 /// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
@@ -35,8 +35,7 @@ pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> Strin
 
 pub struct WebTools {
     world: Arc<World>,
-    provider: Provider,
-    profile: Profile,
+    kit: Kit,
     /// Picks the description `web.run` is offered with.
     model: String,
     /// Held for a whole call, so a reply's calls are answered in the order written, each taking the next call
@@ -47,25 +46,25 @@ pub struct WebTools {
 
 impl WebTools {
     pub fn new(world: Arc<World>) -> Self {
-        Self::for_model(&Provider::Anthropic, "", Profile::Native, world, Browser::default())
+        WebTools::with(Kit::Claude, "", world, Browser::default())
     }
 
-    pub fn for_model(provider: &Provider, model: &str, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
-        WebTools { world, provider: provider.clone(), profile, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
+    /// The tools `request`'s model gets on `profile`, in the API the request speaks.
+    pub fn for_request(request: &Request, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
+        WebTools::with(profile.kit(request.speaks()), request.spoken_id(), world, browser)
+    }
+
+    fn with(kit: Kit, model: &str, world: Arc<World>, browser: Browser) -> Self {
+        WebTools { world, kit, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
+    }
+
+    /// The tools `request`'s model is offered on `profile`.
+    pub fn definitions_for(request: &Request, profile: Profile) -> Vec<Tool> {
+        definitions(profile.kit(request.speaks()), request.spoken_id())
     }
 
     pub fn definitions(&self) -> Vec<Tool> {
-        WebTools::definitions_for(&self.provider, &self.model, self.profile)
-    }
-
-    /// The tools a model of `provider` (`model` on its API) is given on `profile`.
-    pub fn definitions_for(provider: &Provider, model: &str, profile: Profile) -> Vec<Tool> {
-        let tools = match (profile, provider) {
-            (Profile::Neutral, _) => vec![neutral::search_tool(), neutral::fetch_tool()],
-            (Profile::Native, Provider::Anthropic | Provider::Endpoint(_)) => vec![web_search_tool(), web_fetch_tool()],
-            (Profile::Native, Provider::OpenAi) => vec![web_run_tool(model)],
-        };
-        tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
+        definitions(self.kit, &self.model)
     }
 
     /// Inspect's error type (`parsing`) by call id.
@@ -86,30 +85,39 @@ impl WebTools {
 #[async_trait]
 impl ToolExecutor for WebTools {
     async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
-        if self.profile == Profile::Neutral {
-            let answer = match call.name.as_str() {
-                neutral::SEARCH => neutral::brave_search(&self.world, &call.input).await,
-                neutral::FETCH => neutral::fetch_url(&self.world, &call.input).await,
-                other => Err(neutral::Failure::Call(neutral::unknown_tool(other))),
-            };
-            return answer.map_err(|failure| match failure {
-                neutral::Failure::Call(message) => self.fail(call, message),
-                neutral::Failure::Unanswerable(message) => ToolError::stopping(message),
-            });
-        }
-        let param = match (&self.provider, call.name.as_str()) {
-            (Provider::Anthropic | Provider::Endpoint(_), "web_search") => "query",
-            (Provider::Anthropic | Provider::Endpoint(_), "web_fetch") => "url",
-            (Provider::OpenAi, WEB_RUN) => {
+        let param = match (self.kit, call.name.as_str()) {
+            (Kit::Neutral, name) => {
+                let answer = match name {
+                    neutral::SEARCH => neutral::brave_search(&self.world, &call.input).await,
+                    neutral::FETCH => neutral::fetch_url(&self.world, &call.input).await,
+                    other => Err(neutral::Failure::Call(neutral::unknown_tool(other))),
+                };
+                return answer.map_err(|failure| match failure {
+                    neutral::Failure::Call(message) => self.fail(call, message),
+                    neutral::Failure::Unanswerable(message) => ToolError::stopping(message),
+                });
+            }
+            (Kit::WebRun, WEB_RUN) => {
                 let mut browser = self.browser.lock().await;
                 return Ok(web_run(&self.world, &mut browser, &call.input).await);
             }
+            (Kit::Claude, "web_search") => "query",
+            (Kit::Claude, "web_fetch") => "url",
             (_, other) => return Err(self.fail(call, format!("Tool {other} not found"))),
         };
         let value = check_arguments(&call.input, param).map_err(|m| self.fail(call, m))?;
         let text = if param == "query" { web_search(&self.world, value).await } else { web_fetch(&self.world, value).await };
         Ok(text)
     }
+}
+
+fn definitions(kit: Kit, model: &str) -> Vec<Tool> {
+    let tools = match kit {
+        Kit::Neutral => vec![neutral::search_tool(), neutral::fetch_tool()],
+        Kit::Claude => vec![web_search_tool(), web_fetch_tool()],
+        Kit::WebRun => vec![web_run_tool(model)],
+    };
+    tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
 }
 
 /// The one string argument `param`, or the message Inspect's JSON Schema check gives.

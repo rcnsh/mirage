@@ -2,10 +2,10 @@
 //! probe that checks the route carries them.
 
 use mirage_model::reasoning::{self, Reasoning};
-use mirage_model::{ContentBlock, Error, Message, Model, Profile, Request, Route, Settled, Tool};
+use mirage_model::{ContentBlock, Error, Message, Model, Profile, Route, Settled};
 use serde_json::{Value, json};
 
-use crate::tools::WebTools;
+use crate::turn::Subject;
 
 /// What a run settled for a model on an endpoint, as its log records it.
 #[derive(Clone, Debug, PartialEq)]
@@ -136,10 +136,8 @@ fn refused(error: &Error) -> bool {
 
 async fn send_probe(model: &dyn Model, name: &str, route: &Route, makers: bool, profile: Profile, level: Option<&str>) -> Result<Probe, String> {
     let unanswered = |e: &Error| format!("{} didn't answer {name}'s probe: {e}", route.host);
-    let request = Request::for_route(name, makers.then_some(route)).with_reasoning(level);
-    let tool_model = request.identity.as_ref().map_or_else(|| request.model.clone(), |identity| identity.id.clone());
-    let tools: Vec<Tool> = WebTools::definitions_for(request.speaks(), &tool_model, profile);
-    let first = request.with_tools(tools).with_message(Message::user(PROBE_PROMPT));
+    let subject = Subject { model, name, profile, reasoning: level, route: makers.then_some(route) };
+    let first = subject.request().with_message(Message::user(PROBE_PROMPT));
     let reply = match model.generate(&first.with_cache_breakpoints()).await {
         Ok(reply) => reply,
         Err(e) if refused(&e) => return Ok(Probe { error: Some(e.to_string()), ..Probe::default() }),

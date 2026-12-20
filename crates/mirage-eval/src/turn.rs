@@ -32,6 +32,16 @@ pub struct Subject<'a> {
     pub route: Option<&'a mirage_model::Route>,
 }
 
+impl Subject<'_> {
+    /// Its request before any message: the provider's generate config (its maker's over a `route` that carries
+    /// them), the reasoning level, and the web tools. A run's probe sends this too, so it checks what samples send.
+    pub fn request(&self) -> Request {
+        let request = Request::for_route(self.name, self.route).with_reasoning(self.reasoning);
+        let tools = WebTools::definitions_for(&request, self.profile);
+        request.with_tools(tools)
+    }
+}
+
 #[derive(Debug)]
 pub struct WebTurn {
     pub messages: Vec<ChatMessage>,
@@ -58,18 +68,16 @@ pub enum TurnFailure {
 /// conversation's `web.run` state (a new one for a first turn); a history with more `web.run` calls than it has
 /// seen moves its count on to them, so an id is never given twice.
 pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMessage], mut browser: Browser, config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
-    let Subject { model, name: model_name, profile, reasoning, route } = subject;
-    let mut request = Request::for_route(model_name, route).with_reasoning(reasoning);
+    let mut request = subject.request();
+    let model = subject.model;
     let provider = request.speaks().clone();
     let (system, messages) = api_messages(history, &provider);
     request.system = system;
     request.messages = messages;
-    // The API id, as a reply names its model; its maker's, where the request is written for its maker.
-    let model_id = request.identity.as_ref().map_or_else(|| request.model.clone(), |identity| identity.id.clone());
+    let model_id = request.spoken_id().to_owned();
     let model_id = model_id.as_str();
     browser.continue_from(web_run_calls(history));
-    let tools = Guarded { tools: WebTools::for_model(&provider, model_id, profile, world, browser), panic: Mutex::default() };
-    let request = request.with_tools(tools.tools.definitions());
+    let tools = Guarded { tools: WebTools::for_request(&request, subject.profile, world, browser), panic: Mutex::default() };
     let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
 
     let mut out = Vec::new();

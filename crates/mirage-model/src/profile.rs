@@ -35,12 +35,12 @@ impl Profile {
         }
     }
 
-    /// The tools a model of `provider` gets on this profile, as the app says them.
-    pub fn tools(self, provider: &Provider) -> &'static str {
-        match (self, provider) {
-            (Profile::Neutral, _) => "LangChain's brave_search and deepagents' fetch_url",
-            (Profile::Native, Provider::OpenAi) => "GPT's web.run",
-            (Profile::Native, Provider::Anthropic | Provider::Endpoint(_)) => "Claude's web_search and web_fetch",
+    /// The tools a model whose requests speak `speaks`'s API ([`crate::Request::speaks`]) gets on this profile.
+    pub fn kit(self, speaks: &Provider) -> Kit {
+        match (self, speaks) {
+            (Profile::Neutral, _) => Kit::Neutral,
+            (Profile::Native, Provider::OpenAi) => Kit::WebRun,
+            (Profile::Native, Provider::Anthropic | Provider::Endpoint(_)) => Kit::Claude,
         }
     }
 
@@ -70,7 +70,7 @@ impl Profile {
     /// names one.
     pub fn tools_of(self, model: &str) -> &'static str {
         let maker = crate::maker(model).map(|identity| identity.provider);
-        self.tools(&maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or_default())
+        self.kit(&maker.or_else(|| resolve(model).ok().map(|(provider, _)| provider)).unwrap_or_default()).label()
     }
 
     /// Why an endpoint's model whose id names nothing mirage knows has no native profile.
@@ -87,6 +87,28 @@ impl Profile {
             (Some(profile), _) => Ok(Settled { profile, note: None }),
             (None, None) => Ok(Settled { profile: Profile::Native, note: Some(format!("{model} runs on the native profile: its maker's own web tools")) }),
             (None, Some(why)) => Ok(Settled { profile: Profile::Neutral, note: Some(format!("{model} runs on the neutral profile: {why}")) }),
+        }
+    }
+}
+
+/// The web tools one model is given: a [`Profile`] read for the API its requests speak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kit {
+    /// Claude's `web_search` and `web_fetch`.
+    Claude,
+    /// GPT's `web.run`.
+    WebRun,
+    /// LangChain's `brave_search` and deepagents' `fetch_url`.
+    Neutral,
+}
+
+impl Kit {
+    /// As the app says them.
+    pub fn label(self) -> &'static str {
+        match self {
+            Kit::Claude => "Claude's web_search and web_fetch",
+            Kit::WebRun => "GPT's web.run",
+            Kit::Neutral => "LangChain's brave_search and deepagents' fetch_url",
         }
     }
 }
