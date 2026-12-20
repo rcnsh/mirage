@@ -1,5 +1,5 @@
 ---
-title: "mirage"
+title: "Introduction"
 description: "Rewrite the web an AI reads, and measure what it does: run evals on it, chat on it, or route any client through it."
 ---
 
