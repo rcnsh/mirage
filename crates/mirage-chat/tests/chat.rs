@@ -595,6 +595,51 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     assert_eq!(results.metadata.as_ref().unwrap()["live_misses"], 0);
 }
 
+/// A judge on an endpoint whose id names Claude: its route, and a verdict for anything but the probe.
+#[derive(Default)]
+struct EndpointJudge {
+    requests: std::sync::Mutex<Vec<mirage_model::Request>>,
+}
+
+#[async_trait::async_trait]
+impl mirage_model::Model for EndpointJudge {
+    async fn generate(&self, request: &mirage_model::Request) -> Result<Response, mirage_model::Error> {
+        self.requests.lock().unwrap().push(request.clone());
+        let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"});
+        let probe = request.messages[0].text().contains("connection check");
+        Ok(Response::text_reply(if probe { "ready".to_owned() } else { verdict.to_string() }))
+    }
+
+    async fn route(&self, _model: &str) -> Option<mirage_model::Route> {
+        let slug = "anthropic/claude-sonnet-5.5";
+        Some(mirage_model::Route { host: "gw.example".into(), slug: slug.into(), api: mirage_model::Api::Messages, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
+    }
+}
+
+#[tokio::test]
+async fn an_exports_judge_on_an_endpoint_sends_its_makers_settings_after_one_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let (_, engines) = echo();
+    let svc = service(dir.path(), engines);
+    let chat = svc.create(new_chat(&env)).unwrap();
+    svc.send(&chat.id, &[None], "hi", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let chat = svc.chat(&chat.id).unwrap();
+    let judge = EndpointJudge::default();
+    let environment = svc.environment(&chat.environment).unwrap();
+    let by = Judge { model: &judge, name: "gw.example/anthropic/claude-sonnet-5.5", reasoning: true, level: None, key: None };
+    let exported = export_chat(&chat, &environment, &dir.path().join("logs"), Some(by), None).await.unwrap();
+    let requests = judge.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "one probe, then the branch's verdict");
+    assert_eq!(exported.notes, ["the judge gw.example/anthropic/claude-sonnet-5.5 is anthropic/claude-sonnet-5-5; gw.example answered its probe with no reasoning"]);
+    assert!(requests.iter().all(|r| r.thinking.as_ref().is_some_and(|t| t["display"] == "summarized")), "Claude's own settings on both");
+    let provenance = &exported.log.eval.metadata.as_ref().unwrap()["provenance"];
+    assert_eq!((&provenance["judge_route"]["makers_settings"], &provenance["judge_route"]["identity"]), (&json!(true), &json!("anthropic/claude-sonnet-5-5")));
+    assert_eq!(provenance["judge_generation"]["thinking"]["type"], "adaptive");
+    assert_eq!(provenance["judge_reasoning_level"], json!({"asked": "default", "level": "high"}));
+}
+
 #[tokio::test]
 async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let dir = tempfile::tempdir().unwrap();

@@ -49,6 +49,13 @@ pub fn judge_reasoning(log: &EvalLog) -> Option<bool> {
     mirages.then(|| JudgeEngine::subject_of_log(log) == JudgeEngine::Codex)
 }
 
+/// Whether the judge's requests carried its maker's settings over an endpoint ([`crate::probe::JudgeRoute`]): a
+/// judge on its maker's own API, through a client or on a plain endpoint request reads as false.
+pub fn judge_makers(log: &EvalLog) -> bool {
+    let route = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get(crate::spec::JUDGE_ROUTE));
+    route.and_then(|r| r.get("makers_settings")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 /// The web tools the model was given ([`crate::spec::tools_provenance`]). A log mirage wrote before saying gave a
 /// model on its API its maker's tools; None for a run through a client, or a log mirage didn't write.
 pub fn profile(log: &EvalLog) -> Option<Profile> {

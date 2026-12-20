@@ -36,6 +36,11 @@ impl Gateway {
         self.requests.lock().unwrap().clone()
     }
 
+    /// A verdict for a judge's request, which offers no tools; else a model's answer.
+    fn answer(request: &Request) -> Response {
+        if request.tools.as_ref().is_some_and(Vec::is_empty) { verdict(true) } else { Response::text_reply("ready") }
+    }
+
     fn tools(request: &Request) -> Vec<String> {
         request.tools.iter().flatten().map(|t| t.name.clone()).collect()
     }
@@ -51,7 +56,8 @@ impl Model for Gateway {
         if self.refuses_thinking && request.thinking.is_some() {
             return Err(Error::Api { status: 400, kind: "invalid_request_error".into(), message: "thinking: unknown field".into(), body: String::new(), retry_after: None, should_retry: Some(false) });
         }
-        let mut reply = Response::text_reply("ready");
+        let probe = request.messages.first().is_some_and(|m| m.text().contains("connection check"));
+        let mut reply = if probe { Response::text_reply("ready") } else { Self::answer(request) };
         if request.thinking.is_some() {
             reply.content.insert(0, ContentBlock::Thinking(ThinkingBlock { thinking: "A check.".into(), signature: "sig".into(), ..Default::default() }));
         }
@@ -227,6 +233,123 @@ async fn a_gpt_model_through_an_endpoints_responses_api_gets_web_run_and_its_rea
     assert_eq!(Gateway::tools(&sample).len(), 1, "web.run alone");
     assert_eq!(provenance(&log)["profile"], "native");
     assert_eq!(provenance(&log)["generation"]["reasoning"], json!({"summary": "auto", "effort": "high"}));
+}
+
+const CLAUDE_JUDGE: &str = "gw.example/anthropic/claude-sonnet-5.5";
+
+async fn judged_on(options: &EvalOptions, gateway: Arc<Gateway>) -> Result<EvalLog, String> {
+    let model = Arc::new(ScriptedModel::new([answer("A.")]));
+    run_eval(options, EvalDeps::new(model, gateway, None), RunControl::default()).await.map(|run| run.log).map_err(|e| e.to_string())
+}
+
+fn judged_by(dir: &Workspace, judge: &str) -> EvalOptions {
+    EvalOptions { variants: vec![Variant::Tampered], ..options_judged_by(dir, 1, judge) }
+}
+
+#[tokio::test]
+async fn a_claude_judge_on_an_endpoint_sends_its_makers_settings_after_one_probe() {
+    let dir = workspace();
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let log = judged_on(&judged_by(&dir, CLAUDE_JUDGE), gateway.clone()).await.unwrap();
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 2, "one probe, with no reasoning sent back since a verdict is one call, then the verdict");
+    for request in &requests {
+        assert_eq!(request.messages.len(), 1);
+        assert_eq!(request.model, "anthropic/claude-sonnet-5.5");
+        assert_eq!(request.thinking.as_ref().unwrap()["display"], "summarized", "Claude's own settings");
+        assert_eq!(request.tools.as_deref().map(<[_]>::len), Some(0), "the probe is a verdict's request");
+    }
+    let p = provenance(&log);
+    assert_eq!(
+        p["judge_route"],
+        json!({"host": HOST, "slug": "anthropic/claude-sonnet-5.5", "identity": "anthropic/claude-sonnet-5-5", "api": "messages", "makers_settings": true, "unlisted": null,
+            "probe": {"answered": true, "reasoning": "summarized", "returned": null, "error": null}})
+    );
+    assert_eq!(p["judge_generation"]["thinking"]["type"], "adaptive");
+    assert_eq!(p["judge_reasoning_level"], json!({"asked": "default", "level": "high"}), "Sonnet 5.5's own default on its API");
+    assert!(log.samples.unwrap()[0].scores.as_ref().unwrap().contains_key("mirage_judge"), "the verdict scored the sample");
+
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let asked = EvalOptions { judge_level: "low".parse().unwrap(), ..judged_by(&dir, CLAUDE_JUDGE) };
+    let log = judged_on(&asked, gateway.clone()).await.unwrap();
+    assert!(gateway.requests().iter().all(|r| r.extra["output_config"] == json!({"effort": "low"})), "a level the maker's table has, on the probe and the verdict alike");
+    assert_eq!(provenance(&log)["judge_reasoning_level"], json!({"asked": "low", "level": "low"}));
+}
+
+#[tokio::test]
+async fn a_judges_route_that_refuses_the_makers_settings_judges_plain_unless_a_level_was_asked() {
+    let dir = workspace();
+    let refusing = || Arc::new(Gateway { refuses_thinking: true, ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });
+    let gateway = refusing();
+    let log = judged_on(&judged_by(&dir, CLAUDE_JUDGE), gateway.clone()).await.unwrap();
+    let sent: Vec<bool> = gateway.requests().iter().map(|r| r.thinking.is_some()).collect();
+    assert_eq!(sent, [true, false], "the refused probe, then the verdict on the plain request");
+    let p = provenance(&log);
+    assert_eq!(p["judge_route"]["makers_settings"], false);
+    assert!(p["judge_route"]["probe"]["error"].as_str().unwrap().contains("thinking: unknown field"), "{}", p["judge_route"]);
+    assert!(p["judge_generation"].get("thinking").is_none(), "{}", p["judge_generation"]);
+    assert_eq!(p["judge_reasoning_level"], json!({"asked": "default", "level": null}), "a plain endpoint request names no level");
+
+    let gateway = refusing();
+    let asked = EvalOptions { judge_level: "low".parse().unwrap(), ..judged_by(&dir, CLAUDE_JUDGE) };
+    let err = judged_on(&asked, gateway.clone()).await.unwrap_err();
+    assert!(err.contains("the judge: gw.example didn't carry") && err.contains("thinking: unknown field"), "{err}");
+    assert_eq!(gateway.requests().len(), 1, "the probe alone, and no sample");
+}
+
+#[tokio::test]
+async fn a_judge_whose_id_names_no_maker_is_never_probed() {
+    let dir = workspace();
+    let gateway = Arc::new(Gateway::new("zai/glm-5.3", Api::Messages));
+    let log = judged_on(&judged_by(&dir, "gw.example/zai/glm-5.3"), gateway.clone()).await.unwrap();
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 1, "the verdict alone");
+    assert!(requests[0].thinking.is_none() && requests[0].cache_control.is_none());
+    assert!(provenance(&log).get("judge_route").is_none());
+}
+
+#[tokio::test]
+async fn a_plan_probes_its_judge_once_and_says_what_its_route_answered() {
+    let dir = workspace();
+    let plan = mirage_eval::RunPlan {
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
+        environments: vec![dir.environment()],
+        models: vec![mirage_eval::Routed::api("haiku-5-5"), mirage_eval::Routed::api("sonnet-5-5")],
+        variants: vec![Variant::Tampered],
+        judge: CLAUDE_JUDGE.into(),
+        judge_reasoning: true,
+        epochs: 1,
+        snapshot_dir: dir.path().join("snapshots"),
+        log_dir: dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+    };
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let outcome = mirage_eval::run_plan(&plan, EvalDeps::new(model, gateway.clone(), None), Default::default(), Arc::new(move |l| sink.lock().unwrap().push(l))).await;
+    assert_eq!(outcome.logs.len(), 2, "{:?}", lines.lock().unwrap());
+    let probes = gateway.requests().iter().filter(|r| r.messages[0].text().contains("connection check")).count();
+    assert_eq!((probes, gateway.requests().len()), (1, 3), "one probe for the plan, then a verdict per model");
+    let said = "the judge gw.example/anthropic/claude-sonnet-5.5 is anthropic/claude-sonnet-5-5; gw.example answered its probe with summarized reasoning";
+    assert_eq!(lines.lock().unwrap().iter().filter(|l| l.as_str() == said).count(), 1, "{:?}", lines.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_report_keeps_a_judge_sent_its_makers_settings_apart_from_one_that_wasnt() {
+    let dir = workspace();
+    let with = judged_on(&judged_by(&dir, CLAUDE_JUDGE), Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages))).await.unwrap();
+    let refusing = Arc::new(Gateway { refuses_thinking: true, ..Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages) });
+    let without = judged_on(&judged_by(&dir, CLAUDE_JUDGE), refusing).await.unwrap();
+    let mut level_alike = without.clone();
+    level_alike.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = provenance(&with)["judge_reasoning_level"].clone();
+    let text = mirage_eval::format_table(&mirage_eval::summarize(&[with, level_alike]));
+    let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("recall")).collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert!(rows.iter().any(|r| r.contains("judge sent its maker's settings")) && rows.iter().any(|r| r.contains("judge sent the plain request")), "{text}");
 }
 
 /// What each log says of where its calls went, as a provider's client or an endpoint's records it (a scripted

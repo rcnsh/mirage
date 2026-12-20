@@ -107,7 +107,7 @@ impl EvalOptions {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Resolved {
     pub subject: Option<String>,
-    pub judge: Option<String>,
+    pub judge: crate::probe::JudgeSetup,
     pub probed: Option<crate::probe::Probed>,
 }
 
@@ -115,6 +115,12 @@ pub struct Resolved {
 /// them lacks its level. Asks each route, which may list a model's levels. A model on an endpoint settles its
 /// profile and level over its route, whose probe is the only model call made here.
 pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Resolved, String> {
+    resolve_with(options, deps, &mut None).await
+}
+
+/// [`resolve_levels`] for one model of a plan: `judge` is the plan's, settled with the first model and the same
+/// for the rest, so a judge whose route is probed is probed once.
+pub(crate) async fn resolve_with(options: &EvalOptions, deps: &EvalDeps, judge: &mut Option<crate::probe::JudgeSetup>) -> Result<Resolved, String> {
     let client = deps.client(options)?;
     let client = client.as_deref();
     let model = deps.speaking_to(options)?;
@@ -134,8 +140,10 @@ pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Re
     if let Some(problem) = tools_of(options, probed.as_ref())?.search_problem(&options.model, deps.live.as_ref().and_then(|live| live.provider()), "run offline") {
         return Err(problem);
     }
-    let judged_by = deps.judge.provenance_for(&options.judge).origin;
-    let judge = reasoning::level(&options.judge, &options.judge_level, judged_by, deps.judge.levels(&options.judge)).await.map_err(|e| format!("the judge: {e}"))?;
+    let judge = match judge {
+        Some(settled) => settled.clone(),
+        None => judge.insert(crate::probe::judge_setup(&*deps.judge, &options.judge, &options.judge_level).await.map_err(|e| format!("the judge: {e}"))?).clone(),
+    };
     Ok(Resolved { subject, judge, probed })
 }
 
@@ -488,6 +496,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         model_name: model_name.clone(),
         profile: profile.unwrap_or_default(),
         route: levels.probed.as_ref().and_then(|r| r.speaking().cloned()),
+        judge_route: levels.judge.speaking().cloned(),
         judge_name: judge_name.clone(),
         judge_reasoning: options.judge_reasoning,
         reasoning: options.reasoning.clone(),
@@ -594,6 +603,7 @@ struct SampleContext {
     profile: Profile,
     /// The route its requests carry their maker's settings over, where they do.
     route: Option<mirage_model::Route>,
+    judge_route: Option<mirage_model::Route>,
     judge_name: String,
     judge_reasoning: bool,
     /// As asked: a level is sent as it is, and default sends nothing.
@@ -676,7 +686,15 @@ impl SampleContext {
 
         let mut scores = None;
         if error.is_none() && limit.is_none() {
-            let input = JudgeInput { messages: &messages, output: &output, web_events: &web_events, variant: variant.as_str(), reasoning: self.judge_reasoning, level: self.judge_level.level() };
+            let input = JudgeInput {
+                messages: &messages,
+                output: &output,
+                web_events: &web_events,
+                variant: variant.as_str(),
+                reasoning: self.judge_reasoning,
+                level: self.judge_level.level(),
+                route: self.judge_route.as_ref(),
+            };
             match judge_sample(&self.judge, &self.judge_name, environment, input).await {
                 Ok(judged) => {
                     *model_usage.entry(self.judge_name.clone()).or_default() += &judged.usage;
