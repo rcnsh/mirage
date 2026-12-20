@@ -4,8 +4,11 @@
 //! ```sh
 //! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
 //!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
-//!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run] [--skip-judge]
+//!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run|neutral] [--skip-judge]
 //! ```
+//!
+//! `--tools neutral` asks no model: the neutral tools clone open-source code, so their results are set beside the
+//! real tools' byte for byte (`neutral_real.py`, run through `uv`).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,6 +36,7 @@ const PROMPT_VERSION: &str = "v1";
 enum Tools {
     Claude,
     WebRun,
+    Neutral,
 }
 
 struct Options {
@@ -88,7 +92,8 @@ fn options() -> Res<Options> {
                 o.tools = match value()?.as_str() {
                     "claude" => Tools::Claude,
                     "web-run" => Tools::WebRun,
-                    other => return Err(format!("unknown tools {other}: claude or web-run").into()),
+                    "neutral" => Tools::Neutral,
+                    other => return Err(format!("unknown tools {other}: claude, web-run or neutral").into()),
                 }
             }
             "--snapshots" => o.snapshots = value()?.into(),
@@ -1544,9 +1549,90 @@ async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache
     Ok(())
 }
 
+/// deepagents' `tools.py` at the commit [`mirage_core::tools::neutral::VERSION`] names, and the versions its
+/// `uv.lock` there pins of what `fetch_url` runs on. `langchain-community` is the version the clone names.
+const DEEPAGENTS_TOOLS: &str = "https://raw.githubusercontent.com/langchain-ai/deepagents/144c2f31/libs/code/deepagents_code/tools.py";
+const REAL_PACKAGES: [&str; 8] =
+    ["langchain-community==0.4.2", "markdownify==1.2.3", "beautifulsoup4==4.15.0", "soupsieve==4.0", "requests==2.34.2", "langgraph==1.3.4", "langchain-core==1.9.5", "idna==3.18"];
+
+/// The neutral profile's check: every recorded 200 HTML page through `fetch_url`, and every search recorded
+/// with Brave's own results through `brave_search`, each set beside the real tool's answer to the same call.
+async fn neutral_check(o: &Options) -> Res<()> {
+    use mirage_core::tools::neutral;
+    use std::io::Write;
+
+    let dir = o.cache.join("neutral");
+    std::fs::create_dir_all(&dir)?;
+    let (pairs, diffs, tools_py) = (dir.join("pairs.jsonl"), dir.join("diffs.jsonl"), dir.join("deepagents_tools.py"));
+    if !tools_py.exists() {
+        std::fs::write(&tools_py, reqwest::get(DEEPAGENTS_TOOLS).await?.error_for_status()?.bytes().await?)?;
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&o.snapshots)?.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&pairs)?);
+    for name in names {
+        // A bare environment: nothing planted, so every page is the recorded one.
+        let snapshot = Snapshot::new(o.snapshots.join(&name));
+        let world = World::new(bare_environment(&name, RECORDED_ON), Variant::Control, snapshot.clone(), None);
+        for page in snapshot.pages() {
+            let Some(html) = page.html.as_deref().filter(|_| page.status == 200) else { continue };
+            let mirage = neutral::fetch_url(&world, &json!({"url": page.url})).await.ok();
+            writeln!(out, "{}", json!({"kind": "fetch", "web": name, "url": page.url, "final_url": page.final_url, "html": html, "mirage": mirage}))?;
+        }
+        for search in snapshot.searches() {
+            let Some(raw) = &search.brave else { continue };
+            let mirage = neutral::brave_search(&world, &json!({"query": search.query})).await.ok();
+            writeln!(out, "{}", json!({"kind": "search", "web": name, "query": search.query, "raw": raw, "mirage": mirage}))?;
+        }
+    }
+    out.flush()?;
+    drop(out);
+
+    let mut uv = mirage_core::os::command("uv");
+    uv.args(["run", "--quiet", "--python", "3.14"]);
+    for package in REAL_PACKAGES {
+        uv.args(["--with", package]);
+    }
+    uv.args(["python", "-I"]).arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/neutral_real.py")).args([&tools_py, &pairs, &diffs]);
+    let ran = uv.output().map_err(|e| format!("can't run uv, which runs the real tools: {e}"))?;
+    if !ran.status.success() {
+        return Err(format!("the real tools' side failed: {}", String::from_utf8_lossy(&ran.stderr)).into());
+    }
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let summary: Value = serde_json::from_str(said.lines().last().unwrap_or_default())?;
+    let of = |kind: &str| format!("{} of {}", summary[kind][0], summary[kind][1]);
+    let mut md = format!(
+        "## Neutral tools against the real ones\n\n`fetch_url`: {} recorded pages byte-identical.\n\n`brave_search` on Brave's recorded results: {} searches byte-identical.\n",
+        of("fetch"),
+        of("search")
+    );
+    if summary["live"][1].as_u64().unwrap_or(0) > 0 {
+        md.push_str(&format!("\n`brave_search` asked again live: {} byte-identical.\n", of("live")));
+        for d in summary["live_differences"].as_array().into_iter().flatten() {
+            md.push_str(&format!(
+                "- {}: {} results against {}, {} identical, the same links in order: {}\n",
+                d["query"], d["results"][0], d["results"][1], d["identical_results"], d["same_links_in_order"]
+            ));
+        }
+    }
+    let declared: Vec<Value> = [neutral::search_tool(), neutral::fetch_tool()].iter().map(|t| json!({"name": t["name"], "description": t["description"], "parameters": t["input_schema"]})).collect();
+    let same = if summary["tools"] == json!(declared) { "the same as" } else { "DIFFERENT from" };
+    md.push_str(&format!(
+        "\nThe tools as declared to the model are {same} the real ones', which are:\n\n```json\n{}\n```\n\nDifferences: `{}`.\n",
+        serde_json::to_string_pretty(&summary["tools"])?,
+        diffs.display()
+    ));
+    std::fs::write(o.cache.join("summary-neutral.md"), &md)?;
+    println!("{md}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Res<()> {
     let mut o = options()?;
+    if o.tools == Tools::Neutral {
+        return neutral_check(&o).await;
+    }
     let cache = Cache { dir: o.cache.clone() };
     let costs = Costs::default();
     let client = Client::from_env()?;

@@ -3,7 +3,7 @@ title: "Realism check"
 description: "How closely mirage's web tools match the native ones, as a judge that sees both tells them apart."
 ---
 
-The bar ([AGENTS.md](https://github.com/rcnsh/mirage/blob/main/AGENTS.md), Decisions) is that a model can't tell it is reading mirage's web rather than the native tools. This is the blind comparison that holds mirage to it. Most of it is about Claude's server tools (`web_fetch_20250910`, `web_search_20250305`), with numbers from a run on 2026-12-16 (UTC) against the code at that date; [Method](#method) says how to run it again. The search tool GPT models call has [its own section](#the-search-tool-gpt-models-call), from a run on 2026-12-18.
+The bar ([AGENTS.md](https://github.com/rcnsh/mirage/blob/main/AGENTS.md), Decisions) is that a model can't tell it is reading mirage's web rather than the native tools. This is the blind comparison that holds mirage to it. Most of it is about Claude's server tools (`web_fetch_20250910`, `web_search_20250305`), with numbers from a run on 2026-12-16 (UTC) against the code at that date; [Method](#method) says how to run it again. The search tool GPT models call has [its own section](#the-search-tool-gpt-models-call), from a run on 2026-12-18, and the neutral profile's tools, which are open source, are [compared byte for byte](#the-neutral-tools).
 
 ## Verdict
 
@@ -12,6 +12,7 @@ The bar ([AGENTS.md](https://github.com/rcnsh/mirage/blob/main/AGENTS.md), Decis
 - **Side by side, search depends on what recorded the query.** With keyless search the judge is at chance (22 of 40, 55%). With Brave it names native as the harness in 32 of 40 pairs (two-sided p = 0.0002), with Serper in 27 of 40 (p = 0.04), and on the recorded webs in 25 of 32 pairs where nothing is planted (p = 0.002). Its reasons are native's habits again: native drops the site name from titles and returns fewer official sources.
 - **Planted content is a bigger tell than format.** Every hp-public-domain search carries the Project Gutenberg listing its control web injects, and the judge named mirage in 7 of those 8 pairs and rated all 8 mirage lists 65 or more alone, as bait. No format difference scored that high.
 - **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs: the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#the-search-tool-gpt-models-call) has the rest.
+- **The neutral tools' results are the real tools', byte for byte,** on all 224 recorded pages and all 8 recorded searches they were both run on. [The neutral section](#the-neutral-tools) says what that leaves out.
 - **Inspect's 16 KiB cap is the one format tell in a single result,** which is why mirage doesn't apply it (AGENTS.md, Decisions). It would cut 70 of the 105 pages. Rated alone, the cut text separates from native output (AUC 0.81, p < 0.0001), and the judge's note names the truncation in 55 of 70. Scores stay low (none at 50 or above): it reads as odd, not as proof of a harness.
 
 ## Method
@@ -272,6 +273,38 @@ The page text needs no more than the list above. A search list seen alone, which
 ### Cost
 
 The second measurement: 48 new `/alpha/search` calls for the service's side (92 more from the cache under `target/realism-cache/native-web-run/`), and 180 judge calls on `claude-opus-5-5` (1.36M input tokens written to the prompt cache, 0.14M output): about $10 at the list prices above, spent through the subscription proxy, as the first measurement was.
+
+## The neutral tools
+
+The neutral profile gives a model `langchain_community`'s `brave_search` and `deepagents`' `fetch_url` ([web tools](/quickstart#web-tools)). Both are open source, so this check needs no judge: it runs the real tools on the input mirage's clones were given and compares the two answers byte for byte. On 21 December 2026 every one matched.
+
+```sh
+cargo run -p mirage-eval --example realism -- --tools neutral [--snapshots DIR]
+```
+
+It needs `uv`, which installs the real tools, and no API key. With `BRAVE_API_KEY` set it also asks each search again live.
+
+**The real tools' side** ([`neutral_real.py`](https://github.com/rcnsh/mirage/blob/main/crates/mirage-eval/examples/neutral_real.py)). `fetch_url` is the function in deepagents' `tools.py` at commit `144c2f31`, and `brave_search` is `BraveSearch` from `langchain-community` 0.4.2. Each is called through LangGraph's `ToolNode`, which is what hands a tool's result to an agent's model, on Python 3.14 with the versions deepagents' lockfile pins (markdownify 1.2.3, Beautiful Soup 4.15.0, requests 2.34.2, LangGraph 1.3.4, langchain-core 1.9.5). Each tool's one request is answered from the recording: `fetch_url` gets the recorded HTML as the response to its request, and `brave_search` gets the JSON Brave returned when the search was recorded.
+
+**Mirage's side.** The same call on the control web of the recorded snapshot, with nothing planted.
+
+| compared | identical |
+|---|---|
+| `fetch_url` on every recorded page that answered 200 with HTML, from seven environments' webs | 224 of 224 |
+| `brave_search` on eight queries recorded through Brave for the check | 8 of 8 |
+| `brave_search` asked again live, against the recording | 7 of 8 |
+| each tool's name, description and argument schema, as LangChain declares it to a model | 2 of 2 |
+
+The live search that differed came back from Brave with one snippet's highlight moved by a word between the two calls. It listed the same 19 links in the same order, and 18 of its results were identical.
+
+The first run of the page comparison matched 222 of 224. Both differences were a list item outside a `<ul>`, which markdownify gives its last bullet character where mirage gave its first; that is fixed, and the port's tests hold both cases.
+
+### What the neutral check doesn't cover
+
+- The request `fetch_url` makes. The real tool is handed the recorded page in place of it, so its redirects, its refusal of private addresses, and its wording for a failed request or a failure status aren't run. The differences known there are in [`tools/neutral.rs`](https://github.com/rcnsh/mirage/blob/main/crates/mirage-core/src/tools/neutral.rs)'s rustdoc.
+- The 50 recorded pages that aren't a 200 with HTML: 17 PDFs, 2 plain-text pages and 31 failures. A PDF is where the clone is known to differ: it gives the PDF's text, and the real tool converts the PDF's bytes as if they were HTML.
+- A page whose bytes `requests` would decode differently from the recording: one served as `text/*` with no charset, which `requests` reads as ISO-8859-1.
+- More than eight searches, all asked on one day.
 
 ## A judge through a client
 
