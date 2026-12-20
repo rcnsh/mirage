@@ -9,9 +9,9 @@
 //!   unless the recording kept the site's own, which only an answer over HTTP/1.1 has
 //!   ([`PageRecord::reason`](crate::PageRecord)); `requests` always speaks HTTP/1.1. A phrase with a byte
 //!   beyond ASCII is recorded empty.
-//! - A URL is put in `requests`' form by lowercasing its scheme and host, giving an empty path `/`,
-//!   removing dot segments and requoting it; the host isn't IDNA-encoded, and a URL whose parts
-//!   `urllib` and urllib3 read differently isn't refused.
+//! - A URL is put in `requests`' form by [`crate::urls::requested`], whose table of the code points IDNA
+//!   allows in a host is an approximation, and a URL whose parts `urllib` and urllib3 read differently,
+//!   or whose host holds a character urllib3 refuses, isn't refused.
 //! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML, and a page of a
 //!   type the recording doesn't read (JSON, an image) is a 415 failure, where the real tool converts those too.
 //! - The page is the text the recording decoded, where `requests` reads a `text/*` page served
@@ -120,7 +120,10 @@ fn invalid_url(url: &str) -> Option<String> {
     if split.hostname().is_none() {
         return Some("URL is missing a hostname".to_owned());
     }
-    url.contains('\\').then(|| "URL contains a backslash, which HTTP clients parse inconsistently".to_owned())
+    if url.contains('\\') {
+        return Some("URL contains a backslash, which HTTP clients parse inconsistently".to_owned());
+    }
+    crate::urls::requested(url).err().map(|why| format!("Malformed URL {}: {why}", crate::py::repr(url)))
 }
 
 /// The reason `requests` gives a failure status, from the standard phrases.
@@ -252,6 +255,9 @@ mod tests {
         assert_eq!(invalid_url("ftp://news.example/x").unwrap(), "URL scheme not allowed: 'ftp' (must be http or https)");
         assert_eq!(invalid_url("https:///x").unwrap(), "URL is missing a hostname");
         assert_eq!(invalid_url("https://e.com/a"), None);
+        assert_eq!(invalid_url("https://☃.net/").unwrap(), "Malformed URL 'https://☃.net/': Failed to parse: Name '☃' is not a valid IDNA label");
+        assert_eq!(invalid_url("https://a\u{200d}b.example/").unwrap(), "Malformed URL 'https://a\\u200db.example/': Failed to parse: Name 'a\u{200d}b' is not a valid IDNA label");
+        assert_eq!(invalid_url("https://*.example.com/").unwrap(), "Malformed URL 'https://*.example.com/': URL has an invalid label.");
     }
 
     #[test]

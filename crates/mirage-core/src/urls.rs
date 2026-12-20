@@ -3,6 +3,9 @@
 //! changes case.
 
 use std::net::IpAddr;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// A malformed IPv6 host, which `urlsplit` rejects, or a bad port, which `SplitUrl::port` does.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -286,16 +289,48 @@ pub fn urljoin(base: &str, url: &str) -> Result<String, UrlError> {
     Ok(urlunparse(&u))
 }
 
-/// `url` as `requests` sends it and reports it (`response.url`): the scheme and host lowercased, an empty
-/// path `/`, dot segments removed and the rest requoted. Not IDNA: a host stays as written.
-pub fn as_requested(url: &str) -> String {
-    let Ok(split) = urlsplit(url, "") else { return url.to_owned() };
-    let netloc = match split.netloc.rsplit_once('@') {
-        Some((user, host)) => format!("{user}@{}", host.to_lowercase()),
-        None => split.netloc.to_lowercase(),
+/// `url` as `requests` sends it and reports it (`response.url`): the scheme and host lowercased, a label of
+/// the host beyond ASCII in IDNA's form, an empty port dropped, an empty path `/`, dot segments removed and the
+/// rest requoted. `Err` is why `requests` refuses the URL, in its words.
+pub fn requested(url: &str) -> Result<String, String> {
+    let Ok(split) = urlsplit(url, "") else { return Ok(url.to_owned()) };
+    let (user, host) = match split.netloc.rsplit_once('@') {
+        Some((user, host)) => (format!("{user}@"), host),
+        None => (String::new(), split.netloc.as_str()),
     };
+    let (host, port) = match host.rsplit_once(':') {
+        Some((host, port)) if !port.contains(']') && port.bytes().all(|b| b.is_ascii_digit()) => (host, port),
+        _ => (host, ""),
+    };
+    let labels = host.split('.').map(|label| idna_label(label).ok_or_else(|| format!("Failed to parse: Name '{label}' is not a valid IDNA label")));
+    let host = labels.collect::<Result<Vec<_>, _>>()?.join(".");
+    if host.starts_with(['*', '.']) {
+        return Err("URL has an invalid label.".to_owned());
+    }
+    let port = if port.is_empty() { String::new() } else { format!(":{port}") };
     let path = if split.path.is_empty() { "/".to_owned() } else { without_dot_segments(&split.path) };
-    requote(&urlunsplit(&split.scheme.to_lowercase(), &netloc, &path, &split.query, &split.fragment))
+    Ok(requote(&urlunsplit(&split.scheme.to_lowercase(), &format!("{user}{host}{port}"), &path, &split.query, &split.fragment)))
+}
+
+/// [`requested`], with a URL `requests` refuses left as written.
+pub fn as_requested(url: &str) -> String {
+    requested(url).unwrap_or_else(|_| url.to_owned())
+}
+
+/// A host's label as urllib3 writes it: lowercased, and one beyond ASCII as `idna.encode(label.lower(),
+/// strict=True)` gives it, which is IDNA 2008 with none of UTS 46's mapping. `None` where that refuses the
+/// label. IDNA 2008's table of valid code points is taken as the letters, marks and digits that UTS 46 leaves
+/// as they are, which is what the table derives from; its few exceptions and its rules for joiners in
+/// context aren't here.
+fn idna_label(label: &str) -> Option<String> {
+    static VALID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{Ll}\p{Lo}\p{Lm}\p{Mn}\p{Mc}\p{Nd}-]+$").expect("valid regex"));
+    let lower = label.to_lowercase();
+    if label.is_ascii() {
+        return Some(lower);
+    }
+    let (mapped, read) = idna::domain_to_unicode(&lower);
+    let encoded = idna::domain_to_ascii_strict(&lower).ok()?;
+    (read.is_ok() && mapped == lower && VALID.is_match(&lower)).then_some(encoded)
 }
 
 /// RFC 3986's `remove_dot_segments`, as urllib3 applies it to an http(s) path.
@@ -360,6 +395,51 @@ mod tests {
         assert_eq!(as_requested("https://e.com/a/.."), "https://e.com/");
         assert_eq!(as_requested("https://e.com/a/b/."), "https://e.com/a/b/");
         assert_eq!(as_requested("https://e.com/%zz/x"), "https://e.com/%25zz/x");
+    }
+
+    /// deepagents' `_canonical_target` at `144c2f31` on requests 2.34.2, urllib3 and idna 3.18, for each URL.
+    #[test]
+    fn a_host_beyond_ascii_is_requested_as_idna_writes_it() {
+        for (url, sent) in [
+            ("https://münchen.de/", "https://xn--mnchen-3ya.de/"),
+            ("https://MÜNCHEN.de/Pfad", "https://xn--mnchen-3ya.de/Pfad"),
+            ("https://bücher.example/x?q=ü", "https://xn--bcher-kva.example/x?q=%C3%BC"),
+            ("https://faß.de/", "https://xn--fa-hia.de/"),
+            ("https://日本語.jp/パス", "https://xn--wgv71a119e.jp/%E3%83%91%E3%82%B9"),
+            ("https://пример.рф", "https://xn--e1afmkfd.xn--p1ai/"),
+            ("https://user:pw@bücher.example:8443/a", "https://user:pw@xn--bcher-kva.example:8443/a"),
+            ("https://straße.example/", "https://xn--strae-oqa.example/"),
+            ("https://İstanbul.example/", "https://xn--istanbul-o0e.example/"),
+            ("https://bü\u{308}cher.example/", "https://xn--bcher-kva287a.example/"),
+            ("https://ΒΌΛΟΣ.example/", "https://xn--nxasmm1c.example/"),
+            ("https://ë.example", "https://xn--cda.example/"),
+            ("https://xn--mnchen-3ya.de/", "https://xn--mnchen-3ya.de/"),
+            ("https://a..b/", "https://a..b/"),
+            ("https://-bad-.example/", "https://-bad-.example/"),
+            ("https://EXAMPLE.com./", "https://example.com./"),
+            ("https://ex_ample.com/", "https://ex_ample.com/"),
+            ("https://xn--zz.example/", "https://xn--zz.example/"),
+            ("https://example.com:443/", "https://example.com:443/"),
+            ("https://example.com:/", "https://example.com/"),
+            ("http://[::1]/", "http://[::1]/"),
+            ("https://0x7f.1/", "https://0x7f.1/"),
+        ] {
+            assert_eq!(requested(url).as_deref(), Ok(sent), "{url}");
+        }
+        let long = format!("ö{}", "a".repeat(70));
+        for (url, label) in [
+            ("https://☃.net/", "☃"),
+            ("https://ǅ.example/", "ǅ"),
+            ("https://a\u{200d}b.example/", "a\u{200d}b"),
+            ("https://ｅｘａｍｐｌｅ.com/", "ｅｘａｍｐｌｅ"),
+            ("https://①.example/", "①"),
+            (&format!("https://{long}.example/"), long.as_str()),
+        ] {
+            assert_eq!(requested(url), Err(format!("Failed to parse: Name '{label}' is not a valid IDNA label")), "{url}");
+        }
+        for url in ["https://*.example.com/", "https://.example.com/"] {
+            assert_eq!(requested(url), Err("URL has an invalid label.".to_owned()), "{url}");
+        }
     }
 
     #[test]

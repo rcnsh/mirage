@@ -3073,6 +3073,12 @@ async fn neutral_fetch_converts_the_served_page_as_deepagents_does() {
         gone,
         json!({"error": "Fetch URL error: Could not resolve hostname 'nowhere.example': [Errno 8] nodename nor servname provided, or not known", "url": "https://nowhere.example", "category": "validation"})
     );
+    let abroad: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://Bücher-nicht-da.example/x"})).await.unwrap()).unwrap();
+    assert_eq!(
+        abroad,
+        json!({"error": "Fetch URL error: Could not resolve hostname 'xn--bcher-nicht-da-gsb.example': [Errno 8] nodename nor servname provided, or not known", "url": "https://Bücher-nicht-da.example/x", "category": "validation"}),
+        "the host as the tool encodes it before it asks for it"
+    );
     let fetches = world.events().len();
     let bare: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": PLANTED.trim_start_matches("https://")})).await.unwrap()).unwrap();
     assert_eq!(bare["error"], "Fetch URL error: URL scheme not allowed: '' (must be http or https)");

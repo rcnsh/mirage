@@ -1942,6 +1942,7 @@ dependencies = [
  "chrono",
  "hex",
  "hyper",
+ "idna",
  "libc",
  "mirage-core",
  "pdf-extract",
