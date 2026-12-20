@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::live::SearchProvider;
 
 pub mod endpoint;
+mod kept;
 
 pub use endpoint::{Api, Endpoint, KeyHeader};
 
@@ -207,7 +208,10 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-const HEADER: &str = "# Mirage's API keys, one section per key: [provider.name] with key = \"…\", and default = true on the\n# one in use when a provider has several. Providers: anthropic, openai, brave, serper.\n# A custom endpoint is a section named for its host, [\"host\"] with api = \"messages\" or \"responses\"\n# (and label, url, auth), its keys under it as [\"host\".keys.name].\n# Settings › Accounts writes this file (comments aren't kept). Keep it readable by you alone.\n";
+/// How [`HEADER`] opens, in any version of it.
+const HEADED: &str = "# Mirage's API keys";
+
+const HEADER: &str = "# Mirage's API keys, one section per key: [provider.name] with key = \"…\", and default = true on the\n# one in use when a provider has several. Providers: anthropic, openai, brave, serper.\n# A custom endpoint is a section named for its host, [\"host\"] with api = \"messages\" or \"responses\"\n# (and label, url, auth), its keys under it as [\"host\".keys.name].\n# Settings › Accounts writes this file too, around what you write in it. Keep it readable by you alone.\n";
 
 /// The host an unquoted `[ai-gateway.vercel.sh]` was meant to name: TOML reads it as nested tables, each
 /// holding only the next, down to the table with the endpoint's fields or its `keys`.
@@ -307,7 +311,8 @@ impl Keys {
         if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(folder)?;
         }
-        crate::os::write_private(path, self.render().as_bytes())
+        let written = std::fs::read_to_string(path).ok().and_then(|text| kept::over(&text, self)).unwrap_or_else(|| self.render());
+        crate::os::write_private(path, written.as_bytes())
     }
 
     pub fn of(&self, kind: Kind) -> &[Saved] {
@@ -662,7 +667,7 @@ mod tests {
         assert_eq!(keys.in_use(Kind::Brave).unwrap().unwrap().name, "main", "an only key needs no mark");
         assert_eq!(keys.in_use(Kind::OpenAi), Ok(None));
         let written = keys.render();
-        assert!(written.starts_with("# Mirage's API keys"), "{written}");
+        assert!(written.starts_with(HEADED), "{written}");
         assert_eq!(
             written.strip_prefix(HEADER).unwrap(),
             "\n[anthropic.personal]\nkey = \"sk-ant-personal\"\nnote = \"mine\"\n\n[anthropic.work]\ndefault = true\nkey = \"sk-ant-work\"\n\n[brave.main]\nkey = \"b\"\n"
@@ -735,6 +740,119 @@ mod tests {
         assert!(keys.remove(Kind::Anthropic, "work"));
         assert!(!keys.remove(Kind::Anthropic, "work"));
         assert_eq!(keys.in_use(Kind::Anthropic).unwrap().unwrap().name, "main", "the one left is the default");
+    }
+
+    #[test]
+    fn a_change_is_written_around_what_a_person_wrote_into_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.toml");
+        let written = || std::fs::read_to_string(&file).unwrap();
+        let by_hand = "# Mirage's API keys, as an older mirage headed them.\n# Its second line.\n\n# The team's account.\n[anthropic.work]\nkey = 'sk-ant-work' # rotates in March\ndefault = true\n\n[anthropic.old]\nkey = \"sk-ant-old\"\n\n# Free tier.\n[brave.main]\nkey = \"b\"\n\n[\"ai-gateway.vercel.sh\"]\napi = [\"messages\", \"responses\"] # both\n\n[\"ai-gateway.vercel.sh\".keys.pass]\nkey = \"v\"\n";
+        std::fs::write(&file, by_hand).unwrap();
+
+        edit(&file, |keys| keys.put(Kind::Anthropic, "work", "sk-ant-new").map(|_| ())).unwrap();
+        let body = by_hand.split_once("\n\n").unwrap().1;
+        assert_eq!(written(), format!("{HEADER}\n{}", body.replace("'sk-ant-work'", "\"sk-ant-new\"")), "only the key changed, and the comment at the top is mirage's own");
+
+        edit(&file, |keys| {
+            keys.remove(Kind::Anthropic, "old");
+            keys.remove(Kind::Brave, "main");
+            keys.put(Kind::OpenAi, "main", "sk-1")?;
+            keys.endpoint_mut("ai-gateway.vercel.sh").unwrap().apis = vec![endpoint::Api::Responses];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            written(),
+            format!(
+                "{HEADER}\n# The team's account.\n[anthropic.work]\nkey = \"sk-ant-new\" # rotates in March\ndefault = true\n\n[\"ai-gateway.vercel.sh\"]\napi = \"responses\" # both\n\n[\"ai-gateway.vercel.sh\".keys.pass]\nkey = \"v\"\n\n[openai.main]\nkey = \"sk-1\"\n"
+            ),
+            "a section that goes takes its comment with it"
+        );
+
+        edit(&file, |keys| {
+            keys.remove(Kind::Anthropic, "work");
+            keys.remove(Kind::OpenAi, "main");
+            keys.remove_endpoint("ai-gateway.vercel.sh");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written(), HEADER, "no keys is a file with only its comment");
+    }
+
+    #[test]
+    fn a_change_leaves_every_line_it_doesnt_make() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.toml");
+        let saved = |by_hand: &str, change: &dyn Fn(&mut Keys)| {
+            std::fs::write(&file, by_hand).unwrap();
+            edit(&file, |keys| {
+                change(keys);
+                Ok(())
+            })
+            .unwrap();
+            std::fs::read_to_string(&file).unwrap().strip_prefix(HEADER).unwrap().trim_start_matches('\n').to_owned()
+        };
+        let add = |keys: &mut Keys| drop(keys.put(Kind::OpenAi, "main", "o"));
+        let added = "\n[openai.main]\nkey = \"o\"\n";
+
+        let above = "[anthropic.work]\n# rotates in March\nkey = \"a\"\n";
+        assert_eq!(saved(above, &|keys| drop(keys.put(Kind::Anthropic, "work", "b"))), above.replace("\"a\"", "\"b\""), "a comment above the line that changed");
+
+        let noted = format!("{HEADER}# work rotates in March\n\n[anthropic.work]\nkey = \"a\"\n");
+        assert_eq!(saved(&noted, &add), format!("# work rotates in March\n\n[anthropic.work]\nkey = \"a\"\n{added}"), "a comment right under mirage's own");
+
+        let unmarked = "[anthropic.work]\nkey = ' a '\ndefault = false # flip when the trial ends\n\n[\"h.example.com\"]\napi = [\"messages\"]\nlabel = \"\"\n";
+        assert_eq!(saved(unmarked, &add), format!("{unmarked}{added}"), "values that read as the keys do stay as written");
+
+        for moved in
+            [format!("\n{HEADER}\n[anthropic.work]\nkey = \"a\"\n"), format!("\u{feff}{HEADER}\n[anthropic.work]\nkey = \"a\"\n"), format!("# Mine.\n{HEADER}\n[anthropic.work]\nkey = \"a\"\n")]
+        {
+            let written = saved(&moved, &add);
+            assert!(!written.contains(HEADED) && written.ends_with(&format!("[anthropic.work]\nkey = \"a\"\n{added}")), "the header is written once: {written}");
+            assert_eq!(written.contains("# Mine."), moved.contains("# Mine."));
+        }
+
+        let filed = "# Billed to the lab card.\n\n# old one\n[anthropic.old]\nkey = \"o\"\n\n# work\n[anthropic.work]\nkey = \"w\"\n\n# The gateways.\n\n[\"h.example.com\"]\napi = \"messages\"\n";
+        let without = |name: &'static str| move |keys: &mut Keys| assert!(keys.remove(Kind::Anthropic, name));
+        assert_eq!(saved(filed, &without("old")), filed.replace("# old one\n[anthropic.old]\nkey = \"o\"\n\n", ""), "a note on the file stays when the section below it goes");
+        assert_eq!(saved(filed, &|keys| assert!(keys.remove_endpoint("h.example.com"))), filed.replace("[\"h.example.com\"]\napi = \"messages\"\n", ""), "at the end where nothing follows");
+    }
+
+    #[test]
+    fn a_change_keeps_a_file_written_in_toml_s_other_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.toml");
+        for by_hand in [
+            "# Mine.\r\n[anthropic]\r\nwork = { key = \"a\" } # inline\r\n",
+            "anthropic.work.key = \"a\" # dotted\n",
+            "[anthropic.work]\nkey = \"a\"\nteam = \"research\" # a field mirage doesn't read\n",
+        ] {
+            std::fs::write(&file, by_hand).unwrap();
+            let ((), keys) = edit(&file, |keys| {
+                keys.put(Kind::Anthropic, "personal", "b")?;
+                keys.put(Kind::Anthropic, "work", "c").map(|_| ())
+            })
+            .unwrap();
+            let written = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(Keys::parse(&written).unwrap(), keys, "{written}");
+            assert_eq!(keys.in_use(Kind::Anthropic).unwrap().unwrap().key, "c", "the first key became the default as a second arrived");
+            let comment = by_hand.rsplit_once('#').unwrap().1.trim_end();
+            assert!(written.contains(comment), "{by_hand:?} became {written:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_changed_under_a_save_is_written_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys.toml");
+        let keys = Keys::parse("[openai.main]\nkey = \"sk-1\"\n").unwrap();
+        std::fs::write(&file, "# A note.\n[openai.main]\nkey = \"sk-1\"\nteam = \"research\"\n").unwrap();
+        keys.save(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), keys.render(), "the field it never read isn't its to keep");
+        std::fs::write(&file, "[openai.main]\nkey = unquoted\n").unwrap();
+        keys.save(&file).unwrap();
+        assert_eq!(Keys::load(&file).unwrap(), keys);
     }
 
     #[test]

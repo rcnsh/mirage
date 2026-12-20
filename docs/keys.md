@@ -3,7 +3,7 @@ title: "Keys and endpoints"
 description: "Where mirage keeps API keys, which key a command uses, and how to call models on a custom endpoint."
 ---
 
-The app and the `mirage` command keep API keys in one file, `~/.mirage/keys.toml` (`keys.toml` in `MIRAGE_HOME`), on every platform. The app's Settings › Accounts writes it, and you can edit it by hand. It has one section per key, headed by the provider (`anthropic`, `openai`, `brave`, `serper`) and a name of your choosing (lowercase letters, digits and hyphens, at most 32 characters):
+The app and the `mirage` command keep API keys in one file, `~/.mirage/keys.toml` (`keys.toml` in `MIRAGE_HOME`), on every platform. The app's Settings › Accounts writes it, and you can edit it by hand: a change from Settings keeps your comments. It has one section per key, headed by the provider (`anthropic`, `openai`, `brave`, `serper`) and a name of your choosing (lowercase letters, digits and hyphens, at most 32 characters):
 
 ```toml
 [anthropic.work]

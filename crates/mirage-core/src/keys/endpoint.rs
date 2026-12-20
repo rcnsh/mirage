@@ -65,12 +65,12 @@ pub struct Endpoint {
     pub host: String,
     pub label: Option<String>,
     /// As written; [`Endpoint::url`] is the one requests go to.
-    url: Option<String>,
+    pub(super) url: Option<String>,
     /// Never empty. The first is the one a run uses unless it names another.
     pub apis: Vec<Api>,
     /// Set only when it isn't the API's usual one.
-    header: Option<KeyHeader>,
-    keys: Vec<Saved>,
+    pub(super) header: Option<KeyHeader>,
+    pub(super) keys: Vec<Saved>,
     /// Fields this version doesn't read, kept as written.
     extra: toml::Table,
 }
