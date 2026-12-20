@@ -495,7 +495,7 @@ impl State {
     pub fn use_settings_defaults(&mut self, settings: &Settings) {
         self.run_sheet.epochs = TextEdit::new(settings.evals.epochs.to_string());
         self.run_sheet.judge = JudgePick::saved(&settings.evals);
-        for choice in [&mut self.run_sheet.judge.api, &mut self.run_sheet.judge.claude_code, &mut self.run_sheet.judge.codex] {
+        for choice in [&mut self.run_sheet.judge.api.model, &mut self.run_sheet.judge.claude_code, &mut self.run_sheet.judge.codex] {
             choice.reasoning = settings.evals.judge_level.clone();
         }
         self.run_sheet.judge_reasoning = settings.evals.judge_reasoning;

@@ -108,10 +108,13 @@ pub fn apis(s: &State, host: &str) -> Vec<Api> {
         .collect()
 }
 
-/// One model with its route. `api` is the API an endpoint is spoken to in, where it serves more than one.
+/// One model with its route. On the API side a model names its own route once one is typed (a slug
+/// typed under the Anthropic API that names an OpenAI model is on the OpenAI API), so the route and the
+/// model never disagree; until then the route is the one picked. `api` is the API an endpoint is spoken
+/// to in, where it serves more than one.
 #[derive(Clone, Debug)]
 pub struct RouteRow {
-    pub route: Route,
+    pub picked: Route,
     pub model: ModelChoice,
     pub api: Option<Api>,
     pub menu: MenuState,
@@ -121,7 +124,7 @@ pub struct RouteRow {
 
 impl RouteRow {
     pub fn new(route: Route, model: impl Into<String>) -> RouteRow {
-        RouteRow { route, model: ModelChoice::new(model), api: None, menu: MenuState::default(), chosen: false }
+        RouteRow { picked: route, model: ModelChoice::new(model), api: None, menu: MenuState::default(), chosen: false }
     }
 
     /// As the run named it.
@@ -143,22 +146,35 @@ impl RouteRow {
         self.model.slug()
     }
 
-    pub fn routed(&self) -> Routed {
-        let api = self.api.filter(|_| matches!(self.route, Route::Endpoint(_)));
-        Routed { model: self.slug().to_owned(), engine: self.route.engine(), api }
+    /// The route its model is reached by.
+    pub fn route(&self) -> Route {
+        match self.picked.engine() {
+            JudgeEngine::Api if !self.slug().trim().is_empty() => Route::of(JudgeEngine::Api, self.slug()),
+            _ => self.picked.clone(),
+        }
     }
 
-    /// Onto `route`, keeping the model where the route lists it, else on the route's first.
+    /// The API its endpoint is spoken to in: the one picked while the endpoint serves it, else None, the
+    /// endpoint's first, as its toggle shows.
+    pub fn speaking(&self, s: &State) -> Option<Api> {
+        let Route::Endpoint(host) = self.route() else { return None };
+        self.api.filter(|api| apis(s, &host).contains(api))
+    }
+
+    pub fn routed(&self, s: &State) -> Routed {
+        Routed { model: self.slug().to_owned(), engine: self.route().engine(), api: self.speaking(s) }
+    }
+
+    /// Onto `route`, keeping the model where the route lists it, else on the route's first. A route with
+    /// no list to fit onto leaves a slug to type, never a model it doesn't run.
     pub fn switch(&mut self, lists: Lists, route: Route) {
-        let moved = route != self.route;
-        self.route = route;
-        if moved {
+        if route != self.route() {
             self.api = None;
             self.model.custom = None;
         }
-        model_picker::fit(lists, &self.route.offer(), &mut self.model);
-        // A route with no list to fit onto leaves a slug to type, never a model it doesn't run.
-        if Route::of(self.route.engine(), self.slug()) != self.route {
+        self.picked = route;
+        model_picker::fit(lists, &self.picked.offer(), &mut self.model);
+        if Route::of(self.picked.engine(), self.slug()) != self.picked {
             self.model = ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() };
         }
     }

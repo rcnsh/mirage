@@ -3,10 +3,11 @@
 //! the engines before it can't judge, as the engine does.
 
 use mirage_chat::choice::{Choosing, Walked};
+use mirage_eval::Routed;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
-use mirage_model::Api;
+use mirage_model::{Api, Reasoning};
 use rune::{El, col, row, text};
-use rune_kit::{Kit, MenuState};
+use rune_kit::Kit;
 
 use crate::backend::Client;
 use crate::state::State;
@@ -14,19 +15,22 @@ use crate::theme::space;
 use crate::ui;
 use crate::ui::engines;
 use crate::ui::model_picker::{self, ModelChoice};
+use crate::ui::route_pick::RouteRow;
 use crate::ui::route_pick::{self, Route};
 
-#[derive(Default)]
+/// The judge's model for each engine, as Settings keeps one per engine for Automatic to walk. The API's
+/// is a [`RouteRow`]: a provider's API or an endpoint, and the API an endpoint is spoken to in.
 pub struct JudgePick {
     pub with: JudgeWith,
-    pub api: ModelChoice,
+    pub api: RouteRow,
     pub claude_code: ModelChoice,
     pub codex: ModelChoice,
-    /// The API an endpoint judge is spoken to in, where it serves more than one.
-    pub speak: Option<Api>,
-    /// The API route picked while its model is still to be typed, since a blank slug names no route.
-    pub picked: Option<Route>,
-    pub menu: MenuState,
+}
+
+impl Default for JudgePick {
+    fn default() -> Self {
+        JudgePick::of(&JudgeChoice::default())
+    }
 }
 
 impl JudgePick {
@@ -36,19 +40,20 @@ impl JudgePick {
 
     /// As Settings saved it.
     pub fn saved(evals: &crate::settings::EvalSettings) -> JudgePick {
-        JudgePick { speak: evals.judge_api, ..JudgePick::of(&evals.judge_choice()) }
+        let mut pick = JudgePick::of(&evals.judge_choice());
+        pick.api.api = evals.judge_api;
+        pick
     }
 
     /// The API to save with the judge: one is picked only for an endpoint.
     pub fn saved_api(&self) -> Option<Api> {
-        self.speak.filter(|_| matches!(self.route(), Route::Endpoint(_)))
+        self.api.api.filter(|_| matches!(self.api.route(), Route::Endpoint(_)))
     }
 
     pub fn route(&self) -> Route {
-        let slug = self.model(self.engine()).slug();
-        match &self.picked {
-            Some(route) if self.engine() == JudgeEngine::Api && slug.trim().is_empty() => route.clone(),
-            _ => Route::of(self.engine(), slug),
+        match Client::of(self.engine()) {
+            Some(client) => Route::Client(client),
+            None => self.api.route(),
         }
     }
 
@@ -56,16 +61,25 @@ impl JudgePick {
         let model = |engine: JudgeEngine| ModelChoice::new(choice.model(engine));
         JudgePick {
             with: choice.with.engine().unwrap_or(JudgeEngine::Api).into(),
-            api: model(JudgeEngine::Api),
+            api: RouteRow::of(&Routed::api(choice.model(JudgeEngine::Api))),
             claude_code: model(JudgeEngine::ClaudeCode),
             codex: model(JudgeEngine::Codex),
-            ..JudgePick::default()
         }
+    }
+
+    /// Judged by `judge` at `level`, as a run named it; the other engines keep their models.
+    pub fn name(&mut self, judge: &Routed, level: Reasoning) {
+        self.with = judge.engine.into();
+        match judge.engine {
+            JudgeEngine::Api => self.api = RouteRow::of(judge),
+            engine => *self.model_mut(engine) = ModelChoice::new(judge.model.trim()),
+        }
+        self.model_mut(judge.engine).reasoning = level;
     }
 
     pub fn model(&self, engine: JudgeEngine) -> &ModelChoice {
         match engine {
-            JudgeEngine::Api => &self.api,
+            JudgeEngine::Api => &self.api.model,
             JudgeEngine::ClaudeCode => &self.claude_code,
             JudgeEngine::Codex => &self.codex,
         }
@@ -73,7 +87,7 @@ impl JudgePick {
 
     pub fn model_mut(&mut self, engine: JudgeEngine) -> &mut ModelChoice {
         match engine {
-            JudgeEngine::Api => &mut self.api,
+            JudgeEngine::Api => &mut self.api.model,
             JudgeEngine::ClaudeCode => &mut self.claude_code,
             JudgeEngine::Codex => &mut self.codex,
         }
@@ -83,6 +97,11 @@ impl JudgePick {
     pub fn choice(&self) -> JudgeChoice {
         let named = |engine: JudgeEngine| Some(self.model(engine).slug().trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
         JudgeChoice { with: self.engine().into(), api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
+    }
+
+    /// The API spoken to the judge's endpoint, where it is one that serves the API picked.
+    pub fn speaking(&self, s: &State) -> Option<Api> {
+        self.api.speaking(s).filter(|_| self.engine() == JudgeEngine::Api)
     }
 }
 
@@ -134,12 +153,6 @@ pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>
     if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
-/// The API spoken to the judge's endpoint, where it serves more than one and one was picked.
-pub fn speaking(s: &State, pick: &JudgePick) -> Option<Api> {
-    let Route::Endpoint(host) = pick.route() else { return None };
-    pick.speak.filter(|api| route_pick::apis(s, &host).contains(api))
-}
-
 /// The judge's route, then its model from that route's list; `speak` adds the endpoint API toggle.
 #[allow(clippy::too_many_arguments)]
 pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), speak: bool) -> El
@@ -155,20 +168,15 @@ where
         layer,
         &format!("{key}-route"),
         &route,
-        &pick.menu,
-        move |s: &mut State| &mut on_menu(s).menu,
+        &pick.api.menu,
+        move |s: &mut State| &mut on_menu(s).api.menu,
         move |s: &mut State, route: Route| {
             let mut api = on_pick(s).api.clone();
-            if route.engine() == JudgeEngine::Api && Route::of(JudgeEngine::Api, api.slug()) != route {
-                api.custom = None;
-                model_picker::fit(s.lists(), &route.offer(), &mut api);
-                // A route with no list to fit onto leaves a slug to type, never a model it doesn't run.
-                if Route::of(JudgeEngine::Api, api.slug()) != route {
-                    api = ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() };
-                }
+            if route.engine() == JudgeEngine::Api {
+                api.switch(s.lists(), route.clone());
             }
             let p = on_pick(s);
-            (p.with, p.speak, p.api, p.picked) = (route.engine().into(), None, api, Some(route));
+            (p.with, p.api) = (route.engine().into(), api);
             changed(s);
         },
     );
@@ -181,8 +189,8 @@ where
     }
     if speak {
         let on_api = lens.clone();
-        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.speak, move |s: &mut State, api| {
-            on_api(s).speak = Some(api);
+        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.api.api, move |s: &mut State, api| {
+            on_api(s).api.api = Some(api);
             changed(s);
         }) {
             field = field.child(control);

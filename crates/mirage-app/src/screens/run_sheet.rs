@@ -53,7 +53,7 @@ pub fn open(s: &mut State, environment: Option<&str>) {
 
 /// What the row's route comes to for its model now: the route can, can't (and why), or a client hasn't said.
 fn runs(s: &State, row: &RouteRow) -> Walked {
-    engines::walk(s, &Choosing::Subject { with: row.route.engine().into(), model: row.slug() })
+    engines::walk(s, &Choosing::Subject { with: row.route().engine().into(), model: row.slug() })
 }
 
 /// A row nobody picked a route for follows the route the app would take now (a key added in Settings,
@@ -65,17 +65,17 @@ pub fn follow(s: &mut State) {
             continue;
         }
         // The route settled from this model always runs it, so the model stays as picked or typed.
-        let settled = RouteRow::settled(s, row.slug()).route;
-        if settled != row.route {
+        let settled = RouteRow::settled(s, row.slug()).picked;
+        if settled != row.route() {
             let row = &mut s.run_sheet.rows[i];
-            (row.route, row.api) = (settled, None);
+            (row.picked, row.api) = (settled, None);
         }
     }
 }
 
 /// The models on their API.
-fn on_api(rows: &[RouteRow]) -> Vec<Routed> {
-    rows.iter().filter(|r| !r.slug().is_empty() && r.route.engine() == JudgeEngine::Api).map(RouteRow::routed).collect()
+fn on_api(s: &State) -> Vec<Routed> {
+    s.run_sheet.rows.iter().filter(|r| !r.slug().is_empty() && r.route().engine() == JudgeEngine::Api).map(|r| r.routed(s)).collect()
 }
 
 /// One that was signed out when last asked may have been signed in since, in a terminal.
@@ -129,9 +129,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
     if !run.judge.model.trim().is_empty() {
-        s.run_sheet.judge.with = run.judge.engine.into();
-        *s.run_sheet.judge.model_mut(run.judge.engine) = ModelChoice { reasoning: run.judge_level.clone(), ..ModelChoice::new(run.judge.model.trim()) };
-        s.run_sheet.judge.speak = run.judge.api;
+        s.run_sheet.judge.name(&run.judge, run.judge_level.clone());
         ask_judge(s);
     }
     s.run_sheet.judge_reasoning = run.judge_reasoning;
@@ -179,18 +177,8 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     let mut models: Vec<Routed> = Vec::new();
     let mut levels: Vec<Reasoning> = Vec::new();
     for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
-        let mut routed = row.routed();
+        let routed = row.routed(s);
         routed.check()?;
-        // A slug typed under one API's route is still another provider's or endpoint's model.
-        let reaches = Route::of(routed.engine, &routed.model);
-        if reaches != row.route {
-            let (reaches, picked) = (route_pick::label(s, &reaches), route_pick::label(s, &row.route));
-            return Err(format!("{} runs on {reaches}, not {picked}: pick {reaches} for it", routed.model));
-        }
-        // An API the endpoint no longer serves (a run run again since the keys file changed) is its first.
-        if let Route::Endpoint(host) = &row.route {
-            routed.api = routed.api.filter(|api| route_pick::apis(s, host).contains(api));
-        }
         if !models.iter().any(|x| x.same(&routed)) {
             models.push(routed);
             levels.push(row.model.reasoning.clone());
@@ -206,9 +194,9 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
             return Err(why);
         }
     }
-    ui::profile::line(l.profile, &on_api(&l.rows), true)?;
+    ui::profile::line(l.profile, &on_api(s), true)?;
     for row in l.rows.iter().filter(|r| !r.slug().is_empty()) {
-        let routed = row.routed();
+        let routed = row.routed(s);
         ui::reasoning::check(&routed.model, &row.model.reasoning, ui::reasoning::subject_levels(s, &routed).as_ref())?;
     }
     let judge = l.judge.choice();
@@ -243,7 +231,7 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
-        judge_api: judge_pick::speaking(s, &l.judge),
+        judge_api: l.judge.speaking(s),
         judge_reasoning: l.judge_reasoning,
         offline: l.offline,
     })
@@ -337,7 +325,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
     };
     let models = models_field(s, k, layer);
-    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(&l.rows), true, |s| &mut s.run_sheet.profile);
+    let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s), true, |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
     let verdicts = plan(s).ok().map(|p| p.samples());
     let judge = col()
@@ -410,7 +398,7 @@ fn reasoning_field(s: &State, k: &Kit) -> El {
     let l = &s.run_sheet;
     let mut field = col().key("run-reasoning").w_full().gap(space::S);
     for (i, row) in l.rows.iter().enumerate().filter(|(_, r)| !r.slug().is_empty()) {
-        let routed = row.routed();
+        let routed = row.routed(s);
         let levels = ui::reasoning::subject_levels(s, &routed);
         let control = ui::reasoning::control(k, &format!("run-model-{i}-reasoning"), &routed.model, &row.model.reasoning, levels.as_ref(), move |s, level| {
             if let Some(row) = s.run_sheet.rows.get_mut(i) {
@@ -432,12 +420,13 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
     let mut rows = col().key("run-models").w_full().gap(space::S);
     for (i, r) in l.rows.iter().enumerate() {
+        let current = r.route();
         let route = route_pick::menu(
             s,
             k,
             layer,
             &format!("run-route-{i}"),
-            &r.route,
+            &current,
             &r.menu,
             move |s: &mut State| s.run_sheet.rows.get_mut(i).map_or(&mut s.run_sheet.spare_menu, |r| &mut r.menu),
             move |s: &mut State, route: Route| {
@@ -450,7 +439,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 ask_row(s, i);
             },
         );
-        let offer = r.route.offer();
+        let offer = current.offer();
         let picker = model_picker::picker(
             s,
             k,
@@ -485,12 +474,12 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 row.api = Some(api);
             }
         };
-        if let Some(api) = route_pick::api_control(s, k, format!("run-api-{i}"), &r.route, r.api, speak) {
+        if let Some(api) = route_pick::api_control(s, k, format!("run-api-{i}"), &current, r.api, speak) {
             rows = rows.child(api);
         }
         // A slug being typed says whose model it is, on this row's route.
         if let Some(typed) = &r.model.custom {
-            rows = rows.child(model_picker::note(s, k, &r.route.offer(), &[typed.text.as_str()]));
+            rows = rows.child(model_picker::note(s, k, &current.offer(), &[typed.text.as_str()]));
         }
         // Only what stops the run: a route that can't run the model now, or a model it doesn't take.
         if let Walked::Refused(why) = runs(s, r) {
@@ -503,8 +492,8 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_press(|s: &mut State| {
             let lists = s.lists();
             let last = s.run_sheet.rows.last().cloned();
-            let route = last.as_ref().map_or(Route::Api(mirage_model::Provider::Anthropic), |r| r.route.clone());
-            let taken: Vec<ModelChoice> = s.run_sheet.rows.iter().filter(|r| r.route == route).map(|r| r.model.clone()).collect();
+            let route = last.as_ref().map_or(Route::Api(mirage_model::Provider::Anthropic), |r| r.route());
+            let taken: Vec<ModelChoice> = s.run_sheet.rows.iter().filter(|r| r.route() == route).map(|r| r.model.clone()).collect();
             let model = lists.next_on(&route.offer(), &taken).or_else(|| lists.first(&route.offer()));
             let row = match model {
                 Some(m) => RouteRow::new(route, m),
@@ -521,7 +510,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 /// A client on the row's route is asked whether it is signed in, since it may have signed in since.
 fn ask_row(s: &mut State, i: usize) {
     if let Some(row) = s.run_sheet.rows.get(i) {
-        let with: JudgeWith = row.route.engine().into();
+        let with: JudgeWith = row.route().engine().into();
         let model = row.slug().to_owned();
         engines::ask(s, &Choosing::Subject { with, model: &model });
     }
@@ -643,17 +632,15 @@ mod tests {
     #[test]
     fn a_route_with_no_list_leaves_a_slug_to_type_and_keeps_the_pick() {
         let s = State::new(None);
+        let vercel = Route::Endpoint("ai-gateway.vercel.sh".into());
         let mut row = RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5");
-        row.switch(s.lists(), Route::Endpoint("ai-gateway.vercel.sh".into()));
-        assert_eq!((row.route.clone(), row.model.custom.as_ref().map(|e| e.text.as_str())), (Route::Endpoint("ai-gateway.vercel.sh".into()), Some("")), "never a model the route doesn't run");
-        let pick = judge_pick::JudgePick {
-            picked: Some(Route::Endpoint("ai-gateway.vercel.sh".into())),
-            api: ModelChoice { custom: Some(rune::TextEdit::new("")), ..ModelChoice::default() },
-            ..judge_pick::JudgePick::default()
-        };
-        assert_eq!(pick.route(), Route::Endpoint("ai-gateway.vercel.sh".into()), "the judge's route stays as picked while its slug is blank");
-        let typed = judge_pick::JudgePick { api: ModelChoice::new("haiku-5-5"), ..pick };
-        assert_eq!(typed.route(), Route::Api(Provider::Anthropic), "and follows the slug once one is typed");
+        row.switch(s.lists(), vercel.clone());
+        assert_eq!((row.route(), row.model.custom.as_ref().map(|e| e.text.as_str())), (vercel.clone(), Some("")), "never a model the route doesn't run");
+        row.model = ModelChoice::new("haiku-5-5");
+        assert_eq!(row.route(), Route::Api(Provider::Anthropic), "and follows the model once one is typed");
+        let mut pick = judge_pick::JudgePick::default();
+        pick.api.switch(s.lists(), vercel.clone());
+        assert_eq!(pick.route(), vercel, "the judge's route is a row's");
     }
 
     #[test]
@@ -680,7 +667,7 @@ mod tests {
         open_again(&mut s, &run(&["/x"], &[" "]));
         assert_eq!(s.run_sheet.rows.len(), 1);
         open_again(&mut s, &run(&["/x"], &["opus-5-5", "haiku-5-5@claude-code"]));
-        let rows: Vec<(Routed, bool)> = s.run_sheet.rows.iter().map(|r| (r.routed(), r.chosen)).collect();
+        let rows: Vec<(Routed, bool)> = s.run_sheet.rows.iter().map(|r| (r.routed(&s), r.chosen)).collect();
         assert_eq!(rows, [(Routed::api("opus-5-5"), true), (Routed::through("haiku-5-5", JudgeEngine::ClaudeCode), true)], "each on the route it ran on, kept there");
         assert_eq!(s.run_sheet.epochs.text, "2");
         assert!(s.run_sheet.tampered && !s.run_sheet.control && s.run_sheet.offline);
