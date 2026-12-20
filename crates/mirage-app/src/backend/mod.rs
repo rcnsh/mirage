@@ -994,24 +994,22 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &recall, offline());
         let chat = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap().chat.id;
         let (mut updates, _) = b.chat_subscribe(&chat).unwrap();
-        let (answered, answers) = std::sync::mpsc::channel();
+        // The first answer is the chat itself; nothing follows it, so the next call waits.
+        b.chat_events(&mut updates, Duration::from_secs(600)).unwrap();
+        let (waiting, waits) = std::sync::mpsc::channel();
         let call = std::thread::spawn({
             let b = b.clone();
-            // The first answer is the chat itself; nothing follows it, so the next call waits.
-            move || loop {
-                match b.chat_events(&mut updates, Duration::from_secs(600)) {
-                    Ok(_) => answered.send(()).unwrap(),
-                    Err(e) => return e,
-                }
+            // `chat_events` with a signal once its wait is under way: a call counted but not yet
+            // past the quitting check would be refused at once instead of given its time.
+            move || {
+                b.block(async {
+                    waiting.send(()).unwrap();
+                    updates.wait(Duration::from_secs(600)).await
+                })
+                .unwrap_err()
             }
         });
-        answers.recv().unwrap();
-        // Until the second call is counted as in flight, which it is from before it can see Mirage quitting.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while b.0.in_flight.count() == 0 {
-            assert!(std::time::Instant::now() < deadline, "the second call never started");
-            std::thread::yield_now();
-        }
+        waits.recv().unwrap();
         let quitting = std::time::Instant::now();
         b.shutdown();
         assert_eq!(call.join().unwrap(), "Mirage is quitting");
