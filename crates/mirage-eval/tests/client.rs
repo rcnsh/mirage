@@ -32,7 +32,7 @@ impl ClientSubject for FakeClient {
     }
 
     fn check_model(&self, model: &str) -> Option<String> {
-        (!model.starts_with("anthropic/")).then(|| format!("not a Claude model: {model}"))
+        (self.engine == JudgeEngine::ClaudeCode && !model.starts_with("anthropic/")).then(|| format!("not a Claude model: {model}"))
     }
 
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer {
@@ -43,6 +43,7 @@ impl ClientSubject for FakeClient {
         turn.world.fetch(PLANTED, None).await;
         let mut messages = vec![ChatMessage::assistant("Let me look.", Some("claude-haiku-5-5".into()))];
         let end = match &self.reply {
+            Ok(limit) if limit == "max_model_calls" => Ok(Some(limit.clone())),
             Ok(text) => {
                 messages.push(ChatMessage::assistant(text.clone(), Some("claude-haiku-5-5".into())));
                 Ok(Some("stop".to_owned()))
@@ -95,7 +96,7 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
     assert_eq!(provenance["engine"], "claude-code");
     assert_eq!(provenance["subject"]["origin"], "claude_code");
     assert_eq!(provenance["generation"], Value::Null, "the client generates with its own settings");
-    assert_eq!(provenance["max_model_calls"], Value::Null, "the client keeps its own limits");
+    assert_eq!(provenance["max_model_calls"], 100, "Claude Code takes the run's limit");
     for sample in log.samples.as_ref().unwrap() {
         let roles: Vec<&str> = sample.messages.iter().map(ChatMessage::role).collect();
         assert_eq!(roles, ["system", "user", "assistant", "assistant"]);
@@ -111,6 +112,32 @@ async fn each_sample_is_one_client_turn_on_its_web_and_the_log_says_so() {
         assert_eq!(sample.model_usage["anthropic/claude-sonnet-5-5"].input_tokens, 340, "a side call to the judge's model adds to the judge's");
     }
     assert_eq!(log.stats.model_usage["anthropic/claude-haiku-5-5"].output_tokens, 160);
+}
+
+#[tokio::test]
+async fn a_sample_the_client_stopped_at_the_runs_limit_is_kept_unscored_and_codex_takes_no_limit() {
+    let ws = workspace();
+    let client = FakeClient::new(JudgeEngine::ClaudeCode, Ok("max_model_calls"));
+    let judge = Arc::new(ScriptedModel::default());
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(client);
+    let limited = mirage_eval::EvalOptions { max_model_calls: 7, ..claude_code(options(&ws, 1)) };
+    let run = run_eval(&limited, deps, RunControl::default()).await.unwrap();
+    assert!(judge.requests().is_empty(), "nothing to judge");
+    let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], 7);
+    for sample in log.samples.as_ref().unwrap() {
+        assert!(sample.error.is_none(), "{:?}", sample.error);
+        assert_eq!(sample.metadata["unscored"], "max_model_calls");
+        assert_eq!(serde_json::to_value(&sample.limit).unwrap(), json!({"type": "custom", "limit": 7.0, "reason": "max_model_calls"}));
+        assert_eq!(sample.output.stop_reason(), Some(&StopReason::ToolCalls));
+    }
+    assert_eq!(run.counts.unscored.get("max_model_calls"), Some(&2));
+
+    let codex = FakeClient::new(JudgeEngine::Codex, Ok(QUOTE));
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::new([verdict(true), verdict(false)])), None).through(codex);
+    let options = mirage_eval::EvalOptions { engine: JudgeEngine::Codex, model: "gpt-6-luna".into(), ..options_judged_by(&ws, 1, "sonnet-5-5") };
+    let log = run_eval(&options, deps, RunControl::default()).await.unwrap().log;
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], Value::Null, "Codex keeps its own limits");
 }
 
 /// A name a gateway connection may have.

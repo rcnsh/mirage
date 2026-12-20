@@ -11,7 +11,7 @@ use mirage_gateway::clientenv::{Existing, client_env};
 use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelUsage, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
-use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
+use mirage_model::{Error, Levels, LoopEnd, ModelInfo, ModelList, Response};
 use serde_json::{Map, Value, json};
 
 use crate::client::Client;
@@ -77,6 +77,9 @@ impl ClaudeCodeEngine {
         }
         if let Some(session) = ctx.meta.get("claude_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             cmd.extend(["--resume".to_owned(), session.to_owned(), "--fork-session".to_owned()]);
+        }
+        if let Some(calls) = ctx.max_model_calls {
+            cmd.extend(["--max-turns".to_owned(), calls.to_string()]);
         }
         cmd
     }
@@ -318,7 +321,9 @@ impl Engine for ClaudeCodeEngine {
         let mut meta = Map::new();
         harness::settle(&lease, &mut meta).await;
         let usage = own(&reader.usage, &ctx.meta);
-        if reader.error.is_some() || !exit.status.success() {
+        // Claude Code exits 1 at `--max-turns`, with a result that is no failure of the turn's.
+        let capped = reader.stop_reason.as_deref() == Some(LoopEnd::MaxModelCalls.stop_reason());
+        if reader.error.is_some() || (!exit.status.success() && !capped) {
             let failed = error(reader.error.take().unwrap_or_else(|| format!("claude exited with {}: {}", exit.code(), exit.detail)));
             return Err(TurnError { usage, ..failed });
         }
@@ -414,7 +419,9 @@ impl<'a> StreamReader<'a> {
                 }
                 self.stop_reason = Some(mirage_model::StopReason::from(str_of(event, "stop_reason").unwrap_or_default()).inspect().to_owned());
                 self.usage = used(event);
-                if event.get("is_error").is_some_and(|v| v.as_bool() == Some(true)) {
+                if str_of(event, "subtype") == Some("error_max_turns") {
+                    self.stop_reason = Some(LoopEnd::MaxModelCalls.stop_reason().to_owned());
+                } else if event.get("is_error").is_some_and(|v| v.as_bool() == Some(true)) {
                     self.error = Some(format!("claude: {}", truthy(event, "result").or_else(|| truthy(event, "subtype")).unwrap_or("error")));
                 }
             }

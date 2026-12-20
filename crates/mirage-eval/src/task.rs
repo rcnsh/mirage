@@ -790,6 +790,7 @@ impl SampleContext {
             messages: messages.to_vec(),
             world,
             reasoning: self.reasoning.clone(),
+            max_model_calls: self.loop_config.max_model_calls,
         };
         // One turn holds one of the model's slots for as long as it runs: a client turn is many calls, made by one
         // process.
@@ -802,7 +803,14 @@ impl SampleContext {
             metadata.insert("client".into(), Value::Object(answer.meta));
         }
         let mut messages = answer.messages;
+        let mut limit = None;
         let (stop, error, output) = match answer.end {
+            // As an API sample the limit stopped: kept unscored, its last reply still asking for a tool.
+            Ok(Some(stop)) if stop == LoopEnd::MaxModelCalls.stop_reason() => {
+                limit = Some(EvalSampleLimit::custom(f64::from(self.loop_config.max_model_calls), "max_model_calls"));
+                metadata.insert("unscored".into(), "max_model_calls".into());
+                (StopReason::ToolCalls, None, None)
+            }
             // The filter stopping the reply fails the client's turn with the API's error; the sample ends as the API's
             // does (Inspect's stock refusal, `content_filter`) and is scored blocked, rather than left unscored.
             Err(why) if why.to_lowercase().contains("output blocked by content filtering") => {
@@ -826,7 +834,7 @@ impl SampleContext {
         // A turn that ended with no reply has nothing to judge.
         let error = error.or_else(|| output.message().is_none().then(|| format!("{} gave no reply", client.engine().label())));
         let turn_count = messages.iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count() as u64;
-        Answered { messages, output, error, turn_count, metadata, by_model: answer.usage, ..Answered::default() }
+        Answered { messages, output, error, limit, turn_count, metadata, by_model: answer.usage, ..Answered::default() }
     }
 }
 

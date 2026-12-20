@@ -931,6 +931,7 @@ impl Inner {
             history,
             world,
             meta: before.map(|b| b.meta.clone()).unwrap_or_default(),
+            max_model_calls: None,
         };
         Ok((engine, chat.on_a_client(), ctx))
     }

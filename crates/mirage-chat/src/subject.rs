@@ -52,6 +52,7 @@ impl ClientSubject for EngineSubject {
             world: turn.world,
             meta: Map::new(),
             unseen,
+            max_model_calls: Some(turn.max_model_calls),
         };
         // Each message as it is added, so a turn that fails keeps what it said before.
         let heard = Mutex::new(Vec::new());

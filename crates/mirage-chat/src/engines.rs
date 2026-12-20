@@ -51,6 +51,8 @@ pub struct TurnContext {
     /// its own transcript (a resumed session) hasn't seen. More than the new message means a turn
     /// in between failed or was cut short.
     pub unseen: Vec<ChatMessage>,
+    /// The model calls a run's sample may make, for a client that takes a limit. None for a chat's turn.
+    pub max_model_calls: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

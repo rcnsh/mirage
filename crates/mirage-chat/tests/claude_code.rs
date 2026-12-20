@@ -768,6 +768,44 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
     }
 }
 
+/// The result Claude Code 2.1.352 printed at `--max-turns 1` on a turn that called a tool, which it exits 1 on.
+#[tokio::test]
+async fn a_sample_claude_code_stopped_at_the_runs_limit_is_kept_unscored() {
+    use mirage_chat::EngineSubject;
+    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
+    use mirage_model::ScriptedModel;
+
+    let s = Setup::new().await;
+    let mut capped = events()[..3].to_vec();
+    capped.push(json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 2, "stop_reason": "tool_use", "terminal_reason": "max_turns", "session_id": "S-NEW",
+        "errors": ["Reached maximum number of turns (1)"]}));
+    s.fake.script(&capped, 1);
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
+    let judge = Arc::new(ScriptedModel::default());
+    let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(subject);
+    let options = EvalOptions {
+        epochs: 1,
+        snapshot_dir: s.dir.path().join("snapshots"),
+        log_dir: s.dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+        max_model_calls: 1,
+        engine: mirage_eval::JudgeEngine::ClaudeCode,
+        ..EvalOptions::new(s.env.path(), "haiku-5-5")
+    };
+    let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
+    assert!(s.fake.calls().iter().all(|call| call.arg_after("--max-turns") == Some("1")), "the run's limit is the client's");
+    assert!(judge.requests().is_empty(), "nothing to judge");
+    let log = mirage_inspect::read_eval_log(&run.path, false).unwrap();
+    for sample in log.samples.as_ref().unwrap() {
+        assert!(sample.error.is_none(), "{:?}", sample.error);
+        assert_eq!(sample.metadata["unscored"], "max_model_calls");
+        assert_eq!(serde_json::to_value(&sample.limit).unwrap(), json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"}));
+        let roles: Vec<&str> = sample.messages.iter().map(ChatMessage::role).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool"], "what it did before the limit is kept");
+    }
+}
+
 #[tokio::test]
 async fn a_sample_claude_code_failed_on_keeps_what_its_calls_used() {
     use mirage_chat::EngineSubject;

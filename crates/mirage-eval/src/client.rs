@@ -25,13 +25,16 @@ pub struct ClientTurn {
     pub world: Arc<World>,
     /// Already checked against the client's levels for the model.
     pub reasoning: mirage_model::Reasoning,
+    /// The run's limit, for a client that takes one ([`JudgeEngine::limits_calls`]).
+    pub max_model_calls: u32,
 }
 
 #[derive(Debug)]
 pub struct ClientAnswer {
     /// A turn that failed keeps the messages it added before it failed.
     pub messages: Vec<ChatMessage>,
-    /// Ok: why it stopped, in Inspect's names (`stop`, `content_filter`, ...). Err: why it failed.
+    /// Ok: why it stopped, in Inspect's names (`stop`, `content_filter`, ...), or `max_model_calls` at the run's
+    /// limit. Err: why it failed.
     pub end: Result<Option<String>, String>,
     /// Kept in the sample's metadata under `client` (its session's id, `unlogged_fetches`).
     pub meta: Map<String, Value>,
