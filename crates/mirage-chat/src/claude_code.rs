@@ -199,7 +199,10 @@ pub fn check_model(model: &str) -> Option<String> {
     (!claudes).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
 }
 
-pub const VERDICT_ARGS: [&str; 11] = ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
+/// `--name`: an unnamed session costs one more call, to a smaller model, that names it; the verdict's own request
+/// is the same either way (checked on Claude Code 2.1.352).
+pub const VERDICT_ARGS: [&str; 13] =
+    ["-p", "--output-format", "json", "--system-prompt", "", "--tools", "", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence", "--name", "mirage-judge"];
 
 pub(crate) fn verdict_args(model: &str, level: Option<&str>) -> Vec<String> {
     let effort = level.into_iter().flat_map(|level| ["--effort".to_owned(), level.to_owned()]);

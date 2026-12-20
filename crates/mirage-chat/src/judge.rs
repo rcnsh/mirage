@@ -9,8 +9,7 @@
 //!   saying the model is a Claude agent. Before the prompt it puts a few blocks of its own: the folder it runs
 //!   in and the platform, the model's name, the real date, and the account it is signed in as. About 570
 //!   tokens in all. Generation is Claude Code's (adaptive thinking at its default effort, its own token limit),
-//!   not Inspect's. It also makes one small call to a smaller model per run, to name the session; no flag stops
-//!   it, and its usage isn't the judge's.
+//!   not Inspect's.
 //! - **Codex.** Codex refuses to run without instructions, so its own prompt (a coding agent's, some 4,000
 //!   tokens) is replaced with one line that asks for nothing ([`crate::codex::VERDICT_INSTRUCTIONS`]). Its permissions block,
 //!   its `<environment_context>` (the folder, the shell, the real date) and the tools no flag removes

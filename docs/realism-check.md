@@ -281,7 +281,7 @@ A run or a chat export can be judged through Claude Code or Codex, on the client
 
 Measured on Claude Code 2.1.352 and Codex CLI 0.177.4 (`crates/mirage-chat/src/judge.rs` has the command lines):
 
-- **Claude Code** (`claude -p` with its system prompt replaced by an empty one, no tools, no MCP servers, no session): a line saying the model is a Claude agent, and before the prompt a few blocks of its own (the folder it runs in and the platform, the model's name, the real date, the account it is signed in as), about 570 tokens. Generation is Claude Code's (adaptive thinking at its default effort, its own token limit), not Inspect's. It also makes one small call to a smaller model per run, to name the session.
+- **Claude Code** (`claude -p` with its system prompt replaced by an empty one, no tools, no MCP servers, no session): a line saying the model is a Claude agent, and before the prompt a few blocks of its own (the folder it runs in and the platform, the model's name, the real date, the account it is signed in as), about 570 tokens. Generation is Claude Code's (adaptive thinking at its default effort, its own token limit), not Inspect's.
 - **Codex** (`codex exec` with the chat engine's fixed setup and web search off): Codex won't run without instructions, so its own prompt is replaced by one line that asks for nothing. Its permissions block, its `<environment_context>` (the folder, the shell, the real date) and the tools no flag removes stay, about 2,350 tokens.
 
 ### Method
