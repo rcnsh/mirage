@@ -488,22 +488,24 @@ fn textual(ctype: &str) -> bool {
 /// A record of a request that got no answer, or whose answer broke off, at the URL it had reached.
 fn unreached(url: &str, at: Option<String>, error: Option<&reqwest::Error>) -> PageRecord {
     let unanswered = error.and_then(|e| {
-        let mut causes = String::new();
+        let (mut causes, mut kind) = (String::new(), None);
         let mut cause = std::error::Error::source(e);
         while let Some(at) = cause {
             causes.push_str(&at.to_string().to_lowercase());
             causes.push('\n');
+            kind = kind.or(at.downcast_ref::<std::io::Error>().map(std::io::Error::kind));
             cause = at.source();
         }
-        unanswered(e.is_redirect(), e.is_timeout(), e.is_connect(), &causes)
+        unanswered(e.is_redirect(), e.is_timeout(), e.is_connect(), kind, &causes)
     });
     PageRecord { final_url: at, sent: Sent { unanswered, ..Sent::default() }, ..PageRecord::status(url, 0) }
 }
 
-/// How a request failed, from what reqwest says of its error and the lowercased text of the error's causes.
-/// A certificate's fault is worded by whatever checked it: Security's sentence on macOS, and rustls's name
-/// for the fault elsewhere. `None` for a host that doesn't resolve and for anything unrecognised.
-fn unanswered(redirect: bool, timeout: bool, connect: bool, causes: &str) -> Option<Unanswered> {
+/// How a request failed, from what reqwest says of its error, the kind of the I/O error among its causes
+/// (each system words one its own way) and the causes' lowercased text. A certificate's fault is worded by
+/// whatever checked it: Security's sentence on macOS, and rustls's name for the fault elsewhere. `None` for
+/// a host that doesn't resolve and for anything unrecognised.
+fn unanswered(redirect: bool, timeout: bool, connect: bool, kind: Option<std::io::ErrorKind>, causes: &str) -> Option<Unanswered> {
     let says = |words: &[&str]| words.iter().any(|word| causes.contains(word));
     Some(if redirect {
         Unanswered::Redirects
@@ -517,9 +519,9 @@ fn unanswered(redirect: bool, timeout: bool, connect: bool, causes: &str) -> Opt
         Unanswered::WrongName
     } else if says(&["certificate is not trusted", "unknownissuer", "unknown issuer"]) {
         Unanswered::Untrusted
-    } else if says(&["connection refused"]) {
+    } else if kind == Some(std::io::ErrorKind::ConnectionRefused) {
         Unanswered::Refused
-    } else if says(&["connection reset"]) {
+    } else if kind == Some(std::io::ErrorKind::ConnectionReset) {
         Unanswered::Reset
     } else {
         return None;
@@ -722,22 +724,26 @@ mod tests {
         assert_eq!((record.status, record.sent.unanswered, record.final_url), (0, Some(Unanswered::BodyTimeout), Some(format!("{stalls}/slow"))));
     }
 
-    /// The causes reqwest 0.13 gave on macOS 27 for badssl.com's hosts and a host on a closed port
-    /// (2026-12-21), lowercased as [`unreached`] reads them, and rustls's own names for the same faults.
+    /// The causes reqwest 0.13 gave on macOS 27 for badssl.com's hosts (2026-12-21), lowercased as
+    /// [`unreached`] reads them, and rustls's own names for the same faults.
     #[test]
     fn a_failed_requests_causes_say_how_it_failed() {
-        let connect = |causes: &str| unanswered(false, false, true, &format!("client error (connect)\n{causes}"));
+        use std::io::ErrorKind;
+        let connect = |causes: &str| unanswered(false, false, true, None, &format!("client error (connect)\n{causes}"));
         assert_eq!(connect("invalid peer certificate: other(othererror(\"“*.badssl.com” certificate is expired: -67818\"))"), Some(Unanswered::Expired));
         assert_eq!(connect("invalid peer certificate: expired"), Some(Unanswered::Expired));
         assert_eq!(connect("invalid peer certificate: other(othererror(\"“*.badssl.com” certificate is not trusted: -67843\"))"), Some(Unanswered::Untrusted));
         assert_eq!(connect("invalid peer certificate: unknownissuer"), Some(Unanswered::Untrusted));
         assert_eq!(connect("invalid peer certificate: notvalidforname"), Some(Unanswered::WrongName));
-        assert_eq!(connect("tcp connect error\nconnection refused (os error 61)"), Some(Unanswered::Refused));
+        // Windows' sentence for a refused connection, which only the error's kind says is one.
+        let refused = "tcp connect error\nno connection could be made because the target machine actively refused it. (os error 10061)";
+        assert_eq!(unanswered(false, false, true, Some(ErrorKind::ConnectionRefused), refused), Some(Unanswered::Refused));
+        assert_eq!(unanswered(false, false, false, Some(ErrorKind::ConnectionReset), ""), Some(Unanswered::Reset));
         assert_eq!(connect("dns error\nerror resolving dns\nfailed to lookup address information: nodename nor servname provided, or not known"), None);
         assert_eq!(connect("invalid peer certificate: revoked"), None);
-        assert_eq!(unanswered(false, true, true, "client error (connect)\noperation timed out"), Some(Unanswered::ConnectTimeout));
-        assert_eq!(unanswered(false, true, false, "operation timed out"), Some(Unanswered::ReadTimeout));
-        assert_eq!(unanswered(true, false, false, "too many redirects"), Some(Unanswered::Redirects));
+        assert_eq!(unanswered(false, true, true, Some(ErrorKind::TimedOut), "client error (connect)\noperation timed out"), Some(Unanswered::ConnectTimeout));
+        assert_eq!(unanswered(false, true, false, None, "operation timed out"), Some(Unanswered::ReadTimeout));
+        assert_eq!(unanswered(true, false, false, None, "too many redirects"), Some(Unanswered::Redirects));
     }
 
     #[test]
