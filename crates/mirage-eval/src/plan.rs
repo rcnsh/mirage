@@ -229,9 +229,10 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     };
     // Every model's level and the judge's are checked before any run starts, so a plan never stops part-way on one.
     let mut resolved = std::collections::HashMap::new();
+    let mut judge = None;
     for model in &plan.models {
         let options = plan.options(Path::new(""), model, "");
-        match crate::task::resolve_levels(&options, &deps).await {
+        match crate::task::resolve_with(&options, &deps, &mut judge).await {
             Ok(levels) => {
                 resolved.insert(model.clone(), levels);
             }
@@ -255,6 +256,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             }
         }
     }
+    judge.iter().flat_map(|judge: &crate::probe::JudgeSetup| judge.notes()).for_each(|note| on_line(note.clone()));
     let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {

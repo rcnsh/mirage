@@ -3000,6 +3000,30 @@ fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
     assert!(mirage_app::ui::reasoning::check(rows[0].slug(), &"none".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "none is GPT's alone");
 }
 
+/// A judge on an endpoint whose id names its maker's model is offered the levels a run's probe gives it, though
+/// the endpoint lists none.
+#[test]
+fn the_run_sheet_offers_an_endpoints_judge_its_makers_levels() {
+    use mirage_app::screens::settings::EndpointState;
+    let named = |model: &str| {
+        scene_with("run-sheet", (1280.0, 1800.0), |s| {
+            let endpoint = EndpointState { host: "gw.example".into(), label: None, url: "https://gw.example".into(), apis: vec!["messages", "responses"], saved: vec![], in_use: None, unclear: None };
+            s.settings.keys.endpoints = vec![endpoint];
+            s.run_sheet.judge.name(&mirage_eval::Routed::api(model), "low".parse().unwrap());
+        })
+    };
+    let rt = named("gw.example/anthropic/claude-sonnet-5.5");
+    let levels = rt.state.run_sheet.judge.levels(&rt.state).expect("its maker's table");
+    assert!(levels.levels.iter().any(|l| l == "low") && levels.default.as_deref() == Some("high"), "{levels:?}");
+    let err = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap_err();
+    assert!(err.contains("no endpoint for gw.example is in the keys file"), "its level is taken, and the scene's home has no keys file: {err}");
+
+    let rt = named("gw.example/zai/glm-5.3");
+    assert_eq!(rt.state.run_sheet.judge.levels(&rt.state), None, "a model whose id names no maker has only what its endpoint lists");
+    let err = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap_err();
+    assert!(err.starts_with("the judge: mirage doesn't know"), "{err}");
+}
+
 /// The composer's level goes with the next turn, and a chat picked afresh starts at default.
 #[test]
 fn the_composer_picks_the_next_turns_level_from_the_models_own() {

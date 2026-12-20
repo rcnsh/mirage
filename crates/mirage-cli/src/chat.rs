@@ -393,6 +393,7 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: 
     let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level(), key });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
+    exported.notes.iter().for_each(|note| eprintln!("{note}"));
     for sample in exported.log.samples.iter().flatten() {
         let meta = |k: &str| sample.metadata.get(k).and_then(Value::as_str).map(str::to_owned);
         let marks: Vec<String> = match sample.scores.as_ref().and_then(|s| s.get("mirage_judge")).map(|s| &s.value) {

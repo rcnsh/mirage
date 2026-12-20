@@ -34,9 +34,10 @@ pub fn generation(model: &str, level: Option<&str>) -> Value {
     Request::for_model(model).with_reasoning(level).generation()
 }
 
-/// Null for a judge that runs through a client, which generates with its own settings.
-pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str, level: Option<&str>) -> Value {
-    if judge.origin.is_client() { Value::Null } else { generation(model, level) }
+/// Null for a judge that runs through a client, which generates with its own settings. `route` is the endpoint
+/// route whose maker's settings its requests carry, where a run settled one.
+pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str, level: Option<&str>, route: Option<&mirage_model::Route>) -> Value {
+    if judge.origin.is_client() { Value::Null } else { crate::judge::request(model, route, level).generation() }
 }
 
 pub const REASONING: &str = "reasoning";
@@ -69,6 +70,8 @@ pub const PROFILE: &str = "profile";
 pub const TOOLS: &str = "tools";
 /// An endpoint model's route as a run read it ([`crate::probe::Probed::provenance`]).
 pub const ROUTE: &str = "route";
+/// A judge's, where it is on an endpoint whose route is its maker's ([`crate::probe::JudgeRoute::provenance`]).
+pub const JUDGE_ROUTE: &str = "judge_route";
 
 /// What a run settled before its first call: the client answering, if one is, its tools' profile and its levels.
 pub(crate) struct Setup<'a> {
@@ -96,9 +99,9 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("judge".to_owned(), serde_json::to_value(&judge).unwrap_or(Value::Null)),
         ("engine".to_owned(), Value::from(engine)),
         ("generation".to_owned(), generation),
-        ("judge_generation".to_owned(), judge_generation(&judge, &options.judge, options.judge_level.level())),
+        ("judge_generation".to_owned(), judge_generation(&judge, &options.judge, options.judge_level.level(), levels.judge.speaking())),
         (REASONING.to_owned(), level_provenance(&options.reasoning, levels.subject.as_deref())),
-        (JUDGE_REASONING_LEVEL.to_owned(), level_provenance(&options.judge_level, levels.judge.as_deref())),
+        (JUDGE_REASONING_LEVEL.to_owned(), level_provenance(&options.judge_level, levels.judge.level.as_deref())),
         (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
         ("max_model_calls".to_owned(), max_model_calls),
         ("scorer".to_owned(), scorer_provenance()),
@@ -108,6 +111,9 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
     out.extend(tools_provenance(profile));
     if let Some(probed) = &levels.probed {
         out.insert(ROUTE.to_owned(), probed.provenance());
+    }
+    if let Some(settled) = &levels.judge.route {
+        out.insert(JUDGE_ROUTE.to_owned(), settled.provenance());
     }
     for (k, v) in &deps.provenance {
         out.entry(k.clone()).or_insert_with(|| v.clone());

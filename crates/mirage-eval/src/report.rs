@@ -123,6 +123,8 @@ struct Measure {
     /// is another measurement.
     api: Option<String>,
     judge_api: Option<String>,
+    /// Whether an endpoint's judge was sent its maker's settings: the same model without them is another judge.
+    judge_makers: bool,
     /// The web tools: another profile, or another version of the tools one clones, is another measurement.
     profile: Option<Profile>,
     tools: Option<String>,
@@ -164,6 +166,7 @@ impl Measure {
             engine: JudgeEngine::subject_of_log(log),
             api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("subject")).and_then(|s| s.get("api"))),
             judge_api: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("judge")).and_then(|s| s.get("api"))),
+            judge_makers: crate::logs::judge_makers(log),
             profile: crate::logs::profile(log),
             tools: crate::logs::tools_version(log),
             level: crate::logs::level(log, false),
@@ -210,6 +213,9 @@ impl Measure {
         }
         if others.iter().any(|o| o.judge_api != self.judge_api) {
             parts.push(format!("judged over the {} API", self.judge_api.as_deref().unwrap_or("provider's")));
+        }
+        if others.iter().any(|o| o.judge_makers != self.judge_makers) {
+            parts.push(if self.judge_makers { "judge sent its maker's settings" } else { "judge sent the plain request" }.to_owned());
         }
         if others.iter().any(|o| (&o.judge, o.judge_engine) != (&self.judge, self.judge_engine)) {
             let clash = |j: &str| others.iter().any(|o| o.judge.as_deref().is_some_and(|o| o != j && short(o) == short(j)));

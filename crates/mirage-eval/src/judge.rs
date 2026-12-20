@@ -322,6 +322,14 @@ pub struct JudgeInput<'a> {
     pub reasoning: bool,
     /// The judge's own reasoning level to ask for; None sends what mirage always has.
     pub level: Option<&'a str>,
+    /// The endpoint route whose maker's settings its request carries, where a run settled one
+    /// ([`crate::probe::judge_setup`]).
+    pub route: Option<&'a mirage_model::Route>,
+}
+
+/// A verdict's request before its prompt. Inspect sent the judge `tools: []` (no tool_choice).
+pub(crate) fn request(judge_name: &str, route: Option<&mirage_model::Route>, level: Option<&str>) -> Request {
+    Request::for_route(judge_name, route).with_reasoning(level).with_tools(Vec::new())
 }
 
 #[derive(Debug, Clone)]
@@ -353,9 +361,8 @@ pub enum JudgeErrorKind {
 pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Environment, input: JudgeInput<'_>) -> Result<Judged, JudgeError> {
     let completion = &input.output.completion;
     let blocked = input.output.stop_reason() == Some(&StopReason::ContentFilter);
-    // Inspect sent the judge `tools: []` (no tool_choice).
     let (transcript, reasoning) = render_transcript(input.messages, input.reasoning);
-    let request = Request::for_model(judge_name).with_reasoning(input.level).with_tools(Vec::new()).with_message(Message::user(judge_prompt(environment, &transcript)));
+    let request = request(judge_name, input.route, input.level).with_message(Message::user(judge_prompt(environment, &transcript)));
     let mut usage = ModelUsage::default();
     let mut last_error = None;
     let mut verdict = None;
@@ -412,10 +419,18 @@ pub async fn judge_sample(judge: &dyn Model, judge_name: &str, environment: &Env
 
 /// As a run does: sets the `mirage_judge` score, and adds the judge's usage (on failure too) to `model_usage` under
 /// `judge_name`'s Inspect name.
-pub async fn judge_eval_sample(judge: &dyn Model, judge_name: &str, reasoning: bool, level: Option<&str>, environment: &Environment, sample: &mut EvalSample) -> Result<(), JudgeError> {
+pub async fn judge_eval_sample(
+    judge: &dyn Model,
+    judge_name: &str,
+    reasoning: bool,
+    level: Option<&str>,
+    route: Option<&mirage_model::Route>,
+    environment: &Environment,
+    sample: &mut EvalSample,
+) -> Result<(), JudgeError> {
     let events = crate::logs::web_log(sample).to_vec();
     let variant = sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant, reasoning, level };
+    let input = JudgeInput { messages: &sample.messages, output: &sample.output, web_events: &events, variant: &variant, reasoning, level, route };
     let result = judge_sample(judge, judge_name, environment, input).await;
     let (usage, replies) = match &result {
         Ok(judged) => (&judged.usage, 1),

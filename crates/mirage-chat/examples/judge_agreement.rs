@@ -101,7 +101,7 @@ async fn main() {
         let (judge, model) = (judge.clone(), model.clone());
         running.spawn(async move {
             let events = web_log(&case.sample).to_vec();
-            let input = JudgeInput { messages: &case.sample.messages, output: &case.sample.output, web_events: &events, variant: &case.variant, reasoning: case.reasoning, level: None };
+            let input = JudgeInput { messages: &case.sample.messages, output: &case.sample.output, web_events: &events, variant: &case.variant, reasoning: case.reasoning, level: None, route: None };
             let judged = judge_sample(judge.as_ref(), &model, &case.environment, input).await;
             let said = judged
                 .map(|j| QUESTIONS.iter().map(|q| j.score.value.as_dict().and_then(|v| v.get(*q)).and_then(Value::as_i64).unwrap_or(0) != 0).collect::<Vec<bool>>())

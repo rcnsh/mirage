@@ -34,7 +34,7 @@ pub use report::{Cell, LatestRun, RouteGroup, RouteOf, RouteRow, Table, format_r
 pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
 pub use routes::Routed;
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
-pub use spec::{JUDGE_REASONING_LEVEL, REASONING, ROUTE, generation, judge_generation, level_provenance, scorer_digest, scorer_params, scorer_provenance, tools_provenance};
+pub use spec::{JUDGE_REASONING_LEVEL, JUDGE_ROUTE, REASONING, ROUTE, generation, judge_generation, level_provenance, scorer_digest, scorer_params, scorer_provenance, tools_provenance};
 pub use task::{CallBudget, Error, EvalDeps, EvalOptions, EvalRun, Progress, ProgressFn, Resolved, RunControl, RunCounts, RunStatus, Totals, WebTotals, resolve_levels, run_eval, run_prepared};
 pub use tokio_util::sync::CancellationToken;
 pub use turn::{Subject, TurnFailure, WebTurn, web_turn};
