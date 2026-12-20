@@ -3,7 +3,8 @@
 //! - A WebSocket upgrade gets 426 with an empty body; Codex then uses HTTP POST for the session.
 //! - A zstd body (Codex under a ChatGPT sign-in) is decoded to be read and forwarded as it came.
 //! - `POST …/responses` is kept as its conversation's latest request (the `session-id` header);
-//!   a side call (`x-openai-subagent`) is counted and never replaces it.
+//!   a side call (`x-openai-subagent`) is counted and never replaces it. A lent connection's main calls are
+//!   counted against its holder's limit, and one past it is held, then refused ([`Lease::limit_calls`]).
 //! - `POST …/alpha/search` is Codex's `web.run`; its body's `id` is the session.
 //! - Everything else under `/openai/` passes through, and the gateway's own errors are in OpenAI's shape.
 
@@ -19,6 +20,10 @@ use serde_json::{Value, json};
 use crate::clientenv::OPENAI_BASE_PATH;
 use crate::gateway::{Api, Gateway, Who, codex_side_call};
 use crate::server::{error, error_body, forward, json_response, read_body};
+
+/// How long a call past its lent connection's limit waits for the holder to end the client, before it is
+/// refused instead.
+const HELD: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The most a compressed body may decode to: more than any request, and short of what a small
 /// body made to expand could otherwise take.
@@ -106,7 +111,8 @@ async fn responses(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {
         Err(why) => return unread(gw, parts, raw, &why).await,
     };
     let who = Api::OpenAi.who(&parts.headers, Some(&body));
-    note(gw, &who, parts, &body, !codex_side_call(&parts.headers)).await;
+    let main = !codex_side_call(&parts.headers);
+    note(gw, &who, parts, &body, main).await;
     if gw.rule_for(&who).is_some()
         && let Some(kind) = hosted_web_search(&body)
     {
@@ -118,7 +124,16 @@ async fn responses(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {
         refusal["error"]["code"] = json!("hosted_web_search_not_served");
         return json_response(400, &refusal);
     }
-    forward(gw, Api::OpenAi, parts, raw, None).await
+    if main && !gw.admits_call(&who) {
+        // The holder ends the client on hearing of the call; one still running is refused, never passed on.
+        tokio::time::sleep(HELD).await;
+        return error(Api::OpenAi, 429, "The request limit for this session was reached.");
+    }
+    let answer = forward(gw, Api::OpenAi, parts, raw, None).await;
+    if main && !answer.status().is_success() {
+        gw.uncount_call(&who);
+    }
+    answer
 }
 
 async fn search(gw: &Arc<Gateway>, parts: &Parts, raw: Bytes) -> Response {

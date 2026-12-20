@@ -118,6 +118,9 @@ impl Setup {
     }
 }
 
+/// How long a stopped client's output is still read for.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub(crate) struct Run<'a> {
     pub name: &'a str,
     pub given: &'a str,
@@ -126,11 +129,15 @@ pub(crate) struct Run<'a> {
     pub workdir: &'a Path,
     pub env: &'a HashMap<String, String>,
     pub prompt: String,
+    /// Ends the client, with everything it started, when it completes: a limit only mirage can hold it to.
+    pub stop: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>>,
 }
 
 pub(crate) struct Exit {
     pub status: ExitStatus,
     pub detail: String,
+    /// Ended by [`Run::stop`], so its status and output say nothing of the turn.
+    pub stopped: bool,
 }
 
 impl Exit {
@@ -155,22 +162,56 @@ pub(crate) async fn run(client: Run<'_>, mut event: impl FnMut(&Map<String, Valu
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     });
-    let errors = tokio::spawn(async move {
+    let mut errors = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = stderr.read_to_end(&mut buf).await;
         buf
     });
+    // Read apart from the loop below, which can then leave a line half read to hear the stop.
+    let (read, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        let mut stdout = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            let more = match stdout.read_until(b'\n', &mut line).await {
+                Ok(0) => false,
+                Ok(_) => read.send(Ok(line)).is_ok(),
+                Err(e) => {
+                    let _ = read.send(Err(e));
+                    false
+                }
+            };
+            if !more {
+                return;
+            }
+        }
+    });
 
     let mut other: Vec<String> = Vec::new();
-    let mut stdout = BufReader::new(stdout);
-    let mut line = Vec::new();
+    let mut stop = client.stop.unwrap_or_else(|| Box::pin(std::future::pending()));
+    let mut group = Some(group);
+    let mut stopped: Option<tokio::time::Instant> = None;
     loop {
-        line.clear();
-        match stdout.read_until(b'\n', &mut line).await {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return Err(format!("reading {name}'s output: {e}")),
-        }
+        let line = match stopped {
+            None => tokio::select! {
+                biased;
+                line = lines.recv() => line,
+                () = &mut stop => {
+                    // What the client printed before this is still the turn's, so its output is read to its
+                    // end; a process that outlived the group may hold the pipes, so only for `DRAIN`.
+                    drop(group.take());
+                    stopped = Some(tokio::time::Instant::now() + DRAIN);
+                    continue;
+                }
+            },
+            Some(until) => tokio::time::timeout_at(until, lines.recv()).await.ok().flatten(),
+        };
+        let line = match line {
+            None => break,
+            Some(Ok(line)) => line,
+            Some(Err(_)) if stopped.is_some() => break,
+            Some(Err(e)) => return Err(format!("reading {name}'s output: {e}")),
+        };
         if line.trim_ascii().is_empty() {
             continue;
         }
@@ -186,9 +227,19 @@ pub(crate) async fn run(client: Run<'_>, mut event: impl FnMut(&Map<String, Valu
     // lease does, since a process still on the connection would then be forwarded untested.
     drop(group);
     writer.abort();
-    let err = tail(&String::from_utf8_lossy(&errors.await.unwrap_or_default()), STDERR_KEEP);
+    reader.abort();
+    let errors = match stopped {
+        None => errors.await.unwrap_or_default(),
+        Some(until) => {
+            let read = tokio::time::timeout_at(until, &mut errors).await;
+            errors.abort();
+            read.ok().and_then(Result::ok).unwrap_or_default()
+        }
+    };
+    let err = tail(&String::from_utf8_lossy(&errors), STDERR_KEEP);
     let detail = [err, tail(&other.join("\n"), STDERR_KEEP)].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "no output".into());
-    Ok(Exit { status, detail })
+    let stopped = stopped.is_some();
+    Ok(Exit { status, detail, stopped })
 }
 
 pub(crate) struct Ask<'a> {
@@ -282,5 +333,43 @@ pub(crate) async fn settle(lease: &Lease, meta: &mut Map<String, Value>) {
     if unlogged > 0 {
         tracing::warn!("{unlogged} real pages were still being recorded when the turn ended; its web log lacks them");
         meta.insert("unlogged_fetches".to_owned(), Value::from(unlogged));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// A client can print a line and make the call past its limit at once, and a process forked as its group
+    /// is killed can outlive it holding its pipes (here one that left the group).
+    #[tokio::test]
+    async fn a_stopped_client_keeps_what_it_printed_and_ends_without_what_outlived_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("called");
+        let outlives = "perl -e 'use POSIX; POSIX::setsid(); sleep 20' &";
+        let script = format!("echo '{{\"n\":1}}'; echo '{{\"n\":2}}'; {outlives} echo '{{\"n\":3}}'; touch '{}'; sleep 30", marker.display());
+        let args = ["-c".to_owned(), script];
+        let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let stop = async {
+            while !marker.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let client = Run { name: "sh", given: "sh", program: Path::new("/bin/sh"), args: &args, workdir: dir.path(), env: &env, prompt: String::new(), stop: Some(Box::pin(stop)) };
+        let (mut seen, started) = (Vec::new(), Instant::now());
+        let exit = run(client, |event| {
+            // Slow on the first line, so the rest are still unread when the stop is heard.
+            if seen.is_empty() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            seen.push(event["n"].as_i64().unwrap());
+        })
+        .await
+        .unwrap();
+        assert!(exit.stopped);
+        assert_eq!(seen, [1, 2, 3], "every line printed before the stop");
+        assert!(started.elapsed() < Duration::from_secs(10), "the turn waited {:?} on a process that outlived the group", started.elapsed());
     }
 }

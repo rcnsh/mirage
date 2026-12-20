@@ -534,7 +534,9 @@ impl Engine for CodexEngine {
 
         let model = resolve(&ctx.model).map_or_else(|_| ctx.model.clone(), |(_, id)| id);
         let mut reader = EventReader::new(on_message, &model);
-        let client = Run { name: PROGRAM, given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt };
+        // Codex takes no limit on its model calls, so the gateway counts them and the turn ends at one more.
+        let stop = ctx.max_model_calls.map(|calls| Box::pin(lease.limit_calls(calls)) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>);
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt, stop };
         let exit = harness::run(client, |event| {
             // What the gateway answered since the last event: a search's event comes after its answer.
             reader.answered(lease.take_searches());
@@ -542,10 +544,21 @@ impl Engine for CodexEngine {
         })
         .await
         .map_err(error)?;
+        if exit.stopped {
+            // What Codex had said is the turn so far; its exit and any notice are of being ended.
+            reader.stop_reason = Some(mirage_model::LoopEnd::MaxModelCalls.stop_reason().to_owned());
+        }
         reader.finish();
         let mut meta = Map::new();
         harness::settle(&lease, &mut meta).await;
         crate::engines::keep_browser(&mut meta, &lease.browser().await);
+        if exit.stopped {
+            meta.insert("mirage_session".to_owned(), Value::from(session));
+            if let Some(codex_session) = reader.session.clone() {
+                meta.insert(SESSION_KEY.to_owned(), Value::from(codex_session));
+            }
+            return Ok(Turn { messages: reader.messages, stop_reason: reader.stop_reason, meta, usage: IndexMap::new() });
+        }
         // What `codex exec fork` says of a session its home doesn't hold, in an event or as it exits.
         let no_session = |words: &str| words.contains("no rollout found for thread id");
         if reader.error.as_deref().is_some_and(no_session) || (!exit.status.success() && no_session(&exit.detail)) {

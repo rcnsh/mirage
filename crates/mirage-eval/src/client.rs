@@ -25,7 +25,7 @@ pub struct ClientTurn {
     pub world: Arc<World>,
     /// Already checked against the client's levels for the model.
     pub reasoning: mirage_model::Reasoning,
-    /// The run's limit, for a client that takes one ([`JudgeEngine::limits_calls`]).
+    /// The run's limit: Claude Code takes it as `--max-turns`, and the gateway holds Codex to it.
     pub max_model_calls: u32,
 }
 
