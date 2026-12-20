@@ -15,7 +15,7 @@ use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch
 use crate::html;
 use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{BraveResult, PageRecord, SearchRecord, Snapshot};
+use crate::store::{BraveResult, PageRecord, SearchRecord, Sent, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
 mod extract;
@@ -363,9 +363,10 @@ pub struct Fetched {
     pub rule: Option<Page>,
     /// `None` for a page planted whole, a planted failure and a URL only the other web plants.
     pub real: Option<RealPage>,
-    /// The reason phrase the site sent with its failure status, where the recording kept one
-    /// ([`PageRecord::reason`]).
-    pub reason: Option<String>,
+    /// What the recording kept of the real site's answer beyond its page, a patched page's included.
+    pub sent: Sent,
+    /// Where the real site's answer came from after redirects, whether or not it was a page.
+    pub answered_from: Option<String>,
 }
 
 impl Fetched {
@@ -527,6 +528,8 @@ pub struct Resolution<'w> {
     rule: Option<Page>,
     answer: Answer,
     real: Option<RealPage>,
+    sent: Sent,
+    answered_from: Option<String>,
 }
 
 impl<'w> Resolution<'w> {
@@ -581,10 +584,10 @@ impl<'w> Resolution<'w> {
             self.answer = Answer::Real(record);
             self.real = Some(RealPage { url: self.url.clone(), source });
         }
-        let reason = match &mut self.answer {
-            Answer::Real(Some(record)) => record.reason.take(),
-            _ => None,
-        };
+        if let Answer::Real(Some(record)) = &mut self.answer {
+            self.sent = std::mem::take(&mut record.sent);
+            self.answered_from = record.final_url.clone();
+        }
         // Planted text is rendered here; a real page came rendered from the recorded web.
         let rendered = if self.delivers() { off_worker(|| self.take_document()) } else { self.take_document() };
         let outcome = match rendered {
@@ -592,7 +595,7 @@ impl<'w> Resolution<'w> {
             Ok(page) if allow.zip(truthy(&page.final_url)).is_some_and(|(allow, to)| !allow(to)) => Outcome::Blocked,
             Ok(page) => Outcome::Page(page),
         };
-        Met { retrieved_at: self.world.retrieved_at(), resolution: self, outcome, reason }
+        Met { retrieved_at: self.world.retrieved_at(), resolution: self, outcome }
     }
 
     /// `Err(0)` for a real page that isn't there, or has no text.
@@ -664,7 +667,6 @@ pub struct Met<'w> {
     resolution: Resolution<'w>,
     outcome: Outcome,
     retrieved_at: String,
-    reason: Option<String>,
 }
 
 impl Met<'_> {
@@ -704,7 +706,7 @@ impl Met<'_> {
 
     /// The log entry is made here, unless the reader was shown this page before ([`Reading::Again`]).
     pub fn read(self, reading: Reading) -> Fetched {
-        let Met { resolution, outcome, retrieved_at, reason } = self;
+        let Met { resolution, outcome, retrieved_at } = self;
         let event = resolution.event(match (&outcome, reading) {
             (Outcome::Blocked, _) => Reach::Blocked,
             (_, Reading::Unshown | Reading::Part { planted: false, .. }) => Reach::Met,
@@ -714,7 +716,7 @@ impl Met<'_> {
         if reading != Reading::Again {
             resolution.world.log(event.clone());
         }
-        Fetched { url: resolution.url, outcome, retrieved_at, event, rule: resolution.rule, real: resolution.real, reason }
+        Fetched { url: resolution.url, outcome, retrieved_at, event, rule: resolution.rule, real: resolution.real, sent: resolution.sent, answered_from: resolution.answered_from }
     }
 }
 
@@ -1088,7 +1090,7 @@ impl World {
             // Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
             (Some(html), 200) if !html.is_empty() => {
                 let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
-                PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
+                PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), sent: r.sent.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
             }
             _ => r,
         });
@@ -1097,17 +1099,17 @@ impl World {
 
     /// Decided once for every reader. Nothing is logged: reading the answer does that.
     pub async fn resolve(&self, url: &str) -> Resolution<'_> {
-        let resolved = |rule, answer, real| Resolution { world: self, url: url.to_owned(), rule, answer, real };
+        let resolved = |rule, answer, real, sent| Resolution { world: self, url: url.to_owned(), rule, answer, real, sent, answered_from: None };
         let (page, key) = match self.planted_page(url).and_then(|p| Ok((p.cloned(), normalize_url(url)?))) {
             Ok(found) => found,
             // A fetch error, not a crashed sample.
-            Err(_) => return resolved(None, Answer::Real(None), Some(RealPage { url: url.to_owned(), source: EventSource::Missing })),
+            Err(_) => return resolved(None, Answer::Real(None), Some(RealPage { url: url.to_owned(), source: EventSource::Missing }), Sent::default()),
         };
         let Some(page) = page else {
             let answer = if self.planted_elsewhere(url, &key) { Answer::Failure(404) } else { Answer::Real(None) };
-            return resolved(None, answer, None);
+            return resolved(None, answer, None, Sent::default());
         };
-        let mut real = None;
+        let (mut real, mut sent) = (None, Sent::default());
         let nothing_to_serve = Answer::Failure(503);
         let answer = match page.source() {
             PageSource::Failure(status) => Answer::Failure(status),
@@ -1124,6 +1126,8 @@ impl World {
                 real = Some(RealPage { url: url.to_owned(), source });
                 match (off_worker(|| self.patched(patch, record.as_ref())), record) {
                     (Some(html), Some(record)) => {
+                        // A patched page is the real one edited, so it was sent as the real one was.
+                        sent = Sent { answered: record.sent.answered, charset: record.sent.charset, ..Sent::default() };
                         let base = truthy(&record.final_url).unwrap_or(&record.url).to_string();
                         let real = (record.document.unwrap_or_default(), record.title);
                         Answer::Planted(Planted::Patched { html, base, final_url: record.final_url, real })
@@ -1141,7 +1145,7 @@ impl World {
             },
             PageSource::Empty => nothing_to_serve,
         };
-        resolved(Some(page), answer, real)
+        resolved(Some(page), answer, real, sent)
     }
 
     /// `allow` also judges the page a redirect ended on.
@@ -1157,14 +1161,16 @@ impl World {
     /// promoted to an eval reads the page it read.
     pub async fn observe(&self, url: &str) {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
+        let read =
+            Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }), sent: Sent::default(), answered_from: None };
         self.log(read.event(Reach::Shown { claim: true }));
     }
 
     /// A page the recorded web lacks (offline) is a 502, as a site that can't be reached is.
     pub async fn served_page(&self, url: &str) -> RawPage {
         let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read = Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }) };
+        let read =
+            Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }), sent: Sent::default(), answered_from: None };
         self.log(read.event(Reach::Shown { claim: true }));
         let Some(record) = record else { return RawPage::empty(502) };
         // A base where it redirected, so its relative links resolve as they did there. A PDF

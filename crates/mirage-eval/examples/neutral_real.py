@@ -62,7 +62,7 @@ def recorded_page(url, *, timeout):  # noqa: ARG001
     response.status_code = page["status"]
     response.reason = page.get("reason") or http.client.responses.get(page["status"], "")
     response._content = page["body"].encode("utf-8")  # noqa: SLF001
-    response.encoding = "utf-8"
+    response.encoding = page["encoding"]
     response.url = requests.Request("GET", page.get("final_url") or url).prepare().url
     # As the function this stands in for ends.
     response.raise_for_status()
@@ -91,7 +91,7 @@ def first_difference(a, b):
 
 
 rows = [json.loads(line) for line in open(pairs_path, encoding="utf-8")]
-summary = {"fetch": [0, 0], "text": [0, 0], "failure": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
+summary = {"fetch": [0, 0], "text": [0, 0], "unread": [0, 0], "failure": [0, 0], "search": [0, 0], "live": [0, 0], "live_differences": []}
 live_get = requests.get
 with open(diffs_path, "w", encoding="utf-8") as diffs:
 
