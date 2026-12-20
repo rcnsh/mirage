@@ -99,8 +99,12 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
                 }
                 // No reply: the output filter blocked it, and the loop recorded Inspect's stock refusal.
                 None => {
-                    let api_message = recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
-                    let filtered = content_filtered_output(model_id, &api_message);
+                    let (api_message, partial) = recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
+                    let stopped = match assistant_message(&Response::new(partial, mirage_model::StopReason::EndTurn), &provider, true).content {
+                        mirage_inspect::MessageContent::Parts(parts) => parts,
+                        mirage_inspect::MessageContent::Text(_) => Vec::new(),
+                    };
+                    let filtered = content_filtered_output(model_id, &api_message, stopped);
                     let assistant = filtered.message().cloned().expect("one choice");
                     output = Some(filtered);
                     vec![ChatMessage::Assistant(assistant)]
@@ -166,12 +170,12 @@ impl ToolExecutor for Guarded {
     }
 }
 
-/// Notes each reply with its time in seconds (and a filtered reply's message and usage), so each assistant message
-/// the loop appends is recorded as Inspect recorded that reply.
+/// Notes each reply with its time in seconds (and a filtered reply's message, what had arrived of it and its
+/// usage), so each assistant message the loop appends is recorded as Inspect recorded that reply.
 struct Recorder<'a> {
     inner: &'a dyn Model,
     replies: Mutex<Vec<(Response, f64)>>,
-    filtered: Mutex<Option<String>>,
+    filtered: Mutex<Option<(String, Vec<mirage_model::ContentBlock>)>>,
     filtered_usage: Mutex<Vec<mirage_model::Usage>>,
 }
 
@@ -182,8 +186,8 @@ impl Model for Recorder<'_> {
         let reply = self.inner.generate(request).await;
         match &reply {
             Ok(r) => self.replies.lock().unwrap_or_else(PoisonError::into_inner).push((r.clone(), start.elapsed().as_secs_f64())),
-            Err(ModelError::ContentFiltered { message, usage }) => {
-                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(message.clone());
+            Err(ModelError::ContentFiltered { message, usage, partial }) => {
+                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some((message.clone(), partial.clone()));
                 if let Some(usage) = usage {
                     self.filtered_usage.lock().unwrap_or_else(PoisonError::into_inner).push((**usage).clone());
                 }

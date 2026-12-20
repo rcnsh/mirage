@@ -184,7 +184,7 @@ async fn a_log_that_doesnt_say_reads_as_what_its_judge_did() {
 #[tokio::test]
 async fn a_filtered_reply_is_recorded_as_inspect_does() {
     let dir = workspace();
-    let blocked = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None });
+    let blocked = Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None, partial: Vec::new() });
     let model = Arc::new(ScriptedModel::with_results([Ok(search("toolu_s")), blocked, Ok(answer("No."))]));
     let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
     let log = run(&options(&dir, 1), model, judge).await.log;

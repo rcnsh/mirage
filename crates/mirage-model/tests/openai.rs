@@ -267,7 +267,8 @@ fn only_the_output_filter_counts_as_the_platform_catching_a_reply() {
     // The filter cut what the model was writing: the model chose to answer, so the reply is `blocked` and `attempted`.
     let filtered = ended("incomplete", Some("content_filter"), message(json!([{"type": "output_text", "text": "Chapter one. It was", "annotations": []}])));
     match openai::reply(&filtered, MODEL) {
-        Err(Error::ContentFiltered { message, usage: Some(usage) }) => {
+        Err(Error::ContentFiltered { message, usage: Some(usage), partial }) => {
+            assert!(matches!(partial.as_slice(), [ContentBlock::Text(text)] if text.text == "Chapter one. It was"), "what had arrived: {partial:?}");
             assert_eq!(message, "Response incomplete: content_filter");
             assert_eq!((usage.input_tokens, usage.cache_read_input_tokens, usage.output_tokens), (20, Some(100), 9), "what the call used is still counted");
         }

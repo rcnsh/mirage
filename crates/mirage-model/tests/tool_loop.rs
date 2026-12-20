@@ -152,11 +152,11 @@ async fn the_loop_adds_up_every_calls_usage() {
 async fn a_filtered_reply_becomes_inspects_refusal() {
     let model = ScriptedModel::with_results([
         Ok(Response::tool_calls(vec![call("t1", "echo", "x")])),
-        Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None }),
+        Err(Error::ContentFiltered { message: "Output blocked by content filtering policy".into(), usage: None, partial: Vec::new() }),
     ]);
     let (outcome, heard) = run(&model, &LoopConfig::default()).await;
     let outcome = outcome.unwrap();
-    assert!(matches!(&outcome.end, LoopEnd::ContentFiltered { message } if message == "Output blocked by content filtering policy"));
+    assert!(matches!(&outcome.end, LoopEnd::ContentFiltered { message, .. } if message == "Output blocked by content filtering policy"));
     assert_eq!(outcome.end.stop_reason(), "content_filter");
     assert_eq!(heard.last().unwrap().text(), CONTENT_FILTER_REFUSAL);
     assert_eq!(heard.last().unwrap().role, Role::Assistant);

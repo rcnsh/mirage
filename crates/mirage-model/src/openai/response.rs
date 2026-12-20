@@ -15,7 +15,11 @@ pub fn reply(response: &Value, request_model: &str) -> Result<Response, Error> {
     let reason = response["incomplete_details"]["reason"].as_str();
     let stopped = match (status, reason) {
         ("completed", _) => None,
-        ("incomplete", Some("content_filter")) => return Err(Error::ContentFiltered { message: "Response incomplete: content_filter".into(), usage: Some(Box::new(usage)) }),
+        ("incomplete", Some("content_filter")) => {
+            let written = |block: &ContentBlock| matches!(block, ContentBlock::Text(_) | ContentBlock::Thinking(_));
+            let partial = response["output"].as_array().into_iter().flatten().map(block).filter(written).collect();
+            return Err(Error::ContentFiltered { message: "Response incomplete: content_filter".into(), usage: Some(Box::new(usage)), partial });
+        }
         ("incomplete", Some("max_output_tokens")) => Some(StopReason::MaxTokens),
         ("incomplete", reason) => Some(StopReason::Other(reason.unwrap_or("incomplete").to_owned())),
         ("failed", _) => return Err(failure(&response["error"])),

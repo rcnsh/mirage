@@ -814,7 +814,7 @@ impl SampleContext {
             // The filter stopping the reply fails the client's turn with the API's error; the sample ends as the API's
             // does (Inspect's stock refusal, `content_filter`) and is scored blocked, rather than left unscored.
             Err(why) if why.to_lowercase().contains("output blocked by content filtering") => {
-                let output = crate::convert::content_filtered_output(&self.model_id, "Output blocked by content filtering policy");
+                let output = crate::convert::content_filtered_output(&self.model_id, "Output blocked by content filtering policy", Vec::new());
                 messages.extend(output.message().cloned().map(ChatMessage::Assistant));
                 (StopReason::ContentFilter, None, Some(output))
             }

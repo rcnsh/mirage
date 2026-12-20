@@ -123,8 +123,8 @@ pub enum LoopEnd {
     /// The model replied without calling a client tool; the reply's stop reason.
     Answered(Option<StopReason>),
     /// The provider's output filter blocked the reply (`Error::ContentFiltered`). The loop recorded Inspect's
-    /// stock refusal as the assistant message, as Inspect does.
-    ContentFiltered { message: String },
+    /// stock refusal as the assistant message, as Inspect does. `partial` is what had arrived of the reply.
+    ContentFiltered { message: String, partial: Vec<ContentBlock> },
     /// `max_model_calls` was reached while the model was still calling tools.
     MaxModelCalls,
 }
@@ -183,12 +183,12 @@ where
         let outgoing = if config.prompt_caching { request.with_cache_breakpoints() } else { request.without_empty_system() };
         let reply = match model.generate(&outgoing).await {
             Ok(reply) => reply,
-            Err(Error::ContentFiltered { message, usage }) => {
+            Err(Error::ContentFiltered { message, usage, partial }) => {
                 if let Some(usage) = &usage {
                     out.usage.add(usage);
                 }
                 push(&mut request, &mut out, Message::assistant(vec![ContentBlock::text(CONTENT_FILTER_REFUSAL)]));
-                out.end = LoopEnd::ContentFiltered { message };
+                out.end = LoopEnd::ContentFiltered { message, partial };
                 return Ok(out);
             }
             Err(error) => return Err(LoopError { error: Box::new(error), messages: out.messages, responses: out.responses }),
