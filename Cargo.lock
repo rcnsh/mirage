@@ -1864,6 +1864,7 @@ dependencies = [
  "async-trait",
  "include_dir",
  "indexmap",
+ "mirage-app",
  "mirage-chat",
  "mirage-cli",
  "mirage-core",

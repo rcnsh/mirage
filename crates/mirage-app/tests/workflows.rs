@@ -8,61 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mirage_app::app::view;
-use mirage_app::backend::{Backend, Client, Listen, MemoryLoginItem, ModelCalls, Options, Outside};
+use mirage_app::backend::testing::offline;
+use mirage_app::backend::{Backend, Client, ModelCalls, Options, Outside};
 use mirage_app::bridge::{Bridge, Held, Update};
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::{chat, connections, environments, settings};
 use mirage_app::settings::Settings;
 use mirage_app::state::{Screen, State};
-use mirage_core::live::BoxFuture;
 use rune::{Env, Runtime};
 
 const DT: f64 = 1.0 / 60.0;
-
-struct NoWeb;
-
-impl mirage_core::Live for NoWeb {
-    fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
-        Box::pin(async move { Err(mirage_core::LiveError::Refused { engine: "the test's web", detail: format!("a test reached the live web to search {query:?}") }) })
-    }
-
-    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, mirage_core::PageRecord> {
-        Box::pin(async move { mirage_core::PageRecord::status(url, 0) })
-    }
-}
-
-struct NoClient;
-
-#[async_trait::async_trait]
-impl mirage_chat::Engine for NoClient {
-    async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-        Err(mirage_chat::TurnError::new("ClientError", "these tests have no client to run"))
-    }
-}
-
-fn offline() -> Outside {
-    let scripted = || -> Arc<dyn mirage_model::Model> { Arc::new(mirage_model::ScriptedModel::default()) };
-    let (anthropic, openai) = (scripted(), scripted());
-    Outside {
-        models: Arc::new(move |provider, _, _| match provider {
-            mirage_model::Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
-            mirage_model::Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
-            mirage_model::Provider::Endpoint(_) => Err("an endpoint's client comes from the keys file".to_owned()),
-        }),
-        endpoints: Arc::new(move |_, _, _| Ok(ModelCalls::to(scripted()))),
-        web: Arc::new(|_| Arc::new(NoWeb)),
-        claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
-        codex: Arc::new(|_, _, _| Arc::new(NoClient)),
-        client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
-        client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
-        client_judge: Arc::new(|_, _, _| Arc::new(mirage_model::ScriptedModel::default())),
-        listen: Listen::InProcess,
-        login_item: Arc::new(MemoryLoginItem::default()),
-        env: HashMap::new(),
-        shell_env: Arc::new(|| None),
-        executable: Arc::new(|| Err(std::io::Error::other("a test has no app executable"))),
-    }
-}
 
 struct App {
     rt: Runtime<State>,
@@ -1095,7 +1050,7 @@ fn the_model_list_comes_from_the_engines_outside_not_the_environment() {
     let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Chat);
     assert!(unlisted(&app), "{:?}", app.rt.state.models.list);
     assert!(!app.rt.state.models.loading && !app.rt.state.models.failed(), "nothing to ask again for");
-    assert!(app.backend.env().is_empty(), "the engine reads the environment it was given, not the process's");
+    assert_eq!(*app.backend.env(), offline().env, "the engine reads the environment it was given, not the process's");
     app.act(|s| s.enter(Screen::Settings));
     app.run_all();
     assert!(unlisted(&app), "Settings shows the same");

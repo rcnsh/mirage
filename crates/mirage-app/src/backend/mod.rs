@@ -18,6 +18,8 @@ mod library;
 pub mod outside;
 mod runs;
 pub mod shipped;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -697,8 +699,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use mirage_chat::{ChatEvent, ChatStore, Engine};
-    use mirage_core::live::BoxFuture;
-    use mirage_core::{LiveError, PageRecord, SearchHit, SearchProvider, Variant, load_environment};
+    use mirage_core::{SearchProvider, Variant, load_environment};
     use mirage_eval::Routed;
     use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
     use mirage_gateway::Target;
@@ -709,66 +710,12 @@ mod tests {
     use super::jobs::{JobInfo, JobRequest, JobStatus};
     use super::outside::{ClientEngine, Models};
     use super::runs::search_line;
+    use super::testing::{DOWN, NoClient, answered_by, offline};
     use super::*;
     use crate::settings::KeySource;
 
     fn connection(name: &str) -> Target {
         Target::Connection { name: name.into() }
-    }
-
-    /// Where a gateway a test serves sends what it can't answer: the discard port, where nothing
-    /// listens, so a request a test lets through is refused on this machine.
-    const DOWN: &str = "http://127.0.0.1:9";
-
-    struct NoWeb;
-
-    impl Live for NoWeb {
-        fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
-            Box::pin(async move { Err(LiveError::Refused { engine: "the test's web", detail: format!("a test reached the live web to search {query:?}") }) })
-        }
-
-        fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
-            Box::pin(async move { PageRecord::status(url, 0) })
-        }
-    }
-
-    struct NoClient;
-
-    #[async_trait::async_trait]
-    impl Engine for NoClient {
-        async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
-            Err(mirage_chat::TurnError::new("ClientError", "this test has no client to run"))
-        }
-    }
-
-    fn answered_by(model: Arc<dyn Model>) -> Models {
-        Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone())))
-    }
-
-    fn answered_per_provider(anthropic: Arc<dyn Model>, openai: Arc<dyn Model>) -> Models {
-        Arc::new(move |provider, _, _| match provider {
-            Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
-            Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
-            Provider::Endpoint(_) => Err("an endpoint's client comes from the keys file".to_owned()),
-        })
-    }
-
-    fn offline() -> Outside {
-        Outside {
-            models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
-            endpoints: Arc::new(|_, _, _| Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))),
-            web: Arc::new(|_| Arc::new(NoWeb)),
-            claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),
-            codex: Arc::new(|_, _, _| Arc::new(NoClient)),
-            client_models: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
-            client_sign_in: Arc::new(|_, _, _| Box::pin(async { Err("a test has no client".to_owned()) })),
-            client_judge: Arc::new(|_, _, _| Arc::new(ScriptedModel::default())),
-            listen: Listen::InProcess,
-            login_item: Arc::new(MemoryLoginItem::default()),
-            env: HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), DOWN.to_owned())]),
-            shell_env: Arc::new(|| None),
-            executable: Arc::new(|| Err(std::io::Error::other("a test has no app executable"))),
-        }
     }
 
     fn options(home: &Path, repo: &Path) -> Options {
