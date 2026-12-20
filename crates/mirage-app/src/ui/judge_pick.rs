@@ -45,9 +45,9 @@ impl JudgePick {
         pick
     }
 
-    /// The API to save with the judge: one is picked only for an endpoint.
+    /// The API to save with the judge: one is picked only for an endpoint, and only while the API judges.
     pub fn saved_api(&self) -> Option<Api> {
-        self.api.api.filter(|_| matches!(self.api.route(), Route::Endpoint(_)))
+        self.api.api.filter(|_| matches!(self.route(), Route::Endpoint(_)))
     }
 
     pub fn route(&self) -> Route {
