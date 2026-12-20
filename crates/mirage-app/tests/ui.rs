@@ -2863,29 +2863,32 @@ fn a_running_run_on_one_web_shows_nothing_scored_on_the_other() {
 }
 
 /// Once its run has ended, an open page reads its log once more and then stops, whatever that read
-/// found (a log left unfinished, or one that can't be read); and it never asks again while a read
-/// is under way.
+/// found (a log left unfinished, or one that can't be read); it never asks again while a read is
+/// under way, and a reply a newer read overtook changes nothing.
 #[test]
 fn an_ended_runs_page_reads_its_log_once_more_then_stops() {
+    use mirage_app::screens::runs;
     let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
-        mirage_app::screens::runs::open_job(s, "7d3e01aa", 0);
+        runs::open_job(s, "7d3e01aa", 0);
     });
     let s = &mut rt.state;
-    assert!(s.runs.reading, "the page asked for its log");
-    let first = s.runs.read;
-    mirage_app::screens::runs::refresh_open(s);
-    assert_eq!(s.runs.read, first, "no second read while one is under way");
-    s.runs.reading = false;
-    s.runs.detail = Some(Err("unreadable".into()));
+    assert!(s.runs.reads.reading(), "the page asked for its log");
+    let (first, file) = (s.runs.reads.asked(), runs::page_log(s).expect("the run has a log").to_owned());
+    runs::refresh_open(s);
+    assert_eq!(s.runs.reads.asked(), first, "no second read while one is under way");
+    runs::landed(s, first, &file, Err("unreadable".into()));
+    assert!(!s.runs.reads.reading());
     let job = s.jobs.jobs.iter_mut().find(|j| j.id == "7d3e01aa").unwrap();
     job.status = mirage_app::backend::jobs::JobStatus::Error;
-    mirage_app::screens::runs::refresh_open(s);
-    assert_eq!(s.runs.read, first + 1, "one read after the end");
-    s.runs.reading = false;
+    runs::refresh_open(s);
+    assert_eq!(s.runs.reads.asked(), first + 1, "one read after the end");
+    runs::landed(s, first, &file, Err("a late reply".into()));
+    assert_eq!(s.runs.detail, Some(Err("unreadable".into())), "the newer read's is the one that lands");
+    runs::landed(s, first + 1, &file, Err("still unreadable".into()));
     for _ in 0..3 {
-        mirage_app::screens::runs::refresh_open(s);
+        runs::refresh_open(s);
     }
-    assert_eq!(s.runs.read, first + 1, "none after it");
+    assert_eq!(s.runs.reads.asked(), first + 1, "none after it");
 }
 
 /// A run is one record from its Start to its finished log: its id holds as it ends, so a selection

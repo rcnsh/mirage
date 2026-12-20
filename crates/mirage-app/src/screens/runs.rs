@@ -192,7 +192,7 @@ pub fn open_job(s: &mut State, job: &str, task: usize) {
 pub fn open(s: &mut State, r: Run) {
     s.runs.output_open = false;
     s.runs.detail = None;
-    s.runs.read_ended = false;
+    s.runs.reads.opened();
     s.runs.expanded.clear();
     match r.job.as_ref() {
         Some((job, _)) => jobs::follow(s, Viewer::Run, &job.clone()),
@@ -229,32 +229,73 @@ pub fn page_log(s: &State) -> Option<&str> {
     s.runs.page.as_ref()?.log.as_deref()
 }
 
+/// When the open page reads its log: one read at a time, a reply only if it answers the latest read, and
+/// while its run goes, up to one read after it ends, which lands the finished log.
+#[derive(Debug, Default)]
+pub struct LogReads {
+    asked: u64,
+    reading: bool,
+    /// The run had ended when its log was last read, so nothing a read finds would change.
+    settled: bool,
+}
+
+impl LogReads {
+    /// Reads asked for so far.
+    pub fn asked(&self) -> u64 {
+        self.asked
+    }
+
+    pub fn reading(&self) -> bool {
+        self.reading
+    }
+
+    fn opened(&mut self) {
+        self.settled = false;
+    }
+
+    fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.reading = true;
+        self.asked
+    }
+
+    /// Whether the open run's log is due a read, as its run is `going` now.
+    fn due(&mut self, going: bool) -> bool {
+        if self.reading || self.settled {
+            return false;
+        }
+        self.settled = !going;
+        true
+    }
+
+    /// Whether the reply to `read` is the latest, which ends the read under way.
+    fn answers(&mut self, read: u64) -> bool {
+        let latest = read == self.asked;
+        if latest {
+            self.reading = false;
+        }
+        latest
+    }
+}
+
 fn read_detail(s: &mut State, file: String) {
-    s.runs.read += 1;
-    s.runs.reading = true;
-    let (want, read) = (file.clone(), s.runs.read);
-    s.net(
-        move |b| b.run_detail(&file),
-        move |s, _, r| {
-            if s.runs.read == read {
-                s.runs.reading = false;
-                if page_log(s) == Some(want.as_str()) {
-                    s.runs.detail = Some(r);
-                }
-            }
-        },
-    );
+    let read = s.runs.reads.ask();
+    let want = file.clone();
+    s.net(move |b| b.run_detail(&file), move |s, _, detail| landed(s, read, &want, detail));
+}
+
+/// The reply to read number `read` of `file`: a reply a newer read overtook, or one for a log the page has
+/// left, changes nothing on it.
+pub fn landed(s: &mut State, read: u64, file: &str, detail: Result<RunDetail, String>) {
+    if s.runs.reads.answers(read) && page_log(s) == Some(file) {
+        s.runs.detail = Some(detail);
+    }
 }
 
 pub fn refresh_open(s: &mut State) {
     let Some(page) = &s.runs.page else { return };
-    if page.job.is_none() || s.runs.reading || s.runs.read_ended {
-        return;
-    }
-    let (going, file) = (going(s, page), page.log.clone());
-    // One read after the run ends lands the finished log; none after it.
-    if let Some(file) = file {
-        s.runs.read_ended = !going;
+    let Some(file) = page.log.clone().filter(|_| page.job.is_some()) else { return };
+    if s.runs.reads.due(going(s, page)) {
         read_detail(s, file);
     }
 }

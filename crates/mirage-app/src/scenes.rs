@@ -988,7 +988,6 @@ fn run_output(s: &mut State) {
     for line in output_of(&done.log(), &path, 2, true) {
         s.runs.output.log.push(&format!("{line}\n"));
     }
-    s.runs.output.ended = Some(job);
     s.runs.output_open = true;
 }
 

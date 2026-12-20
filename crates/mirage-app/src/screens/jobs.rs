@@ -94,7 +94,6 @@ pub fn follow(s: &mut State, viewer: Viewer, id: &str) {
     f.job = Some(id.to_owned());
     f.log.clear();
     f.next = 0;
-    f.ended = None;
     f.stream = StreamState::Idle;
     let (generation, mine) = (f.generation.clone(), f.generation.fetch_add(1, Ordering::SeqCst) + 1);
     // Each viewer's own handlers, as the stream takes them: plain functions, so one per viewer.
@@ -117,7 +116,6 @@ pub fn unfollow(s: &mut State, viewer: Viewer) {
     f.job = None;
     f.log.clear();
     f.next = 0;
-    f.ended = None;
     f.stream = StreamState::Idle;
 }
 
@@ -135,9 +133,7 @@ fn on_event(s: &mut State, viewer: Viewer, event: JobEvent) {
             if let Some(slot) = s.jobs.jobs.iter_mut().find(|x| x.id == job.id) {
                 *slot = (*job).clone();
             }
-            let f = viewer.of(s);
-            f.ended = Some(*job);
-            f.stream = StreamState::Idle;
+            viewer.of(s).stream = StreamState::Idle;
             runs::refilter(s);
             runs::load(s);
             runs::refresh_open(s);

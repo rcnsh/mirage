@@ -223,13 +223,7 @@ pub struct RunsScreen {
     pub output: Followed,
     pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
-    /// The latest read of the open log, by number: a reply to an earlier one is dropped, so a
-    /// slow read of a growing log never replaces a newer one.
-    pub read: u64,
-    /// A read of the open log is under way, so the page's refresh doesn't ask again.
-    pub reading: bool,
-    /// The open page's run had ended when its log was last read, so nothing it reads would change.
-    pub read_ended: bool,
+    pub reads: crate::screens::runs::LogReads,
     pub view_error: Option<String>,
     pub viewing: bool,
     pub expanded: HashSet<String>,
@@ -315,12 +309,11 @@ pub struct Followed {
     pub stream: StreamState,
     /// Moves on with each job followed, so a stream nobody watches lands nowhere.
     pub generation: Arc<AtomicU64>,
-    pub ended: Option<JobInfo>,
 }
 
 impl Default for Followed {
     fn default() -> Self {
-        Followed { job: None, log: AnsiLog::with_max_lines(crate::backend::jobs::MAX_LINES), next: 0, stream: StreamState::Idle, generation: Arc::new(AtomicU64::new(0)), ended: None }
+        Followed { job: None, log: AnsiLog::with_max_lines(crate::backend::jobs::MAX_LINES), next: 0, stream: StreamState::Idle, generation: Arc::new(AtomicU64::new(0)) }
     }
 }
 
@@ -434,9 +427,7 @@ impl State {
                 output: Followed::default(),
                 output_open: false,
                 detail: None,
-                read: 0,
-                reading: false,
-                read_ended: false,
+                reads: Default::default(),
                 view_error: None,
                 viewing: false,
                 expanded: HashSet::new(),

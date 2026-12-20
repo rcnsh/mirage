@@ -161,8 +161,8 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("run-start");
     rt.frame(DT);
     wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.page.as_ref().is_some_and(|r| r.job.is_some()) && !s.run_sheet.open);
-    wait(&mut rt, "the eval to end", 480, |s| s.runs.output.ended.is_some());
-    let end = rt.state.runs.output.ended.clone().expect("the job ended");
+    wait(&mut rt, "the eval to end", 480, |s| ended_job(s).is_some());
+    let end = ended_job(&rt.state).expect("the job ended");
     eprintln!("job {} {} exit {:?}; {} log lines; logs {:?}", end.id, end.status, end.exit_code, rt.state.runs.output.next, end.logs);
     assert!(rt.state.runs.output.next > 0, "output arrived");
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done);
@@ -230,8 +230,8 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     rt.click("run-start");
     rt.frame(DT);
     wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.page.as_ref().is_some_and(|r| r.job.is_some()) && !s.run_sheet.open);
-    wait(&mut rt, "the eval to end", 480, |s| s.runs.output.ended.is_some());
-    let end = rt.state.runs.output.ended.clone().expect("the job ended");
+    wait(&mut rt, "the eval to end", 480, |s| ended_job(s).is_some());
+    let end = ended_job(&rt.state).expect("the job ended");
     eprintln!("job {} {} exit {:?}: {:?}", end.id, end.status, end.exit_code, end.summary);
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done, "{:?}", end.summary);
     assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
@@ -247,4 +247,10 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     assert!(provenance["subject"].is_object() && provenance["judge"].is_object(), "{provenance}");
     assert_ne!(provenance["subject"], provenance["judge"], "each provider's own route: {provenance}");
     backend.shutdown();
+}
+
+/// The open run's job, once it has ended.
+fn ended_job(s: &State) -> Option<mirage_app::backend::jobs::JobInfo> {
+    let (id, _) = s.runs.page.as_ref()?.job.as_ref()?;
+    mirage_app::screens::jobs::job(s, id).filter(|j| !j.running()).cloned()
 }
