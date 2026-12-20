@@ -25,6 +25,8 @@ For each provider a command uses the first of these it finds:
 2. the environment's variables for the provider.
 3. the provider's default in the file.
 
+The app is the other way round: a key saved in Settings › Accounts wins over the login shell's variables, since those are a standing setting nobody chose for the app.
+
 A key from the file is sent to its provider's own API only (`api.anthropic.com`, `api.openai.com`), never to the environment's `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`. A run's log records where each key came from (a saved key's name, or the environment), never the key.
 
 The file is plain text that only you can read: mirage creates it that way on macOS and Linux (mode `600`) and puts it back when it finds it readable by others. On Windows it has the permissions of its folder, so keep `MIRAGE_HOME` in your own profile. That keeps other users out, not programs running as you ([known gaps](https://github.com/rcnsh/mirage/blob/main/AGENTS.md#known-gaps)).

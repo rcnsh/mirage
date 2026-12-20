@@ -1,4 +1,11 @@
 //! OpenAI API requests: the Responses API, and what Codex calls beside it.
+//!
+//! - A WebSocket upgrade gets 426 with an empty body; Codex then uses HTTP POST for the session.
+//! - A zstd body (Codex under a ChatGPT sign-in) is decoded to be read and forwarded as it came.
+//! - `POST …/responses` is kept as its conversation's latest request (the `session-id` header);
+//!   a side call (`x-openai-subagent`) is counted and never replaces it.
+//! - `POST …/alpha/search` is Codex's `web.run`; its body's `id` is the session.
+//! - Everything else under `/openai/` passes through, and the gateway's own errors are in OpenAI's shape.
 
 use std::io::Read;
 use std::sync::Arc;
