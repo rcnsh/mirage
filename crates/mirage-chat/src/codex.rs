@@ -317,24 +317,36 @@ fn symlink(target: &Path, at: &Path) -> std::io::Result<()> {
     return std::os::windows::fs::symlink_file(target, at);
 }
 
-/// A file there that is no link is one Codex made, and is left to it. A link that leads elsewhere is replaced by
-/// one made beside it and moved over it, never removed first: removing it sent a concurrent caller to the user's
-/// own home. A reader can still miss the name for the instant of the move (macOS doesn't hide it).
+/// A file there that is no link, and newer than the user's own, is one Codex made (a sign-in made or renewed
+/// here) and is left to it, since it may be the only copy that still works. One no newer than the user's is a copy
+/// a restore or a sync left where the link was: it is kept beside as `<name>.kept` and the link put back, so this
+/// Codex follows the user's sign-in again. A link, or such a copy, is replaced by a link made beside it and moved
+/// over it, never removed first: removing it sent a concurrent caller to the user's own home. A reader can still
+/// miss the name for the instant of the move (macOS doesn't hide it).
 /// `target` needn't exist: a sign-in made later in the user's own home is found through the link.
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
     static MADE: AtomicU64 = AtomicU64::new(0);
+    let replace = || {
+        let name = at.file_name().unwrap_or_default().to_string_lossy();
+        let beside = at.with_file_name(format!(".{name}.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        symlink(target, &beside)?;
+        std::fs::rename(&beside, at).inspect_err(|_| drop(std::fs::remove_file(&beside)))
+    };
     match std::fs::symlink_metadata(at) {
         Ok(found) if !found.file_type().is_symlink() => {
-            tracing::warn!("{} is a file of its own, not a link to {}: Codex here keeps that apart from the user's", at.display(), target.display());
-            Ok(())
+            let left_behind = found.is_file() && std::fs::metadata(target).and_then(|users| Ok(users.modified()? >= found.modified()?)).unwrap_or(false);
+            if !left_behind {
+                tracing::warn!("{} is a file of its own, not a link to {}: Codex here keeps that apart from the user's", at.display(), target.display());
+                return Ok(());
+            }
+            let kept = at.with_file_name(format!("{}.kept", at.file_name().unwrap_or_default().to_string_lossy()));
+            drop(std::fs::remove_file(&kept));
+            std::fs::hard_link(at, &kept)?;
+            tracing::warn!("{} was a file older than {}, not a link to it: kept as {} and linked again", at.display(), target.display(), kept.display());
+            replace()
         }
         Ok(_) if std::fs::read_link(at).is_ok_and(|leads| leads == target) => Ok(()),
-        Ok(_) => {
-            let name = at.file_name().unwrap_or_default().to_string_lossy();
-            let beside = at.with_file_name(format!(".{name}.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
-            symlink(target, &beside)?;
-            std::fs::rename(&beside, at).inspect_err(|_| drop(std::fs::remove_file(&beside)))
-        }
+        Ok(_) => replace(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match symlink(target, at) {
             // Another caller made it first.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),

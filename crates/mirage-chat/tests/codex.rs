@@ -683,6 +683,33 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
 }
 
 /// While a link is moved a reader may miss the name for an instant (macOS), so nothing here reads it mid-way.
+/// A restore or a sync that followed the link leaves a copy of the sign-in where the link was.
+#[cfg(unix)]
+#[test]
+fn a_copy_left_where_the_sign_in_link_was_is_kept_aside_and_linked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (users, work, own) = (dir.path().join("home/.codex"), dir.path().join("mirage/codex"), dir.path().join("mirage/codex-home"));
+    for folder in [&users, &work, &own] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let env = HashMap::from([("HOME".to_owned(), dir.path().join("home").display().to_string())]);
+    let aged = |path: &Path, text: &str, seconds_ago: u64| {
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds_ago)).unwrap();
+    };
+    aged(&users.join("auth.json"), "the user's", 10);
+    aged(&own.join("auth.json"), "a restored copy", 100);
+    own_home(&env, &work).unwrap();
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), mirage_core::os::resolve(&users).join("auth.json"));
+    assert_eq!(std::fs::read_to_string(own.join("auth.json.kept")).unwrap(), "a restored copy");
+
+    std::fs::remove_file(own.join("auth.json")).unwrap();
+    aged(&own.join("auth.json"), "renewed here", 1);
+    own_home(&env, &work).unwrap();
+    assert_eq!(std::fs::read_to_string(own.join("auth.json")).unwrap(), "renewed here", "a newer file may be the only sign-in that works");
+    assert!(!own.join("auth.json").is_symlink());
+}
+
 #[test]
 fn many_callers_at_once_all_get_the_home_of_mirages_own() {
     let dir = tempfile::tempdir().unwrap();
