@@ -3023,7 +3023,7 @@ fn a_client_chat_says_its_client_brings_its_own_tools() {
 fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
     use mirage_app::backend::jobs::JobRequest;
     let mut rt = scene_with("run-sheet", (1280.0, 1800.0), |_| {});
-    for (select, level) in [("run-model-0-reasoning", "xhigh"), ("run-model-1-reasoning", "minimal"), ("run-judge-reasoning-level", "low")] {
+    for (select, level) in [("run-model-0-reasoning", "xhigh"), ("run-model-1-reasoning", "none"), ("run-judge-reasoning-level", "low")] {
         rt.click(&format!("{select}-trigger"));
         rt.frame(DT);
         rt.click(&format!("{select}-option-{level}"));
@@ -3033,10 +3033,10 @@ fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
     assert!(same_row("run-model-0-reasoning-trigger", "run-route-0-trigger"), "at the end of its model's row");
     assert!(same_row("run-judge-reasoning-level-trigger", "run-judge-route-trigger"), "at the end of the judge's row");
     let JobRequest::Run { reasoning, judge_level, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
-    assert_eq!(reasoning.args(), ["haiku-5-5=xhigh", "gpt-6-luna@codex=minimal"], "each named on its route");
+    assert_eq!(reasoning.args(), ["haiku-5-5=xhigh", "gpt-6-luna@codex=none"], "each named on its route");
     assert_eq!(judge_level.as_str(), "low");
     let rows = &rt.state.run_sheet.rows;
-    assert!(mirage_app::ui::reasoning::check(rows[0].slug(), &"minimal".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "minimal is GPT's alone");
+    assert!(mirage_app::ui::reasoning::check(rows[0].slug(), &"none".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "none is GPT's alone");
 }
 
 /// The composer's level goes with the next turn, and a chat picked afresh starts at default.

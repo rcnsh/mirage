@@ -119,7 +119,7 @@ mod tests {
     fn a_level_is_checked_against_the_models_own() {
         let opus = reasoning::table("opus-5-5");
         assert!(check("opus-5-5", &"xhigh".parse().unwrap(), opus.as_ref()).is_ok());
-        assert!(check("gpt-6-luna", &"none".parse().unwrap(), reasoning::table("gpt-6-luna").as_ref()).is_err());
+        assert!(check("gpt-6-luna", &"minimal".parse().unwrap(), reasoning::table("gpt-6-luna").as_ref()).is_err());
         assert!(check("localhost:8080/qwen3", &Reasoning::Default, None).is_ok());
         assert!(check("localhost:8080/qwen3", &"high".parse().unwrap(), None).unwrap_err().contains("only run at default"));
     }

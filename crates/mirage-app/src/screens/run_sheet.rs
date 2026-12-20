@@ -693,15 +693,15 @@ mod tests {
             row.model.reasoning = level(l);
             row
         };
-        s.run_sheet.rows = vec![gpt("minimal"), gpt("minimal")];
+        s.run_sheet.rows = vec![gpt("none"), gpt("none")];
         fit_row(&mut s, 0);
-        assert_eq!(s.run_sheet.rows[0].model.reasoning, level("minimal"), "a level the model has stays");
-        s.run_sheet.rows[0] = RouteRow { model: ModelChoice { reasoning: level("minimal"), ..ModelChoice::new("haiku-5-5") }, ..RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5") };
+        assert_eq!(s.run_sheet.rows[0].model.reasoning, level("none"), "a level the model has stays");
+        s.run_sheet.rows[0] = RouteRow { model: ModelChoice { reasoning: level("none"), ..ModelChoice::new("haiku-5-5") }, ..RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5") };
         s.run_sheet.rows[1].model.reasoning = level("max");
         fit_row(&mut s, 0);
-        assert_eq!(s.run_sheet.rows[0].model.reasoning, Reasoning::Default, "minimal is GPT's alone");
+        assert_eq!(s.run_sheet.rows[0].model.reasoning, Reasoning::Default, "none is GPT's alone");
         assert_eq!(s.run_sheet.rows[1].model.reasoning, level("max"), "another row's level is its own to fit");
-        s.run_sheet.judge.api.model.reasoning = level("minimal");
+        s.run_sheet.judge.api.model.reasoning = level("none");
         fit_judge(&mut s);
         assert_eq!(s.run_sheet.judge.api.model.reasoning, Reasoning::Default, "the judge's too");
     }

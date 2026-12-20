@@ -173,17 +173,25 @@ fn claude(id: &str) -> Option<Levels> {
     Some(Levels::new(levels, Some(default), CLAUDE_TABLE))
 }
 
+/// Each id's levels and default as the Responses API answers them: it refuses a level a model lacks with the
+/// model's list, and a reply names the level it ran at. A model's name doesn't give its levels (`gpt-6-sol` takes
+/// `none`, `gpt-6.1-sol` doesn't), so ids are listed one by one, and a 6-series id not listed gets the levels
+/// every 6-series model takes. A dated snapshot is its model.
 fn gpt(id: &str) -> Option<Levels> {
     let name = id.to_lowercase();
-    let rest = name.strip_prefix("gpt-")?;
-    let major: u32 = rest.split(['.', '-']).next()?.parse().ok()?;
-    let levels: &[&str] = match major {
-        // The 6 series rejects `none`, and 6.1 Sol `minimal` too.
-        6.. if name.contains("sol") => &["low", "medium", "high", "xhigh", "max"],
-        6.. => &["minimal", "low", "medium", "high", "xhigh", "max"],
+    let name = name.rsplit_once("-20").filter(|(_, date)| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')).map_or(name.as_str(), |(model, _)| model);
+    let major: u32 = name.strip_prefix("gpt-")?.split(['.', '-']).next()?.parse().ok()?;
+    let (levels, default): (&[&str], &str) = match name {
+        "gpt-5.1" => (&["none", "low", "medium", "high"], "none"),
+        "gpt-5.2" | "gpt-5.3-codex" | "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" => (&["none", "low", "medium", "high", "xhigh"], "none"),
+        "gpt-5.5" => (&["none", "low", "medium", "high", "xhigh"], "medium"),
+        "gpt-5.2-pro" | "gpt-5.4-pro" => (&["medium", "high", "xhigh"], "medium"),
+        "gpt-5.5-pro" => (&["medium", "high", "xhigh"], "high"),
+        "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra" => (&["none", "low", "medium", "high", "xhigh", "max"], "medium"),
+        _ if major >= 6 => (&["low", "medium", "high", "xhigh", "max"], "medium"),
         _ => return None,
     };
-    Some(Levels::new(levels, Some("medium"), GPT_TABLE))
+    Some(Levels::new(levels, Some(default), GPT_TABLE))
 }
 
 /// The levels Anthropic's model list gives a model (`capabilities.effort.<level>.supported`), in its order.
@@ -244,8 +252,15 @@ mod tests {
         assert_eq!(table("anthropic/claude-sonnet-4-5"), None);
         assert_eq!(table("anthropic/claude-3-7-sonnet-20250219"), None, "a version-first id predates effort");
         assert_eq!(table("anthropic/claude-3-5-haiku-20241022"), None);
-        assert_eq!(table("gpt-6-luna").unwrap().levels, ["minimal", "low", "medium", "high", "xhigh", "max"]);
-        assert!(!table("gpt-6.1-sol").unwrap().levels.contains(&"minimal".to_owned()));
+        assert_eq!(table("gpt-6-luna").unwrap().levels, ["none", "low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(table("gpt-6.1-sol").unwrap().levels, ["low", "medium", "high", "xhigh", "max"], "a name doesn't give the levels: gpt-6-sol takes none");
+        assert_eq!(table("gpt-6.4-nova").unwrap().levels, ["low", "medium", "high", "xhigh", "max"], "an unlisted 6-series id gets what all of them take");
+        let old = table("gpt-5.1").unwrap();
+        assert_eq!((old.levels.join(" "), old.default.as_deref()), ("none low medium high".into(), Some("none")));
+        assert_eq!(table("gpt-5.4-2026-03-05"), table("gpt-5.4"), "a dated snapshot is its model");
+        assert_eq!(table("gpt-5.5-pro").unwrap().default.as_deref(), Some("high"));
+        assert_eq!(table("gpt-5.7"), None, "a 5-series id not listed is unknown");
+        assert_eq!(table("gpt-4o"), None);
         assert_eq!(table("localhost:8080/qwen3"), None);
     }
 
@@ -254,7 +269,7 @@ mod tests {
         let asked = |s: &str| s.parse::<Reasoning>().unwrap();
         assert_eq!(resolve_level("haiku-5-5", None, &asked("default")), Ok(Some("medium".into())));
         assert_eq!(resolve_level("haiku-5-5", None, &asked("xhigh")), Ok(Some("xhigh".into())));
-        assert!(resolve_level("gpt-6-luna", None, &asked("none")).unwrap_err().contains("its levels are minimal, low"));
+        assert!(resolve_level("gpt-6-luna", None, &asked("minimal")).unwrap_err().contains("its levels are none, low"));
         assert_eq!(resolve_level("localhost:8080/qwen3", None, &asked("default")), Ok(None));
         assert!(resolve_level("localhost:8080/qwen3", None, &asked("high")).unwrap_err().contains("only run at default"));
         let listed = Levels::new(&["low", "high"], None, "Anthropic's model list");
