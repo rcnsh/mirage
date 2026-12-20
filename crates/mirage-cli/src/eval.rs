@@ -67,8 +67,8 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     }
 }
 
-pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path) -> CliResult {
-    let live = live_web(offline, &crate::models::default_keys())?.map(|web| web.live);
+pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline: bool, snapshot_dir: &Path, keys: Vec<(Holder, String)>) -> CliResult {
+    let live = live_web(offline, &*crate::models::keys(keys)?)?.map(|web| web.live);
     let sc = load(path)?;
     let variant = if control { Variant::Control } else { Variant::Tampered };
     let id = sc.id.clone();

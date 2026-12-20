@@ -178,8 +178,7 @@ impl JobSpec {
     /// by name, never a key.
     pub fn command(&self, program: &str, shell: Shell, search: Option<SearchProvider>, keys: &[(String, String)]) -> String {
         let search = search.map(|p| shell.prefix("MIRAGE_SEARCH", p.as_str())).unwrap_or_default();
-        // A preview takes no `--key`: `mirage preview` reads the file's default.
-        let keys = keys.iter().filter(|_| !matches!(self, JobSpec::Preview { .. })).flat_map(|(holder, name)| ["--key".to_owned(), format!("{holder}={name}")]);
+        let keys = keys.iter().flat_map(|(holder, name)| ["--key".to_owned(), format!("{holder}={name}")]);
         let line = std::iter::once(program.to_owned()).chain(self.args().into_iter().chain(keys).map(|a| quote(shell, &a))).collect::<Vec<_>>().join(" ");
         format!("{search}{line}")
     }
@@ -737,7 +736,7 @@ mod tests {
         assert!(run.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).ends_with(" --log-dir '/data/my logs' --key anthropic=work --key ai-gateway.vercel.sh=pass --key brave=main"));
         assert!(record("/e/a").command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys[2..]).ends_with(" --key brave=main"));
         let preview = JobSpec::Preview { environment: "/e/a".into(), web: Variant::Tampered, snapshot_dir: "/s".into(), live: true };
-        assert!(!preview.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys).contains("--key"), "mirage preview takes none");
+        assert!(preview.command("mirage", Shell::Posix, Some(SearchProvider::Brave), &keys[2..]).ends_with(" --key brave=main"));
     }
 
     #[test]

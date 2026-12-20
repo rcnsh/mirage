@@ -21,7 +21,7 @@ A provider's default is its only key, or the one marked `default = true`. With s
 
 For each provider a command uses the first of these it finds:
 
-1. the saved key named for the command: `--key anthropic=work` (on `run`, `record`, and `chat` before its subcommand: `mirage chat --key anthropic=work send …`; repeat it for another provider). A name the file doesn't have stops the command before it calls anything.
+1. the saved key named for the command: `--key anthropic=work` (on `run`, `record`, `preview`, and `chat` before its subcommand: `mirage chat --key anthropic=work send …`; repeat it for another provider). A name the file doesn't have stops the command before it calls anything.
 2. the environment's variables for the provider.
 3. the provider's default in the file.
 

@@ -462,13 +462,15 @@ fn run_takes_a_saved_key_by_name_and_records_where_each_key_came_from() {
     std::fs::write(ws.home().join("keys.toml"), "[anthropic.work]\nkey = \"sk-ant-saved\"\n").unwrap();
     let unknown = run_with(&["--key", "anthropic=lab"]);
     assert!(unknown.stderr.trim_end().ends_with("has no Anthropic API key called lab (its Anthropic API keys are work)"), "{}", unknown.stderr);
-    // The same flag on `mirage chat`, before its subcommand only, and on `mirage record`.
+    // The same flag on `mirage chat`, before its subcommand only, and on `mirage record` and `mirage preview`.
     let chat = run(ws.mirage().args(["chat", "--key", "openai=lab", "list"]));
     assert!(chat.code == 1 && chat.stderr.contains("has no OpenAI API key called lab"), "{}", chat.stderr);
     let after = run(ws.mirage().args(["chat", "--key", "openai=lab", "list", "--key", "anthropic=work"]));
     assert!(after.code == 2 && after.stderr.contains("unexpected argument '--key'"), "{}", after.stderr);
     let record = run(ws.mirage().arg("record").arg(env.path()).args(["--key", "brave=lab"]));
     assert!(record.code == 1 && record.stderr.contains("has no Brave Search API key called lab"), "{}", record.stderr);
+    let preview = run(ws.mirage().arg("preview").arg(env.path()).args(["--no-open", "--key", "brave=lab"]));
+    assert!(preview.code == 1 && preview.stderr.contains("has no Brave Search API key called lab"), "{}", preview.stderr);
     assert!(api.requests.lock().unwrap().is_empty(), "nothing was called");
     assert!(!format!("{}{}", unknown.stderr, unknown.stdout).contains("sk-ant-saved"));
 

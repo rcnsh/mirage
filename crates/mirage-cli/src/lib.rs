@@ -168,6 +168,11 @@ enum Command {
         /// Fail queries and pages the snapshot lacks instead of recording them.
         #[arg(long)]
         offline: bool,
+        /// A saved search key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings
+        /// writes): PROVIDER=NAME, the provider brave or serper. It wins over the environment's variables. Without it
+        /// the search uses the environment's, else the file's default.
+        #[arg(long = "key", value_name = "PROVIDER=NAME", value_parser = models::key_pick)]
+        keys: Vec<(Holder, String)>,
         #[arg(long, default_value = "snapshots")]
         snapshot_dir: PathBuf,
     },
@@ -563,7 +568,7 @@ async fn dispatch(command: Command) -> CliResult {
         Command::New { name, base } => eval::new(&name, &base),
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
         Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
-        Command::Preview { environment, control, port, no_open, offline, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir).await,
+        Command::Preview { environment, control, port, no_open, offline, keys, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir, keys).await,
         Command::Run { environments, models, profile, reasoning, epochs, variants, judge, judge_reasoning, judge_reasoning_level, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);
             eval::run(eval::RunArgs {
