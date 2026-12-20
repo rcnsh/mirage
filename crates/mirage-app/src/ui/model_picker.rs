@@ -372,12 +372,15 @@ fn options(lists: Lists, offer: &Offer, current: &str, older: bool) -> (Vec<Sele
             }
         };
         options.extend(list.latest.iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(group(p))));
-        // An older model that is picked shows the older ones, so the picked row is in the list.
+        // A folded model that is picked shows the folded ones, so the picked row is in the list.
+        // A client's folded rows are the ones it doesn't put first, not older ones (Claude Code's
+        // overflow holds its newest Mythos), so they are only "more".
+        let more = if p.client().is_some() { "more" } else { "older" };
         if older || found.is_some_and(|m| list.older.contains(m)) {
-            options.extend(list.older.iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(format!("{name} · older"))));
+            options.extend(list.older.iter().map(|m| SelectOption::new(slug_of(m), model_label(m)).group(format!("{name} · {more}"))));
         } else if !list.older.is_empty() {
             let n = list.older.len();
-            let row = if n == 1 { "1 older model…".to_owned() } else { format!("{n} older models…") };
+            let row = if n == 1 { format!("1 {more} model…") } else { format!("{n} {more} models…") };
             options.push(SelectOption::new(format!("{OLDER}{}", p.key()), row).group(group(p)));
         }
     }
@@ -644,8 +647,9 @@ mod tests {
         let a = "Anthropic · Claude Code";
         assert_eq!(
             rows(&m, &cl, Offer::CLAUDE_CODE, "sonnet-5-5", false),
-            [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 older model…"), row("Custom", "+custom", "Custom slug…")]
+            [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 more model…"), row("Custom", "+custom", "Custom slug…")]
         );
+        assert!(rows(&m, &cl, Offer::CLAUDE_CODE, "opus-4-8", false).contains(&row("Anthropic · more", "opus-4-8", "Opus 4.8")), "a client's folded rows aren't called older");
         assert_eq!(provider_line(&claude_code()), "3 Anthropic models from Claude Code");
         assert_eq!(whose(&m, &Offer::CLAUDE_CODE, "opus-4-8"), "opus-4-8 is Anthropic's claude-opus-4-8", "no word of mirage's missing key");
         let none = ProviderModels::of(Client::ClaudeCode, Err(NoList::Failed("no `claude` on PATH".into())));
@@ -654,7 +658,7 @@ mod tests {
         let mut both_cl = listing(&[(Client::ClaudeCode, claude_code())]);
         assert_eq!(
             rows(&both, &both_cl, Offer::CLAUDE_CODE, "sonnet-5-5", false),
-            [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 older model…"), row("Custom", "+custom", "Custom slug…")],
+            [row(a, "opus-5-5", "Opus 5.5"), row(a, "sonnet-5-5", "Sonnet 5.5"), row(a, "+older:anthropic", "1 more model…"), row("Custom", "+custom", "Custom slug…")],
             "only the client's own list, whatever an API key's lists"
         );
         both_cl.answer(Client::ClaudeCode, Answer::Models(none));
@@ -666,7 +670,7 @@ mod tests {
         let c = "OpenAI · Codex";
         assert_eq!(
             rows(&m, &cl, Offer::CODEX, "gpt-6-luna", false),
-            [row(c, "gpt-6.3-astra", "GPT-6.3-Astra"), row(c, "gpt-6-luna", "GPT-6-Luna"), row(c, "+older:openai", "1 older model…"), row("Custom", "+custom", "Custom slug…")]
+            [row(c, "gpt-6.3-astra", "GPT-6.3-Astra"), row(c, "gpt-6-luna", "GPT-6-Luna"), row(c, "+older:openai", "1 more model…"), row("Custom", "+custom", "Custom slug…")]
         );
         assert!(Lists::new(&m, &cl).find_in(&Offer::CODEX, "llama-3").is_none() && m.find("openai/llama-3").is_some());
         assert!(Lists::new(&m, &cl).find_in(&Offer::Apis, "gpt-6.3-astra").is_none(), "nor does the API's list gain Codex's models");
