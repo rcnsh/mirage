@@ -11,7 +11,9 @@
 //!   `Published:` and `Crawled:` ages, and the passages of its page that answer the query,
 //!   joined by ` ... `, after the snippet where the environment wrote one, and the engine's
 //!   snippet alone where mirage's web doesn't hold the page or no passage answers. `turn<N>`
-//!   counts the conversation's calls.
+//!   counts the conversation's calls. The id's word is what the service calls the result's host
+//!   (`news`, `youtube`, `reddit`, `academia`, else `search`), and the word limit, which the tool's
+//!   description has the model keep to, is the host's (`KINDS`, `NEWS`, `LIMITS`).
 //! - **A page** is `<title> (<url>)`, a line with its id (`turn1view0`), its `Crawled:` age, its
 //!   content type, the command that opened it as `Source: open({"ref_id":…,"lineno":null})`, and
 //!   `Total lines:`, then the lines shown as `L<n>: <text>`. Links read `【<id>†<text>】`, with
@@ -67,9 +69,14 @@
 //!   after a view is no older than the view said. How the service's two ages relate for one
 //!   page wasn't recorded.
 //! - **Results** are fewer: up to twenty a query, from one engine, where the service listed
-//!   twenty-six to thirty, news results among them. Their passages are picked by the query's
+//!   nineteen to forty-one from several (two batches of web results, news from publishers it has
+//!   terms with, YouTube and Reddit), numbered by their place among all it found and shown in an
+//!   order of its own, a query in the news with its news first. Here a result is numbered as
+//!   listed. Their passages are picked by the query's
 //!   words ([`World::search_shaped`](crate::World::search_shaped)), where the service's own
 //!   picking wasn't recorded, and a page the snapshot lacks shows the engine's snippet.
+//! - **Pages the service won't open.** It answered an `open` of an Associated Press article and of
+//!   a YouTube video with its failure text; here any page the web holds opens.
 //! - **`recency`** is ignored: filtering by date after the search would log results as shown
 //!   that weren't. `domains` filters as the service's does. A `response_length` changes how
 //!   much of a page is shown, never how many results.
@@ -182,7 +189,57 @@ impl Browser {
 pub const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
 const EMPTY_CALL: &str = "Error parsing function call: Invalid to send empty calls to web.run";
 const EMPTY_RESULTS: &str = "Empty search results\nNo results were found for the provided queries";
+/// The label of a source with no limit of its own, and of a call that failed.
 const WORD_LIMIT: &str = "[wordlim: 200]";
+
+/// What the service's result ids call a host that isn't a plain `search` result, and the hosts whose views it
+/// labels with fewer than 200 words: every one the recordings showed
+/// (`tests/fixtures/openai_web_run_sources.json`), by host without its `www.`. The service's own lists are
+/// longer, so a publisher they missed reads as any site does.
+const KINDS: &[(&str, &str)] = &[("arxiv.org", "academia"), ("reddit.com", "reddit"), ("youtube.com", "youtube")];
+const NEWS: &[&str] = &[
+    "aftonbladet.se",
+    "apnews.com",
+    "as.com",
+    "axios.com",
+    "cincodias.elpais.com",
+    "cinemablend.com",
+    "countrylife.co.uk",
+    "digitalcameraworld.com",
+    "gamesradar.com",
+    "goodto.com",
+    "itpro.com",
+    "kiplinger.com",
+    "lemonde.fr",
+    "livingetc.com",
+    "marieclaire.com",
+    "moneyweek.com",
+    "pcgamer.com",
+    "space.com",
+    "techradar.com",
+    "theatlantic.com",
+    "theweek.com",
+    "time.com",
+    "windowscentral.com",
+];
+const LIMITS: &[(&str, u16)] = &[("as.com", 100), ("axios.com", 25), ("lemonde.fr", 100), ("marieclaire.com", 25), ("techcrunch.com", 25), ("theguardian.com", 25), ("time.com", 100)];
+
+/// The kind a result at `url` is listed as.
+fn kind(url: &str) -> &'static str {
+    let host = bare_host(url);
+    if NEWS.contains(&host.as_str()) {
+        return "news";
+    }
+    KINDS.iter().find(|(named, _)| *named == host).map_or("search", |(_, kind)| kind)
+}
+
+/// `[wordlim: N]` for a view of `url`, or for a result of `kind` there: a news result is 100 words whatever a
+/// view of its site is.
+fn word_limit(url: &str, kind: &str) -> String {
+    let host = bare_host(url);
+    let limit = if kind == "news" { 100 } else { LIMITS.iter().find(|(named, _)| *named == host).map_or(200, |(_, limit)| *limit) };
+    format!("[wordlim: {limit}]")
+}
 
 fn cite(id: &str) -> String {
     format!("\u{e200}cite\u{e202}{id}\u{e201}")
@@ -355,7 +412,7 @@ impl Call<'_> {
         }
         let now = self.world.environment().now;
         for (i, hit) in hits.iter().enumerate() {
-            let id = format!("turn{}search{i}", self.turn);
+            let id = format!("turn{}{}{i}", self.turn, kind(&hit.url));
             let published = hit.published.map(|date| (now - date).num_days());
             // The web's own date for the page bounds the crawl age too: a result shows no date
             // that isn't before today, and a patched page's result keeps the engine's.
@@ -470,10 +527,11 @@ impl Call<'_> {
         let media_type = document.media_type.clone();
         let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published), published);
         let head = format!(
-            "{} ({})\n{} {WORD_LIMIT} Crawled: {}; Content type: {media_type}; {}Source: {source}; {redirected}Total lines: {}\n",
+            "{} ({})\n{} {} Crawled: {}; Content type: {media_type}; {}Source: {source}; {redirected}Total lines: {}\n",
             page.title,
             page.address,
             cite(&view),
+            word_limit(page.redirected.as_deref().unwrap_or(&address), "view"),
             age(crawled),
             page.pdf.as_ref().map(|(_, count)| format!("Number of pages: {count}; ")).unwrap_or_default(),
             page.lines.len(),
@@ -603,10 +661,11 @@ const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true, brave: false };
 
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
-        "{} ({})\n{} {WORD_LIMIT} {}Crawled: {}; {}\n",
+        "{} ({})\n{} {} {}Crawled: {}; {}\n",
         hit.title.as_deref().unwrap_or_default(),
         hit.url,
         cite(id),
+        word_limit(&hit.url, kind(&hit.url)),
         published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
         age(crawled),
         shown(hit),

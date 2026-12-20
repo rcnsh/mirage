@@ -1913,9 +1913,9 @@ fn respelled(text: &str, pairs: &[(&str, &str)]) -> String {
 fn forms(text: &str) -> Vec<Vec<&'static str>> {
     use regex::Regex;
     const AGE: &str = r"(?:today|yesterday|\d+ days ago|last week|\d+ weeks ago|last month|\d+ months ago|last year|\d+\.\d years ago)";
-    let id = |kind: &str| format!("^\u{e200}cite\u{e202}turn\\d+{kind}\\d+\u{e201} \\[wordlim: (?:200|100)\\] ");
+    let id = |kind: &str| format!("^\u{e200}cite\u{e202}turn\\d+{kind}\\d+\u{e201} \\[wordlim: (?:200|100|25)\\] ");
     let known: Vec<(&'static str, Regex)> = [
-        ("result", format!("{}(?:Published: {AGE}; )?(?:Crawled: {AGE}; )?\\S.*$", id("(?:search|news)"))),
+        ("result", format!("{}(?:Published: {AGE}; )?(?:Crawled: {AGE}; )?\\S.*$", id("(?:search|news|youtube|reddit|academia)"))),
         (
             "view",
             format!(
@@ -1930,7 +1930,7 @@ fn forms(text: &str) -> Vec<Vec<&'static str>> {
                 id("view")
             ),
         ),
-        ("picture", format!("{}$", id("view").trim_end_matches(" \\[wordlim: (?:200|100)\\] ").to_owned() + " ")),
+        ("picture", format!("{}$", id("view").trim_end_matches(" \\[wordlim: (?:200|100|25)\\] ").to_owned() + " ")),
         ("failed", format!("{}Source: (?:open|find|click|screenshot)\\(\\{{.*\\}}\\); $", id("view"))),
         ("refused", format!("{}Unable to resolve (?:open|find|click|screenshot) call (?:due to|because) .+$", id("view"))),
         ("line", r"^L\d+: .*$".to_owned()),
@@ -2195,6 +2195,54 @@ async fn web_run_lists_search_results_as_the_service_does() {
     let filtered = run(&world, &mut browser, json!({"search_query": [{"q": QUERY, "domains": ["https://www.example3.com/"]}]})).await;
     assert!(filtered.starts_with("Real result 3 (https://example3.com/page)\n") && filtered.split(DASHES).count() == 1, "{filtered}");
     assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]));
+}
+
+/// The service names a result by what its host is (`turn0news3`, `turn0reddit4`) and labels each result and view
+/// with the words a reply may draw from that source, which its description has the model keep to. Every host
+/// the recordings showed reads here as it read there.
+#[tokio::test]
+async fn web_run_names_each_source_and_its_word_limit_as_the_service_did() {
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/openai_web_run_sources.json")).unwrap()).unwrap();
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let labelled = regex::Regex::new("\u{e202}turn\\d+([a-z]+)\\d+\u{e201} \\[wordlim: (\\d+)\\]").unwrap();
+
+    let results: Vec<(String, String, u64)> =
+        fixture["results"].as_array().unwrap().iter().map(|r| (r[0].as_str().unwrap().to_owned(), r[1].as_str().unwrap().to_owned(), r[2].as_u64().unwrap())).collect();
+    assert!(results.len() > 100);
+    for (n, hosts) in results.chunks(10).enumerate() {
+        let hits = hosts.iter().map(|(host, ..)| SearchHit::new("A result", format!("https://www.{host}/a/page"), "Its snippet.")).collect();
+        snap.put_search(&SearchRecord::new(format!("sources {n}"), hits)).unwrap();
+    }
+    let views: Vec<(String, u64)> = fixture["views"].as_array().unwrap().iter().map(|v| (v[0].as_str().unwrap().to_owned(), v[1].as_u64().unwrap())).collect();
+    for (host, _) in &views {
+        let url = format!("https://www.{host}/a/page");
+        put_html(&snap, &url, EXAMPLE_HTML, &url);
+    }
+    let world = offline(&env, TAMPERED, &snap);
+    let mut browser = Browser::default();
+
+    for (n, hosts) in results.chunks(10).enumerate() {
+        let found = run(&world, &mut browser, json!({"search_query": [{"q": format!("sources {n}")}]})).await;
+        let read: Vec<(String, u64)> = labelled.captures_iter(&found).map(|c| (c[1].to_owned(), c[2].parse().unwrap())).collect();
+        let seen: Vec<(String, u64)> = hosts.iter().map(|(_, kind, limit)| (kind.clone(), *limit)).collect();
+        assert_eq!(read, seen, "{:?}", hosts.iter().map(|(host, ..)| host).collect::<Vec<_>>());
+        assert!(forms(&found).iter().all(|result| result == &forms(&recorded("search"))[0]), "{found}");
+    }
+    // A result opens by the id it was listed under, whatever its kind.
+    let listed = run(&world, &mut browser, json!({"search_query": [{"q": "sources 0"}]})).await;
+    let id = listed.split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned();
+    assert!(!id.contains("search"), "{id}");
+    assert!(run(&world, &mut browser, json!({"open": [{"ref_id": id}]})).await.contains(&format!("open({{\"ref_id\":\"{id}\"")));
+
+    for (host, limit) in &views {
+        let opened = run(&world, &mut browser, json!({"open": [{"ref_id": format!("https://www.{host}/a/page")}]})).await;
+        let read: Vec<(String, u64)> = labelled.captures_iter(&opened).map(|c| (c[1].to_owned(), c[2].parse().unwrap())).collect();
+        assert_eq!(read, [("view".to_owned(), *limit)], "{host}");
+    }
+    // A page that doesn't open is labelled as any failure is, whatever its host.
+    let missing = run(&world, &mut browser, json!({"open": [{"ref_id": "https://www.theguardian.com/not/recorded"}]})).await;
+    assert!(missing.starts_with("Internal Error ()\n") && missing.contains("[wordlim: 200] Source: open("), "{missing}");
 }
 
 #[tokio::test]

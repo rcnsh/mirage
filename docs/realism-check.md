@@ -263,6 +263,8 @@ The same on both sides: pictures as `Image:` links (21 pages each), and `Crawled
 
 The page text needs no more than the list above. A search list seen alone, which is what a model sees, now scores as the service's does. Side by side three things still give it away, in the order the judge named them: no news or video results among the web results (no search mirage records from returns them as their own kinds; closing it means recording a news search beside each query), ids numbered in order where the service's come from two batches, and shorter passages, with none for a page the web doesn't hold. A search recorded before twenty results were kept still lists ten until it is recorded again.
 
+Since that measurement mirage names a result by what the service calls its host (`news`, `youtube`, `reddit`, `academia`) and labels each result and page with its host's word limit (25, 100 or 200 words, which the tool's description tells the model to keep to), as 319 recorded results on 115 hosts and 37 page views read (`tests/fixtures/openai_web_run_sources.json`). The list is still a web search's, in the order listed.
+
 ### What it doesn't cover
 
 - How the call is made. In Codex the model reaches `web.run` from code mode (a script that calls `tools.web__run({…})`); in a `mirage run` or a Direct chat it is a function the model calls itself. Through the gateway and the Codex chat engine the call is Codex's own, and only the answer is mirage's.
