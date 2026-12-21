@@ -74,6 +74,10 @@ pub struct Node {
     /// What it resolved to on the turn's route, where known: the level asked, or the route's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// The version of the tools an assistant turn gave its model ([`mirage_eval::tools_version`]), where they have
+    /// one: a chat's turns can be made by different mirages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<String>,
     /// The [`digest`](mirage_core::Environment::digest) of the environment as an assistant turn started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_digest: Option<String>,
@@ -110,6 +114,7 @@ impl Node {
             meta: Map::new(),
             reasoning: Reasoning::Default,
             level: None,
+            tools: None,
             environment_digest: None,
             usage: IndexMap::new(),
             children: Vec::new(),

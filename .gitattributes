@@ -2,3 +2,5 @@
 # mirage's code, so GitHub's language bar leaves them out.
 environments/*/pages/** linguist-vendored
 tests/fixtures/** linguist-vendored
+# Text a model is sent word for word: a CRLF checkout would change what a build gives it.
+crates/mirage-core/src/tools/**/*.md text eol=lf
