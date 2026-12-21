@@ -54,7 +54,7 @@ async fn main() {
     let config = ServiceConfig { store: mirage_chat::ChatStore::in_home(&home), snapshot_dir: snapshots.into(), live };
     let svc = ChatService::new(config, engines);
 
-    let chat = svc.create(NewChat::new(&environment, "haiku-5-5").engine(engine_name.clone())).unwrap();
+    let chat = svc.create(NewChat::new(&environment, "haiku-5-5").engine(engine_name.clone())).await.unwrap();
     println!("chat {} in {}", chat.id, svc.store().root().display());
     let prompt = svc.view(&chat.id).unwrap().prompt.unwrap();
     let first = svc.send(&chat.id, &[None], &prompt, None).unwrap()[1].clone();

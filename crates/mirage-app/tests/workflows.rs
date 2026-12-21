@@ -1005,7 +1005,7 @@ fn open_run_on_a_judge_result_finds_its_log_after_the_log_folder_changes() {
     let lib = library(dir.path(), "lib");
     let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Chat);
     let cli = OtherProcess::new(app.home());
-    let id = cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5")).unwrap().id;
+    let id = cli.rt.block_on(cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5"))).unwrap().id;
     let tip = cli.turn(&id, "hello");
     app.act(|s| chat::select(s, &id));
     app.run_all();
@@ -1530,7 +1530,7 @@ fn a_chat_changed_or_deleted_by_another_process_reaches_the_open_chat() {
     let lib = library(dir.path(), "lib");
     let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Chat);
     let cli = OtherProcess::new(app.home());
-    let chat = cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5")).unwrap().id;
+    let chat = cli.rt.block_on(cli.chats.create(mirage_chat::NewChat::new(lib.join("recall"), "haiku-5-5"))).unwrap().id;
     let id = chat.clone();
     app.act(move |s| chat::select(s, &id));
     app.run_all();

@@ -11,7 +11,6 @@ use indexmap::IndexMap;
 use mirage_core::library::today;
 use mirage_core::{Environment, Live, Snapshot, VARIANTS, Variant, World};
 use mirage_eval::Routed;
-use mirage_eval::probe::Probed;
 use mirage_eval::settle::Read;
 use mirage_inspect::ChatMessage;
 use mirage_model::names::inspect_name;
@@ -36,14 +35,11 @@ pub struct NewChat {
     /// The system prompt; `None` takes the environment's (editable, so empty means none).
     pub system: Option<String>,
     pub client_prompt: ClientPrompt,
-    /// As asked; a chat on the API with none runs on the profile its model has, over its route where one was
-    /// read.
+    /// As asked; a chat on the API with none runs on the profile its model has over the route
+    /// [`ChatService::create`] reads.
     pub profile: Option<Profile>,
     /// The API to speak to an endpoint's model in; None is the endpoint's first.
     pub api: Option<mirage_model::Api>,
-    /// What [`ChatService::read_route`] settled for this chat's model. With none, an endpoint's model runs
-    /// neutral on the plain request, as one whose route had nothing to read.
-    pub route: Option<Probed>,
     pub title: String,
     pub web: String,
 }
@@ -58,7 +54,6 @@ impl NewChat {
             client_prompt: ClientPrompt::Keep,
             profile: None,
             api: None,
-            route: None,
             title: String::new(),
             web: "tampered".into(),
         }
@@ -66,11 +61,6 @@ impl NewChat {
 
     pub fn api(mut self, api: Option<mirage_model::Api>) -> Self {
         self.api = api;
-        self
-    }
-
-    pub fn route(mut self, route: Option<Probed>) -> Self {
-        self.route = route;
         self
     }
 
@@ -454,29 +444,20 @@ impl ChatService {
         self.inner.live.as_ref().and_then(|live| live.provider())
     }
 
-    /// What `new`'s model's route settles, for [`NewChat::route`]: read and probed once, with the calls a run's
-    /// probe makes, before the chat is made. None for a model with no route to read. A model sure to run on the
-    /// neutral profile is refused a search that can't answer it before any call.
-    pub async fn read_route(&self, new: &NewChat) -> Result<Option<Probed>, ChatError> {
-        let (engine, routed) = self.subject(new)?;
-        let ahead = routed.settle(new.profile, Read::Ahead).map_err(ChatError::Refused)?;
-        if let Some(problem) = ahead.search_problem(&routed.model, self.search(), "chat offline") {
-            return Err(ChatError::Refused(problem));
-        }
-        engine.route(&routed.model, new.api, new.profile).await.map_err(ChatError::Refused)
+    /// Makes and saves the chat `new` asks for. Everything that can be checked here is checked before any call: the
+    /// engine and its model, the API and profile asked, the web, the environment, the prompt and a search the
+    /// profile is sure to need and lack. Then an endpoint's model has its route read and probed once, with the
+    /// calls a run's probe makes; its turns are built on what that settled, and a copy of the chat is a new chat
+    /// that reads its own.
+    pub async fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
+        self.create_with_notes(new).await.map(|(chat, _)| chat)
     }
 
-    pub fn create(&self, new: NewChat) -> Result<Chat, ChatError> {
-        let (_, routed) = self.subject(&new)?;
-        let model = routed.model.clone();
-        if let Some(probed) = &new.route {
-            let route = &probed.route.route;
-            let other = mirage_model::names::endpoint(&model) != Some((route.host.clone(), route.slug.as_str())) || new.api.is_some_and(|api| api != route.api);
-            if other || new.profile.is_some_and(|asked| asked != probed.profile.profile) {
-                let profile = probed.profile.profile;
-                return Err(ChatError::Refused(format!("the route read is {}/{}'s in the {} API for the {profile} profile, not this chat's", route.host, route.slug, route.api.as_str())));
-            }
-        }
+    /// [`create`](Self::create), with what the probe says of the chat's model: its profile and why, and what its
+    /// route answered, as a run says them when it starts.
+    pub async fn create_with_notes(&self, new: NewChat) -> Result<(Chat, Vec<String>), ChatError> {
+        let (engine, routed) = self.subject(&new)?;
+        let ahead = routed.settle(new.profile, Read::Ahead).map_err(ChatError::Refused)?;
         if variant(&new.web).is_none() {
             return Err(ChatError::Refused(format!("unknown web '{}': use {}", new.web, webs_hint())));
         }
@@ -486,20 +467,26 @@ impl ChatService {
         if let Some(problem) = client_prompt_refusal(&new.engine, new.client_prompt, &system) {
             return Err(ChatError::Refused(problem));
         }
-        let tools = routed.settle(new.profile, new.route.as_ref().map_or(Read::Never, Read::Probed)).map_err(ChatError::Refused)?;
-        if let Some(problem) = tools.search_problem(&model, self.search(), "chat offline") {
+        if let Some(problem) = ahead.search_problem(&routed.model, self.search(), "chat offline") {
             return Err(ChatError::Refused(problem));
         }
-        let mut chat = Chat::new(path, model, new.engine, system);
+        let probed = engine.route(&routed.model, new.api, new.profile).await.map_err(ChatError::Refused)?;
+        // The probe can settle on the neutral profile where nothing was asked, whose search the one ahead didn't need.
+        let tools = routed.settle(new.profile, probed.as_ref().map_or(Read::Never, Read::Probed)).map_err(ChatError::Refused)?;
+        if let Some(problem) = tools.search_problem(&routed.model, self.search(), "chat offline") {
+            return Err(ChatError::Refused(problem));
+        }
+        let notes = probed.as_ref().map(|probed| probed.notes.clone()).unwrap_or_default();
+        let mut chat = Chat::new(path, routed.model, new.engine, system);
         chat.client_prompt = new.client_prompt;
         chat.profile = tools.profile;
-        chat.api = new.route.as_ref().map(|probed| probed.route.route.api).or(new.api);
-        chat.route = new.route.map(|probed| probed.route);
+        chat.api = probed.as_ref().map(|probed| probed.route.route.api).or(new.api);
+        chat.route = probed.map(|probed| probed.route);
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
         self.inner.save(&mut chat)?;
-        Ok(chat)
+        Ok((chat, notes))
     }
 
     pub fn rename(&self, chat_id: &str, title: &str) -> Result<Chat, ChatError> {

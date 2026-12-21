@@ -275,7 +275,7 @@ impl Setup {
     }
 
     async fn one_turn(&self, svc: &ChatService, message: &str) -> (String, String) {
-        let chat = svc.create(self.new_chat()).unwrap();
+        let chat = svc.create(self.new_chat()).await.unwrap();
         let reply = svc.send(&chat.id, &[None], message, None).unwrap()[1].clone();
         svc.wait(&chat.id).await.unwrap();
         (chat.id, reply.id)
@@ -391,7 +391,7 @@ async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
 async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.chat(&chat.id).unwrap().nodes[&first.id].meta["web_run"]["calls"], 2);
@@ -430,7 +430,7 @@ async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
 async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     // A fork's `turn.completed` counts the session it forked again, as codex-cli printed.
@@ -481,7 +481,7 @@ async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
 async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "Has the widget been recalled?", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -514,7 +514,7 @@ async fn the_session_is_lent_the_branchs_web_while_it_runs() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     s.fake.wait_started(2).await;
@@ -534,7 +534,7 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
     let system = "You are \"Widgetbot\".\nPaths look like C:\\widgets.\tAnswer in one line.";
     let mut new = s.new_chat();
     new.system = Some(system.into());
-    let chat = svc.create(new).unwrap();
+    let chat = svc.create(new).await.unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let call = &s.fake.calls()[0];
@@ -544,7 +544,7 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
     // With no system prompt the key isn't set at all, so Codex's own prompt stands alone.
     let mut new = s.new_chat();
     new.system = Some(String::new());
-    let chat = svc.create(new).unwrap();
+    let chat = svc.create(new).await.unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     assert!(!s.fake.calls()[1].argv.iter().any(|a| a.starts_with("developer_instructions=")));
@@ -554,7 +554,7 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
 async fn a_chat_that_replaces_codexs_prompt_gives_its_own_as_the_instructions_file_on_every_turn() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).unwrap();
+    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).await.unwrap();
     assert_eq!(chat.client_prompt, ClientPrompt::Replace);
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
@@ -581,7 +581,7 @@ async fn codexs_prompt_isnt_replaced_with_nothing() {
     let svc = s.service(s.engine());
     let mut new = s.new_chat().client_prompt(ClientPrompt::Replace);
     new.system = Some(" \n".into());
-    let Err(ChatError::Refused(why)) = svc.create(new) else { panic!("a blank prompt can't stand in for Codex's") };
+    let Err(ChatError::Refused(why)) = svc.create(new).await else { panic!("a blank prompt can't stand in for Codex's") };
     assert!(why.contains("Codex won't run without instructions"), "{why}");
     assert!(s.fake.calls().is_empty());
 }
@@ -959,7 +959,7 @@ async fn a_turn_fails_where_codexs_home_cant_be_made() {
 async fn a_turn_below_a_failed_one_is_refused_rather_than_run_without_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     s.fake.script(&[], 1);
@@ -1009,7 +1009,7 @@ async fn cancelling_a_turn_stops_codex_and_ends_its_lease() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     s.fake.wait_started(1).await;
     assert_eq!(s.handle.rules().len(), 1);
@@ -1035,7 +1035,7 @@ async fn cancelling_a_turn_stops_the_program_a_launcher_started() {
     std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program().display())).unwrap();
     make_executable(&launcher);
     let svc = s.service(s.engine().with_codex(launcher.display().to_string()));
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     s.fake.wait_started(1).await;
     assert_eq!(s.handle.rules().len(), 1);
@@ -1071,11 +1071,11 @@ async fn only_openai_models_run_on_codex() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
     for model in ["anthropic/claude-haiku-5-5", "haiku-5-5", "google/gemini-x"] {
-        let refused = svc.create(NewChat::new(s.env.path(), model).engine("codex"));
+        let refused = svc.create(NewChat::new(s.env.path(), model).engine("codex")).await;
         assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("OpenAI models only") && m.contains(model)), "{model}: {:?}", refused.err());
     }
     for model in [MODEL, "openai/gpt-6-luna"] {
-        assert!(svc.create(NewChat::new(s.env.path(), model).engine("codex")).is_ok(), "{model}");
+        assert!(svc.create(NewChat::new(s.env.path(), model).engine("codex")).await.is_ok(), "{model}");
     }
 }
 
@@ -1490,7 +1490,7 @@ async fn a_turn_at_default_records_the_level_codexs_list_says_it_runs_at_and_sen
     let s = Setup::new().await;
     std::fs::write(s.fake.dir.join("models"), CATALOGUE).unwrap();
     let svc = s.service(s.engine());
-    let chat = svc.create(NewChat { model: "gpt-6.1-terra".into(), ..s.new_chat() }).unwrap();
+    let chat = svc.create(NewChat { model: "gpt-6.1-terra".into(), ..s.new_chat() }).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -1502,7 +1502,7 @@ async fn a_turn_at_default_records_the_level_codexs_list_says_it_runs_at_and_sen
 async fn a_turn_asked_for_a_level_runs_codex_with_that_reasoning_effort() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send_at(&chat.id, None, &[None], "Has the widget been recalled?", None, &"high".parse().unwrap()).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();

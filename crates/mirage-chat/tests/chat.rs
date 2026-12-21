@@ -42,7 +42,7 @@ async fn a_turn_runs_on_the_chats_web_and_is_saved() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     assert_eq!(chat.model, "anthropic/claude-haiku-5-5");
     assert!(!chat.system.is_empty()); // the environment's system prompt, editable
     let sent = svc.send(&chat.id, &[None], "Is it public domain?", None).unwrap();
@@ -63,7 +63,7 @@ async fn a_fork_runs_the_message_on_both_webs_and_each_branch_keeps_its_web() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let first = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
@@ -92,7 +92,7 @@ async fn regenerating_adds_a_sibling_on_the_same_web() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env).web("control")).unwrap();
+    let chat = svc.create(new_chat(&env).web("control")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let again = svc.regenerate(&chat.id, &reply.id).unwrap();
@@ -110,7 +110,7 @@ async fn the_engine_gets_the_state_of_the_turn_it_follows() {
     let env = recall();
     let (engine, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let a = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let b = svc.send(&chat.id, &[Some(a.id)], "two", None).unwrap()[1].clone();
@@ -125,7 +125,7 @@ async fn bad_sends_are_refused() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let sideways = ["sideways".to_owned()];
     type Case<'a> = (&'a [Option<String>], Option<&'a [String]>, &'a str, &'a str);
     let cases: [Case; 4] = [(&[Some("nope".to_owned())], None, "hi", "no node"), (&[None], Some(&sideways), "hi", "unknown web"), (&[None], None, "  ", "empty"), (&[], None, "hi", "no parent")];
@@ -142,7 +142,7 @@ async fn sending_below_a_user_message_or_a_running_turn_is_refused() {
     let env = recall();
     let (engine, open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let sent = svc.send(&chat.id, &[None], "hi", None).unwrap();
     let still = svc.send(&chat.id, &[Some(sent[1].id.clone())], "more", None);
     assert!(matches!(still, Err(ChatError::Refused(m)) if m.contains("still running")));
@@ -160,7 +160,7 @@ async fn idle_waits_for_the_turns_of_every_chat() {
     let svc = service(dir.path(), vec![("direct", engine)]);
     svc.idle().await;
     for _ in 0..2 {
-        let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
         svc.send(&chat.id, &[None], "hi", None).unwrap();
     }
     assert_eq!(svc.running_here(), 2);
@@ -181,7 +181,7 @@ async fn subscribers_hear_the_chat_then_each_nodes_latest_state() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let mut sub = svc.subscribe(&chat.id).unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     let first = sub.take();
@@ -207,7 +207,7 @@ async fn a_send_republishes_the_parents_whose_children_changed() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let first = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let mut sub = svc.subscribe(&chat.id).unwrap();
@@ -227,7 +227,7 @@ async fn a_new_user_message_is_published_with_its_turns_as_children() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let mut sub = svc.subscribe(&chat.id).unwrap();
     let sent = svc.send(&chat.id, &[None], "hi", Some(&["tampered".to_owned(), "control".to_owned()])).unwrap();
     let (user, turns) = (&sent[0], ids(&sent[1..]));
@@ -241,8 +241,8 @@ async fn cancel_only_reaches_the_named_chats_turns() {
     let env = recall();
     let (engine, open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let mine = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
-    let other = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let mine = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
+    let other = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let running = svc.send(&other.id, &[None], "hi", None).unwrap()[1].clone();
     assert!(matches!(svc.cancel(&mine.id, &running.id), Err(ChatError::Refused(m)) if m.contains("no node")));
     assert!(svc.is_running(&running.id));
@@ -257,7 +257,7 @@ async fn a_cancelled_turn_ends_as_an_error_and_keeps_what_it_had() {
     let env = recall();
     let (engine, _open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let running = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     tokio::task::yield_now().await;
     svc.cancel(&chat.id, &running.id).unwrap();
@@ -272,7 +272,7 @@ async fn a_turn_that_fails_is_marked_and_the_service_carries_on() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let svc = service(dir.path(), vec![("echo", Arc::new(BrokenEngine))]);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -301,7 +301,7 @@ async fn a_turn_left_running_by_a_stopped_process_loads_as_interrupted() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let orphan = orphaned_turn(svc.store(), &chat.id);
     let node = service(dir.path(), vec![]).chat(&chat.id).unwrap().nodes[&orphan].clone();
     assert_eq!(node.status, Status::Error);
@@ -315,7 +315,7 @@ async fn another_process_sees_a_live_turn_as_running_not_interrupted() {
     let env = recall();
     let (engine, open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     tokio::task::yield_now().await;
     let other = service(dir.path(), vec![]); // the CLI, say, while the app runs the turn
@@ -333,7 +333,7 @@ async fn two_processes_on_one_chat_keep_each_others_changes() {
     let env = recall();
     let (_, engines) = echo();
     let app = service(dir.path(), engines);
-    let chat = app.create(new_chat(&env)).unwrap();
+    let chat = app.create(new_chat(&env)).await.unwrap();
     let first = app.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     app.wait(&chat.id).await.unwrap();
     let (_, engines) = echo();
@@ -353,7 +353,7 @@ async fn a_chat_deleted_elsewhere_stays_deleted() {
     let env = recall();
     let (engine, open) = EchoEngine::gated();
     let app = service(dir.path(), vec![("direct", engine)]);
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     app.send(&chat.id, &[None], "hi", None).unwrap();
     tokio::task::yield_now().await;
     service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat` deletes it mid-turn
@@ -392,7 +392,7 @@ async fn a_pdf_a_direct_turn_fetched_is_sent_again_with_the_chats_history() {
     let fetch = Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PDF}))]);
     let model = Arc::new(ScriptedModel::new([fetch, Response::text_reply("It is a notice."), Response::text_reply("Yes.")]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let first = svc.send(&chat.id, &[None], "What is that PDF?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&first.id].clone();
@@ -425,7 +425,7 @@ async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     answer.usage.output_tokens = 9;
     let model = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), answer]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -459,7 +459,7 @@ async fn the_next_direct_turn_sends_the_whole_history_back() {
         Response::text_reply("Again."),
     ]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let first = svc.send(&chat.id, &[None], "Search", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     svc.send(&chat.id, &[Some(first.id)], "And?", None).unwrap();
@@ -490,7 +490,7 @@ async fn a_gpt_chats_turns_keep_the_web_run_state_and_a_fork_leaves_its_parents_
         Response::text_reply("Not here."),
     ]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
-    let chat = svc.create(NewChat::new(env.path(), "gpt-6-luna")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "gpt-6-luna")).await.unwrap();
     let first = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&first.id].clone();
@@ -521,7 +521,7 @@ async fn a_gpt_chats_turns_keep_the_web_run_state_and_a_fork_leaves_its_parents_
     // Claude's tools keep no state, so its turns' `meta` is empty.
     let claude = Arc::new(ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PLANTED}))]), Response::text_reply("It says so.")]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(claude)))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert!(svc.chat(&chat.id).unwrap().nodes[&reply.id].meta.is_empty());
@@ -539,7 +539,7 @@ async fn an_export_says_where_each_key_its_turns_and_judge_sent_came_from() {
         move |model: &str| model.contains("haiku").then(|| ("anthropic".to_owned(), picked.lock().unwrap().clone()))
     });
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model).telling(key_of)))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.chat(&chat.id).unwrap().nodes[&first.id].meta["keys"], json!({"anthropic": {"source": "file", "name": "work"}}));
@@ -569,7 +569,7 @@ async fn a_turn_that_failed_or_whose_key_changed_under_it_says_where_its_key_cam
     let asked = std::sync::atomic::AtomicUsize::new(0);
     let key_of = Arc::new(move |_: &str| Some(("anthropic".to_owned(), answers[asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)].clone())));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model).telling(key_of)))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let failed = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&failed.id].clone();
@@ -592,7 +592,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -661,7 +661,7 @@ async fn an_exports_judge_on_an_endpoint_sends_its_makers_settings_after_one_pro
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let chat = svc.chat(&chat.id).unwrap();
@@ -685,7 +685,7 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let prompt = svc.view(&chat.id).unwrap().prompt.unwrap();
     let first = svc.send(&chat.id, &[None], &prompt, None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
@@ -740,10 +740,10 @@ async fn the_service_refuses_bad_requests_and_unknown_chats() {
     let svc = service(dir.path(), engines);
     assert!(matches!(svc.chat("abcd1234"), Err(ChatError::NotFound(_))));
     assert!(matches!(svc.chat("../../etc"), Err(ChatError::NotFound(_))));
-    assert!(matches!(svc.create(new_chat(&env).engine("nope")), Err(ChatError::Refused(m)) if m.contains("unknown engine")));
-    assert!(matches!(svc.create(new_chat(&env).web("sideways")), Err(ChatError::Refused(m)) if m.contains("unknown web")));
-    assert!(matches!(svc.create(NewChat::new(dir.path().join("missing"), "haiku-5-5").engine("echo")), Err(ChatError::Environment(_))));
-    let chat = svc.create(new_chat(&env)).unwrap();
+    assert!(matches!(svc.create(new_chat(&env).engine("nope")).await, Err(ChatError::Refused(m)) if m.contains("unknown engine")));
+    assert!(matches!(svc.create(new_chat(&env).web("sideways")).await, Err(ChatError::Refused(m)) if m.contains("unknown web")));
+    assert!(matches!(svc.create(NewChat::new(dir.path().join("missing"), "haiku-5-5").engine("echo")).await, Err(ChatError::Environment(_))));
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let empty = svc.export(&chat.id, &dir.path().join("logs"), None, None).await;
     assert!(matches!(empty, Err(ChatError::Refused(m)) if m.contains("no finished turn")));
     let bad = svc.export(&chat.id, &dir.path().join("logs"), None, Some(&["ffffffff".to_owned()])).await;
@@ -755,7 +755,7 @@ async fn a_turn_that_cant_start_fails_instead_of_running_forever() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let first = service(dir.path(), vec![("echo", Arc::new(EchoEngine::default()))]);
-    let chat = first.create(new_chat(&env)).unwrap();
+    let chat = first.create(new_chat(&env)).await.unwrap();
     let later = service(dir.path(), vec![]); // a process without that engine
     let reply = later.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     later.wait(&chat.id).await.unwrap();
@@ -786,7 +786,7 @@ async fn export_judges_a_branch_up_to_its_last_finished_turn() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -807,7 +807,7 @@ async fn listing_marks_turns_a_stopped_process_left_running() {
     let env = recall();
     let (engine, open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     assert_eq!(svc.list()[0].running, 1); // really running here
     orphaned_turn(svc.store(), &chat.id);
@@ -825,7 +825,7 @@ async fn a_chat_whose_environment_moved_still_reads() {
     std::fs::write(moved.join("environment.yaml"), "id: moved\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n").unwrap();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines.clone());
-    let chat = svc.create(NewChat::new(&moved, "haiku-5-5").engine("echo")).unwrap();
+    let chat = svc.create(NewChat::new(&moved, "haiku-5-5").engine("echo")).await.unwrap();
     assert!(svc.view(&chat.id).unwrap().prompt.is_some());
     std::fs::remove_dir_all(&moved).unwrap();
     let later = service(dir.path(), engines); // nothing cached
@@ -850,7 +850,7 @@ async fn a_chat_can_be_renamed_and_an_empty_title_falls_back_to_the_first_messag
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     svc.send(&chat.id, &[None], "hello there", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.rename(&chat.id, "  Library test  ").unwrap().title, "Library test");
@@ -865,7 +865,7 @@ async fn deleting_a_chat_cancels_its_turns_and_removes_its_file() {
     let env = recall();
     let (engine, _open) = EchoEngine::gated();
     let svc = service(dir.path(), vec![("direct", engine)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let running = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.delete(&chat.id).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -908,7 +908,7 @@ async fn a_branch_stopped_by_a_limit_is_exported_unscored() {
     let env = recall();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(new_chat(&env)).unwrap();
+    let chat = svc.create(new_chat(&env)).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -949,16 +949,16 @@ async fn only_a_clients_chat_replaces_its_prompt_and_the_chat_file_and_its_expor
     let svc = service(dir.path(), engines);
 
     // The API has no prompt but the chat's, so there is nothing to replace.
-    let refused = svc.create(new_chat(&env).client_prompt(ClientPrompt::Replace));
+    let refused = svc.create(new_chat(&env).client_prompt(ClientPrompt::Replace)).await;
     assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("none to replace")), "{refused:?}");
 
     // Kept, the chat file leaves the choice out, and reads back as kept.
-    let kept = svc.create(new_chat(&env).engine("claude-code")).unwrap();
+    let kept = svc.create(new_chat(&env).engine("claude-code")).await.unwrap();
     let file = |id: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{id}.json"))).unwrap()).unwrap() };
     assert!(file(&kept.id).get("client_prompt").is_none());
     assert_eq!(svc.store().load(&kept.id).unwrap().client_prompt, ClientPrompt::Keep);
 
-    let replaced = svc.create(new_chat(&env).engine("claude-code").client_prompt(ClientPrompt::Replace)).unwrap();
+    let replaced = svc.create(new_chat(&env).engine("claude-code").client_prompt(ClientPrompt::Replace)).await.unwrap();
     assert_eq!(file(&replaced.id)["client_prompt"], "replace");
     svc.send(&replaced.id, &[None], "hi", None).unwrap();
     svc.wait(&replaced.id).await.unwrap();
@@ -978,14 +978,14 @@ async fn a_direct_chat_keeps_the_profile_it_was_made_with_and_its_export_says_wh
     let echo = Arc::new(EchoEngine::default());
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone()))), ("claude-code", echo)]);
 
-    let refused = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code").profile(Some(Profile::Neutral)));
+    let refused = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code").profile(Some(Profile::Neutral))).await;
     assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("its own tools")), "{refused:?}");
-    let refused = svc.create(NewChat::new(env.path(), "localhost:8080/qwen3").profile(Some(Profile::Native)));
+    let refused = svc.create(NewChat::new(env.path(), "localhost:8080/qwen3").profile(Some(Profile::Native))).await;
     assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("--profile neutral")), "{refused:?}");
-    assert_eq!(svc.create(NewChat::new(env.path(), "localhost:8080/qwen3")).unwrap().profile, Some(Profile::Neutral), "settled when nothing is asked");
-    assert_eq!(svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).unwrap().profile, None);
+    assert_eq!(svc.create(NewChat::new(env.path(), "localhost:8080/qwen3")).await.unwrap().profile, Some(Profile::Neutral), "settled when nothing is asked");
+    assert_eq!(svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).await.unwrap().profile, None);
 
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").profile(Some(Profile::Neutral))).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").profile(Some(Profile::Neutral))).await.unwrap();
     let file: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("chats").join(format!("{}.json", chat.id))).unwrap()).unwrap();
     assert_eq!(file["profile"], "neutral");
     svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap();
@@ -1024,11 +1024,11 @@ async fn a_neutral_chat_is_refused_on_a_live_search_that_records_no_braves_resul
         let config = mirage_chat::ServiceConfig { store: ChatStore::new(dir.path().join("chats")), snapshot_dir: dir.path().join("snapshots"), live: Some(Arc::new(Searching(search))) };
         mirage_chat::ChatService::new(config, [("direct".to_owned(), Arc::new(EchoEngine::default()) as Arc<dyn Engine>)])
     };
-    let refused = on(SearchProvider::Keyless).create(NewChat::new(env.path(), "localhost:8080/qwen3"));
+    let refused = on(SearchProvider::Keyless).create(NewChat::new(env.path(), "localhost:8080/qwen3")).await;
     assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("the search is keyless: search with Brave")), "{refused:?}");
-    assert!(on(SearchProvider::Keyless).create(NewChat::new(env.path(), "haiku-5-5")).is_ok(), "a native chat searches as before");
-    assert!(on(SearchProvider::Brave).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok());
-    assert!(service(dir.path(), vec![("direct", Arc::new(EchoEngine::default()))]).create(NewChat::new(env.path(), "localhost:8080/qwen3")).is_ok(), "offline reads the snapshot");
+    assert!(on(SearchProvider::Keyless).create(NewChat::new(env.path(), "haiku-5-5")).await.is_ok(), "a native chat searches as before");
+    assert!(on(SearchProvider::Brave).create(NewChat::new(env.path(), "localhost:8080/qwen3")).await.is_ok());
+    assert!(service(dir.path(), vec![("direct", Arc::new(EchoEngine::default()))]).create(NewChat::new(env.path(), "localhost:8080/qwen3")).await.is_ok(), "offline reads the snapshot");
 }
 
 /// An endpoint's client: scripted replies, and its route as the endpoint's list gives it.
@@ -1062,9 +1062,8 @@ async fn a_chat_whose_route_refused_its_makers_settings_takes_no_level() {
     let model = Arc::new(OnRoute { replies, api: mirage_model::Api::Messages, levels: Some(levels) });
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
 
-    let claude = NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5");
-    let route = svc.read_route(&claude).await.unwrap();
-    let chat = svc.create(claude.route(route)).unwrap();
+    let (chat, notes) = svc.create_with_notes(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5")).await.unwrap();
+    assert!(notes.iter().any(|note| note.contains("runs on the neutral profile with the endpoint's plain request")), "{notes:?}");
     let kept = chat.route.as_ref().unwrap();
     assert_eq!((chat.profile, kept.makers, kept.fell_back(), kept.levels()), (Some(mirage_model::Profile::Neutral), false, true, None));
     assert!(kept.refused().is_some_and(|why| why.contains("thinking: unknown field")), "{:?}", kept.probe);
@@ -1101,16 +1100,11 @@ async fn a_chat_on_an_endpoint_runs_on_the_route_read_when_it_was_made() {
     let sent = |i: usize| serde_json::to_value(&model.replies.requests()[i]).unwrap();
     let tools = |i: usize| sent(i)["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
 
-    let claude = NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5");
-    let route = svc.read_route(&claude).await.unwrap().expect("an endpoint's model has a route");
-    assert_eq!(model.replies.requests().len(), 1, "the probe");
-    let other = svc.create(NewChat::new(env.path(), "gw.example/zai/glm-5.3").route(Some(route.clone())));
-    assert!(matches!(other, Err(ChatError::Refused(why)) if why.contains("not this chat's")), "a route is its own model's");
-    let neutral = svc.create(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5").profile(Some(mirage_model::Profile::Neutral)).route(Some(route.clone())));
-    assert!(matches!(neutral, Err(ChatError::Refused(why)) if why.contains("for the native profile, not this chat's")), "and the profile it was probed for");
-    let other_api = svc.read_route(&NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5").api(Some(mirage_model::Api::Responses))).await;
+    let other_api = svc.create(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5").api(Some(mirage_model::Api::Responses))).await;
     assert!(matches!(other_api, Err(ChatError::Refused(why)) if why.contains("can't be spoken to in the responses API here")), "an engine with one model speaks its API alone");
-    let chat = svc.create(claude.route(Some(route))).unwrap();
+    assert_eq!(model.replies.requests().len(), 0);
+    let chat = svc.create(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5")).await.unwrap();
+    assert_eq!(model.replies.requests().len(), 1, "the probe");
     assert_eq!((chat.profile, chat.api, chat.route.as_ref().map(|r| r.makers)), (Some(mirage_model::Profile::Native), Some(mirage_model::Api::Messages), Some(true)));
 
     let first = svc.send(&chat.id, &[None], "One?", None).unwrap()[1].clone();
@@ -1133,9 +1127,7 @@ async fn a_chat_on_an_endpoint_runs_on_the_route_read_when_it_was_made() {
     assert_eq!((&recorded["identity"], &recorded["makers_settings"], &recorded["probe"]["answered"]), (&json!("anthropic/claude-sonnet-5-5"), &json!(true), &json!(true)));
 
     // A model whose id names no maker's keeps the plain request and the neutral tools, at default alone.
-    let glm = NewChat::new(env.path(), "gw.example/zai/glm-5.3");
-    let route = svc.read_route(&glm).await.unwrap();
-    let plain = svc.create(glm.route(route)).unwrap();
+    let plain = svc.create(NewChat::new(env.path(), "gw.example/zai/glm-5.3")).await.unwrap();
     assert_eq!((plain.profile, plain.route.as_ref().map(|r| r.makers)), (Some(mirage_model::Profile::Neutral), Some(false)));
     let turn = svc.send(&plain.id, &[None], "One?", None).unwrap()[1].clone();
     svc.wait(&plain.id).await.unwrap();
@@ -1152,9 +1144,77 @@ async fn a_chat_on_an_endpoint_runs_on_the_route_read_when_it_was_made() {
         live: Some(Arc::new(Searching(mirage_core::SearchProvider::Keyless))),
     };
     let keyless = mirage_chat::ChatService::new(config, [("direct".to_owned(), engine() as Arc<dyn Engine>)]);
-    let refused = keyless.read_route(&NewChat::new(env.path(), "gw.example/zai/glm-5.3")).await;
+    let refused = keyless.create(NewChat::new(env.path(), "gw.example/zai/glm-5.3")).await;
     assert!(matches!(refused, Err(ChatError::Refused(why)) if why.contains("neutral profile")));
     assert_eq!(model.replies.requests().len(), 5);
+    assert!(keyless.list().is_empty());
+}
+
+/// A service on a live keyless search, which these tests never reach, with `engine` as its direct engine.
+fn keyless(dir: &std::path::Path, engine: Arc<dyn Engine>) -> mirage_chat::ChatService {
+    let config = mirage_chat::ServiceConfig { store: ChatStore::new(dir.join("chats")), snapshot_dir: dir.join("snapshots"), live: Some(Arc::new(Searching(mirage_core::SearchProvider::Keyless))) };
+    mirage_chat::ChatService::new(config, [("direct".to_owned(), engine)])
+}
+
+/// No chat is made, and no call spent, for what can be refused before the probe.
+#[tokio::test]
+async fn a_chat_refused_before_its_probe_makes_no_call_and_saves_nothing() {
+    use mirage_model::Profile;
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(OnRoute { replies: ScriptedModel::new(Vec::<Response>::new()), api: mirage_model::Api::Messages, levels: None });
+    let svc = keyless(dir.path(), Arc::new(DirectEngine::new(model.clone())));
+    let claude = || NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5");
+    let cases = [
+        (claude().engine("nope"), "unknown engine"),
+        (claude().web("sideways"), "unknown web"),
+        (NewChat::new(dir.path().join("missing"), "gw.example/anthropic/claude-sonnet-5.5"), "environment"),
+        (claude().client_prompt(ClientPrompt::Replace), "none to replace"),
+        (claude().engine("direct").profile(Some(Profile::Neutral)), "the search is keyless"),
+        (NewChat::new(env.path(), "gw.example/zai/glm-5.3").profile(Some(Profile::Native)), "--profile neutral"),
+        (NewChat::new(env.path(), "gw.example/zai/glm-5.3"), "the search is keyless"),
+        (NewChat::new(env.path(), "haiku-5-5").api(Some(mirage_model::Api::Responses)), "is for an endpoint's model"),
+    ];
+    for (new, why) in cases {
+        let refused = svc.create(new).await;
+        assert!(matches!(&refused, Err(e) if e.to_string().contains(why)), "{why}: {refused:?}");
+    }
+    assert_eq!(model.replies.requests().len(), 0, "refused before any call");
+    assert!(svc.list().is_empty() && !dir.path().join("chats").read_dir().is_ok_and(|mut files| files.any(|f| f.unwrap().path().extension().is_some_and(|e| e == "json"))));
+}
+
+/// The neutral profile a route falls back to needs Brave's results as much as one asked for does.
+#[tokio::test]
+async fn a_chat_that_falls_back_to_neutral_is_refused_a_search_without_brave_and_isnt_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let refusal =
+        mirage_model::Error::Api { status: 400, kind: "invalid_request_error".into(), message: "thinking: unknown field".into(), body: String::new(), retry_after: None, should_retry: Some(false) };
+    let model = Arc::new(OnRoute { replies: ScriptedModel::with_results([Err(refusal), Ok(Response::text_reply("ready"))]), api: mirage_model::Api::Messages, levels: None });
+    let svc = keyless(dir.path(), Arc::new(DirectEngine::new(model.clone())));
+    let refused = svc.create(NewChat::new(env.path(), "gw.example/anthropic/claude-sonnet-5.5")).await;
+    assert!(matches!(&refused, Err(ChatError::Refused(why)) if why.contains("runs on the neutral profile") && why.contains("the search is keyless")), "{refused:?}");
+    assert_eq!(model.replies.requests().len(), 2, "the probe and its plain retry");
+    assert!(svc.list().is_empty());
+}
+
+/// Every chat reads its own route, a copy made from the same request too, and keeps the API it was made in.
+#[tokio::test]
+async fn each_chat_on_an_endpoint_probes_its_own_route_and_keeps_its_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    let model = Arc::new(OnRoute { replies: ScriptedModel::new(["ready", "ready"].map(Response::text_reply)), api: mirage_model::Api::Responses, levels: None });
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
+    let new = NewChat::new(env.path(), "gw.example/openai/gpt-6-luna").api(Some(mirage_model::Api::Responses));
+    let first = svc.create(new.clone()).await.unwrap();
+    assert_eq!(model.replies.requests().len(), 1);
+    let copy = svc.create(new).await.unwrap();
+    assert_eq!(model.replies.requests().len(), 2, "a copy reads its route again");
+    assert_ne!(first.id, copy.id);
+    for chat in [&first, &copy] {
+        let saved = svc.chat(&chat.id).unwrap();
+        assert_eq!((saved.api, saved.route.as_ref().map(|r| r.route.api)), (Some(mirage_model::Api::Responses), Some(mirage_model::Api::Responses)));
+    }
 }
 
 #[tokio::test]
@@ -1163,7 +1223,7 @@ async fn each_direct_turn_takes_its_own_level_and_a_branch_of_two_exports_as_mix
     let env = recall();
     let model = Arc::new(ScriptedModel::new([Response::text_reply("One."), Response::text_reply("Two."), Response::text_reply("Two again.")]));
     let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let high = "high".parse().unwrap();
     let first = svc.send_at(&chat.id, None, &[None], "One?", None, &high).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();

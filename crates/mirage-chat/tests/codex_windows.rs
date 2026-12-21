@@ -41,7 +41,7 @@ async fn a_cmd_shim_is_run_with_the_setups_arguments() {
     let environment = recall();
     let mut new = NewChat::new(environment.path(), "gpt-6-luna").engine("codex");
     new.system = Some("Answer briefly.".into());
-    let chat = svc.create(new).unwrap();
+    let chat = svc.create(new).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();

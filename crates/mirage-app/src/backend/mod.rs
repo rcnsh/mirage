@@ -2565,6 +2565,11 @@ mod tests {
             settled(&b, &opened.chat.id);
         };
 
+        let invalid = mirage_chat::NewChat::new(recall.path(), &model).web("unknown");
+        assert!(b.chat_create(invalid).unwrap_err().contains("unknown web"));
+        assert_eq!(calls(), (0, 0), "the web is checked before probing");
+        assert!(b.chat_list().is_empty());
+
         let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), &model)).unwrap();
         assert_eq!(calls(), (1, 0), "the probe, in the endpoint's first API");
         let route = opened.chat.route.as_ref().expect("the chat keeps its route");

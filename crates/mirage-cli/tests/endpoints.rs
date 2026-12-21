@@ -112,6 +112,10 @@ fn a_chat_on_an_endpoint_reads_its_route_once_and_speaks_the_api_named() {
     let saved = |id: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(ws.home().join("chats").join(format!("{id}.json"))).unwrap()).unwrap() };
     let claude = format!("{host}/anthropic/claude-sonnet-5.5");
 
+    let missing = chat(&["new", "missing-environment", "-m", &claude]);
+    assert!(missing.code != 0 && missing.stderr.contains("missing-environment"), "{}", missing.stderr);
+    assert!(endpoint.requests.lock().unwrap().is_empty(), "an invalid chat should cost no probe");
+
     // A Claude model's id over the Messages API is probed with its maker's settings, which every turn then sends.
     let made = chat(&["new", env.path().to_str().unwrap(), "-m", "fake-gateway/anthropic/claude-sonnet-5.5"]).ok();
     let id = made.stdout.trim().to_owned();
