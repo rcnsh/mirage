@@ -701,7 +701,7 @@ mod tests {
     use super::runs::search_line;
     use super::testing::{DOWN, NoClient, answered_by, offline};
     use super::*;
-    use crate::settings::KeySource;
+    use mirage_core::keys::Source;
 
     fn connection(name: &str) -> Target {
         Target::Connection { name: name.into() }
@@ -1769,9 +1769,12 @@ mod tests {
         let file = mirage_core::keys::path(home.path());
         assert_eq!(b.keys_path(), file);
         let stored = |kind: KeyKind| mirage_core::keys::Keys::load(&file).unwrap().of(kind).iter().map(|saved| (saved.name.clone(), saved.key.clone())).collect::<Vec<_>>();
-        let found = |kind: KeyKind| (b.keys().get(kind).map(str::to_owned), b.keys().source(kind));
-        assert_eq!(found(KeyKind::Anthropic), (None, None));
-        assert_eq!(found(KeyKind::Brave), (Some("from-the-shell".into()), Some(KeySource::Env)), "the shell's search key is used while the file has none");
+        let mut brave = b.settings();
+        brave.web.search = SearchProvider::Brave;
+        let search = || brave.search(&b.keys(), true);
+        let saved = || b.keys().sources()[KeyKind::Anthropic.index()].clone();
+        assert_eq!(saved(), None);
+        assert_eq!(search(), (Search::Brave(Some("from-the-shell".into())), Some(Source::Environment)), "the shell's search key is used while the file has none");
         assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (None, None), "calls start on the shell's credentials");
 
         assert_eq!(b.save_key(KeyKind::Anthropic, "main", "  sk-test  "), Ok(false));
@@ -1781,7 +1784,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "the file is its owner's alone");
         }
-        assert_eq!(found(KeyKind::Anthropic), (Some("sk-test".into()), Some(KeySource::File)));
+        assert_eq!(saved(), Some(Source::File("main".into())));
         assert_eq!((asked_for(Provider::Anthropic), asked_for(Provider::OpenAi)), (Some("sk-test".to_owned()), None), "the engine asks for the key's client, and OpenAI's stays on the shell's");
         b.save_key(KeyKind::OpenAi, "main", "sk-openai").unwrap();
         assert_eq!(stored(KeyKind::OpenAi), [("main".to_owned(), "sk-openai".to_owned())], "OpenAI's key under its own provider");
@@ -1804,15 +1807,15 @@ mod tests {
         assert_eq!(asked_for(Provider::Anthropic), Some("sk-test".to_owned()), "the one left is in use");
 
         b.remove_key(KeyKind::Anthropic, "main").unwrap();
-        assert_eq!((stored(KeyKind::Anthropic), found(KeyKind::Anthropic)), (Vec::new(), (None, None)), "removed from the file");
+        assert_eq!((stored(KeyKind::Anthropic), saved()), (Vec::new(), None), "removed from the file");
         run_recall(&b);
         assert_eq!((shell.calls.load(Ordering::SeqCst), keyed.calls.load(Ordering::SeqCst)), (4, 4), "and calls go back to the shell's credentials");
 
         b.save_key(KeyKind::Brave, "main", "saved").unwrap();
-        assert_eq!(found(KeyKind::Brave), (Some("saved".into()), Some(KeySource::File)), "a saved key wins over the shell's");
+        assert_eq!(search(), (Search::Brave(Some("saved".into())), Some(Source::File("main".into()))), "a saved key wins over the shell's");
         assert_eq!(b.save_key(KeyKind::Brave, "main", "   ").unwrap_err(), "paste the Brave Search API key first");
         b.remove_key(KeyKind::Brave, "main").unwrap();
-        assert_eq!((stored(KeyKind::Brave), found(KeyKind::Brave)), (Vec::new(), (Some("from-the-shell".into()), Some(KeySource::Env))), "removed, back to the shell's");
+        assert_eq!((stored(KeyKind::Brave), search()), (Vec::new(), (Search::Brave(Some("from-the-shell".into())), Some(Source::Environment))), "removed, back to the shell's");
         assert_eq!(stored(KeyKind::Serper), Vec::new(), "no other provider is touched");
 
         std::fs::write(&file, "[anthropic.hand]\nkey = \"sk-hand\"\n").unwrap();
