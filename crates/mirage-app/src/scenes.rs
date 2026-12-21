@@ -42,6 +42,7 @@ pub const SCENES: &[Scene] = &[
     ("runs-twin", runs_twin),
     ("run-detail-twin", run_detail_twin),
     ("run-running-twin", run_running_twin),
+    ("run-pending-twin", run_pending_twin),
     ("environments", environments),
     ("environment-work", environment_work),
     ("runs-running", runs_running),
@@ -886,6 +887,16 @@ fn run_running_twin(s: &mut State) {
     screens::runs::refilter(s);
     screens::runs::open_job(s, "2b7c90de", 0);
     s.runs.detail = Some(Ok(run.detail()));
+}
+
+/// A twin's run before its engine has reported, read as a twin from its environment.
+fn run_pending_twin(s: &mut State) {
+    runs(s);
+    let spec = RunSpec { environments: vec!["/Users/me/.mirage/environments/alice-public-domain".into()], ..run_spec(&["anthropic/claude-haiku-5-5"], 4) };
+    let mut job = made_job("2b7c90de", JobSpec::Run(spec), JobStatus::Running, None);
+    job.tasks[0].webs = vec![mirage_eval::TWIN.into()];
+    s.jobs.jobs = vec![job];
+    screens::runs::refilter(s);
 }
 
 fn page(web: Variant, index: usize, url: &str, kind: PageKind, title: Option<&str>, file: Option<&str>) -> PageRow {

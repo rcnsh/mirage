@@ -340,17 +340,19 @@ fn twin(r: &RunSummary) -> bool {
     r.webs.contains_key(mirage_eval::TWIN)
 }
 
-/// The webs a running task plans: the engine's once it has started, else the ones its job asked for.
+/// The webs a running task plans: the engine's once it has started, else its environment's, else the ones its job
+/// asked for.
 fn task_webs(j: &JobInfo, t: &RunTask) -> Vec<String> {
     match (&t.totals, &j.spec) {
         (Some(x), _) => x.webs.keys().cloned().collect(),
+        (None, _) if !t.webs.is_empty() => t.webs.clone(),
         (None, JobSpec::Run(r)) => r.variants.iter().map(|v| v.as_str().to_owned()).collect(),
         (None, _) => Vec::new(),
     }
 }
 
 fn task_twin(t: &RunTask) -> bool {
-    t.totals.as_ref().is_some_and(|x| x.webs.contains_key(mirage_eval::TWIN))
+    t.totals.as_ref().map_or(t.webs.iter().any(|w| w == mirage_eval::TWIN), |x| x.webs.contains_key(mirage_eval::TWIN))
 }
 
 /// They give way from last to first as the table narrows. Warnings live in the Δ and Scored

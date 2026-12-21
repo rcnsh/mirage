@@ -1307,6 +1307,15 @@ fn a_running_twin_shows_its_one_webs_progress() {
     assert_eq!(texts_in(&list, "run-0-ct"), ["67%", "twin"]);
 }
 
+/// A twin not yet started reads as its one web, not as tampered and control.
+#[test]
+fn a_twin_not_yet_started_shows_its_one_web() {
+    let rt = scene("run-pending-twin", false);
+    let scored = texts_in(&rt, "run-0-scored");
+    assert!(scored.iter().any(|t| t == "twin"), "{scored:?}");
+    assert!(!scored.iter().any(|t| t == "tampered" || t == "control"), "{scored:?}");
+}
+
 /// Frames enough for a hover or press overlay to ease in or out.
 fn ease(rt: &mut Runtime<State>) {
     for _ in 0..30 {
@@ -2142,6 +2151,7 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
         ("runs-running", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
         ("runs-twin", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
+        ("run-pending-twin", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
         ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
     ]
 };
