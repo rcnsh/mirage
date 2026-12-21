@@ -203,7 +203,7 @@ pub struct Harness {
 }
 
 pub fn test_client() -> reqwest::Client {
-    reqwest::Client::builder().no_gzip().no_brotli().no_deflate().no_proxy().build().unwrap()
+    reqwest::Client::builder().no_gzip().no_brotli().no_deflate().no_zstd().no_proxy().build().unwrap()
 }
 
 pub fn config(upstream: &str, snapshots: &Path, home: &Path) -> GatewayConfig {

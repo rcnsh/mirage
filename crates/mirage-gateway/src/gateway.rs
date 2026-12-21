@@ -249,7 +249,7 @@ pub struct Gateway {
 
 fn client(decode: bool) -> reqwest::Client {
     let builder = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(30)).redirect(reqwest::redirect::Policy::none());
-    let builder = if decode { builder } else { builder.no_gzip().no_brotli().no_deflate() };
+    let builder = if decode { builder } else { builder.no_gzip().no_brotli().no_deflate().no_zstd() };
     builder.build().expect("an HTTP client with these settings builds")
 }
 

@@ -1199,7 +1199,7 @@ impl World {
         }
         match self.real(url).await {
             (Some(record), source) => (Some(record), source, true),
-            (None, _) => (None, EventSource::Missing, false),
+            (None, source) => (None, source, false),
         }
     }
 

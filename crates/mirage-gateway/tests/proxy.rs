@@ -192,7 +192,15 @@ impl Running {
             Some(u) => self.proxy.replace("http://", &format!("http://{u}:x@")),
             None => self.proxy.clone(),
         };
-        reqwest::Client::builder().proxy(reqwest::Proxy::all(url).unwrap()).tls_certs_only([reqwest::Certificate::from_pem(&self.ca_pem).unwrap()]).no_gzip().no_brotli().no_deflate().build().unwrap()
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(url).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(&self.ca_pem).unwrap()])
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()
+            .unwrap()
     }
 }
 

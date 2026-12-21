@@ -26,7 +26,9 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
 /// The headers `requests.get` sends of its own (`requests.utils.default_headers`), in its order, for the version
 /// deepagents' lockfile pins.
-const REQUESTS_HEADERS: [(&str, &str); 4] = [("user-agent", "python-requests/2.34.2"), ("accept-encoding", "gzip, deflate"), ("accept", "*/*"), ("connection", "keep-alive")];
+/// `requests` 2.34.2's default headers on Python 3.14, the Python the neutral check runs: urllib3 offers `zstd` only
+/// where the standard library has it.
+const REQUESTS_HEADERS: [(&str, &str); 4] = [("user-agent", "python-requests/2.34.2"), ("accept-encoding", "gzip, deflate, zstd"), ("accept", "*/*"), ("connection", "keep-alive")];
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const BRAVE_NEWS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/news/search";
 const BRAVE_VIDEOS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/videos/search";
@@ -355,9 +357,10 @@ impl WebLive {
         // `requests` speaks HTTP/1.1 alone and decodes gzip and deflate; deepagents gives each step of a request
         // `step` (its default 30 s) and follows five redirects. The whole request is bounded too, so a page that
         // never ends can't hold a recording.
-        let requests = set(reqwest::Client::builder().http1_only().brotli(false).connect_timeout(step).read_timeout(step).timeout(step * 4).redirect(following(5, requests_hops.clone())))
-            .build()
-            .expect("a default HTTP client builds");
+        let requests =
+            set(reqwest::Client::builder().http1_only().brotli(false).referer(false).connect_timeout(step).read_timeout(step).timeout(step * 4).redirect(following(5, requests_hops.clone())))
+                .build()
+                .expect("a default HTTP client builds");
         let search = match search {
             Search::Keyless => Searcher::Keyless(Box::default()),
             Search::Brave(key) => Searcher::Brave(key),
@@ -705,9 +708,33 @@ mod tests {
         let lines: Vec<&str> = requests[0].lines().collect();
         assert_eq!(lines[0], "GET /a HTTP/1.1");
         let headers: Vec<String> = lines[1..].iter().filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("host:")).map(|l| l.to_ascii_lowercase()).collect();
-        assert_eq!(headers, ["user-agent: python-requests/2.34.2", "accept-encoding: gzip, deflate", "accept: */*", "connection: keep-alive"]);
+        assert_eq!(headers, ["user-agent: python-requests/2.34.2", "accept-encoding: gzip, deflate, zstd", "accept: */*", "connection: keep-alive"]);
         live.fetch_by(&format!("{at}/b"), Fetcher::Browser).await;
         assert_eq!(seen.lock().unwrap().len(), 3, "the browser's request is refused, then asked again with the fallback");
+    }
+
+    /// `requests` sends no `Referer` on a redirect.
+    #[tokio::test]
+    async fn a_redirect_as_requests_follows_it_sends_no_referer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = seen.clone();
+        tokio::spawn(async move {
+            for answer in ["HTTP/1.1 302 Found\r\nlocation: /a", "HTTP/1.1 403 Forbidden"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                heard.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).to_ascii_lowercase());
+                stream.write_all(format!("{answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let record = local(Duration::from_secs(5)).fetch_by(&format!("{at}/r"), Fetcher::Requests).await;
+        assert_eq!(record.status, 403);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|r| !r.contains("referer:")), "{requests:?}");
     }
 
     #[tokio::test]

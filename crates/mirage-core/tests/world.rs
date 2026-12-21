@@ -3528,6 +3528,15 @@ async fn neutral_fetch_on_a_web_without_requests_records_reads_the_browsers_and_
     assert_eq!((event.source, event.as_browser), (EventSource::Missing, false), "a page the web lacks either way is missing");
     world.fetch("https://example1.com/page", None).await;
     assert!(!world.events().pop().unwrap().as_browser, "the native tool reads the browser's record as its own");
+    // A damaged browser's record is damaged for this reader too.
+    let dir = tempfile::tempdir().unwrap();
+    let damaged = Snapshot::new(dir.path());
+    damaged.put_page(&PageRecord::ok("https://example1.com/page", "real page", None)).unwrap();
+    let file = std::fs::read_dir(dir.path().join("pages")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(file, "{\"url\": ").unwrap();
+    let world = offline(&env, CONTROL, &damaged);
+    neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await.unwrap_or_default();
+    assert_eq!(world.events().pop().unwrap().source, EventSource::Damaged);
 }
 
 /// A live web whose sites refuse `requests` the first time they are asked and serve it after, and always serve
