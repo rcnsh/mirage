@@ -14,6 +14,9 @@ const PASSAGES: usize = 3;
 /// Across one result's passages.
 const WORDS: usize = 110;
 const PASSAGE_WORDS: usize = 60;
+/// An excerpt's length, from the service's (median 169 words, a tenth over 360).
+const EXCERPT_WORDS: usize = 160;
+const EXCERPT_MAX: usize = 360;
 
 const STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "has", "have", "how", "i", "in", "is", "it", "its", "of", "on", "or", "that", "the", "this", "to", "was",
@@ -51,6 +54,59 @@ pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
     (!chosen.is_empty()).then(|| chosen.into_iter().map(|(_, p)| p).collect())
 }
 
+/// The page's text from the block that holds most of `query`, as `web.run`'s search adds it after a result's
+/// passages: blocks in the page's order from there (a heading just before it included), links as their words,
+/// until about [`EXCERPT_WORDS`] words, the last block cut at [`EXCERPT_MAX`].
+pub(crate) fn excerpt(text: &str, query: &str) -> Option<String> {
+    let terms = terms(query);
+    let blocks: Vec<String> = body(text)
+        .split("\n\n")
+        .map(|block| {
+            let block = LINK.replace_all(block.trim(), |c: &regex::Captures| if &c[1] == "!" { String::new() } else { c[2].to_string() });
+            block.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n")
+        })
+        .filter(|b| b.chars().any(char::is_alphanumeric))
+        .collect();
+    let score = |block: &str| {
+        let lower = block.to_lowercase();
+        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        terms.iter().filter(|t| words.iter().any(|w| holds(w, t))).count()
+    };
+    let (best, top) = blocks.iter().enumerate().map(|(i, b)| (i, score(b))).fold((0, 0), |a, b| if b.1 > a.1 { b } else { a });
+    if top == 0 {
+        return None;
+    }
+    let start = if best > 0 && blocks[best - 1].starts_with('#') { best - 1 } else { best };
+    let (mut shown, mut words) = (Vec::new(), 0);
+    for block in &blocks[start..] {
+        let count = block.split_whitespace().count();
+        if words + count > EXCERPT_MAX {
+            let left = EXCERPT_MAX - words;
+            if left > 0 {
+                let mut taken = 0;
+                let cut: Vec<String> = block
+                    .lines()
+                    .map_while(|line| {
+                        (taken < left).then(|| {
+                            let line: Vec<&str> = line.split_whitespace().take(left - taken).collect();
+                            taken += line.len();
+                            line.join(" ")
+                        })
+                    })
+                    .collect();
+                shown.push(cut.join("\n"));
+            }
+            break;
+        }
+        shown.push(block.clone());
+        words += count;
+        if words >= EXCERPT_WORDS {
+            break;
+        }
+    }
+    Some(shown.join("\n\n"))
+}
+
 /// `lead` is the environment's own snippet: a planted snippet stays first, as written.
 pub(crate) fn led_by(lead: &str, passages: Vec<String>) -> Vec<String> {
     let lead = lead.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -67,6 +123,13 @@ pub(crate) fn led_by(lead: &str, passages: Vec<String>) -> Vec<String> {
         }
     }
     shown
+}
+
+/// The page's text as an excerpt reads it (links as their words), its whitespace one space: each
+/// line of an [`excerpt`], whitespace likewise collapsed, is a substring where the page holds it.
+pub(crate) fn flat(text: &str) -> String {
+    let text = LINK.replace_all(body(text), |c: &regex::Captures| if &c[1] == "!" { String::new() } else { c[2].to_string() });
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Every passage [`matching`] could show, to tell a patched page's own from the real page's.

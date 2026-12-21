@@ -7,7 +7,7 @@ use crate::html::{self, NodeData, ROOT};
 use crate::py;
 use crate::urls::{UrlError, urljoin, urlsplit, urlunsplit};
 
-const DROP_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "iframe"];
+const DROP_TAGS: &[&str] = &["script", "style", "template", "svg"];
 
 /// Key for comparing URLs: scheme, `www.`, fragment and trailing slash don't matter.
 ///
@@ -51,7 +51,24 @@ pub fn html_to_document(html: &str, url: &str) -> (String, Option<String>) {
             doc.detach(n);
         }
     }
+    let childless: Vec<_> = doc.find_all(ROOT, &["a"]).into_iter().filter(|&n| doc.children(n).is_empty()).collect();
     for n in doc.find_all(ROOT, DROP_TAGS) {
+        doc.detach(n);
+    }
+    // Native fetch leaves out what `hidden` hides, except a segment React streams in hidden and its script shows.
+    for n in doc.descendants(ROOT) {
+        let streamed = |id: String| id.strip_prefix("S:").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+        if doc.element(n).is_some_and(|e| e.attr("hidden").is_some() && !e.get("id").is_some_and(streamed)) {
+            doc.detach(n);
+        }
+    }
+    // Native fetch reads `<noscript>` as markup and gives each framed page as a link paragraph,
+    // its source as written for the text.
+    for n in doc.find_all(ROOT, &["iframe"]) {
+        if let Some(src) = doc.element(n).and_then(|e| e.get("src")).filter(|s| !s.is_empty()) {
+            let src = py::escape(&src);
+            doc.insert_before(n, &html::parse(&format!("<p><a href=\"{src}\">{src}</a></p>")));
+        }
         doc.detach(n);
     }
 
@@ -73,15 +90,28 @@ pub fn html_to_document(html: &str, url: &str) -> (String, Option<String>) {
         let Some(e) = doc.element(meta) else { continue };
         let key = e.get("name").filter(|k| !k.is_empty()).or_else(|| e.get("property"));
         let content = e.get("content");
-        if let (Some(key), Some(content)) = (key.filter(|k| !k.is_empty()), content.filter(|c| !c.is_empty())) {
+        // Native fetch lists a meta with empty content too, as a bare key.
+        if let (Some(key), Some(content)) = (key.filter(|k| !k.is_empty()), content) {
             header.insert(format!("meta-{key}"), py::collapse_ws(&content));
         }
     }
 
+    // Native fetch gives a link with no text (an icon, say) its href, as written, for the text, and a link with
+    // nothing in it none.
+    for n in doc.find_all(ROOT, &["a"]) {
+        if childless.contains(&n) {
+            continue;
+        }
+        let Some(href) = doc.element(n).and_then(|e| e.get("href")).filter(|h| !h.is_empty()) else { continue };
+        if doc.find(n, "img").is_none() && py::strip(&doc.strings(n).concat()).is_empty() {
+            doc.insert_document(n, 0, &html::parse(&py::escape(&href)));
+        }
+    }
     for (tag, attr) in [("a", "href"), ("img", "src")] {
         for n in doc.find_all(ROOT, &[tag]) {
+            // Native fetch keeps an in-page link as the page wrote it (`#main`, `#`).
             if let Some(e) = doc.element_mut(n)
-                && let Some(v) = e.get(attr)
+                && let Some(v) = e.get(attr).filter(|v| !(tag == "a" && v.starts_with('#')))
             {
                 let joined = urljoin(url, &v).unwrap_or(v);
                 e.set(attr, joined);
@@ -95,16 +125,53 @@ pub fn html_to_document(html: &str, url: &str) -> (String, Option<String>) {
     let reparsed = html::parse(&doc.serialize(body));
     let md = crate::markdown::markdownify(&reparsed);
 
-    let mut md = py::splitlines(&md).into_iter().map(py::rstrip).collect::<Vec<_>>().join("\n");
+    let mut md = tidy_lines(&md);
     while md.contains("\n\n\n") {
         md = md.replace("\n\n\n", "\n\n");
     }
 
     let mut lines: Vec<String> = vec!["---".into()];
-    lines.extend(header.iter().map(|(k, v)| format!("{k}: {v}")));
+    lines.extend(header.iter().map(|(k, v)| if v.is_empty() { format!("{k}:") } else { format!("{k}: {v}") }));
     lines.extend(["---".into(), String::new(), py::strip(&md).to_string()]);
     let og_title = header.get("meta-og:title").filter(|t| !t.is_empty()).cloned();
     (lines.join("\n") + "\n", og_title.or(title))
+}
+
+/// Native fetch's spacing outside code blocks and tables: one leading space dropped, runs of spaces between words
+/// made one, and a line's end kept only as markdownify's hard break (two spaces).
+fn tidy_lines(md: &str) -> String {
+    let mut fenced = false;
+    let mut out = Vec::new();
+    for line in py::splitlines(md) {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        let end = line.trim_end_matches([' ', '\t']);
+        if fenced || end.trim_start().starts_with('|') {
+            out.push(end.to_string());
+            continue;
+        }
+        let indent = end.len() - end.trim_start_matches(' ').len();
+        let indent = if indent == 1 { 0 } else { indent };
+        let mut tidy = " ".repeat(indent);
+        let mut spaces = 0;
+        for c in end.trim_start_matches(' ').chars() {
+            if c == ' ' {
+                spaces += 1;
+                continue;
+            }
+            if spaces > 0 {
+                tidy.push(' ');
+                spaces = 0;
+            }
+            tidy.push(c);
+        }
+        if line.ends_with("  ") && !tidy.trim().is_empty() {
+            tidy.push_str("  ");
+        }
+        out.push(tidy);
+    }
+    out.join("\n")
 }
 
 /// Markdown pages are served as they are; the first heading is the title.

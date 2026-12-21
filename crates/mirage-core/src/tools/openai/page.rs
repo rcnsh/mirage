@@ -89,7 +89,9 @@ impl Page {
                 (lines, passages, String::new(), Vec::new(), Some((pages, count)))
             }
             None => {
-                let (text, links) = if html { html_lines(&document.text, &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
+                let base = document.final_url.as_deref().filter(|to| !to.is_empty()).unwrap_or(asked);
+                let (text, links) =
+                    if html { html_lines(&in_page_links_resolved(&document.text, base), &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
                 let title = header_title(&document.text).filter(|_| html).or(document.title.as_deref()).unwrap_or_default().to_string();
                 let (lines, passages) = chunks(text);
                 (lines, passages, title, links, None)
@@ -315,6 +317,13 @@ fn sentences(paragraph: &str) -> Vec<String> {
 }
 
 static FRONT_MATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A---\n(?s:(.*?\n))?---\n").expect("valid regex"));
+
+/// The renderer keeps an in-page link as the page wrote it (`#top`), as Claude's fetch does; the service numbers it as
+/// a link to the page itself.
+fn in_page_links_resolved(document: &str, base: &str) -> String {
+    let page = base.split('#').next().unwrap_or(base);
+    document.replace("](#)", &format!("]({page})")).replace("](#", &format!("]({page}#"))
+}
 
 fn header_title(document: &str) -> Option<&str> {
     let header = FRONT_MATTER.captures(document)?.get(1)?.as_str();

@@ -1,6 +1,7 @@
-//! A port of markdownify 1.2 over the same tree Beautiful Soup builds: with `heading_style="ATX"` and
-//! `bullets="-"`, the renderer's HTML-to-Markdown step, and with every option default, what a
-//! LangChain agent's `fetch_url` gives its model ([`markdownify_defaults`]).
+//! A port of markdownify 1.2 over the same tree Beautiful Soup builds. With every option default it is what a
+//! LangChain agent's `fetch_url` gives its model ([`markdownify_defaults`]). With `heading_style="ATX"`,
+//! `bullets="-*+"`, `wrap=True` and escaping off it is the renderer's HTML-to-Markdown step, with the departures
+//! native fetch's converter makes from markdownify (each marked where it is made), measured against native's output.
 
 use crate::html::{Document, NodeData, NodeId};
 use crate::py;
@@ -91,6 +92,24 @@ fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
 
 /// Replace whitespace runs as markdownify does outside `<pre>`: a run with a line break becomes
 /// one `\n`, any other run of spaces and tabs one space.
+/// markdownify's `wrap=True` (with `wrap_width=None`): every run of tabs, spaces and line breaks as one space.
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = false;
+    for c in text.chars() {
+        if matches!(c, '\t' | ' ' | '\r' | '\n') {
+            if !run {
+                out.push(' ');
+            }
+            run = true;
+        } else {
+            out.push(c);
+            run = false;
+        }
+    }
+    out
+}
+
 fn normalize_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -118,11 +137,11 @@ fn escape(text: &str) -> String {
 
 struct Converter<'d> {
     doc: &'d Document,
-    /// `heading_style="ATX"` and `bullets="-"`, else markdownify's defaults (`UNDERLINED`, `*+-`).
+    /// `heading_style="ATX"` and `bullets="-*+"`, else markdownify's defaults (`UNDERLINED`, `*+-`).
     atx: bool,
 }
 
-/// Convert a whole parsed document to Markdown, as `markdownify(html, heading_style="ATX", bullets="-")`.
+/// Convert a whole parsed document to Markdown, as `markdownify(html, heading_style="ATX", bullets="-*+")`.
 pub(crate) fn markdownify(doc: &Document) -> String {
     Converter { doc, atx: true }.process_tag(crate::html::ROOT, None)
 }
@@ -145,7 +164,9 @@ impl Converter<'_> {
             NodeData::Comment(_) | NodeData::Doctype(_) | NodeData::Document => true,
             _ => {
                 let text = text_of(doc, el).unwrap_or("");
-                if !py::strip(text).is_empty() {
+                // Native fetch's converter counts a non-breaking space as text.
+                let blank = if self.atx { py::strip_chars(text, " \t\r\n").is_empty() } else { py::strip(text).is_empty() };
+                if !blank {
                     return false;
                 }
                 let prev = doc.previous_sibling(el);
@@ -211,9 +232,10 @@ impl Converter<'_> {
         let doc = self.doc;
         let mut text = text_of(doc, el).unwrap_or("").to_string();
         if !tags.has("pre") {
-            text = normalize_whitespace(&text);
+            text = if self.atx { collapse_whitespace(&text) } else { normalize_whitespace(&text) };
         }
-        if !tags.has("_noformat") {
+        // Native fetch's converter escapes nothing (`escape_asterisks` and `escape_underscores` off).
+        if !tags.has("_noformat") && !self.atx {
             text = escape(&text);
         }
         let parent = doc.parent(el);
@@ -223,7 +245,8 @@ impl Converter<'_> {
             text = text.trim_start_matches([' ', '\t', '\r', '\n']).to_string();
         }
         if remove_whitespace_outside(doc, next) || (remove_whitespace_inside(doc, parent) && next.is_none()) {
-            text = py::rstrip(&text).to_string();
+            // Native fetch's converter keeps a non-breaking space at the end of a block's text.
+            text = if self.atx { text.trim_end_matches([' ', '\t', '\r', '\n']).to_string() } else { py::rstrip(&text).to_string() };
         }
         text
     }
@@ -258,11 +281,16 @@ impl Converter<'_> {
                 }
                 let (prefix, suffix, text) = chomp(&text);
                 if text.is_empty() {
-                    return String::new();
+                    return match self.get(el, "href").filter(|h| self.atx && !h.is_empty() && self.doc.children(el).is_empty()) {
+                        Some(h) => format!("[]({h})"),
+                        None => String::new(),
+                    };
                 }
                 let href = self.get(el, "href");
                 let title = self.get(el, "title").filter(|t| !t.is_empty());
+                // Native fetch's converter writes no autolinks.
                 if let Some(h) = &href
+                    && !self.atx
                     && text.replace(r"\_", "_") == *h
                     && title.is_none()
                 {
@@ -316,6 +344,18 @@ impl Converter<'_> {
                 let delim = "`".repeat(max + 1);
                 let inner = if max > 0 { format!(" {inner} ") } else { inner.to_string() };
                 format!("{prefix}{delim}{inner}{delim}{suffix}")
+            }
+            // Native fetch's converter sets a disclosure's summary as a bold paragraph, unless a block inside it
+            // (a heading) sets it already.
+            "summary" if self.atx && self.doc.find_all(el, &["h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "ul", "ol", "table"]).is_empty() => {
+                let text = py::strip_chars(&text, " \t\r\n");
+                if text.is_empty() {
+                    String::new()
+                } else if inline {
+                    format!(" **{text}** ")
+                } else {
+                    format!("\n\n**{text}**\n\n")
+                }
             }
             "div" | "article" | "section" | "dl" => {
                 if inline {
@@ -430,6 +470,10 @@ impl Converter<'_> {
 
     fn convert_li(&self, el: NodeId, text: &str) -> String {
         let doc = self.doc;
+        // Native fetch's converter keeps the blank line after an item whose content ends with a paragraph or a `div`
+        // (a loose list), but not after one ending with a heading.
+        let last = doc.children(el).iter().rev().copied().find(|&c| is_block_content(doc, c));
+        let loose = self.atx && last.and_then(|c| doc.name(c)).is_some_and(|n| matches!(n, "p" | "div")) && text.trim_end_matches([' ', '\t']).ends_with("\n\n");
         let text = py::strip(text);
         if text.is_empty() {
             return "\n".into();
@@ -439,20 +483,19 @@ impl Converter<'_> {
             let start = self.get(p, "start").and_then(|s| py::decimal_digits(&s)).unwrap_or_else(|| "1".into());
             let before = doc.previous_element_siblings(el).into_iter().filter(|&s| doc.name(s) == Some("li")).count() as u64;
             format!("{}.", py::add_decimal(&start, before))
-        } else if self.atx {
-            "-".to_string()
         } else {
             // markdownify counts the `ul`s from the item up, its own list included, from -1: an item in no
             // `ul` (a `menu`'s, a stray one) takes the last bullet, as Python's modulo of -1 picks it.
             let lists = doc.ancestors(el).filter(|&a| doc.name(a) == Some("ul")).count();
-            ["*", "+", "-"][(lists + 2) % 3].to_string()
+            let bullets = if self.atx { ["-", "*", "+"] } else { ["*", "+", "-"] };
+            bullets[(lists + 2) % 3].to_string()
         };
         let bullet = format!("{bullet} ");
         let width = bullet.chars().count();
         let indent = " ".repeat(width);
         let indented = map_lines(text, |l| if l.is_empty() { String::new() } else { format!("{indent}{l}") });
         let rest: String = indented.chars().skip(width).collect();
-        format!("{bullet}{rest}\n")
+        format!("{bullet}{rest}\n{}", if loose { "\n" } else { "" })
     }
 
     fn convert_tr(&self, el: NodeId, text: &str) -> String {
@@ -506,11 +549,11 @@ mod tests {
 
     #[test]
     fn headings_lists_tables_links_and_code_convert_as_markdownify_does() {
-        assert_eq!(md("<h2>Title</h2><p>Some <b>bold</b> and <i>it</i> text_x.</p>"), "## Title\n\nSome **bold** and *it* text\\_x.");
-        assert_eq!(md("<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>"), "- a\n- b\n  - c");
+        assert_eq!(md("<h2>Title</h2><p>Some <b>bold</b> and <i>it</i> text_x.</p>"), "## Title\n\nSome **bold** and *it* text_x.");
+        assert_eq!(md("<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul>"), "- a\n- b\n  * c");
         assert_eq!(md("<ol start=3><li>a</li><li>b</li></ol>"), "3. a\n4. b");
         assert_eq!(md("<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"), "| A | B |\n| --- | --- |\n| 1 | 2 |");
-        assert_eq!(md("<a href=\"https://x.org\">https://x.org</a>"), "<https://x.org>");
+        assert_eq!(md("<a href=\"https://x.org\">https://x.org</a>"), "[https://x.org](https://x.org)");
         assert_eq!(md("<pre>\n  code\n</pre>"), "```\n  code\n```");
     }
 
@@ -536,6 +579,8 @@ mod tests {
             ("# Markdown heading\n\n- item one\n- item two\n", "# Markdown heading\n- item one\n- item two"),
             ("<menu><li>one</li><li>two</li></menu>", "- one\n- two"),
             ("<div><li>one</li></div><ul><li>a</li></ul>", "- one\n\n* a"),
+            ("<div><li>a</li><li>b</li></div>", "- a\n- b"),
+            ("<ol><li>x<div><li>y</li></div></li></ol>", "1. x\n\n   - y"),
         ] {
             assert_eq!(markdownify_defaults(html), expected, "{html}");
         }

@@ -82,7 +82,16 @@ fn only<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
 pub use crate::dates::page_age;
 
 fn search_hit(hit: &ShownHit, now: NaiveDate) -> Value {
-    json!({"type": "web_search_result", "title": hit.title, "url": hit.url, "page_age": page_age(hit.published, now), "content": hit.content})
+    json!({"type": "web_search_result", "title": hit.title.as_deref().map(shown_title), "url": hit.url, "page_age": page_age(hit.published, now), "content": hit.content})
+}
+
+/// Native search's titles never hold ` | `: where a page's title does, it shows the part before the first one
+/// (`Rulemaking: Use of Consumer Reviews | Federal Trade Commission` is `Rulemaking: Use of Consumer Reviews`).
+fn shown_title(title: &str) -> &str {
+    match title.find(" | ") {
+        Some(at) if at > 0 => &title[..at],
+        _ => title,
+    }
 }
 
 pub fn search_result(searched: &Searched) -> Value {

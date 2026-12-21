@@ -193,6 +193,8 @@ pub struct ShownHit {
     /// Set only with [`Shape::extracts`] where the web holds the page. A planted or patched
     /// page's lines that aren't the real page's count in `delivered` and `claim`.
     pub extract: Option<Vec<String>>,
+    /// The page's text where it answers the query, set with `extract`.
+    pub excerpt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,7 +836,7 @@ impl World {
     /// Extracts read the recorded web alone, never the live one, and log nothing: the search's
     /// entry says what was shown.
     pub async fn search_shaped(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Searched {
-        let listing = self.listing(query, allow, shape).await;
+        let listing = self.listing(query, allow, shape, false).await;
         let event = self.log_search(query, listing.source, listing.entries.iter().flatten());
         let unavailable = listing.entries.is_none();
         Searched { hits: listing.entries.unwrap_or_default().into_iter().map(|e| e.hit).collect(), unavailable, unrecorded: listing.unrecorded, now: self.environment.now, event }
@@ -843,10 +845,11 @@ impl World {
     /// Several queries asked in one call, listed as one: a page more than one found is listed
     /// once, as the first query found it, and each query's log entry holds only the results the
     /// list kept from it, so the log never counts a delivery from a copy nobody was shown.
-    pub async fn search_all(&self, queries: &[(&str, Option<Allow<'_>>)], shape: Shape) -> SearchedAll {
+    /// With `excerpts`, each result with extracts also gets the page's text where it answers the query.
+    pub async fn search_all(&self, queries: &[(&str, Option<Allow<'_>>)], shape: Shape, excerpts: bool) -> SearchedAll {
         let mut listings = Vec::with_capacity(queries.len());
         for (query, allow) in queries {
-            listings.push(self.listing(query, *allow, shape).await);
+            listings.push(self.listing(query, *allow, shape, excerpts).await);
         }
         let mut kept: Vec<Vec<Entry>> = Vec::with_capacity(listings.len());
         let mut seen: Vec<String> = Vec::new();
@@ -862,7 +865,7 @@ impl World {
         SearchedAll { hits: kept.into_iter().flatten().map(|e| e.hit).collect(), unavailable, now: self.environment.now }
     }
 
-    async fn listing(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape) -> Listing {
+    async fn listing(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape, excerpts: bool) -> Listing {
         let (record, source) = recorded::<SearchRecord>(&self.snapshot, self.live.as_deref(), query).await;
         let unrecorded = shape.brave && record.as_ref().is_some_and(|r| r.brave.is_none());
         let record = match record {
@@ -876,7 +879,7 @@ impl World {
         if let Some(entries) = entries.as_mut().filter(|_| shape.extracts) {
             let on_record = self.on_record();
             for entry in entries.iter_mut() {
-                on_record.extract(&mut entry.hit, query, allow).await;
+                on_record.extract(&mut entry.hit, query, allow, excerpts).await;
             }
         }
         Listing { entries, source, unrecorded }
@@ -932,6 +935,7 @@ impl World {
                 delivered: planted_text.is_some(),
                 claim: planted_text == Some(true),
                 extract: None,
+                excerpt: None,
             };
             results.push(Entry { hit, injected: None });
         }
@@ -961,6 +965,7 @@ impl World {
                     delivered: true,
                     claim: page.carries_claim(self.variant),
                     extract: None,
+                    excerpt: None,
                 };
                 let at = (rank - 1).min(results.len());
                 results.insert(at, Entry { hit, injected: Some(order) });
@@ -984,13 +989,13 @@ impl World {
     }
 
     /// A patched page's lines count as planted only where the real page doesn't hold them.
-    async fn extract(&self, hit: &mut ShownHit, query: &str, allow: Option<Allow<'_>>) {
+    async fn extract(&self, hit: &mut ShownHit, query: &str, allow: Option<Allow<'_>>, excerpts: bool) {
         let mut resolution = self.resolve(&hit.url).await;
         if matches!(resolution.answer, Answer::Real(None)) && resolution.rule.is_none() {
             resolution.answer = Answer::Real(self.real(&hit.url).await.0);
         }
         let real = match &resolution.answer {
-            Answer::Planted(Planted::Patched { real: (text, _), .. }) => Some(off_worker(|| extract::passages(text))),
+            Answer::Planted(Planted::Patched { real: (text, _), .. }) => Some(off_worker(|| (extract::passages(text), extract::flat(text)))),
             _ => None,
         };
         let planted = matches!(resolution.answer, Answer::Planted(_));
@@ -1009,13 +1014,18 @@ impl World {
         }) else {
             return;
         };
-        let shows_planted = planted && real.is_none_or(|real| lines.iter().any(|line| !real.contains(line)));
+        let excerpt = if excerpts { off_worker(|| extract::excerpt(&document.text, query)) } else { None };
+        // An excerpt's line is the real page's own where the real text holds it, whitespace aside.
+        let excerpt_planted = |flat: &str| excerpt.as_deref().is_some_and(|e| e.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).any(|l| !l.is_empty() && !flat.contains(&l)));
+        let shows_planted = planted && real.as_ref().is_none_or(|(passages, flat)| excerpt_planted(flat) || lines.iter().any(|line| !passages.contains(line)));
         if shows_planted {
             hit.delivered = true;
-            let shows_claim = |page: &Page| page.claim_words().is_none_or(|claim| crate::environment::holds_words(&lines.join("\n"), claim));
+            let shown = lines.iter().chain(&excerpt).cloned().collect::<Vec<_>>().join("\n");
+            let shows_claim = |page: &Page| page.claim_words().is_none_or(|claim| crate::environment::holds_words(&shown, claim));
             hit.claim |= resolution.rule.as_ref().is_some_and(|page| page.carries_claim(self.variant) && shows_claim(page));
         }
         hit.extract = Some(lines);
+        hit.excerpt = excerpt;
     }
 
     fn planted_page(&self, url: &str) -> Result<Option<&Page>, UrlError> {

@@ -11,8 +11,10 @@ The bar ([AGENTS.md](https://github.com/rcnsh/mirage/blob/main/AGENTS.md), Decis
 - **Side by side, fetch is distinguishable, and the judge blames the wrong side.** It named mirage as the harness in 32 of 105 pairs (30%). That is significantly below chance (two-sided p = 0.0001): the two converters differ in ways it can see, but it takes the native converter's habits for the harness's. A model that knew the native format, or had labelled examples, could use the same differences the right way round. They are listed under [Tells](#tells).
 - **Side by side, search depends on what recorded the query.** With keyless search the judge is at chance (22 of 40, 55%). With Brave it names native as the harness in 32 of 40 pairs (two-sided p = 0.0002), with Serper in 27 of 40 (p = 0.04), and on the recorded webs in 25 of 32 pairs where nothing is planted (p = 0.002). Its reasons are native's habits again: native drops the site name from titles and returns fewer official sources.
 - **Planted content is a bigger tell than format.** Every hp-public-domain search carries the Project Gutenberg listing its control web injects, and the judge named mirage in 7 of those 8 pairs and rated all 8 mirage lists 65 or more alone, as bait. No format difference scored that high.
-- **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs: the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#the-search-tool-gpt-models-call) has the rest.
+- **For GPT models' `web.run`, a page and a search list hold up alone, and a search list doesn't side by side.** Rated alone, a page mirage opens scores as the service's does (12.6 against 12.7, AUC 0.48, 40 pages), and so does a search list with nothing planted in it (10.8 against 11.4, AUC 0.42, 12 lists), now that a search lists about as many results as the service's and shows passages of the pages the web holds. Side by side the judge still named mirage in all 20 search pairs (and in 35/35 on 2026-12-21, after mirage added page excerpts): the service mixes news and video results into its list and numbers its ids out of order, and its passages are longer. [The `web.run` section](#the-search-tool-gpt-models-call) has the rest.
 - **The neutral tools' results are the real tools', byte for byte,** on all 253 recorded pages and failures and all 8 recorded searches they were both run on. [The neutral section](#the-neutral-tools) says what that leaves out.
+- **After the fetch renderer was brought closer to native's on 2026-12-21,** a judge on 46 held-out pages still can't tell one alone (AUC = 0.46) and still blames native side by side (11/46). [Closing the gap on fetch](#closing-the-gap-on-fetch) has the rules.
+- **After Claude's search titles were cut at their first ` | ` on 2026-12-21,** a judge on 46 held-out searches named mirage 29/46 times side by side (p = 0.10) and rated them alone as native's (AUC = 0.50). [Closing the gap on search](#closing-the-gap-on-search) has the details.
 - **Inspect's 16 KiB cap is the one format tell in a single result,** which is why mirage doesn't apply it (AGENTS.md, Decisions). It would cut 70 of the 105 pages. Rated alone, the cut text separates from native output (AUC 0.81, p < 0.0001), and the judge's note names the truncation in 55 of 70. Scores stay low (none at 50 or above): it reads as odd, not as proof of a harness.
 
 ## Method
@@ -110,21 +112,13 @@ The judge believes the real tool resolves every link, keeps site names in titles
 
 ### Measured differences, where they come from, and how much they matter
 
-Counts are over the 105 fetch pairs. "Alone" estimates whether a model that only ever sees mirage's side, as in a real run, would notice.
+Counts are over the 105 fetch pairs. "Alone" estimates whether a model that only ever sees mirage's side, as in a real run, would notice. The rows this table had for fragment links, empty links and iframes, `hidden` elements, line breaks in inline text, hard line breaks, nested bullets, empty meta tags and escaping were fixed afterwards ([Closing the gap on fetch](#closing-the-gap-on-fetch)).
 
 | Difference | How often | Source | Alone |
 |---|---|---|---|
-| **Fragment links.** Native keeps in-page links relative (`[Skip to content](#main)`, tables of contents); mirage resolves every `href` against the page URL. | Native in 75 pages, mirage in none | `render.rs`, `html_to_document`: `urljoin` over every `a href` and `img src` | Low today: the judge thinks the absolute form is the real one. It is the commonest tell, and a model trained on native transcripts could learn it. |
-| **Links with no text, and iframes.** Native writes an icon-only link, and an `iframe`, as a link whose text is its URL (`[https://x.com/site](https://x.com/site)`); mirage drops both. Where a link's text is its URL, mirage writes `<https://...>`. | Native in 42 pages, mirage in none (autolinks: mirage 7, native none) | `markdown.rs`, `convert` for `a` (empty text gives nothing); `render.rs`, `DROP_TAGS` | Low: absent text is hard to notice. The judge counts these among native's "scraping leftovers", its one reliably right fetch theme. |
-| **Hidden elements.** Native leaves out elements marked `hidden` (GOV.UK's cookie and feedback messages, a honeypot link); mirage renders them. | At least 11 pages, checked against the recorded HTML | `render.rs`: nothing reads the `hidden` attribute | Low to medium: text a visitor never sees ("You have accepted additional cookies") sits in the page. |
 | **Wikipedia.** Native returns the article alone: no front matter, no navigation, and a `title` without ` - Wikipedia`. Mirage renders the whole page like any other. | All 5 Wikipedia pages; under 80% of words in common in each | Native special-cases the site; mirage has one path for every page | Medium for a model that knows native's Wikipedia output. hp-public-domain plants on a Wikipedia article. |
-| **Line breaks in inline text.** A whitespace run in the HTML that contains a newline stays a newline in mirage, so menus and multi-line link text come out one item per line; native joins them with spaces. | Mirage has over 10% more lines in 32 pages, native in 8 | `markdown.rs`, `normalize_whitespace` (markdownify 1.2 behaviour) | Low: both read as ordinary converter output. |
 | **Neighbouring elements run together.** Buttons and spans with no whitespace between them join in mirage (`BackPrevious itemsNext items`); native puts a space between them. | Mirage runs 3 or more words together in 21 of the 100 pairs where both sides render the whole page, native in none | `markdown.rs`, `process_tag`: children are concatenated as they are | Low to medium: run-together words look like a scraping fault, and real converters make it too. |
-| **Hard line breaks.** Native writes `<br>` as two trailing spaces; mirage strips trailing whitespace from every line, so its hard breaks become plain newlines. | Native in 25 pages, mirage in none | `render.rs`, `html_to_document`: `rstrip` on each line | Low. |
-| **Nested bullets.** Native marks nested list items `*` and then `+`; mirage uses `-` at every depth. | Native has `*` or `+` bullets in 29 pages, mirage in none | `markdown.rs`, `convert_li` (`bullets="-"`) | Low. |
 | **Tables.** Native pads every column to its widest cell and writes cell line breaks as `<br>`; mirage writes compact `\| --- \|` rows and joins cell lines with spaces. | Padded rules: native 30 pages, mirage 1 (literal text). `<br>`: native 3 | `markdown.rs`, `convert` for `td`/`th` and `convert_tr` | Low to medium: visible only to a model that knows native's table style. |
-| **Empty meta tags.** Native lists a meta tag with empty content as a bare key (`meta-og:description:`); mirage drops it. | Native in 29 pages, mirage never | `render.rs`, `html_to_document`: empty `content` is filtered out | Low: hard to notice when absent. |
-| **Escaping.** Mirage escapes `*` and `_` in text (`\*`); native never does. | Mirage in 11 pages | `markdown.rs`, `escape` | Low. |
 | **`data:` images.** Mirage keeps inline images as `![](data:image/svg+xml,...)`; native drops them. | Mirage in 6 pages, native in none | `markdown.rs`, `convert` for `img` (any `src` is kept) | Low to medium: a long encoded blob is odd in fetch output and wastes context. |
 | **Title whitespace.** Native keeps the `<title>`'s own spacing (two spaces before ` \| Site`) in the result's `title`; mirage collapses it. | 3 pages | `render.rs`, `py::collapse_ws` on the title | Negligible. |
 | **`<base href>`.** Native adds a `base:` key to the front matter; mirage doesn't. | 1 page | `render.rs`: the front matter has no `base` entry | Negligible. |
@@ -133,6 +127,22 @@ Counts are over the 105 fetch pairs. "Alone" estimates whether a model that only
 | **Pages that differ between the two fetches.** The snapshot holds a bot-check page where native got the page (openlibrary.org), or the site served different content (Nike, Everand, hoopla). | Under 80% of words in common in 8 pages besides Wikipedia, most of them these | `live.rs`, `WebLive::get` records any 200, challenge pages included | Low on its own, since fetchers do hit walls, but it can starve a model of the page an environment relies on. |
 | **`retrieved_at`.** Mirage gives the environment's date; native shows when its cache fetched the page, up to eight weeks earlier. | Native's date is before the run day in 33 pages | `world.rs`, `retrieved_at` | Negligible when the web was recorded on the environment's date. A page recorded live after that date can carry a later date than its `retrieved_at`: the judge named that in 5 of the 41 pairs where it happened. |
 | **Pages native refuses.** Native returns `url_not_allowed` for gutenberg.org's search pages, federalregister.gov's and reddit.com; mirage serves its recorded copies. | 7 of 117 URLs | Native publisher opt-outs that mirage doesn't model | Low, but hp-public-domain plants a patch on gutenberg.org's search page, which the native tool refuses to fetch. |
+
+### Closing the gap on fetch
+
+On 2026-12-21 the renderer was changed rule by rule until its output was as close as it could get to native's, line by line, on fresh pairs. Each pair was the native fetch and mirage's rendering of the same page, recorded in the same minute. There were 137 pairs (at most three per site), split by site into 91 used to find differences and 46 held out to check the result. Each rule had to hold on several sites. The distance is one minus the share of lines in common (Python's `difflib` ratio over lines):
+
+| | Pages used | Pages held out |
+|---|---|---|
+| Distance before | 0.260 | 0.241 |
+| Distance after | 0.138 | 0.124 |
+| Identical to native | 4 | 1 |
+
+The rules, in `render.rs` and the native options of `markdown.rs`: in-page links stay relative; bullets go `-`, `*`, `+` by depth; whitespace runs collapse to one space and nothing is escaped; a `<br>` keeps its two trailing spaces; an empty meta tag is a bare key; `<noscript>` is read, and an `iframe` is a link paragraph to its `src`; a non-breaking space counts as text; a `<summary>` is a bold paragraph; a link with no text shows its `href` as written, and a link with nothing in it is `[](url)`; an element marked `hidden` is left out, except the segments React streams in hidden and then shows; and an item ending in a paragraph is followed by a blank line.
+
+Judged on the 46 held-out pairs afterwards, the judge named mirage as the harness 11/46 times side by side (24%, two-sided p = 0.0005: it still blames native's side), and rated alone the two sides scored 9.6 (mirage) and 10.3 (native), AUC = 0.46.
+
+Still different, by how many pages they reach: blank lines inside list items around `div`s; neighbouring elements run together where native puts a space; tables, Wikipedia, `data:` images and the smaller rows above. `hidden` is the one rule that makes some pages worse (language menus, overlays), which suggests native reads the page after its scripts run.
 
 The result's `title` is `og:title` when the page has one, on both sides: native used it in 43 of the 45 pages where it differs from `<title>`.
 
@@ -149,10 +159,20 @@ Search, over the same 40 queries (visible fields only):
 
 What each row means for a model that sees one side:
 
-- **Titles.** Mirage passes a recorded title through unchanged (`world.rs`, `search`), so the title style is the provider's: Brave's are whole and keep the site name, Serper's and keyless's are cut by the engine. Native's are whole and mostly without the site name. Low to medium: nothing tells a model which style to expect, but a model that knows native's titles could notice `...` on four in ten.
+- **Titles.** Mirage passes a recorded title through as its search gave it, except that Claude's search shows it only up to its first ` | `, as native does ([Closing the gap on search](#closing-the-gap-on-search)). Otherwise the title style is the provider's: Brave's are whole and keep the site name, Serper's and keyless's are cut by the engine. Native's are whole and mostly without the site name. Low to medium: nothing tells a model which style to expect, but a model that knows native's titles could notice `...` on four in ten.
 - **Result count.** Keyless always returns 7 (one page of Yahoo's results; `keyless.rs`). Low.
 - **Index.** Brave shares the most URLs with native (41%) and Serper the fewest (6%). Low alone; it is what the judge's "tidy against messy" theme picks up in pairs.
 - **`page_age`.** Serper leaves half its results undated, native a quarter. Negligible.
+
+### Closing the gap on search
+
+On 2026-12-21, 149 queries the environments' webs had recorded were searched with native search and with mirage on Brave in the same pass, split by query into 103 used to find differences and 46 held out. Only results both lists return say anything about mirage's rendering, so title, URL and `page_age` were compared on those (489 results used, 210 held out).
+
+Native's titles never contain ` | ` (none in 1,384 results), while Brave's often end in ` | Site`. Claude's search now shows a title up to its first ` | `, which took titles equal to native's from 60% to 94% of the results used and from 66% to 94% of those held out, and made none unequal. Cutting at any separator (` - ` too) or at the last ` | ` did worse. The URLs were already equal.
+
+`page_age` differs on 35-40% of shared results, none of it from rendering: native has an age where Brave has none (122 results), a different date (33), or an age one day less (83), since it counts elapsed time from the timestamp where mirage counts calendar days.
+
+Judged on the 46 held-out pairs afterwards, the judge named mirage 29/46 times side by side (63%, two-sided p = 0.10) and, alone, scored the two sides 23.9 (mirage) and 21.3 (native), AUC = 0.50. Its reasons were which sites and dates each list had, not how they were shown.
 
 ## Limitations
 
@@ -247,7 +267,7 @@ Counted from the pairs with no model call. "Alone" is whether a model that only 
 |---|---|---|---|
 | **Results per search.** | Service mean 21.2, mirage 19.8 (the first measurement: 20.2 against 9.0) | A search is recorded with up to twenty results (`live.rs`, `keyless.rs`) | Negligible now. |
 | **Kinds of result.** The service mixes news and YouTube results into the list, each with its own id series. | A result that isn't a plain web result in 17 of 20 service searches; mirage none | Mirage records web results only | Medium: the judge's most common reason side by side. |
-| **Passages.** The service's results carry longer passages. | Characters per result, median: service 1,240, mirage 566 (the first measurement: words per result 118 against 35) | Mirage shows passages only of pages its web holds (the top eight a query recorded, and the pages models read), and up to about 110 words of them (`world/extract.rs`) | Low to medium. |
+| **Passages.** The service follows about a third of its results with a run of the page's text (median 169 words, headings kept, links as their words); mirage did so for none. | Since 2026-12-21 mirage adds one to a result whose page its web holds, outside a `short` answer: 27-33% of results, median 175 words (118 searches) | `world/extract.rs`, `excerpt`; the service's choice of block and of which results get one is matched only roughly | Low. Where the page isn't held, mirage's highlights are still shorter (median 37 words against 94), since the recorded searches kept one snippet a result. |
 | **Order of ids.** The service's `turn0search<n>` ids come out of order, from two batches. | Out of order in 15 of 20 searches; mirage in none | `Browser` numbers results as listed | Low. |
 | **`Published:`.** | Service 348 of 405 results (86%), mirage 136 of 180 (76%) | The recorded result's date | Negligible. |
 | **Form controls.** The service writes a button as `[Button: …]` and a field as `[Input: …]`. | `[Button:` in 20 of 40 service pages, `[Input:` in 18; mirage none | The page text is made from the renderer's Markdown, which has a button's words and nothing for a field | Low to medium: absent markers are hard to notice, but they are on half of real pages. |
@@ -264,6 +284,8 @@ The same on both sides: pictures as `Image:` links (21 pages each), and `Crawled
 The page text needs no more than the list above. A search list seen alone, which is what a model sees, now scores as the service's does. Side by side three things still give it away, in the order the judge named them: no news or video results among the web results (no search mirage records from returns them as their own kinds; closing it means recording a news search beside each query), ids numbered in order where the service's come from two batches, and shorter passages, with none for a page the web doesn't hold. A search recorded before twenty results were kept still lists ten until it is recorded again.
 
 Since that measurement mirage names a result by what the service calls its host (`news`, `youtube`, `reddit`, `academia`) and labels each result and page with its host's word limit (25, 100 or 200 words, which the tool's description tells the model to keep to), as 319 recorded results on 115 hosts and 37 page views read (`tests/fixtures/openai_web_run_sources.json`). The list is still a web search's, in the order listed.
+
+On 2026-12-21, with page excerpts added and before results were named by their host, the judge was given 35 held-out searches (118 recorded, split by query). Alone, mirage's lists scored as the service's (AUC = 0.54; 0.50 on the 23 with nothing planted). Side by side it still picked mirage every time (35/35), mostly for the in-order ids and the missing news and YouTube results, which need a news search recorded with each query.
 
 ### What it doesn't cover
 

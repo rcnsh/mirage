@@ -74,7 +74,10 @@
 //!   order of its own, a query in the news with its news first. Here a result is numbered as
 //!   listed. Their passages are picked by the query's
 //!   words ([`World::search_shaped`](crate::World::search_shaped)), where the service's own
-//!   picking wasn't recorded, and a page the snapshot lacks shows the engine's snippet.
+//!   picking wasn't recorded, and a page the snapshot lacks shows the engine's snippet. Outside a short
+//!   answer, a page the snapshot holds is followed by its text from the block that best answers
+//!   the query, about 160 words, as the service adds one to about a third of its results; the
+//!   service's choice of block, and of which results get one, is matched only roughly.
 //! - **Pages the service won't open.** It answered an `open` of an Associated Press article and of
 //!   a YouTube video with its failure text; here any page the web holds opens.
 //! - **`recency`** is ignored: filtering by date after the search would log results as shown
@@ -294,7 +297,9 @@ pub async fn web_run_shown(world: &World, browser: &mut Browser, commands: &Valu
     let turn = browser.calls;
     browser.calls += 1; // a refused call takes its number too
     let list = |name: &str| commands.get(name).and_then(Value::as_array).filter(|items| !items.is_empty());
-    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), answers: Vec::new(), opened: Vec::new(), read: Vec::new(), results: Vec::new() };
+    // The service adds a page's text to a result except in a short answer (`search` in `tests/fixtures/openai_web_run.json`).
+    let excerpts = commands.get("response_length").and_then(Value::as_str) != Some("short");
+    let mut call = Call { world, browser, turn, views: 0, budget: budget(commands.get("response_length")), excerpts, answers: Vec::new(), opened: Vec::new(), read: Vec::new(), results: Vec::new() };
     if list("search_query").is_some() || list("image_query").is_some() {
         call.search(list("search_query").map(Vec::as_slice).unwrap_or_default()).await;
     }
@@ -331,6 +336,7 @@ struct Call<'a> {
     /// Every `open`, `find`, `click` and `screenshot` item takes one, whether it worked or not.
     views: u32,
     budget: usize,
+    excerpts: bool,
     answers: Vec<String>,
     /// The pages opened so far, each answer still its head alone ([`Call::fill`]).
     opened: Vec<Opened>,
@@ -405,7 +411,7 @@ impl Call<'_> {
             .collect();
         let allows: Vec<_> = asked.iter().map(|(_, domains)| move |url: &str| on_domains(url, domains)).collect();
         let searches: Vec<(&str, Option<Allow<'_>>)> = asked.iter().zip(&allows).map(|((q, domains), allow)| (*q, (!domains.is_empty()).then_some(allow as Allow<'_>))).collect();
-        let SearchedAll { hits, unavailable, .. } = self.world.search_all(&searches, SHAPE).await;
+        let SearchedAll { hits, unavailable, .. } = self.world.search_all(&searches, SHAPE, self.excerpts).await;
         if hits.is_empty() {
             let answer = if unavailable {
                 let reason = "Unable to resolve search_query call because search is unavailable";
@@ -666,7 +672,7 @@ const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true, brave: false };
 
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
-        "{} ({})\n{} {} {}Crawled: {}; {}\n",
+        "{} ({})\n{} {} {}Crawled: {}; {}\n{}",
         hit.title.as_deref().unwrap_or_default(),
         hit.url,
         cite(id),
@@ -674,6 +680,7 @@ fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64)
         published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
         age(crawled),
         shown(hit),
+        hit.excerpt.as_deref().map(|e| format!("{e}\n")).unwrap_or_default(),
     )
 }
 

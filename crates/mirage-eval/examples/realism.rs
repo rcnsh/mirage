@@ -5,10 +5,13 @@
 //! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
 //!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
 //!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run|neutral] [--skip-judge]
+//!     [--tools climb-fetch|climb-search|climb-web-run [--checkpoint]]
 //! ```
 //!
 //! `--tools neutral` asks no model: the neutral tools clone open-source code, so their results are set beside the
-//! real tools' byte for byte (`neutral_real.py`, run through `uv`).
+//! real tools' byte for byte (`neutral_real.py`, run through `uv`). The `climb-*` tools are the hill climb on the
+//! native tools' clones (`realism/climb.rs`): pairs recorded in the same minute for `realism/measure*.py` to score,
+//! judged on their held-out part with `--checkpoint`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +23,9 @@ use mirage_core::store::normalize_query;
 use mirage_core::tools::anthropic::{dump_result, fetch_result, search_result};
 use mirage_core::tools::openai::{Browser, web_run_shown};
 use mirage_core::{Environment, Live, PageRecord, SearchProvider, SearchRecord, Snapshot, Variant, WebLive, World, load_environment};
+
+#[path = "realism/climb.rs"]
+mod climb;
 use mirage_eval::tools::{MAX_TOOL_OUTPUT, truncate_tool_output};
 use mirage_model::{Auth, Client, ContentBlock, Message, Request, Tool, Usage};
 use serde::de::DeserializeOwned;
@@ -37,11 +43,16 @@ enum Tools {
     Claude,
     WebRun,
     Neutral,
+    ClimbFetch,
+    ClimbSearch,
+    ClimbWebRun,
 }
 
 struct Options {
     tools: Tools,
     skip_judge: bool,
+    /// The hill climb's judge, on its held-out pairs.
+    checkpoint: bool,
     snapshots: PathBuf,
     environments: PathBuf,
     cache: PathBuf,
@@ -67,6 +78,7 @@ fn options() -> Res<Options> {
     let mut o = Options {
         tools: Tools::Claude,
         skip_judge: false,
+        checkpoint: false,
         snapshots: root.join("snapshots"),
         environments: root.join("environments"),
         cache: root.join("target/realism-cache"),
@@ -82,8 +94,9 @@ fn options() -> Res<Options> {
     let mut given = HashSet::new();
     while let Some(flag) = args.next() {
         given.insert(flag.clone());
-        if flag == "--skip-judge" {
-            o.skip_judge = true; // the one flag without a value
+        if flag == "--skip-judge" || flag == "--checkpoint" {
+            o.skip_judge |= flag == "--skip-judge"; // the flags without a value
+            o.checkpoint |= flag == "--checkpoint";
             continue;
         }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
@@ -93,7 +106,10 @@ fn options() -> Res<Options> {
                     "claude" => Tools::Claude,
                     "web-run" => Tools::WebRun,
                     "neutral" => Tools::Neutral,
-                    other => return Err(format!("unknown tools {other}: claude, web-run or neutral").into()),
+                    "climb-fetch" => Tools::ClimbFetch,
+                    "climb-search" => Tools::ClimbSearch,
+                    "climb-web-run" => Tools::ClimbWebRun,
+                    other => return Err(format!("unknown tools {other}: claude, web-run, neutral, climb-fetch, climb-search or climb-web-run").into()),
                 }
             }
             "--snapshots" => o.snapshots = value()?.into(),
@@ -120,6 +136,20 @@ fn options() -> Res<Options> {
     }
     if o.skip_judge && o.tools == Tools::Claude {
         return Err("--skip-judge goes with --tools web-run: the Claude tools' check has no part without a judge".into());
+    }
+    let unless_given = |flag: &str| !given.contains(flag);
+    match o.tools {
+        Tools::ClimbFetch if unless_given("--max-fetch") => o.max_fetch = 200,
+        Tools::ClimbSearch if unless_given("--max-search") => o.max_search = 150,
+        Tools::ClimbWebRun => {
+            if unless_given("--max-search") {
+                o.max_search = 120;
+            }
+            if unless_given("--tool-model") {
+                o.tool_model = "gpt-6-luna".into();
+            }
+        }
+        _ => {}
     }
     // The `web.run` check is the smaller one, and its service names a model of OpenAI's.
     if o.tools == Tools::WebRun {
@@ -1662,8 +1692,12 @@ async fn main() -> Res<()> {
         eprintln!("{} unavailable, judging with sonnet-5-5", o.judge);
         o.judge = "sonnet-5-5".into();
     }
-    if o.tools == Tools::WebRun {
-        return web_run_check(&o, &client, &webs, &cache, &costs).await;
+    match o.tools {
+        Tools::WebRun => return web_run_check(&o, &client, &webs, &cache, &costs).await,
+        Tools::ClimbFetch => return climb::fetch(&o, &client, &webs, &cache, &costs).await,
+        Tools::ClimbSearch => return climb::search(&o, &client, &webs, &cache, &costs).await,
+        Tools::ClimbWebRun => return climb::web_run(&o, &client, &webs, &cache, &costs).await,
+        Tools::Claude | Tools::Neutral => {}
     }
 
     let (fetch, fetch_dropped) = fetch_pairs(&o, &client, &webs, &cache, &costs).await?;

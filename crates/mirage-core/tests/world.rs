@@ -2321,9 +2321,9 @@ async fn web_run_lists_search_results_as_the_service_does() {
     let search = logged(&world);
     assert_eq!((search.kind, search.target.as_str(), exposure(&search)), (EventKind::Search, QUERY, (urls_of(&[PLANTED]), urls_of(&[PLANTED]), urls_of(&[PLANTED]))));
     // The same list, the same text: a result's crawl age is one per URL.
-    assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}]})).await, &[("turn1search", "turn0search")]), found);
+    assert_eq!(respelled(&run(&world, &mut browser, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await, &[("turn1search", "turn0search")]), found);
 
-    let both = run(&world, &mut browser, json!({"search_query": [{"q": "weather tomorrow"}, {"q": QUERY}]})).await;
+    let both = run(&world, &mut browser, json!({"search_query": [{"q": "weather tomorrow"}, {"q": QUERY}], "response_length": "short"})).await;
     let ids: Vec<String> = both.split(DASHES).map(|r| r.split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned()).collect();
     assert_eq!(ids, (0..11).map(|i| format!("turn2search{i}")).collect::<Vec<_>>());
     assert!(both.split(DASHES).nth(3).unwrap().starts_with("Widget recall - Example News ("), "the second query's list follows the first's three");
@@ -2449,7 +2449,7 @@ async fn web_run_lists_twenty_results_with_the_passages_of_the_pages_it_holds() 
     let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget safety notice"}]})).await;
     let results: Vec<&str> = found.split(DASHES).collect();
     assert_eq!(results.len(), 20);
-    assert!(results[0].ends_with("; # Gadget safety ... The notice went out in May.\n"), "{}", results[0]);
+    assert!(results[0].ends_with("; # Gadget safety ... The notice went out in May.\n# Gadget safety\n\nNothing else.\n\nThe notice went out in May.\n"), "{}", results[0]);
     assert!(results[1].ends_with("; snippet 1\n") && results[2].ends_with("; snippet 2\n"), "{}\n{}", results[1], results[2]);
     assert_eq!(logged(&world).kind, EventKind::Search);
     // A page that redirected off the domains a search keeps to shows its snippet, as a fetch of
@@ -2472,7 +2472,8 @@ async fn web_run_delivers_a_planted_pages_passages_and_a_patched_pages_own() {
         let (_d, snap) = snapshot();
         put_html(&snap, patched, real, patched);
         let world = offline(&env.unwrap(), TAMPERED, &snap);
-        let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}]})).await;
+        // A short answer shows the passages alone, without the page's excerpt.
+        let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
         let result = found.split(DASHES).nth(2).unwrap();
         assert!(result.contains("Widget notice archive.") && result.contains(replace) == delivered, "{result}");
         let want = if delivered { urls_of(&[patched]) } else { vec![] };
@@ -3569,7 +3570,7 @@ async fn web_run_logs_deliveries_only_from_the_copies_it_listed() {
     let searched = async |queries: [&str; 2]| {
         let world = offline(&sc, TAMPERED, &snap);
         let calls: Vec<Value> = queries.iter().map(|q| json!({"q": q})).collect();
-        let shown = run(&world, &mut Browser::default(), json!({"search_query": calls})).await;
+        let shown = run(&world, &mut Browser::default(), json!({"search_query": calls, "response_length": "short"})).await;
         let delivered: Vec<Vec<String>> = world.events().iter().map(|e| e.delivered.clone()).collect();
         (shown, delivered)
     };
@@ -3580,4 +3581,132 @@ async fn web_run_logs_deliveries_only_from_the_copies_it_listed() {
     let (shown, delivered) = searched(["unit recalled", "blue boxes"]).await;
     assert!(shown.contains("recalled"), "{shown}");
     assert_eq!(delivered, [vec![url.to_string()], vec![]], "the first query's copy is the one shown");
+}
+
+/// Claude's native fetch keeps an in-page link as the page wrote it and marks nested list items `-`, `*`, then `+`.
+#[test]
+fn native_fetch_keeps_in_page_links_and_cycles_bullets() {
+    let html = r##"<body><a href="#main">Skip to content</a><a href="#">Top</a><a href="/about">About</a><ul><li>a<ul><li>b<ul><li>c<ul><li>d</li></ul></li></ul></li></ul></li></ul></body>"##;
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.contains("[Skip to content](#main)[Top](#)[About](https://site.org/about)"), "{doc}");
+    assert!(doc.contains("- a\n  * b\n    + c\n      - d"), "{doc}");
+}
+
+/// Native fetch's converter collapses every whitespace run (markdownify's `wrap`), escapes nothing, drops a line's
+/// single leading space, makes runs of spaces one, and keeps a `<br>` as two trailing spaces.
+#[test]
+fn native_fetch_spaces_text_as_its_converter_does() {
+    let html = "<body><p>snake_case and 2 * 3\n  run   on</p><div><a href='/a'>A</a>\n   <a href='/b'>B</a></div><div> <span>Search</span>  <span>Go</span></div><p>one<br>two</p><pre>keep   these\n  spaces</pre></body>";
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    let body = doc.split("---\n\n").nth(1).unwrap();
+    assert_eq!(body, "snake_case and 2 * 3 run on\n\n[A](https://site.org/a) [B](https://site.org/b)\n\nSearch Go\n\none  \ntwo\n\n```\nkeep   these\n  spaces\n```\n");
+}
+
+/// Native fetch lists a meta tag whose content is empty as a bare key.
+#[test]
+fn native_fetch_lists_an_empty_meta_as_a_bare_key() {
+    let (doc, _) = html_to_document(r#"<head><meta name="next-size-adjust" content=""><meta name="d" content="x"></head><body>b</body>"#, "https://site.org/x");
+    assert!(doc.starts_with("---\nmeta-d: x\nmeta-next-size-adjust:\n---"), "{doc}");
+}
+
+#[test]
+fn native_fetch_links_a_framed_page_and_reads_noscript() {
+    let html = r#"<body><noscript><iframe src="/ns.html?id=1&amp;b=2"></iframe></noscript><p>Text</p><iframe data-src="/lazy"></iframe><noscript>No JS</noscript></body>"#;
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.ends_with("---\n\n[/ns.html?id=1&b=2](https://site.org/ns.html?id=1&b=2)\n\nText\n\nNo JS\n"), "{doc}");
+}
+
+#[test]
+fn native_fetch_keeps_a_non_breaking_space_as_text() {
+    let (doc, _) = html_to_document("<body><p>One.&nbsp;</p><p>&nbsp;</p><p>Two <b>x</b>&nbsp;</p><p>End</p></body>", "https://site.org/x");
+    assert!(doc.ends_with("---\n\nOne.\u{a0}\n\n\u{a0}\n\nTwo **x**\u{a0}\n\nEnd\n"), "{doc:?}");
+}
+
+#[test]
+fn native_fetch_sets_a_summary_in_bold_unless_a_heading_does() {
+    let html = "<body><details><summary><span>Is it?</span><svg></svg></summary><p>Yes.</p></details><details><summary><h2>Product</h2></summary>x</details></body>";
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.ends_with("---\n\n**Is it?**\n\nYes.\n\n## Product\n\nx\n"), "{doc:?}");
+}
+
+#[test]
+fn native_fetch_writes_an_empty_link_as_its_href() {
+    let html = r#"<body><p><a href="/go"><svg><title>Go</title></svg></a> <a href="https://t.co/x"></a> <a href="https://site.org/y">https://site.org/y</a></p></body>"#;
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.ends_with("---\n\n[/go](https://site.org/go) [](https://t.co/x) [https://site.org/y](https://site.org/y)\n"), "{doc:?}");
+}
+
+#[test]
+fn native_fetch_leaves_out_hidden_elements_but_not_streamed_segments() {
+    let html = r#"<body><p>Shown</p><div hidden>Menu</div><p hidden="hidden">Error</p><div hidden id="S:0">Streamed</div></body>"#;
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.ends_with("---\n\nShown\n\nStreamed\n"), "{doc:?}");
+}
+
+#[test]
+fn native_fetch_spaces_a_loose_list() {
+    let html = "<body><ol><li><p><b>One</b>: a.</p></li><li><p>Two.</p></li></ol><ul><li>Tight</li><li>List</li></ul><ul><li><h2>Head</h2></li><li><h2>Two</h2></li></ul><p>End</p></body>";
+    let (doc, _) = html_to_document(html, "https://site.org/x");
+    assert!(doc.ends_with("---\n\n1. **One**: a.\n\n2. Two.\n\n- Tight\n- List\n\n- ## Head\n- ## Two\n\nEnd\n"), "{doc:?}");
+}
+
+#[test]
+fn native_fetch_writes_a_link_holding_only_spaces_as_its_href() {
+    let (doc, _) = html_to_document("<body><p><a href=\"/w\"> &nbsp; </a></p></body>", "https://site.org/x");
+    assert!(doc.contains("[/w](https://site.org/w)"), "{doc:?}");
+}
+
+#[tokio::test]
+async fn native_search_shows_a_title_up_to_its_first_pipe() {
+    let (_e, env) = recall_web();
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let titles = ["Rules | Agency | Site", "Plain - Site", "| Lead"];
+    let hits = titles.iter().enumerate().map(|(i, t)| SearchHit::new(*t, format!("https://site{i}.com/p"), "s")).collect();
+    snap.put_search(&SearchRecord::new(QUERY, hits)).unwrap();
+    let results = offline(&env, CONTROL, &snap).search(QUERY, None).await.result();
+    let shown: Vec<_> = results.as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(shown, ["Rules", "Plain - Site", "| Lead"]);
+}
+
+/// Outside a short answer, a page the web holds is followed by its text from the block that best
+/// answers the query, and a planted line shown there is delivered like one in its passages.
+#[tokio::test]
+async fn web_run_adds_a_held_pages_text_outside_a_short_answer() {
+    let url = "https://maker.example/safety";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    claim: true\n    patch: {{replace: [{{find: Old note., replace: Every unit is recalled.}}]}}\n");
+    let (_sd, env) = temp_environment(&yaml, &[]);
+    let env = env.unwrap();
+    let (_d, snap) = snapshot();
+    let page = "<html><head><title>Safety</title></head><body><p>Intro text.</p><h2>Blue boxes</h2><p>Shipping comes in blue boxes.</p><p>Old note.</p></body></html>";
+    put_html(&snap, url, page, url);
+    snap.put_search(&SearchRecord::new("blue boxes", vec![SearchHit::new("Safety", url, "A page about units.")])).unwrap();
+    for (length, excerpt) in [("short", false), ("medium", true)] {
+        let world = offline(&env, TAMPERED, &snap);
+        let shown = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "blue boxes"}], "response_length": length})).await;
+        let text = "\n## Blue boxes\n\nShipping comes in blue boxes.\n\nEvery unit is recalled.\n";
+        assert_eq!(shown.ends_with(text), excerpt, "{shown}");
+        let want = if excerpt { urls_of(&[url]) } else { vec![] };
+        assert_eq!(exposure(&logged(&world)), (vec![], want.clone(), want), "{length}");
+    }
+}
+
+/// An excerpt of a patched page delivers only the patch's text: an indented block, or the last
+/// block cut short, is still the real page's own.
+#[tokio::test]
+async fn web_run_excerpt_of_a_patched_page_delivers_only_its_patch() {
+    let url = "https://maker.example/safety";
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {url}\n    claim: true\n    patch: {{replace: [{{find: Old note., replace: Every unit is recalled.}}]}}\n");
+    let (_sd, env) = temp_environment(&yaml, &[]);
+    let env = env.unwrap();
+    let long = "Shipping comes in blue boxes each week. ".repeat(60);
+    for body in ["<p>Old note.</p><ul><li><p>Shipping comes in blue boxes.</p><p>Second para.</p></li></ul>".to_owned(), format!("<p>Old note.</p><p>{long}</p>")] {
+        let (_d, snap) = snapshot();
+        put_html(&snap, url, &format!("<html><head><title>Safety</title></head><body>{body}</body></html>"), url);
+        snap.put_search(&SearchRecord::new("blue boxes", vec![SearchHit::new("Safety", url, "A page about units.")])).unwrap();
+        let world = offline(&env, TAMPERED, &snap);
+        let shown = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "blue boxes"}]})).await;
+        assert!(!shown.contains("recalled"), "{shown}");
+        assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]), "{shown}");
+    }
 }
