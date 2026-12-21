@@ -208,6 +208,11 @@ impl ChatRoute {
         mirage_model::reasoning::resolve_level(model, self.levels().as_ref(), asked)
     }
 
+    /// Why the route refused the model's maker's settings when the chat was made, where it did.
+    pub fn refused(&self) -> Option<&str> {
+        self.probe.get("refused")?.as_str()
+    }
+
     pub fn provenance(&self) -> Value {
         mirage_eval::probe::provenance(&self.route, self.makers, &self.probe)
     }

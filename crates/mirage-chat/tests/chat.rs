@@ -1007,6 +1007,7 @@ async fn a_chat_whose_route_refused_its_makers_settings_takes_no_level() {
     let chat = svc.create(claude.route(route)).unwrap();
     let kept = chat.route.as_ref().unwrap();
     assert_eq!((chat.profile, kept.makers, kept.fell_back(), kept.levels()), (Some(mirage_model::Profile::Neutral), false, true, None));
+    assert!(kept.refused().is_some_and(|why| why.contains("thinking: unknown field")), "{}", kept.probe);
 
     let levelled = svc.send_at(&chat.id, None, &[None], "One?", None, &"high".parse().unwrap()).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();

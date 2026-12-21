@@ -3091,10 +3091,12 @@ fn a_chat_whose_route_fell_back_says_so_and_offers_no_level() {
         let chat = s.chat.chat.as_mut().unwrap();
         chat.model = "gw.example/anthropic/claude-sonnet-5.5".into();
         chat.profile = Some(mirage_model::Profile::Neutral);
-        chat.route = Some(mirage_chat::ChatRoute { route, makers: false, probe: serde_json::json!({}) });
+        chat.route = Some(mirage_chat::ChatRoute { route, makers: false, probe: serde_json::json!({"refused": "it refused the request: thinking: unknown field"}) });
     });
     let header = texts_in(&rt, "chat-header").join(" | ");
     assert!(header.contains("neutral tools, since its route refused its maker's settings"), "{header}");
+    let meta = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("chat-meta")).expect("the header's line");
+    assert_eq!(meta.help.as_deref(), Some("gw.example refused its maker's settings: it refused the request: thinking: unknown field"));
     rt.click("chat-reasoning-trigger");
     rt.frame(DT);
     assert!(rt.find("chat-reasoning-option-high").is_none(), "a level its turns would be refused");

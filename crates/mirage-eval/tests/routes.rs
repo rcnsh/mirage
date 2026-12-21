@@ -111,7 +111,7 @@ async fn a_claude_model_through_an_endpoint_runs_native_with_its_makers_settings
     assert_eq!(
         p["route"],
         json!({"host": HOST, "slug": "anthropic/claude-sonnet-5.5", "identity": "anthropic/claude-sonnet-5-5", "api": "messages", "makers_settings": true, "unlisted": null,
-            "probe": {"answered": true, "reasoning": "summarized", "returned": true, "error": null}})
+            "probe": {"answered": true, "reasoning": "summarized", "returned": true, "error": null, "refused": null}})
     );
     assert_eq!(p["reasoning"], json!({"asked": "default", "level": "high"}), "Sonnet 5.5's own default on its API");
     assert_eq!(p["generation"]["thinking"]["type"], "adaptive");
@@ -128,6 +128,8 @@ async fn a_route_that_refuses_the_makers_settings_runs_plain_and_neutral_unless_
     assert_eq!(Gateway::tools(&sample), ["brave_search", "fetch_url"]);
     let p = provenance(&log);
     assert_eq!((&p["profile"], &p["route"]["makers_settings"], &p["route"]["probe"]["answered"]), (&json!("neutral"), &json!(false), &json!(true)));
+    let why = p["route"]["probe"]["refused"].as_str().expect("why its maker's settings were refused");
+    assert!(why.starts_with("it refused the request: ") && why.contains("thinking: unknown field"), "{why}");
 
     let gateway = refusing();
     let asked = EvalOptions { profile: Some(Profile::Native), ..on(&dir, "anthropic/claude-sonnet-5.5") };
@@ -272,7 +274,7 @@ async fn a_claude_judge_on_an_endpoint_sends_its_makers_settings_after_one_probe
     assert_eq!(
         p["judge_route"],
         json!({"host": HOST, "slug": "anthropic/claude-sonnet-5.5", "identity": "anthropic/claude-sonnet-5-5", "api": "messages", "makers_settings": true, "unlisted": null,
-            "probe": {"answered": true, "reasoning": "summarized", "returned": null, "error": null}})
+            "probe": {"answered": true, "reasoning": "summarized", "returned": null, "error": null, "refused": null}})
     );
     assert_eq!(p["judge_generation"]["thinking"]["type"], "adaptive");
     assert_eq!(p["judge_reasoning_level"], json!({"asked": "default", "level": "high"}), "Sonnet 5.5's own default on its API");
@@ -295,6 +297,7 @@ async fn a_judges_route_that_refuses_the_makers_settings_judges_plain_unless_a_l
     assert_eq!(sent, [true, false, false], "the refused probe, the plain one, then the verdict on the plain request");
     let p = provenance(&log);
     assert_eq!((&p["judge_route"]["makers_settings"], &p["judge_route"]["probe"]["answered"]), (&json!(false), &json!(true)), "{}", p["judge_route"]);
+    assert!(p["judge_route"]["probe"]["refused"].as_str().is_some_and(|why| why.contains("thinking: unknown field")), "{}", p["judge_route"]);
     assert!(p["judge_generation"].get("thinking").is_none(), "{}", p["judge_generation"]);
     assert_eq!(p["judge_reasoning_level"], json!({"asked": "default", "level": null}), "a plain endpoint request names no level");
 

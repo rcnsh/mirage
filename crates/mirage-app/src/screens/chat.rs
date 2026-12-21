@@ -716,6 +716,10 @@ fn header_meta(chat: &Chat) -> String {
 
 fn header(s: &State, k: &Kit, chat: &Chat) -> El {
     let title = if chat.title.is_empty() { short_name(&chat.environment).to_owned() } else { chat.title.clone() };
+    let mut meta = ui::faint(k, header_meta(chat)).truncate().key("chat-meta");
+    if let Some((route, why)) = chat.route.as_ref().and_then(|route| Some((route, route.refused()?))) {
+        meta = meta.help(format!("{} refused its maker's settings: {why}", route.route.host));
+    }
     row()
         .key("chat-header")
         .w_full()
@@ -724,7 +728,7 @@ fn header(s: &State, k: &Kit, chat: &Chat) -> El {
         .gap(space::S)
         .items_center()
         .border(1.0, k.c.border_weak)
-        .child(col().gap(2.0).grow(1.0).shrink().w(0.0).child(ui::title(k, title).truncate()).child(ui::faint(k, header_meta(chat)).truncate()))
+        .child(col().gap(2.0).grow(1.0).shrink().w(0.0).child(ui::title(k, title).truncate()).child(meta))
         .child(ui::faint(k, s.chat.stream.label()))
         .child(
             Button::new(if s.chat.judging { "Judging…" } else { "Judge" })

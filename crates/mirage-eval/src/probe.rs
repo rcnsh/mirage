@@ -90,11 +90,13 @@ pub struct Probe {
     /// Whether the route took that reasoning back; None where none came back or the reply called a tool.
     pub returned: Option<bool>,
     pub error: Option<String>,
+    /// Why the route refused the model's maker's settings, on the plain request's probe sent after that.
+    pub refused: Option<String>,
 }
 
 impl Probe {
     pub fn value(&self) -> Value {
-        json!({"answered": self.answered, "reasoning": self.reasoning, "returned": self.returned, "error": self.error})
+        json!({"answered": self.answered, "reasoning": self.reasoning, "returned": self.returned, "error": self.error, "refused": self.refused})
     }
 
     /// Why the route doesn't carry what the probe sent, if it doesn't.
@@ -151,7 +153,7 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
         return Err(format!("{} didn't carry {name}'s probe: {plain_why}", route.host));
     }
     notes.push(format!("{name} runs on the neutral profile with the endpoint's plain request: {} refused its maker's settings ({why})", route.host));
-    let mut probed = Probed { makers: false, route, profile, level: None, probe: plain, notes };
+    let mut probed = Probed { makers: false, route, profile, level: None, probe: Probe { refused: Some(why), ..plain }, notes };
     probed.notes.push(said(name, &probed.route, &probed.probe));
     Ok(probed)
 }
@@ -186,6 +188,7 @@ pub async fn judge_setup(model: &dyn Model, name: &str, level: &Reasoning) -> Re
         return Err(format!("{host} didn't carry {name}'s probe: {plain_why}"));
     }
     let notes = vec![format!("the judge {name} sends the endpoint's plain request: {host} refused its maker's settings ({why})")];
+    let probe = Probe { refused: Some(why), ..probe };
     Ok(JudgeSetup { level: plain(route.levels.clone()).await?, route: Some(JudgeRoute { makers: false, route, probe, notes }) })
 }
 
@@ -240,5 +243,5 @@ async fn send_probe(model: &dyn Model, name: &str, route: &Route, request: mirag
             }
         }
     };
-    Ok(Probe { answered: true, reasoning: Some(reasoning), returned, error: None })
+    Ok(Probe { answered: true, reasoning: Some(reasoning), returned, error: None, refused: None })
 }
