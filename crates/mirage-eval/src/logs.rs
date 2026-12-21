@@ -1,6 +1,6 @@
 //! What a log records, read one way by every reader.
 
-use mirage_inspect::{EvalError, EvalLog, EvalSample, ModelOutput, Score, StopReason};
+use mirage_inspect::{ChatMessage, Content, EvalError, EvalLog, EvalSample, MessageContent, ModelOutput, Score, StopReason};
 use serde_json::Value;
 
 use crate::judge::{JUDGE_REASONING, SCORER};
@@ -11,6 +11,24 @@ use mirage_model::Profile;
 /// The sample metadata key for the providers an endpoint's gateway said answered the sample's calls, each once, in
 /// the order they first answered ([`mirage_model::Response::served_by`]). Absent where the endpoint doesn't say.
 pub const SERVED_BY: &str = "served_by";
+
+/// A message's text for a reader that takes no file: its own, or for a tool result that handed its model a file,
+/// the result with the file as its text ([`crate::convert::RESULT_TEXT`]).
+pub fn read_text(message: &ChatMessage) -> String {
+    let read = message.metadata().filter(|_| message.role() == "tool").and_then(|metadata| metadata.get(crate::convert::RESULT_TEXT)).and_then(Value::as_str);
+    read.map_or_else(|| message.text(), str::to_owned)
+}
+
+/// Whether a PDF mirage's tools fetched was handed to the model as the file, for a log that holds such a fetch:
+/// true where a tool result holds a file, false for a log of mirage's tools from before one handed a file over
+/// (it records no [`crate::spec::PDFS`]), where a PDF was its text. None for a log that says files are handed
+/// over and holds none, where the two readings are one, and for a client's, whose tools are its own.
+pub fn pdf_files(log: &EvalLog) -> Option<bool> {
+    let says = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).is_some_and(|p| p.get(crate::spec::PDFS).is_some());
+    let file = |message: &ChatMessage| matches!(message.content(), MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, Content::Document(_))));
+    let holds = log.samples.iter().flatten().any(|sample| sample.messages.iter().any(file));
+    if holds { Some(true) } else { (!says && profile(log).is_some()).then_some(false) }
+}
 
 /// Whether the provider's output filter stopped the reply, so that none of it reached the user: the output is then
 /// the stock refusal. A model's own `refusal` stop is a `content_filter` stop too, with the model's words.

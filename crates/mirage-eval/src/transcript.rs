@@ -70,7 +70,7 @@ pub(crate) fn solve(transcript: &mut Transcript, clock: &Clock, model: &str, mes
                     id,
                     function: result.function.as_deref().unwrap_or_default(),
                     arguments,
-                    result: &message.text(),
+                    result: &result.content,
                     error: result.error.as_ref().map(|error| serde_json::to_value(error).expect("a tool error serializes")),
                     completed: after(ran.started, ran.time),
                     time: ran.time,

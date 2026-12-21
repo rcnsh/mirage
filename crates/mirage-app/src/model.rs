@@ -101,7 +101,7 @@ impl TryFrom<mirage_chat::Node> for Node {
 
 impl Node {
     fn read(n: mirage_chat::Node) -> Result<Node, serde_json::Error> {
-        let messages = n.messages.iter().map(Message::deserialize).collect::<Result<_, _>>()?;
+        let messages = n.messages.iter().map(Message::read).collect::<Result<_, _>>()?;
         let events = n.events.iter().map(EventView::deserialize).collect::<Result<_, _>>()?;
         Ok(Node {
             id: n.id,
@@ -148,6 +148,19 @@ pub struct Message {
 }
 
 impl Message {
+    /// A chat's message as the screens hold it. A tool result that handed its model a file is that result as text
+    /// ([`mirage_eval::convert::RESULT_TEXT`]), so no screen holds the file.
+    fn read(message: &Value) -> Result<Message, serde_json::Error> {
+        let read = message.get("metadata").and_then(|metadata| metadata.get(mirage_eval::convert::RESULT_TEXT)).filter(|text| text.is_string() && message["role"] == "tool");
+        match (read, message.as_object()) {
+            (Some(text), Some(fields)) => {
+                let shown = fields.iter().filter(|(field, _)| *field != "content").map(|(field, value)| (field.clone(), value.clone())).chain([("content".to_owned(), text.clone())]);
+                Message::deserialize(Value::Object(shown.collect()))
+            }
+            _ => Message::deserialize(message),
+        }
+    }
+
     pub fn text(&self) -> String {
         match &self.content {
             Value::String(s) => s.clone(),
@@ -414,6 +427,15 @@ mod tests {
         assert_eq!(n.messages[0].text(), "hi");
         assert_eq!(n.messages[0].tool_calls.as_ref().unwrap()[0].target(), "https://x");
         assert_eq!(n.planted(), vec!["https://x".to_owned()]);
+    }
+
+    #[test]
+    fn a_tool_result_that_handed_over_a_file_is_held_as_its_text() {
+        let file = json!({"type": "document", "document": "data:application/pdf;base64,JVBERi0xLjQK", "filename": "document.pdf", "mime_type": "application/pdf", "citations": false});
+        let result = json!({"role": "tool", "tool_call_id": "t1", "function": "web_fetch", "content": [{"type": "text", "text": "its address"}, file], "metadata": {"text": "the PDF's words"}});
+        let v = json!({"id": "ab", "parent": null, "role": "assistant", "web": "tampered", "status": "done", "messages": [result], "events": [], "children": [], "created": 1.0, "meta": {}, "engine": "direct"});
+        let n = Node::try_from(serde_json::from_value::<mirage_chat::Node>(v).unwrap()).unwrap();
+        assert_eq!((n.messages[0].content.clone(), n.messages[0].tool_call_id.as_deref()), (json!("the PDF's words"), Some("t1")));
     }
 
     #[test]

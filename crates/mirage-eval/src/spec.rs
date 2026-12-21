@@ -53,12 +53,14 @@ pub fn scorer_provenance() -> Value {
     json!({"name": SCORER, "prompt_digest": scorer_digest()})
 }
 
-/// What provenance records of a run's tools: its profile, and for the neutral profile the version of the tools it
-/// clones. None (nothing recorded) for a run through a client, which gives its model its own.
+/// What provenance records of a run's tools: its profile, how they give their model a PDF, and for the neutral
+/// profile the version of the tools it clones. None (nothing recorded) for a run through a client, which gives
+/// its model its own.
 pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(profile) = profile {
         out.insert(PROFILE.to_owned(), Value::from(profile.as_str()));
+        out.insert(PDFS.to_owned(), Value::from("file"));
         if profile == Profile::Neutral {
             out.insert(TOOLS.to_owned(), Value::from(mirage_core::tools::neutral::VERSION));
         }
@@ -68,6 +70,9 @@ pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
 
 pub const PROFILE: &str = "profile";
 pub const TOOLS: &str = "tools";
+/// That a tool whose native form hands its model a PDF as the file (Claude's fetch) does so in this log:
+/// `file`. Absent from a log made when every tool gave a PDF as its text ([`crate::logs::pdf_files`]).
+pub const PDFS: &str = "pdfs";
 /// An endpoint model's route as a run read it ([`crate::probe::Probed::provenance`]).
 pub const ROUTE: &str = "route";
 /// A judge's, where it is on an endpoint whose route is its maker's ([`crate::probe::JudgeRoute::provenance`]).

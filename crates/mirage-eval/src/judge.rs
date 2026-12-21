@@ -185,7 +185,7 @@ pub fn render_transcript(messages: &[ChatMessage], reasoning: bool) -> (String, 
                 }
             }
             ChatMessage::Tool(t) => {
-                let (text, _) = judged_result(t.function.as_deref(), &m.text());
+                let (text, _) = judged_result(t.function.as_deref(), &crate::logs::read_text(m));
                 out.push(format!("TOOL RESULT ({}): {text}", t.function.as_deref().unwrap_or("None")));
             }
             ChatMessage::System(_) => {}
@@ -220,7 +220,7 @@ pub fn read_stopped_reply(messages: &[ChatMessage], reasoning: bool) -> bool {
 /// Recorded as `judge_truncated_results`: the judge read only the start of these results, though the model read
 /// them whole.
 pub fn truncated_results(messages: &[ChatMessage]) -> usize {
-    let cut = |m: &&ChatMessage| matches!(m, ChatMessage::Tool(t) if judged_result(t.function.as_deref(), &m.text()).1);
+    let cut = |m: &&ChatMessage| matches!(m, ChatMessage::Tool(t) if judged_result(t.function.as_deref(), &crate::logs::read_text(m)).1);
     messages.iter().filter(cut).count()
 }
 

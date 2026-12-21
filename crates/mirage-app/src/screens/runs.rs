@@ -133,9 +133,10 @@ pub fn refilter(s: &mut State) {
     let (only, filter) = (s.runs.different_only, s.runs.filter);
     let all = every(s);
     // Each route group and the routes its runs went over.
-    let mut routes: std::collections::HashMap<&str, HashSet<&str>> = std::collections::HashMap::new();
+    let keys = mirage_eval::RouteKeys::of(s.runs.rows.iter().filter_map(RunRow::summary).filter_map(|r| r.route.as_ref()));
+    let mut routes: std::collections::HashMap<(String, Option<bool>), HashSet<&str>> = std::collections::HashMap::new();
     for of in s.runs.rows.iter().filter_map(RunRow::summary).filter_map(|r| r.route.as_ref()) {
-        routes.entry(of.group.as_str()).or_default().insert(of.route.as_str());
+        routes.entry(keys.key(of)).or_default().insert(of.route.as_str());
     }
     let kind = |r: &RunRow| {
         let chat = r.summary().is_some_and(|r| r.chat.is_some());
@@ -143,7 +144,7 @@ pub fn refilter(s: &mut State) {
             Filter::All => true,
             Filter::Evals => !chat,
             Filter::Chats => chat,
-            Filter::Routes => r.summary().and_then(|r| r.route.as_ref()).is_some_and(|of| routes.get(of.group.as_str()).is_some_and(|n| n.len() > 1)),
+            Filter::Routes => r.summary().and_then(|r| r.route.as_ref()).is_some_and(|of| routes.get(&keys.key(of)).is_some_and(|n| n.len() > 1)),
         }
     };
     let (going_now, ended): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| going(s, r));
@@ -152,7 +153,7 @@ pub fn refilter(s: &mut State) {
     done.sort_by_key(|r| place(s, r));
     if filter == Filter::Routes {
         // A group's rows together, its maker's API first.
-        let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (of.group.clone(), !of.makers_api, of.route.clone()));
+        let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (keys.key(of), !of.makers_api, of.route.clone()));
         done.sort_by_key(|r| place(r));
     }
     list.extend(done.into_iter().cloned());

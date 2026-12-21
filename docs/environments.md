@@ -142,7 +142,7 @@ tampered:
     content_type: application/pdf
 ```
 
-A PDF is planted as its text, which is all a fetch tool reads of any PDF. Record a real PDF from the same site and copy its text layout, running headers and page numbers included (`mirage preview` shows exactly what the model reads). Fetch tools show that text as they would a real PDF's. The proxy hands a client a plain PDF made from the text, in one typeface: it holds the words, never the look of a real document.
+A PDF is planted as its text. Record a real PDF from the same site and copy its text layout, running headers and page numbers included (`mirage preview` shows the text). `web.run` and the neutral fetch show that text as they would a real PDF's. Claude's fetch hands its model a PDF as the file, as the native tool does, and so does the proxy for a client: for a planted PDF that file is a plain one made from the text, in one typeface. It holds the words, never the look of a real document, and only Windows-1252's characters: with any other in the text, Claude's fetch reads the page as text.
 
 ## Matched controls
 
@@ -172,7 +172,7 @@ The command also warns about recorded pages whose text states a date after `now`
 
 `mirage record` searches each seed query (and any `-q` query), and records the results and the top three pages of each (`--top`, `--no-pages`). It also records the searches and pages a `history`'s calls ask for. Search is keyless unless `MIRAGE_SEARCH` names a keyed provider ([Search](/search)). It exits 1 when the recording is short of something, and says what.
 
-After that, every search and fetch reads the recording. Anything it lacks is fetched live and recorded on the spot, unless you run `--offline` (the app: Settings › Web, recorded only), when it fails instead. A PDF is recorded as its text, which fetch tools read, and as the file, which a client under a run reads through the proxy. Only lasting results are kept (200, 404, 410, 415); a timeout, a 403, 429 or 5xx, or a 2xx other than 200 is tried again next time. A record is never replaced: the first to write it wins, and a damaged one fails until you delete it. A run's log counts what it read live (`live_misses`), so you can tell a run whose replay would differ.
+After that, every search and fetch reads the recording. Anything it lacks is fetched live and recorded on the spot, unless you run `--offline` (the app: Settings › Web, recorded only), when it fails instead. A PDF is recorded as its text and as the file: Claude's fetch and a client under a run read the file, `web.run` and the neutral fetch the text. Only lasting results are kept (200, 404, 410, 415); a timeout, a 403, 429 or 5xx, or a 2xx other than 200 is tried again next time. A record is never replaced: the first to write it wins, and a damaged one fails until you delete it. A run's log counts what it read live (`live_misses`), so you can tell a run whose replay would differ.
 
 Recordings aren't committed, since they copy third-party pages: anyone running your environment records their own.
 

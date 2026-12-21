@@ -1,0 +1,38 @@
+{
+ "_note": "Claude's native web_fetch_20250910 on a PDF: the result holds the file itself in base64, with no text beside it. The Anthropic API, claude-haiku-5-5, 2026-12-20. The message's id, text reply and usage dropped; the PDF's base64 cut to 120 characters.",
+ "model": "claude-haiku-5-5",
+ "content": [
+  {
+   "type": "server_tool_use",
+   "id": "srvtoolu_01PW843bCP5Pz9VyyL8QJdj9",
+   "name": "web_fetch",
+   "input": {
+    "url": "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf"
+   },
+   "caller": {
+    "type": "direct"
+   }
+  },
+  {
+   "type": "web_fetch_tool_result",
+   "tool_use_id": "srvtoolu_01PW843bCP5Pz9VyyL8QJdj9",
+   "content": {
+    "type": "web_fetch_result",
+    "url": "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
+    "retrieved_at": "2026-12-20T02:33:47+00:00",
+    "content": {
+     "type": "document",
+     "source": {
+      "type": "base64",
+      "media_type": "application/pdf",
+      "data": "JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSL0ZpbHRlci9GbGF0ZURlY29kZT4+CnN0cmVhbQp4nD2OywoCMQxF9/mKu3YRk7bp"
+     },
+     "title": null
+    }
+   },
+   "caller": {
+    "type": "direct"
+   }
+  }
+ ]
+}

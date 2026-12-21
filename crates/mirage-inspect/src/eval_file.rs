@@ -360,6 +360,7 @@ impl EvalLogWriter {
         if self.summaries.contains_key(&key) {
             return Err(Error::DuplicateSample { id: key.0, epoch: key.1 });
         }
+        let sample = &*sample.condensed();
         let member = sample_member(&sample.id, sample.epoch);
         let bytes = json::to_vec(sample).map_err(|e| Error::Member { member: member.clone(), source: Box::new(e) })?;
         self.put(&member, &bytes)?;

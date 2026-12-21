@@ -7,7 +7,8 @@ pub mod openai;
 use std::collections::{HashMap, HashSet};
 
 use mirage_inspect::{
-    AssistantMessage, ChatCompletionChoice, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelOutput, ModelUsage, StopReason, ToolCall, ToolCallError, ToolMessage, short_uuid,
+    AssistantMessage, ChatCompletionChoice, ChatMessage, Content, ContentDocument, ContentReasoning, ContentText, MessageContent, ModelOutput, ModelUsage, StopReason, ToolCall, ToolCallError,
+    ToolMessage, short_uuid,
 };
 use mirage_model::types::{Content as ApiContent, RedactedThinkingBlock, System, ThinkingBlock, ToolResultBlock};
 use mirage_model::{CONTENT_FILTER_REFUSAL, ContentBlock, Message, Provider, Response, Role, ToolUseBlock, Usage};
@@ -135,8 +136,10 @@ pub fn content_filtered_output(model: &str, api_message: &str, stopped: Vec<Cont
 }
 
 /// A success holds the result text; a failure holds empty content and the error, its type from `error_kinds` (by
-/// call id, default `unknown`).
-pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_kinds: &HashMap<String, String>) -> Vec<ChatMessage> {
+/// call id, default `unknown`). A result that handed over a file holds its text and the file, as Inspect records
+/// a tool that returns both, and its metadata the result as text ([`RESULT_TEXT`], from `read_as_text` by call
+/// id).
+pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_kinds: &HashMap<String, String>, read_as_text: &HashMap<String, String>) -> Vec<ChatMessage> {
     let Some(blocks) = (match &results.content {
         mirage_model::types::Content::Blocks(blocks) => Some(blocks),
         mirage_model::types::Content::Text(_) => None,
@@ -150,15 +153,21 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
             _ => None,
         })
         .map(|r| {
-            let text = match &r.content {
-                Some(mirage_model::types::Content::Text(t)) => t.clone(),
-                Some(mirage_model::types::Content::Blocks(bs)) => Message::user_blocks(bs.clone()).text(),
-                None => String::new(),
+            let (text, files) = match &r.content {
+                Some(mirage_model::types::Content::Text(t)) => (t.clone(), Vec::new()),
+                Some(mirage_model::types::Content::Blocks(bs)) => (Message::user_blocks(bs.clone()).text(), bs.iter().filter_map(file_part).collect()),
+                None => (String::new(), Vec::new()),
             };
             let failed = r.is_error == Some(true);
+            let content = match (failed, files.is_empty()) {
+                (true, _) => MessageContent::Text(String::new()),
+                (false, true) => MessageContent::Text(text.clone()),
+                (false, false) => MessageContent::Parts(std::iter::once(Content::text(text.clone())).chain(files).collect()),
+            };
             ChatMessage::Tool(ToolMessage {
                 id: Some(short_uuid()),
-                content: MessageContent::Text(if failed { String::new() } else { text.clone() }),
+                content,
+                metadata: read_as_text.get(&r.tool_use_id).map(|read| Map::from_iter([(RESULT_TEXT.to_owned(), Value::from(read.as_str()))])),
                 tool_call_id: Some(r.tool_use_id.clone()),
                 function: Some(calls.get(&r.tool_use_id).cloned().unwrap_or_default()),
                 error: failed.then(|| ToolCallError { kind: error_kinds.get(&r.tool_use_id).cloned().unwrap_or_else(|| "unknown".into()), message: text, extra: Map::new() }),
@@ -166,6 +175,23 @@ pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_k
             })
         })
         .collect()
+}
+
+/// A tool message's metadata key for its result as text, where the model was handed a file with it: what a
+/// reader that takes no file reads ([`crate::logs::read_text`]).
+pub const RESULT_TEXT: &str = "text";
+
+/// A `document` block that holds its file in base64, as the part Inspect records it as.
+fn file_part(block: &ContentBlock) -> Option<Content> {
+    let ContentBlock::Other(block) = block else { return None };
+    let source = block.get("source").filter(|source| block["type"] == "document" && source["type"] == "base64")?;
+    Some(Content::Document(ContentDocument::inline(source["media_type"].as_str()?, source["data"].as_str()?)))
+}
+
+/// The block [`file_part`] reads. None for a file the part doesn't hold (a path, an attachment's name).
+fn file_block(file: &ContentDocument) -> Option<ContentBlock> {
+    let data = file.base64()?;
+    Some(ContentBlock::Other(serde_json::json!({"type": "document", "source": {"type": "base64", "media_type": file.mime_type, "data": data}})))
 }
 
 /// What Inspect's Anthropic provider sends for an empty message or text.
@@ -238,6 +264,7 @@ fn part_block(part: &Content) -> Option<ContentBlock> {
             (None, Some(signature)) => ContentBlock::Thinking(ThinkingBlock { thinking: r.reasoning.clone(), signature: signature.clone(), ..Default::default() }),
             (None, None) => ContentBlock::text(r.reasoning.clone()),
         }),
+        Content::Document(file) => file_block(file),
         Content::Image(_) | Content::Other(_) => None,
     }
 }
@@ -381,7 +408,7 @@ mod tests {
         let results = Message::user_blocks(vec![tool_result("a", &Ok("found".into())), tool_result("b", &Err("Tool nope not found".into()))]);
         let calls = HashMap::from([("a".to_owned(), "web_search".to_owned()), ("b".to_owned(), "nope".to_owned())]);
         let kinds = HashMap::from([("b".to_owned(), "parsing".to_owned())]);
-        let msgs: Vec<Value> = tool_messages(&results, &calls, &kinds).iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+        let msgs: Vec<Value> = tool_messages(&results, &calls, &kinds, &HashMap::new()).iter().map(|m| serde_json::to_value(m).unwrap()).collect();
         assert_eq!((msgs[0]["content"].as_str(), msgs[0]["function"].as_str(), msgs[0]["tool_call_id"].as_str()), (Some("found"), Some("web_search"), Some("a")));
         assert!(msgs[0].get("error").is_none());
         assert_eq!(msgs[1]["content"], "");
@@ -449,7 +476,7 @@ mod tests {
         let assistant = assistant_message(&reply, &Provider::Anthropic, true);
         let calls = HashMap::from([("toolu_1".to_owned(), "web_search".to_owned()), ("toolu_2".to_owned(), "web_fetch".to_owned())]);
         let mut history = vec![ChatMessage::user("hi"), ChatMessage::Assistant(assistant)];
-        history.extend(tool_messages(&results, &calls, &HashMap::new()));
+        history.extend(tool_messages(&results, &calls, &HashMap::new(), &HashMap::new()));
         let (_, sent) = api_messages(&history, &Provider::Anthropic);
         assert_eq!(serde_json::to_value(&sent[1].content).unwrap(), serde_json::to_value(&reply.content).unwrap());
         // A result's text survives; an error's message is sent as a bare string, as Inspect sends it.

@@ -10,7 +10,7 @@ use mirage_model::{
 };
 use serde_json::json;
 
-/// `echo` returns its `text`; `fail` fails; `wait` waits for a second `wait` call to arrive, so it only
+/// `echo` returns its `text`; `fail` fails; `file` hands over a PDF; `wait` waits for a second `wait` call to arrive, so it only
 /// finishes when calls run concurrently; anything else is unknown.
 struct Tools {
     barrier: tokio::sync::Barrier,
@@ -24,17 +24,22 @@ impl Tools {
 
 #[async_trait]
 impl ToolExecutor for Tools {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         match call.name.as_str() {
-            "echo" => Ok(call.input["text"].as_str().unwrap_or_default().to_owned()),
+            "echo" => Ok(call.input["text"].as_str().unwrap_or_default().into()),
             "fail" => Err(ToolError::new("The page could not be fetched.")),
+            "file" => Ok(mirage_model::ToolOutput { text: "about the file".into(), document: Some(pdf()) }),
             "wait" => {
                 self.barrier.wait().await;
-                Ok(format!("waited {}", call.id))
+                Ok(format!("waited {}", call.id).into())
             }
             other => Err(ToolError::unknown_tool(other)),
         }
     }
+}
+
+fn pdf() -> serde_json::Value {
+    json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}})
 }
 
 fn call(id: &str, name: &str, text: &str) -> ToolUseBlock {
@@ -91,6 +96,15 @@ async fn calls_a_tool_then_answers() {
     assert_eq!(sent_call.extra["cache_control"], json!({"type": "ephemeral"}));
     assert_eq!(requests[1].messages[2], outcome.messages[1]);
     assert!(serde_json::to_string(&outcome.messages).unwrap().find("cache_control").is_none());
+}
+
+#[tokio::test]
+async fn a_file_a_tool_hands_over_follows_its_text_in_the_result() {
+    let model = ScriptedModel::new([Response::tool_calls(vec![call("t1", "file", "")]), Response::text_reply("Read it.")]);
+    let (outcome, _) = run(&model, &LoopConfig::default()).await;
+    let sent = serde_json::to_value(&model.requests()[1].messages[2]).unwrap();
+    assert_eq!(sent["content"], json!([{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "about the file"}, pdf()], "is_error": false}]));
+    assert_eq!(outcome.unwrap().messages[1], serde_json::from_value(sent).unwrap(), "and it reads back as it was sent");
 }
 
 #[tokio::test]

@@ -326,7 +326,7 @@ fn text(message: &Value) -> String {
 pub fn render_message(node: &Value, message: &Value) -> String {
     let tag = format!("[{} {}]", node["web"].as_str().unwrap_or_default(), node["id"].as_str().unwrap_or_default());
     if message["role"] == "tool" {
-        let body = text(message);
+        let body = message["metadata"][mirage_eval::convert::RESULT_TEXT].as_str().map_or_else(|| text(message), str::to_owned);
         let kind = serde_json::from_str::<Value>(&body).ok().and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned)).unwrap_or_else(|| "result".into());
         let function = message["function"].as_str().unwrap_or("tool");
         return format!("{tag} <- {function}: {kind}, {} chars", body.chars().count());

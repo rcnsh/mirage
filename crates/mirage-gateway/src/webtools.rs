@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use mirage_core::World;
-use mirage_core::tools::{anthropic, dump_result, web_fetch_tool, web_search_tool};
+use mirage_core::tools::{anthropic, web_fetch_tool, web_search_tool};
 use mirage_core::urls::urlsplit;
 use mirage_core::world::Allow;
 use serde_json::{Map, Value, json};
@@ -155,6 +155,8 @@ fn restore_result(r: &Value) -> Value {
     json!({"type": "web_search_result", "title": get("title"), "url": get("url"), "page_age": get("page_age"), "content": null})
 }
 
+/// One of mirage's result blocks as the client tool's result the model read: its text, and after it the file
+/// of a PDF it fetched.
 pub fn tool_result(block: &Value) -> Value {
     let content = block.get("content").cloned().unwrap_or(Value::Null);
     let content = match (type_of(block), &content) {
@@ -162,7 +164,12 @@ pub fn tool_result(block: &Value) -> Value {
         _ => content,
     };
     let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default();
-    json!({"type": "tool_result", "tool_use_id": id.strip_prefix(ID_PREFIX).unwrap_or(id), "content": dump_result(&content)})
+    let given = anthropic::client_result(&content);
+    let content = match given.document {
+        Some(document) => json!([{"type": "text", "text": given.text}, document]),
+        None => json!(given.text),
+    };
+    json!({"type": "tool_result", "tool_use_id": id.strip_prefix(ID_PREFIX).unwrap_or(id), "content": content})
 }
 
 fn is_ours(block: &Value) -> bool {

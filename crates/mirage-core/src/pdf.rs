@@ -1,5 +1,5 @@
-//! The PDF the proxy serves for a planted PDF's text, for a client that reads PDFs with its own
-//! reader.
+//! The PDF made from a planted PDF's text, for a reader that takes the file: a client's own PDF
+//! reader through the proxy, and the model Claude's fetch hands it to.
 //!
 //! The same text gives the same bytes (no dates, no ids): the gateway tells a client's cached copy
 //! of a planted page by a digest of what the proxy served. It is set in Courier, one of the fonts
@@ -148,6 +148,12 @@ fn wrapped(line: &[u8], columns: usize) -> Vec<&[u8]> {
     }
     parts.push(rest);
     parts
+}
+
+/// Whether [`of_text`] holds every character of `text`: the font's encoding has no other, and such a character
+/// is set as a `?`.
+pub fn carries(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\n' | '\r' | '\t' | '\u{AD}' | ' '..='~' | '\u{A0}'..='\u{FF}') || windows_1252(c).is_some())
 }
 
 /// A line in Windows-1252, the font's encoding. A soft hyphen is left out, since a reader would

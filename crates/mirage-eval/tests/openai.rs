@@ -376,8 +376,8 @@ fn recorded(prompt: &str, reply: &Response, results: &[(&str, Result<String, mir
     let calls = assistant.tool_calls.iter().flatten().map(|c| (c.id.clone(), c.function.clone())).collect();
     let mut history = vec![ChatMessage::user(prompt), ChatMessage::Assistant(assistant)];
     if !results.is_empty() {
-        let blocks = results.iter().map(|(id, result)| tool_result(id, result)).collect();
-        history.extend(tool_messages(&Message::user_blocks(blocks), &calls, &Default::default()));
+        let blocks = results.iter().map(|(id, result)| tool_result(id, &result.clone().map(Into::into))).collect();
+        history.extend(tool_messages(&Message::user_blocks(blocks), &calls, &Default::default(), &Default::default()));
     }
     history
 }

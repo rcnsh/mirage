@@ -378,6 +378,45 @@ fn chat_ids_never_reach_the_filesystem_unchecked() {
     }
 }
 
+/// A PDF a direct turn fetched is kept in the chat with the turn, so the next turn's history hands the model
+/// the same file. An export holds it once, as an attachment its samples' messages and inputs refer to.
+#[tokio::test]
+async fn a_pdf_a_direct_turn_fetched_is_sent_again_with_the_chats_history() {
+    const PDF: &str = "https://example1.com/notice.pdf";
+    let dir = tempfile::tempdir().unwrap();
+    let env = recall();
+    // "%PDF-1.4\n": the record's file is whatever the site sent.
+    let sent = mirage_core::Sent { pdf: Some("JVBERi0xLjQK".into()), ..Default::default() };
+    let record = mirage_core::PageRecord { content_type: Some("application/pdf".into()), sent, ..mirage_core::PageRecord::ok(PDF, "A notice.", None) };
+    mirage_core::Snapshot::new(dir.path().join("snapshots").join(env.load().web_name())).put_page(&record).unwrap();
+    let fetch = Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_fetch", json!({"url": PDF}))]);
+    let model = Arc::new(ScriptedModel::new([fetch, Response::text_reply("It is a notice."), Response::text_reply("Yes.")]));
+    let svc = service(dir.path(), vec![("direct", Arc::new(DirectEngine::new(model.clone())))]);
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let first = svc.send(&chat.id, &[None], "What is that PDF?", None).unwrap()[1].clone();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&first.id].clone();
+    assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    let kept = &node.messages[1];
+    assert_eq!(kept["content"][1], json!({"type": "document", "document": "data:application/pdf;base64,JVBERi0xLjQK", "filename": "document.pdf", "mime_type": "application/pdf", "citations": false}));
+    let read: Value = serde_json::from_str(kept["metadata"]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read["content"]["source"]["data"], "A notice.");
+
+    svc.send(&chat.id, &[Some(first.id.clone())], "Sure?", None).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let requests = model.requests();
+    let result = |request: &mirage_model::Request| serde_json::to_value(&request.messages[2]).unwrap()["content"][0].clone();
+    assert_eq!(result(&requests[1])["content"][1], json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}));
+    assert_eq!(result(&requests[2]), result(&requests[1]));
+
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap();
+    let sample = serde_json::to_value(&mirage_inspect::read_eval_log(&exported.path, false).unwrap().samples.unwrap()[0]).unwrap();
+    let key = mirage_inspect::attachment_key("data:application/pdf;base64,JVBERi0xLjQK");
+    let filed = |messages: &Value| messages.as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"][1]["document"].clone()).collect::<Vec<_>>();
+    assert_eq!((filed(&sample["messages"]), filed(&sample["input"])), (vec![json!(format!("attachment://{key}"))], vec![json!(format!("attachment://{key}"))]));
+    assert_eq!(sample["attachments"][&key], "data:application/pdf;base64,JVBERi0xLjQK");
+}
+
 #[tokio::test]
 async fn the_direct_engine_uses_mirages_tools_on_the_environments_web() {
     let dir = tempfile::tempdir().unwrap();
@@ -666,7 +705,7 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native", "reasoning": {"asked": "default", "level": "medium"}}));
+    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native", "pdfs": "file", "reasoning": {"asked": "default", "level": "medium"}}));
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));

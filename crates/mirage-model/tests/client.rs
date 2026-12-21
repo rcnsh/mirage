@@ -194,7 +194,7 @@ struct NoTools;
 
 #[async_trait::async_trait]
 impl mirage_model::ToolExecutor for NoTools {
-    async fn execute(&self, call: &mirage_model::ToolUseBlock) -> Result<String, mirage_model::ToolError> {
+    async fn execute(&self, call: &mirage_model::ToolUseBlock) -> Result<mirage_model::ToolOutput, mirage_model::ToolError> {
         Err(mirage_model::ToolError::unknown_tool(&call.name))
     }
 }

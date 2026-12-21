@@ -3172,7 +3172,7 @@ fn the_routes_view_sets_one_models_routes_side_by_side() {
     use mirage_eval::RouteOf;
     use mirage_eval::RunRow;
     let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
-        let of = |route: &str, makers_api| RouteOf { group: "g".into(), model: "anthropic/claude-haiku-5-5".into(), route: route.into(), makers_api };
+        let of = |route: &str, makers_api| RouteOf { group: "g".into(), model: "anthropic/claude-haiku-5-5".into(), route: route.into(), makers_api, pdfs: None };
         for (i, route) in [(3, of("gw.example (messages API)", false)), (4, of("Anthropic's API", true))] {
             if let RunRow::Run(r) = &mut s.runs.rows[i] {
                 r.route = Some(route);

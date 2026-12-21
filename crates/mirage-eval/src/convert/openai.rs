@@ -180,7 +180,7 @@ fn from_fields(message: &AssistantMessage) -> Vec<ContentBlock> {
                 blocks.extend(pending.take().and_then(PendingMessage::block));
                 blocks.push(reasoning_block(&reasoning));
             }
-            Content::Image(_) | Content::Other(_) => blocks.extend(pending.take().and_then(PendingMessage::block)),
+            Content::Image(_) | Content::Document(_) | Content::Other(_) => blocks.extend(pending.take().and_then(PendingMessage::block)),
         }
     }
     blocks.extend(pending.and_then(PendingMessage::block));

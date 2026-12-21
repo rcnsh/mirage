@@ -24,9 +24,9 @@ struct Echo;
 
 #[async_trait]
 impl ToolExecutor for Echo {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         match call.name.as_str() {
-            "echo" => Ok(call.input["text"].as_str().unwrap_or_default().to_owned()),
+            "echo" => Ok(call.input["text"].as_str().unwrap_or_default().into()),
             other => Err(ToolError::unknown_tool(other)),
         }
     }
@@ -62,7 +62,7 @@ struct CannedWeb;
 
 #[async_trait]
 impl ToolExecutor for CannedWeb {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         match call.name.as_str() {
             "web.run" => Ok("Mirage test page (https://example.com/mirage-test)\nThe mirage test word is heliotrope.\n".into()),
             other => Err(ToolError::unknown_tool(other)),
