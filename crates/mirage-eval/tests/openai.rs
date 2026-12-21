@@ -346,6 +346,7 @@ async fn either_provider_judges_the_other_with_usage_and_provenance_kept_per_mod
     assert_eq!(provenance["generation"], json!({"model": "gpt-6-luna", "store": false, "include": ["reasoning.encrypted_content"], "reasoning": {"summary": "auto"}}));
     assert_eq!((&provenance["judge_generation"]["model"], &provenance["judge_generation"]["max_tokens"]), (&json!("claude-haiku-5-5"), &json!(32000)));
     assert_eq!((&provenance["subject"]["origin"], &provenance["judge"]["origin"]), (&json!("scripted"), &json!("scripted")));
+    assert_eq!((&provenance["profile"], provenance.get("tools")), (&json!("native"), None), "`web.run` is OpenAI's own, so it has no recording's version");
     assert_eq!(judge.requests()[0].provider, Provider::Anthropic);
 
     // A Claude subject and a GPT judge, whose verdict is an output message and whose request has no tools.

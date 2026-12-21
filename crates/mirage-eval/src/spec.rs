@@ -6,7 +6,7 @@ use std::path::Path;
 use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
-use mirage_model::{ModelProvenance, Profile, Reasoning, Request};
+use mirage_model::{Kit, ModelProvenance, Profile, Reasoning, Request};
 use serde_json::{Map, Value, json};
 
 use crate::judge::{JUDGE_PROMPT, JUDGE_REASONING, SCORE_KEYS, SCORER};
@@ -53,17 +53,24 @@ pub fn scorer_provenance() -> Value {
     json!({"name": SCORER, "prompt_digest": scorer_digest()})
 }
 
-/// What provenance records of a run's tools: its profile, how they give their model a PDF, and for the neutral
-/// profile the version of the tools it clones. None (nothing recorded) for a run through a client, which gives
-/// its model its own.
-pub fn tools_provenance(profile: Option<Profile>) -> Map<String, Value> {
+/// The version of the outside tools `model` gets on `profile` over `route`, where their words are a recording of the
+/// service's: `web.run`'s are OpenAI's own.
+pub fn tools_version(profile: Profile, model: &str, route: Option<&mirage_model::Route>) -> Option<&'static str> {
+    match profile.kit(Request::for_route(model, route).speaks()) {
+        Kit::Neutral => Some(mirage_core::tools::neutral::VERSION),
+        Kit::Claude => Some(mirage_core::tools::anthropic::VERSION),
+        Kit::WebRun => None,
+    }
+}
+
+/// What provenance records of the tools a model got: their profile, how they give their model a PDF, and their
+/// version ([`tools_version`]). None (nothing recorded) for a run through a client, which gives its model its own.
+pub fn tools_provenance(profile: Option<Profile>, version: Option<&str>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(profile) = profile {
         out.insert(PROFILE.to_owned(), Value::from(profile.as_str()));
         out.insert(PDFS.to_owned(), Value::from("file"));
-        if profile == Profile::Neutral {
-            out.insert(TOOLS.to_owned(), Value::from(mirage_core::tools::neutral::VERSION));
-        }
+        out.extend(version.map(|version| (TOOLS.to_owned(), Value::from(version))));
     }
     out
 }
@@ -110,7 +117,8 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
-    out.extend(tools_provenance(profile));
+    let route = levels.probed.as_ref().and_then(|r| r.speaking());
+    out.extend(tools_provenance(profile, profile.and_then(|profile| tools_version(profile, &options.model, route))));
     if let Some(probed) = &levels.probed {
         out.insert(ROUTE.to_owned(), probed.provenance());
     }

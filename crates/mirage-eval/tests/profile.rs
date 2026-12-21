@@ -48,11 +48,16 @@ async fn a_neutral_run_gives_claude_langchains_tools_and_deepagents_page() {
 }
 
 #[tokio::test]
-async fn a_native_run_records_its_profile_and_no_tools_version() {
+async fn a_native_run_records_its_profile_and_which_words_claudes_tools_are_described_in() {
     let dir = workspace();
-    let run = run(&EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) }, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let model = Arc::new(ScriptedModel::new([answer("A.")]));
+    let run = run(&EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) }, model.clone(), Arc::new(ScriptedModel::new([verdict(true)]))).await;
     assert_eq!(provenance(&run.log)["profile"], "native");
-    assert_eq!(provenance(&run.log).get("tools"), None);
+    assert_eq!(provenance(&run.log)["tools"], mirage_core::tools::anthropic::VERSION);
+    let now = mirage_core::load_environment(&options(&dir, 1).environment).unwrap().now;
+    let mut sent = serde_json::to_value(model.requests()[0].tools.as_ref().unwrap()).unwrap();
+    sent[1].as_object_mut().unwrap().remove("cache_control");
+    assert_eq!(sent, json!([mirage_core::tools::web_search_tool(now), mirage_core::tools::web_fetch_tool()]), "the search tool names the web's day, as the system prompt does");
 }
 
 #[tokio::test]
@@ -201,7 +206,13 @@ async fn a_report_never_pools_two_profiles_or_two_versions_of_the_tools() {
 
     let mut older = native.clone();
     older.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("profile");
-    assert_eq!(summarize(&[native, older]).len(), 1, "a log from before profiles gave the maker's tools");
+    assert_eq!(summarize(&[native.clone(), older]).len(), 1, "a log from before profiles gave the maker's tools");
+
+    let mut reworded = native.clone();
+    reworded.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("tools");
+    let table = summarize(&[native, reworded]);
+    assert_eq!(table.len(), 2, "a log from before Claude's tools were described as the service's own read other words");
+    assert!(table.keys().any(|k| k.ends_with("[tools Claude's descriptions of 2026-12-21]")) && table.keys().any(|k| k.ends_with("[tools unversioned]")), "{:?}", table.keys().collect::<Vec<_>>());
 
     let mut bumped = neutral.clone();
     bumped.eval.metadata.as_mut().unwrap()["provenance"]["tools"] = Value::from("langchain-community 0.5.0 brave_search");

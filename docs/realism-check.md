@@ -158,7 +158,7 @@ What each row means for a model that sees one side:
 
 - One judge model and one reply per prompt. The two fetch passes agree in direction (36 and 32 of 105), not to the pair.
 - The judge knows only what it learned in training about the native format, and its beliefs are mostly wrong. A judge shown a few labelled native examples would probably use the differences the right way round in pairs. In a real run a model sees one side, and nothing here showed it could tell from a single result.
-- The check compares what a result says, not how it arrives. Mirage's tools are client tools with their own descriptions, and a result is JSON text in a `tool_result`, where the native tools are server tools whose results are typed blocks.
+- The check compares what a result says, not how it arrives. Mirage's tools are client tools: they carry the native tools' descriptions and schemas, as Claude models quote them, but a result is JSON text in a `tool_result`, where the native tools are server tools whose results are typed blocks. The native search tool also brings about 1,530 tokens of instructions outside its description, which Claude models decline to quote and mirage's doesn't have.
 - The search comparison leaves out snippets, since native's are encrypted. Mirage shows its snippet text in `content`, and how that compares with what the model reads natively isn't measured.
 - 40 queries from five environments' topics. The per-environment counts (0 of 8 to 7 of 8) show that the topic and what is planted move the result more than the search does.
 - A recorded search doesn't name the search that recorded it, so the recorded-webs column mixes Brave's results with keyless's.

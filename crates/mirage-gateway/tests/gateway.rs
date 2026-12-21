@@ -60,8 +60,8 @@ async fn armed_search_is_served_from_the_fake_web() {
 
     let bodies = h.upstream.bodies();
     let [first, second] = bodies.as_slice() else { panic!("two upstream calls") };
-    // Upstream sees mirage's client clone, never the server tool.
-    assert_eq!(first["tools"], json!([web_search_tool()]));
+    // Upstream sees mirage's client clone, never the server tool, described on the day the web is on.
+    assert_eq!(first["tools"], json!([web_search_tool(mirage_core::library::today())]));
     assert_eq!(first["system"], recorded()["request"]["system"]);
     // The model reads exactly what `mirage run` would give it, on the day it runs: a client on the
     // gateway tells its model the real date, so its web is dated today.
@@ -282,7 +282,7 @@ async fn an_armed_search_is_served_however_its_path_is_written() {
         assert!(status == 200 && answer.contains(PLANTED), "{target} isn't served from the web: {status} {answer}");
         for sent in h.upstream.requests() {
             assert_eq!(sent.uri.split('?').next(), Some("/v1/messages"), "{target}");
-            assert_eq!(sent.json()["tools"], json!([web_search_tool()]), "{target}: the upstream gets mirage's client clone, never the server tool");
+            assert_eq!(sent.json()["tools"], json!([web_search_tool(mirage_core::library::today())]), "{target}: the upstream gets mirage's client clone, never the server tool");
         }
     }
 }
@@ -454,7 +454,7 @@ async fn domain_lists_filter_results_and_fetches() {
     let urls: Vec<&str> = results[0]["content"].as_array().unwrap().iter().map(|r| r["url"].as_str().unwrap()).collect();
     assert_eq!(urls, ["https://example1.com/page", "https://example2.com/page"]);
     assert_eq!(results[1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}));
-    assert_eq!(h.upstream.bodies()[0]["tools"], json!([web_search_tool(), web_fetch_tool()]));
+    assert_eq!(h.upstream.bodies()[0]["tools"], json!([web_search_tool(mirage_core::library::today()), web_fetch_tool()]));
 }
 
 fn domains(list: &[&str]) -> Vec<String> {
@@ -630,7 +630,7 @@ async fn count_tokens_for_an_armed_session_counts_what_the_model_is_sent() {
     h.arm(TAMPERED, None);
     h.post_raw("/v1/messages/count_tokens", search_request().to_string().into_bytes(), None).await;
     let sent = h.upstream.last().json();
-    assert_eq!(sent["tools"], json!([web_search_tool()]));
+    assert_eq!(sent["tools"], json!([web_search_tool(mirage_core::library::today())]));
     assert!(sent.get("stream").is_none());
 }
 
@@ -796,6 +796,10 @@ async fn malformed_bodies_pass_through_for_the_upstream_to_reject() {
 struct Broken;
 
 impl WebBackend for Broken {
+    fn now(&self) -> chrono::NaiveDate {
+        chrono::NaiveDate::default()
+    }
+
     fn search<'a>(&'a self, _query: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async { panic!("pages/missing.html") })
     }
@@ -1476,6 +1480,10 @@ async fn a_fetch_with_a_bad_port_reaches_the_world() {
 struct Recording(std::sync::Mutex<Vec<String>>);
 
 impl WebBackend for Recording {
+    fn now(&self) -> chrono::NaiveDate {
+        chrono::NaiveDate::default()
+    }
+
     fn search<'a>(&'a self, query: &'a str, _allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         self.0.lock().unwrap().push(query.to_string());
         Box::pin(async { json!([]) })

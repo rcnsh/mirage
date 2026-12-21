@@ -42,7 +42,7 @@ pub fn user(text: &str) -> ChatMessage {
 }
 
 pub async fn replay(history: &[HistoryTurn], subject: Subject<'_>, world: Arc<World>) -> Replayed {
-    let request = subject.request();
+    let request = subject.request(world.environment().now);
     let provider = request.speaks().clone();
     let tools = WebTools::for_request(&request, subject.profile, world, Browser::default());
     let mut messages = Vec::new();

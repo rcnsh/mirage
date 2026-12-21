@@ -287,7 +287,8 @@ fn side_body(gw: &Gateway, parts: &Parts, raw: &Bytes) -> Bytes {
         return if changed { serde_json::to_vec(&body).expect("JSON values serialize").into() } else { raw.clone() };
     }
     if gw.rule_for(&who(&parts.headers, Some(&body))).is_some() && !webtools::web_tools(&body).is_empty() {
-        return serde_json::to_vec(&webtools::count_request(&body)).expect("JSON values serialize").into();
+        // A gateway web is dated today unless its environment names a later day, and a count loads no web.
+        return serde_json::to_vec(&webtools::count_request(&body, mirage_core::library::today())).expect("JSON values serialize").into();
     }
     webtools::restored_body(raw, Some(&body)).into()
 }

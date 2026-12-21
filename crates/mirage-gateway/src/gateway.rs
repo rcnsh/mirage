@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::NaiveDate;
 use futures::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
 use mirage_core::tools::anthropic;
@@ -1063,6 +1064,10 @@ impl Published<'_> {
 }
 
 impl WebBackend for Published<'_> {
+    fn now(&self) -> NaiveDate {
+        self.world.environment().now
+    }
+
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move {
             let searched = self.current().search(query, allow).await;

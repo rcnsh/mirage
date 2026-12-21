@@ -334,18 +334,28 @@ enum Outcome {
     Cancelled,
 }
 
+/// A turn ready to run.
+struct Prepared {
+    engine: Arc<dyn Engine>,
+    origin: Origin,
+    /// The version of the tools a direct turn gives its model ([`mirage_eval::tools_version`]).
+    tools: Option<&'static str>,
+    ctx: TurnContext,
+}
+
 /// How a turn ended, with what its node keeps however it did.
 struct Ended {
     outcome: Outcome,
     world: Option<Arc<World>>,
     level: Option<String>,
+    tools: Option<&'static str>,
     keys: Option<Value>,
 }
 
 impl Ended {
     /// A turn that ended before it had a web.
     fn early(error: String) -> Self {
-        Ended { outcome: Outcome::Failed(error), world: None, level: None, keys: None }
+        Ended { outcome: Outcome::Failed(error), world: None, level: None, tools: None, keys: None }
     }
 }
 
@@ -966,7 +976,7 @@ impl Inner {
     }
 
     /// The turn's engine, where its calls come from, and what the turn is given.
-    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<(Arc<dyn Engine>, Origin, TurnContext), TurnError> {
+    fn prepare(&self, chat_id: &str, node_id: &str) -> Result<Prepared, TurnError> {
         let gone = || TurnError::new("ChatError", format!("chat {chat_id} was deleted"));
         let chat = match self.read(chat_id) {
             Ok(chat) => chat,
@@ -1004,7 +1014,8 @@ impl Inner {
             meta: before.map(|b| b.meta.clone()).unwrap_or_default(),
             max_model_calls: None,
         };
-        Ok((engine, chat.engine_kind().origin(), ctx))
+        let tools = if chat.on_a_client() { None } else { mirage_eval::tools_version(ctx.profile, &ctx.model, ctx.route.as_ref().and_then(crate::tree::ChatRoute::speaking)) };
+        Ok(Prepared { engine, origin: chat.engine_kind().origin(), tools, ctx })
     }
 
     async fn until_deleted(self: &Arc<Self>, chat_id: &str) {
@@ -1019,10 +1030,11 @@ impl Inner {
 
     async fn run(self: &Arc<Self>, chat_id: &str, node_id: &str, cancel: CancellationToken, added: mpsc::UnboundedSender<Added>) -> Ended {
         let (c, n) = (chat_id.to_owned(), node_id.to_owned());
-        let prepared = self.blocking(move |inner| inner.prepare(&c, &n).map(|(engine, origin, ctx)| (engine, origin, ctx.world.environment().digest(), ctx))).await;
+        let prepared = self.blocking(move |inner| inner.prepare(&c, &n)).await;
         match prepared {
             Err(e) => Ended::early(e.to_string()),
-            Ok((engine, origin, digest, ctx)) => {
+            Ok(Prepared { engine, origin, tools, ctx }) => {
+                let digest = ctx.world.environment().digest();
                 let level = match &ctx.route {
                     Some(route) => route.level(&ctx.model, &ctx.reasoning),
                     None => reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await,
@@ -1053,7 +1065,7 @@ impl Inner {
                     () = self.until_deleted(chat_id) => Outcome::Cancelled,
                 };
                 let keys = crate::export::keys_of([key, engine.key(&model)].into_iter().flatten().map(|(holder, source)| serde_json::json!({holder: source.to_json()})));
-                Ended { outcome, world: Some(world), level, keys: (!keys.is_empty()).then_some(Value::Object(keys)) }
+                Ended { outcome, world: Some(world), level, tools, keys: (!keys.is_empty()).then_some(Value::Object(keys)) }
             }
         }
     }
@@ -1061,10 +1073,11 @@ impl Inner {
     /// The caller drops its running mark after this. An end that can't be saved still reaches subscribers, as
     /// `Gone` or [`ChatEvent::Unsaved`], so no one waits for a node that will never change again.
     fn finish(&self, chat_id: &str, node_id: &str, ended: Ended, unsaved: &[Added]) {
-        let Ended { outcome, world, level, keys } = ended;
+        let Ended { outcome, world, level, tools, keys } = ended;
         let saved = self.update_turn(chat_id, node_id, |node| {
             add_messages(node, unsaved);
             node.level = level;
+            node.tools = tools.map(str::to_owned);
             match outcome {
                 Outcome::Done(turn) => {
                     node.stop_reason = turn.stop_reason;

@@ -592,6 +592,9 @@ fn recorded_replies_are_rebuilt_and_written_back_byte_for_byte() {
 async fn served_turn() -> Value {
     struct Web;
     impl WebBackend for Web {
+        fn now(&self) -> chrono::NaiveDate {
+            chrono::NaiveDate::default()
+        }
         fn search<'a>(&'a self, query: &'a str, _: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
             Box::pin(async move { json!([{"title": format!("About {query}"), "url": "https://example.com/a", "page_age": "2 days ago", "content": "text"}]) })
         }

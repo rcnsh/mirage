@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use futures::FutureExt;
 use mirage_core::World;
 use mirage_core::tools::openai::{Browser, WEB_RUN};
@@ -34,11 +34,12 @@ pub struct Subject<'a> {
 }
 
 impl Subject<'_> {
-    /// Its request before any message: the provider's generate config (its maker's over a `route` that carries
-    /// them), the reasoning level, and the web tools. A run's probe sends this too, so it checks what samples send.
-    pub fn request(&self) -> Request {
+    /// Its request before any message, on a web whose day is `now`: the provider's generate config (its maker's
+    /// over a `route` that carries them), the reasoning level, and the web tools. A run's probe sends this too, so
+    /// it checks what samples send.
+    pub fn request(&self, now: NaiveDate) -> Request {
         let request = Request::for_route(self.name, self.route).with_reasoning(self.reasoning);
-        let tools = WebTools::definitions_for(&request, self.profile);
+        let tools = crate::tools::definitions(self.profile.kit(request.speaks()), request.spoken_id(), now);
         request.with_tools(tools)
     }
 }
@@ -103,7 +104,7 @@ pub enum TurnFailure {
 /// conversation's `web.run` state (a new one for a first turn); a history with more `web.run` calls than it has
 /// seen moves its count on to them, so an id is never given twice.
 pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMessage], mut browser: Browser, config: &LoopConfig, on_message: &mut (dyn FnMut(&ChatMessage) + Send)) -> WebTurn {
-    let mut request = subject.request();
+    let mut request = subject.request(world.environment().now);
     let model = subject.model;
     let provider = request.speaks().clone();
     let (system, messages) = api_messages(history, &provider);

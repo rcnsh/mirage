@@ -101,7 +101,8 @@ pub fn level(log: &EvalLog, judge: bool) -> Option<String> {
     if on_api { mirage_model::reasoning::table(&model)?.default } else { None }
 }
 
-/// The version of the outside tools a profile clones, where it clones some.
+/// The version of the outside tools the model's were cloned from ([`crate::spec::tools_provenance`]), where the
+/// log says: one mirage wrote before Claude's were described as the service's own says none.
 pub fn tools_version(log: &EvalLog) -> Option<String> {
     let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"))?;
     provenance.get(TOOLS).and_then(Value::as_str).map(str::to_owned)

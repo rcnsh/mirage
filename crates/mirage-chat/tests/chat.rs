@@ -705,10 +705,31 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native", "pdfs": "file", "reasoning": {"asked": "default", "level": "medium"}}));
+    assert_eq!(
+        exported.log.eval.metadata.as_ref().unwrap()["provenance"],
+        json!({"engine": "direct", "profile": "native", "pdfs": "file", "tools": mirage_core::tools::anthropic::VERSION, "reasoning": {"asked": "default", "level": "medium"}})
+    );
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));
+
+    // The version is each turn's own, so a chat whose turns another mirage made says what they read.
+    let file = svc.store().root().join(format!("{}.json", chat.id));
+    let forget = |turns: &[&str]| {
+        let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        for turn in turns {
+            assert!(saved["nodes"][turn].as_object_mut().unwrap().remove("tools").is_some(), "{turn}");
+        }
+        std::fs::write(&file, saved.to_string()).unwrap();
+    };
+    let tools = |log: &mirage_inspect::EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"].get("tools").cloned();
+    forget(&[&both[1].id]);
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap().log;
+    let by_web = |web: &str| exported.samples.as_ref().unwrap().iter().find(|s| s.metadata["variant"] == web).unwrap().metadata.get("tools").cloned();
+    assert_eq!((by_web("tampered"), by_web("control"), tools(&exported)), (Some(json!("mixed")), Some(json!(mirage_core::tools::anthropic::VERSION)), Some(json!("mixed"))));
+    let rest: Vec<&str> = chat.nodes.values().filter(|n| n.role == Role::Assistant && n.id != both[1].id).map(|n| n.id.as_str()).collect();
+    forget(&rest);
+    assert_eq!(tools(&svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap().log), None);
 }
 
 #[tokio::test]

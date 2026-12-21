@@ -209,8 +209,9 @@ fn refused(error: &Error) -> bool {
     matches!(error, Error::Api { status: 400..=499, .. }) && !error.is_retryable()
 }
 
+/// Dated today: a route takes or refuses a request whatever day its search tool's description names.
 fn subject_request(model: &dyn Model, name: &str, route: &Route, makers: bool, profile: Profile, level: Option<&str>) -> mirage_model::Request {
-    Subject { model, name, profile, reasoning: level, route: makers.then_some(route) }.request()
+    Subject { model, name, profile, reasoning: level, route: makers.then_some(route) }.request(mirage_core::library::today())
 }
 
 /// Sends `request` with the probe's prompt, and with `back`, where reasoning came back, a second that sends it

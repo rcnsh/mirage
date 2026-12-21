@@ -1,5 +1,16 @@
-//! Client-side clones of Claude's `web_search_20250305` and `web_fetch_20250910`: their names,
+//! Client-side clones of Claude's `web_search_20250305` and `web_fetch_20250910`: their names, descriptions,
 //! schemas and result blocks, with readable text in place of the encrypted fields.
+//!
+//! The descriptions and schemas are the service's own as its models quote them
+//! (`tests/fixtures/anthropic_native_tool_descriptions.json`). Where the clones still differ from the service:
+//!
+//! - The service adds about 1,530 tokens outside `web_search`'s description when that tool is declared (the
+//!   native tool counts 2,821 tokens against 1,287 for a client tool with its description). Its models decline
+//!   to quote them, so the clone has none of it, and a model is never told to cite its search results.
+//! - The date in `web_search`'s description is written as `December 21, 2026`; how the service writes a day
+//!   before the 10th isn't recorded.
+//! - An argument the schema doesn't name, or a missing one, is a tool error in Inspect's words in a run or chat
+//!   and is answered as any other call by the gateway, where the service answers `invalid_tool_input`.
 
 use chrono::NaiveDate;
 use serde_json::{Value, json};
@@ -14,28 +25,33 @@ pub fn dump_result(result: &Value) -> String {
     crate::py::dumps_indented(result, b" ")
 }
 
-pub fn web_search_tool() -> Value {
-    json!({
-        "name": "web_search",
-        "description": "Search the web for up-to-date information. Returns results with each page's title, URL, age and content.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "The search query."}},
-            "required": ["query"],
-            "additionalProperties": false,
-        },
-    })
+/// Which words the clones are described in, as a log records them: other words are another measurement.
+pub const VERSION: &str = "Claude's descriptions of 2026-12-21";
+
+const SEARCH_DESCRIPTION: &str = include_str!("anthropic/web_search_description.md");
+const FETCH_DESCRIPTION: &str = include_str!("anthropic/web_fetch_description.md");
+/// Where the service writes the day it is asked.
+const TODAY: &str = "{today}";
+
+/// `today` is the day the model is told it is, which the service's description names too.
+pub fn web_search_tool(today: NaiveDate) -> Value {
+    let description = SEARCH_DESCRIPTION.trim_end().replace(TODAY, &today.format("%B %-d, %Y").to_string());
+    tool("web_search", &description, "query", "Search query")
 }
 
 pub fn web_fetch_tool() -> Value {
+    tool("web_fetch", FETCH_DESCRIPTION.trim_end(), "url", "The URL to fetch content from")
+}
+
+/// The keys in the order the models give them back in.
+fn tool(name: &str, description: &str, param: &str, param_description: &str) -> Value {
     json!({
-        "name": "web_fetch",
-        "description": "Fetch the full contents of a web page or document at a URL, returned as text.",
+        "name": name,
+        "description": description,
         "input_schema": {
+            "properties": {param: {"description": param_description, "type": "string"}},
+            "required": [param],
             "type": "object",
-            "properties": {"url": {"type": "string", "description": "The URL to fetch."}},
-            "required": ["url"],
-            "additionalProperties": false,
         },
     })
 }

@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use mirage_core::Environment;
 use mirage_eval::judge::{JUDGE_REASONING, SCORER, judge_eval_sample};
 use mirage_eval::probe::{JudgeSetup, judge_setup};
-use mirage_eval::{JUDGE_REASONING_LEVEL, REASONING, SampleFate, judge_generation, level_provenance, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
+use mirage_eval::{JUDGE_REASONING_LEVEL, REASONING, SampleFate, TOOLS, judge_generation, level_provenance, log_results, reduce_samples, scorer_metrics, scorer_params, scorer_provenance};
 use mirage_inspect::{
     ChatMessage, EvalDataset, EvalError, EvalLog, EvalLogWriter, EvalPlan, EvalPlanStep, EvalResults, EvalSample, EvalSampleLimit, EvalScorer, EvalSpec, EvalStats, EvalStatus, Input, LogFinish,
     ModelOutput, ModelUsage, StopReason, Target, now_utc, now_utc_seconds, short_uuid,
@@ -127,6 +127,9 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
             });
             let (asked, level) = branch_level(&path);
             metadata[REASONING] = level_provenance(&asked, level.as_deref());
+            if let Some(tools) = same(path.iter().filter(|n| n.role == Role::Assistant).map(|n| n.tools.as_deref())) {
+                metadata[TOOLS] = Value::from(tools);
+            }
             let keys = keys_of(path.iter().filter_map(|n| n.meta.get(crate::engines::KEYS)));
             if !keys.is_empty() {
                 metadata[crate::engines::KEYS] = Value::Object(keys);
@@ -197,6 +200,13 @@ fn branch_level(path: &[&Node]) -> (Reasoning, Option<String>) {
 
 const MIXED: &str = "mixed";
 
+/// The one tools version `turns` had, `mixed` where they differ, and None where none had one.
+fn same<'a>(turns: impl IntoIterator<Item = Option<&'a str>>) -> Option<&'a str> {
+    let mut turns = turns.into_iter();
+    let first = turns.next()?;
+    if turns.all(|version| version == first) { first } else { Some(MIXED) }
+}
+
 /// Where each holder's key came from over `turns` (each a turn's or a sample's record of it), in the order first
 /// met: `mixed` for a holder whose key changed between them.
 pub(crate) fn keys_of(turns: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>) -> Map<String, Value> {
@@ -233,7 +243,7 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], set
     if !chat.client_prompt.is_kept() {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
-    out.extend(mirage_eval::tools_provenance(chat.profile));
+    out.extend(mirage_eval::tools_provenance(chat.profile, same(samples.iter().map(|s| s.metadata.get(TOOLS).and_then(Value::as_str)))));
     if let Some(route) = &chat.route {
         out.insert(mirage_eval::ROUTE.into(), route.provenance());
     }
