@@ -388,5 +388,11 @@ async fn logs_of_two_recordings_of_a_web_are_never_pooled() {
     let table = summarize(&[before.clone(), after]);
     assert_eq!(table.len(), 2, "{:?}", table.keys().collect::<Vec<_>>());
     assert!(table.keys().all(|k| k.starts_with("recall  haiku-5-5 [recorded web ")), "{:?}", table.keys().collect::<Vec<_>>());
-    assert_eq!(summarize(&[before.clone(), before]).len(), 1);
+    assert_eq!(summarize(&[before.clone(), before.clone()]).len(), 1);
+    // A live run adds what it reads to the web as it goes, so the web it started on sets no row apart.
+    let live = |mut log: EvalLog| {
+        log.eval.metadata.as_mut().unwrap()["provenance"]["live"] = Value::from(true);
+        log
+    };
+    assert_eq!(summarize(&[live(before), live(after)]).len(), 1);
 }

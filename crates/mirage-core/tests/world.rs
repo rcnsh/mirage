@@ -3822,4 +3822,14 @@ async fn web_run_excerpt_of_a_patched_page_delivers_only_its_patch() {
         assert!(!shown.contains("recalled"), "{shown}");
         assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]), "{shown}");
     }
+/// A URL that doesn't parse is no gap in the recording: recording again could never fill it.
+#[tokio::test]
+async fn a_fetch_of_a_url_that_doesnt_parse_is_logged_as_invalid() {
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let world = offline(&env, Variant::Tampered, &snap);
+    world.take_events();
+    world.fetch("not a url", None).await;
+    let event = logged(&world);
+    assert_eq!((event.source, event.real_source), (EventSource::Invalid, None), "{event:?}");
 }
