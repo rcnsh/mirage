@@ -3108,6 +3108,35 @@ fn a_new_endpoint_chat_picks_the_api_it_speaks() {
     assert!(scene("chat-new", false).find("new-api").is_none(), "nor on a provider's own API");
 }
 
+/// The New chat dialog's error is shown whole above its buttons at the smallest window, whatever fields the
+/// form has: the form scrolls, and the error isn't part of it.
+#[test]
+fn the_new_chat_dialogs_error_stays_above_its_buttons() {
+    let refusal = "the route read is gw.example/openai/gpt-6-luna's in the messages API for the neutral profile, not this chat's";
+    for name in ["chat-new", "chat-new-client-prompt", "chat-new-endpoint"] {
+        let rt = scene_with(name, (900.0, 560.0), |s| s.chat.new_error = Some(refusal.into()));
+        let (error, start) = (rect(&rt, "new-chat-error"), rect(&rt, "new-chat-start"));
+        assert!(error[1] + error[3] <= start[1], "{name}: the error ends at {} and Start begins at {}", error[1] + error[3], start[1]);
+        assert!(error[1] >= 0.0 && start[1] + start[3] <= 560.0, "{name}: {error:?} and {start:?} inside the window");
+    }
+}
+
+/// A field below the API row is the same field when that row comes or goes, so a model list landing while the
+/// keyboard is on Starting web doesn't take focus from it.
+#[test]
+fn the_new_chat_dialogs_fields_keep_focus_when_the_api_row_goes() {
+    use mirage_app::ui::model_picker::ModelChoice;
+    let mut rt = scene_with("chat-new-endpoint", (1280.0, 800.0), |_| {});
+    rt.click("new-web/segment1");
+    rt.frame(DT);
+    let on = focused_key(&rt);
+    assert!(rt.find("new-api").is_some() && !on.is_empty(), "{on}");
+    rt.update(|s, _| s.chat.new_model = ModelChoice::new("sonnet-5-5"));
+    rt.frame(DT);
+    assert!(rt.find("new-api").is_none());
+    assert_eq!(focused_key(&rt), on);
+}
+
 /// A chat whose route refused its maker's settings says so beside its tools and offers no level, as its turns
 /// take none.
 #[test]

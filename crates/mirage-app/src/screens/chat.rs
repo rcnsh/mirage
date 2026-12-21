@@ -641,54 +641,56 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .fill()
         .build(k, &mut popups);
     let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, &s.chat.new_engine.offer(), |s| Some(&mut s.chat.new_model), fit_new_model, model_picker::nothing);
+    // Each field is keyed: the fields shown change with the engine and the model, and one that isn't would be
+    // taken for the field before it, losing its focus.
+    let field = |key: &str, name: &str, control: El| ui::field(k, name, control).key(key.to_owned());
     let mut form = col()
         .key("new-chat")
         .w_full()
         .gap(space::M)
         // The engine comes before the model, since it decides which models there are to pick,
         // and the two lead: the model's list is long, and opens downward over the fields below.
-        .child(ui::field(
-            k,
+        .child(field(
+            "new-engine-field",
             "Engine",
             choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| pick_engine(s, ChatEngine::at(i))).build(k).key("new-engine"),
         ))
-        .child(ui::field(k, "Model", model));
+        .child(field("new-model-field", "Model", model));
     if let Some(host) = new_endpoint(s) {
         let pick = {
             let host = host.clone();
             move |s: &mut State, api| s.chat.new_api = Some((host.clone(), api))
         };
         if let Some(api) = ui::route_pick::api_segments(s, k, "new-api".into(), &ui::route_pick::Route::Endpoint(host), new_api(s), pick) {
-            form = form.child(ui::field(k, ui::route_pick::API_LABEL, api));
+            form = form.child(field("new-api-field", ui::route_pick::API_LABEL, api));
         }
     }
-    form = form.child(ui::field(k, "Environment", environment)).child(ui::field(
-        k,
+    form = form.child(field("new-environment-field", "Environment", environment)).child(field(
+        "new-web-field",
         "Starting web",
         choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
     ));
     let model = s.chat.new_model.slug().trim().to_owned();
     let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![ui::route_pick::spoken(s, model, new_api(s))] };
-    form = form.child(ui::field(k, "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
+    form = form.child(field("new-profile-field", "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
     if let Some(client) = s.chat.new_engine.client() {
-        form = form.child(client_prompt_field(s, k, client));
+        form = form.child(client_prompt_field(s, k, client).key("new-client-prompt-field"));
     }
-    if let Some(e) = &s.chat.new_error {
-        form = form.child(ui::error(k, e));
-    }
-    ui::dialog("new-chat-dialog", "New chat", 440.0)
-        .child(form)
-        .footer(ui::dialog_footer([
-            ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
-            Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(s.chat.creating)
-                .on_press(|s: &mut State| create(s))
-                .build(k)
-                .key("new-chat-start"),
-        ]))
-        .on_close(|s: &mut State| s.chat.new_open = false)
-        .build(k, layer);
+    let buttons = ui::dialog_footer([
+        ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
+        Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
+            .variant(ButtonVariant::Contrast)
+            .disabled(s.chat.creating)
+            .on_press(|s: &mut State| create(s))
+            .build(k)
+            .key("new-chat-start"),
+    ]);
+    // With the buttons, outside the form: the form scrolls where the window is short, and a refusal must show.
+    let footer = match &s.chat.new_error {
+        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("new-chat-error")).child(buttons),
+        None => buttons,
+    };
+    ui::dialog("new-chat-dialog", "New chat", 440.0).body_scrollable(true).child(form).footer(footer).on_close(|s: &mut State| s.chat.new_open = false).build(k, layer);
     layer.extend(popups);
 }
 
