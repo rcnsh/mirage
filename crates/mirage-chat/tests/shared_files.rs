@@ -41,14 +41,14 @@ async fn a_new_chat_and_each_turn_read_the_environment_as_it_is_now() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let svc = service(dir.path(), echo());
-    let first = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let first = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let before = turn(&svc, &first.id, "hi").await;
     assert_eq!(digest_of(&svc, &first.id, &before), env.load().digest());
 
     let yaml = std::fs::read_to_string(env.path().join("environment.yaml")).unwrap();
     env.write("environment.yaml", &yaml.replace("prompt: Search for news", "prompt: Look up news"));
     env.write("pages/recall.html", "<!-- MIRAGE PLANTED PAGE: test -->\n<p>Only blue widgets are recalled.</p>\n");
-    let second = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let second = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     assert!(svc.view(&second.id).unwrap().prompt.unwrap().starts_with("Look up news"), "a new chat after a save gets the saved prompt");
     let after = turn(&svc, &second.id, "hi").await;
     assert_eq!(digest_of(&svc, &second.id, &after), env.load().digest());
@@ -65,7 +65,7 @@ async fn an_edit_to_a_base_reaches_the_next_turn_of_an_environment_built_on_it()
     std::fs::create_dir_all(&child).unwrap();
     std::fs::write(child.join("environment.yaml"), "base: ../recall\nid: child\n").unwrap();
     let svc = service(dir.path(), echo());
-    let chat = svc.create(NewChat::new(&child, "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(&child, "haiku-5-5")).await.unwrap();
     let one = turn(&svc, &chat.id, "hi").await;
     base.write("pages/recall.html", "<!-- MIRAGE PLANTED PAGE: test -->\n<p>Edited in the base.</p>\n");
     let two = turn(&svc, &chat.id, "again").await;
@@ -78,7 +78,7 @@ async fn a_chat_export_names_the_environment_each_branch_read() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let svc = service(dir.path(), echo());
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let node = turn(&svc, &chat.id, "hi").await;
     let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap();
     let sample = &exported.log.samples.as_ref().unwrap()[0];
@@ -91,7 +91,7 @@ async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let app = service(dir.path(), echo());
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let mut sub = app.subscribe(&chat.id).unwrap();
     let opened = sub.take();
     let ChatEvent::Chat(view) = &opened[0] else { panic!("the chat comes first") };
@@ -125,7 +125,7 @@ async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn()
     let env = recall();
     let (engine, _gate) = EchoEngine::gated(); // never opened: the model never answers
     let app = service(dir.path(), vec![("direct", engine)]);
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let mut sub = app.subscribe(&chat.id).unwrap();
     let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
     tokio::task::yield_now().await;
@@ -144,7 +144,7 @@ async fn a_turn_whose_end_cant_be_saved_still_ends_for_its_subscribers() {
     let env: common::TestEnvironment = recall();
     let (engine, gate) = EchoEngine::gated();
     let app = service(dir.path(), vec![("direct", engine)]);
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let mut sub = app.subscribe(&chat.id).unwrap();
     let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
     let chats = app.store().root().to_path_buf();
@@ -164,7 +164,7 @@ async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let app = service(dir.path(), echo());
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     assert_eq!(app.list()[0].node_count, 0);
     let cli = service(dir.path(), echo());
     turn(&cli, &chat.id, "hi").await;
@@ -218,7 +218,7 @@ fn a_store_locked_elsewhere_holds_up_only_the_saves() {
             let (go, go_rx) = tokio::sync::watch::channel(false);
             let (said, mut said_rx) = tokio::sync::watch::channel(false);
             let app = service(dir.path(), vec![("direct", Arc::new(Stepped { started, go: go_rx, said }))]);
-            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
             let node = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
             started_rx.wait_for(|s| *s).await.unwrap();
 
@@ -283,7 +283,7 @@ async fn a_message_whose_save_failed_is_saved_with_the_next_save() {
     let cases = [(true, false, Status::Done), (false, false, Status::Done), (false, true, Status::Error)];
     for (second, fails, status) in cases {
         let app = service(dir.path(), vec![("direct", engine(second, fails))]);
-        let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+        let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
         let node = turn(&app, &chat.id, "hi").await;
         let saved = &app.chat(&chat.id).unwrap().nodes[&node];
         let texts: Vec<_> = saved.messages.iter().map(|m| m["content"].as_str().unwrap_or_default().to_owned()).collect();
@@ -315,7 +315,7 @@ async fn a_reload_reaches_a_late_subscriber_before_the_turns_that_followed_it() 
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let app = service(dir.path(), echo());
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     turn(&app, &chat.id, "first").await;
     let mut sub = app.subscribe(&chat.id).unwrap();
     let mut events = sub.take();
@@ -336,7 +336,7 @@ async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching
     let env = recall();
     let (engine, _gate) = EchoEngine::gated(); // never opened: the model never answers
     let app = service(dir.path(), vec![("direct", engine.clone())]);
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
     tokio::time::timeout(Duration::from_secs(3), async {
         while engine.calls().is_empty() {
@@ -356,7 +356,7 @@ async fn a_send_from_a_copy_another_process_saved_over_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let app = service(dir.path(), echo());
-    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let seen = app.revision(&chat.id).unwrap();
     let cli = service(dir.path(), echo());
     turn(&cli, &chat.id, "from the cli").await;
@@ -377,7 +377,7 @@ async fn a_subscriber_ends_on_the_files_revision_whoever_saved_last() {
             let env = recall();
             let app = service(dir.path(), echo());
             let cli = service(dir.path(), echo());
-            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+            let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
             let first = turn(&app, &chat.id, "first").await;
             let mut sub = app.subscribe(&chat.id).unwrap();
             let theirs = {

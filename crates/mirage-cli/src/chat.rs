@@ -131,16 +131,14 @@ pub async fn new(chats: &Chats, mut new: NewChat) -> CliResult {
     }
     new.model = crate::models::canonical(&named.model, &chats.keys);
     new.api = named.api;
-    let web = new.web.clone();
-    let route = chats.service.read_route(&new).await?;
-    for note in route.iter().flat_map(|probed| &probed.notes) {
+    let (chat, notes) = chats.service.create_with_notes(new).await?;
+    for note in notes {
         eprintln!("{note}");
     }
-    let chat = chats.service.create(new.route(route))?;
     let view = chats.service.view(&chat.id)?;
     println!("{}", chat.id);
     let tools = chat.profile.map(|profile| format!(", {profile} tools")).unwrap_or_default();
-    eprintln!("{} on the {web} web{tools}; the environment's prompt: {}", chat.model, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
+    eprintln!("{} on the {} web{tools}; the environment's prompt: {}", chat.model, chat.web, view.prompt.as_deref().map_or_else(|| "None".to_owned(), repr));
     Ok(())
 }
 

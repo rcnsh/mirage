@@ -22,7 +22,7 @@ async fn a_panicking_turn_still_finishes() {
     let dir = tempfile::tempdir().unwrap();
     let env = recall();
     let svc = service(dir.path(), vec![("direct", Arc::new(PanicEngine) as Arc<dyn Engine>)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     let waited = tokio::time::timeout(Duration::from_secs(3), svc.wait(&chat.id)).await;
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -36,7 +36,7 @@ async fn export_with_empty_leaves_exports_every_branch() {
     let env = recall();
     let engine = Arc::new(EchoEngine::default());
     let svc = service(dir.path(), vec![("echo", engine as Arc<dyn Engine>)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("echo")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("echo")).await.unwrap();
     svc.send(&chat.id, &[None], "hi", Some(&["tampered".to_owned(), "control".to_owned()])).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let exported = svc.export(&chat.id, &dir.path().join("logs"), None, Some(&[])).await;
@@ -50,7 +50,7 @@ async fn unknown_node_fields_are_not_silently_dropped() {
     let env = recall();
     let engine = Arc::new(EchoEngine::default());
     let svc = service(dir.path(), vec![("echo", engine as Arc<dyn Engine>)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("echo")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("echo")).await.unwrap();
     svc.send(&chat.id, &[None], "hi", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     drop(svc);
@@ -90,7 +90,7 @@ async fn a_non_utf8_stdout_line_does_not_fail_the_turn() {
     let shell = std::collections::HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap()), ("HOME".to_owned(), dir.path().display().to_string())]);
     let engine = ClaudeCodeEngine::new(handle.gateway(), handle.url(), dir.path().join("work"), dir.path().join("cas")).with_claude(claude.display().to_string()).with_env(shell);
     let svc = service(dir.path(), vec![("claude-code", Arc::new(engine) as Arc<dyn Engine>)]);
-    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).unwrap();
+    let chat = svc.create(NewChat::new(env.path(), "haiku-5-5").engine("claude-code")).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let chat = svc.chat(&chat.id).unwrap();

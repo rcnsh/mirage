@@ -169,7 +169,7 @@ impl Setup {
 async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -213,7 +213,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
 async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_prompt_on_every_turn() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).unwrap();
+    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     svc.send(&chat.id, &[Some(first.id)], "two", None).unwrap();
@@ -229,7 +229,7 @@ async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_pr
     // An empty prompt replaces Claude Code's with nothing at all, as a verdict's does.
     let mut new = s.new_chat().client_prompt(ClientPrompt::Replace);
     new.system = Some(String::new());
-    let chat = svc.create(new).unwrap();
+    let chat = svc.create(new).await.unwrap();
     svc.send(&chat.id, &[None], "three", None).unwrap();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(s.fake.calls()[2].arg_after("--system-prompt"), Some(""));
@@ -239,7 +239,7 @@ async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_pr
 async fn the_next_turn_and_a_fork_resume_the_parent_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let mut forked = events();
@@ -272,7 +272,7 @@ async fn a_turn_keeps_what_its_own_calls_used_by_model() {
     one[5]["modelUsage"] = json!({"claude-haiku-5-5": counts(2, 3, 900, 0)});
     s.fake.script(&one, 0);
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let mut two = events();
@@ -298,7 +298,7 @@ async fn the_session_is_armed_with_the_branchs_web_while_it_runs() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     for _ in 0..500 {
@@ -330,7 +330,7 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
     ];
     for (events, code, error) in cases {
         s.fake.script(&events, code);
-        let chat = svc.create(s.new_chat()).unwrap();
+        let chat = svc.create(s.new_chat()).await.unwrap();
         let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
         svc.wait(&chat.id).await.unwrap();
         let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -343,7 +343,7 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
 async fn without_the_proxy_the_engine_refuses_to_run() {
     let s = Setup::with_proxy(false).await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
@@ -388,7 +388,7 @@ async fn the_shells_proxy_exclusions_dont_reach_claude_code() {
 async fn a_turn_below_a_failed_one_is_refused_rather_than_run_without_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     s.fake.script(&[], 1);
@@ -417,7 +417,7 @@ async fn the_rule_goes_even_when_claude_cant_start() {
     let workdir = s.dir.path().join("a-file");
     std::fs::write(&workdir, "not a directory").unwrap();
     let svc = s.service(s.engine().with_workdir(&workdir));
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.chat(&chat.id).unwrap().nodes[&reply.id].status, Status::Error);
@@ -432,7 +432,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
     std::fs::write(&early, "#!/bin/sh\necho 'Usage: claude [options]'\necho \"error: unknown option '--tools'\" >&2\nexit 1\n").unwrap();
     make_executable(&early);
     let svc = s.service(s.engine().with_claude(early.display().to_string()));
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let big = "x".repeat(2_000_000); // more than a pipe holds, so the write can fail
     let reply = svc.send(&chat.id, &[None], &big, None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
@@ -444,7 +444,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
 async fn a_missing_claude_says_to_install_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine().with_claude("definitely-not-claude"));
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let error = svc.chat(&chat.id).unwrap().nodes[&reply.id].error.clone().unwrap();
@@ -457,7 +457,7 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
     let s = Setup::new().await;
     s.fake.gate();
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
     for _ in 0..500 {
         if s.fake.started() == 1 {
@@ -478,10 +478,10 @@ async fn only_claude_models_run_on_claude_code() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
     for model in ["openai/gpt-5", "gpt-6-luna", "google/gemini-x"] {
-        let refused = svc.create(NewChat::new(s.env.path(), model).engine("claude-code"));
+        let refused = svc.create(NewChat::new(s.env.path(), model).engine("claude-code")).await;
         assert!(matches!(&refused, Err(ChatError::Refused(m)) if m.contains("Claude models only") && m.contains(model)), "{model}: {:?}", refused.err());
     }
-    assert!(svc.create(NewChat::new(s.env.path(), "haiku-5-5").engine("claude-code")).is_ok());
+    assert!(svc.create(NewChat::new(s.env.path(), "haiku-5-5").engine("claude-code")).await.is_ok());
 }
 
 fn read(events: &[Value]) -> (Vec<ChatMessage>, Option<String>, Option<String>, Option<String>) {
@@ -865,7 +865,7 @@ fn claude_codes_list_gives_each_models_effort_levels_and_no_default() {
 async fn a_turn_asked_for_a_level_runs_claude_code_with_that_effort() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).unwrap();
+    let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send_at(&chat.id, None, &[None], "Has the widget been recalled?", None, &"xhigh".parse().unwrap()).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();

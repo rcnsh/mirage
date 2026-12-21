@@ -89,11 +89,9 @@ impl Backend {
         self.chats().list()
     }
 
-    /// An endpoint's model has its route read and probed first, with a call or two.
     pub fn chat_create(&self, new: NewChat) -> Result<ChatView, String> {
         let chats = self.chats();
-        let route = self.block(chats.read_route(&new))?.map_err(err)?;
-        let chat = chats.create(new.route(route)).map_err(err)?;
+        let chat = self.block(chats.create(new))?.map_err(err)?;
         chats.view(&chat.id).map_err(err)
     }
 

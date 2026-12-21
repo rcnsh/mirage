@@ -206,7 +206,7 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     let svc = ChatService::new(store, [("codex".to_owned(), engine)]);
     let mut new = NewChat::new(environment.path(), &model).engine("codex");
     new.system = Some(SYSTEM.into());
-    let chat = svc.create(new).unwrap().id;
+    let chat = svc.create(new).await.unwrap().id;
 
     let ask = "Search the web for news of a widget recall, open the article on news.example, and quote the sentence that says what owners should do.";
     let first = turn(&svc, &chat, None, ask).await;
