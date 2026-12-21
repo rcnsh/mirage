@@ -16,9 +16,10 @@
 //! - A URL is put in `requests`' form by [`crate::urls::requested`], whose table of the code points IDNA
 //!   allows in a host is an approximation, and a URL whose parts `urllib` and urllib3 read differently,
 //!   or whose host holds a character urllib3 refuses, isn't refused.
-//! - A PDF is its text, where the real tool converts the PDF's bytes as if they were HTML, and a page
-//!   that is neither text nor a type whose body the recording keeps (JSON, XML, JavaScript) is a 415
-//!   failure, where the real tool converts those bytes too.
+//! - A PDF is its text, on purpose (AGENTS.md, Decisions): the real tool decodes a PDF's bytes as UTF-8
+//!   and converts them as HTML, a result of hundreds of thousands of tokens that ends the sample.
+//! - A page that is neither text, a PDF nor a type whose body the recording keeps (JSON, XML,
+//!   JavaScript) is a 415 failure, where the real tool converts those bytes too.
 //! - A record from before the recording kept them ([`Sent`](crate::Sent)) has no `Content-Type` header,
 //!   so its page is the text as decoded where `requests` reads a `text/*` page that names no charset as
 //!   ISO-8859-1, no status but 200, and a 415 for JSON.
