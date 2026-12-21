@@ -137,7 +137,16 @@ impl RunPlan {
         self.prepare().map(|_| ())
     }
 
+    /// Every check but the judge's name, which a front end settles only after these pass.
+    pub fn check_own(&self) -> Result<(), String> {
+        self.checked(false).map(|_| ())
+    }
+
     pub fn prepare(&self) -> Result<PreparedPlan, String> {
+        self.checked(true)
+    }
+
+    fn checked(&self, judge: bool) -> Result<PreparedPlan, String> {
         if self.environments.is_empty() {
             return Err("name at least one environment".into());
         }
@@ -152,7 +161,9 @@ impl RunPlan {
                 return Err(format!("{earlier} and {model} name the same model on the same route"));
             }
         }
-        resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
+        if judge {
+            resolve(&self.judge).map_err(|e| format!("the judge {e}"))?;
+        }
         if let Some((named, _)) = self.reasoning.by_model.iter().find(|(named, _)| !self.models.iter().any(|m| LevelsAsked::names(named, m))) {
             return Err(format!("--reasoning names {named}, which the run doesn't"));
         }

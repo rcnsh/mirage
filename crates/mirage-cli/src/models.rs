@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mirage_chat::choice::Machine;
-use mirage_chat::judge as client_judge;
+use mirage_chat::judge::{Chosen, JudgeApi};
 use mirage_chat::start::Refusal;
 use mirage_chat::{Client, ClientJudge, SignIn};
 use mirage_core::keys::{Holder, Picks, Selection};
@@ -87,14 +87,6 @@ impl<'a> Here<'a> {
         Arc::new(ClientJudge::new(client, &self.home, self.env.clone()))
     }
 
-    /// What judges for `judging`: its client on its sign-in, or the API spoken in `api`.
-    pub fn judge_model(&self, judging: &Judging, api: Option<Api>) -> Arc<dyn Model> {
-        match Client::of(judging.engine) {
-            None => self.clients.model(api),
-            Some(client) => self.client_judge(client),
-        }
-    }
-
     /// `refusal` with the way out the command has: a client route for a model or judge on an API with no key.
     /// A keys file that can't say is fixed in the file, so only a key that isn't there points to a client.
     pub fn refusal(&self, refusal: &Refusal, judge_named: bool) -> String {
@@ -135,27 +127,23 @@ impl Machine for Here<'_> {
     }
 }
 
-/// The judge `named` (`--judge`) asks for; with none named, the default judge on the API.
-pub fn judge_choice(named: Option<&Routed>) -> Result<JudgeChoice, String> {
+/// The judge `named` (`--judge`) asks for, and the API it names; with none named, the default judge on the API.
+pub fn judge_choice(named: Option<&Routed>) -> Result<(JudgeChoice, Option<JudgeApi>), String> {
     match named {
-        None => Ok(JudgeChoice::default()),
-        Some(routed) => JudgeChoice::naming(routed.engine.into(), Some(&routed.model)),
+        None => Ok((JudgeChoice::default(), None)),
+        Some(routed) => Ok((JudgeChoice::naming(routed.engine.into(), Some(&routed.model))?, routed.api.map(JudgeApi::Requested))),
     }
 }
 
-/// The judge `named` gives, or with none named, the default judge on the API. A default the API can't run
-/// says how to judge through a client instead.
+/// The judge `named` gives, or with none named, the default judge on the API, and what judges for it. A default
+/// the API can't run says how to judge through a client instead.
 pub async fn judge(named: Option<&Routed>, clients: &Clients<Arc<dyn Model>>, say: impl Fn(String)) -> Result<(Judging, Arc<dyn Model>), String> {
-    let choice = judge_choice(named)?;
+    let (choice, api) = judge_choice(named)?;
     let here = Here::new(clients);
-    let (judging, note) = client_judge::choose(&choice, &here).await.map_err(|why| format!("{why}{}", here.judge_hint(named.is_some())))?;
-    note.into_iter().for_each(say);
-    let api = named.and_then(|routed| routed.api).filter(|_| judging.engine == JudgeEngine::Api);
-    if let Some(api) = api {
-        here.speaks(&judging.model, api).map_err(|why| format!("the judge {why}"))?;
-    }
-    let model = here.judge_model(&judging, api);
-    Ok((judging, model))
+    let chosen = Chosen::of(&choice, api, &here).await.map_err(|why| format!("{why}{}", here.judge_hint(named.is_some())))?;
+    chosen.note.clone().into_iter().for_each(say);
+    let model = chosen.model(clients, |client| here.client_judge(client));
+    Ok((chosen.judging, model))
 }
 
 #[cfg(test)]

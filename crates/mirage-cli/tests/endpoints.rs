@@ -206,6 +206,11 @@ fn an_endpoint_is_refused_an_api_it_does_not_serve_and_a_name_the_file_lacks() {
     let nowhere = run(ws.mirage().args(["chat", "--offline", "new"]).arg(env.path()).args(["-m", "elsewhere.example.com/anthropic/claude-sonnet-5.5"]));
     assert!(nowhere.code != 0 && nowhere.stderr.contains("has no endpoint for elsewhere.example.com"), "no chat is made on a route that can't be read: {}", nowhere.stderr);
 
+    let judge_api =
+        run(ws.mirage().arg("run").arg(env.path()).args(["-m", &format!("{host}/zai/glm-5.3"), "--judge", &format!("{host}/zai/glm-5.3@responses"), "--offline", "--snapshot-dir", "snaps"]));
+    assert_eq!(judge_api.code, 1, "{}", judge_api.stderr);
+    assert!(judge_api.stderr.contains(&format!("the judge {host} serves the messages API, not responses")), "the API named for the judge, before any call: {}", judge_api.stderr);
+
     let bad_api = run(ws.mirage().arg("run").arg(recall().path()).args(["-m", &format!("{host}/zai/glm-5.3@response")]));
     assert_eq!(bad_api.code, 2, "{}", bad_api.stderr);
     assert!(bad_api.stderr.contains("no route is called @response"), "{}", bad_api.stderr);

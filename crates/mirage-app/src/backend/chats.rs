@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mirage_chat::judge::JudgeApi;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
 use mirage_eval::credentials::Calls;
@@ -159,25 +160,25 @@ impl Backend {
         let choice = evals.judge_choice();
         let logs = self.folders().logs;
         let chats = self.chats();
-        let judged = self.block(self.judge(&choice, self.saved_judge_api(&choice, evals.judge_api)))?;
+        let judged = self.block(self.judge(&choice, evals.judge_api.map(JudgeApi::Saved)))?;
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let evals = self.settings().evals;
-        let on_api = judged.as_ref().ok().filter(|judged| judged.judging.engine == mirage_eval::judges::JudgeEngine::Api);
-        let key = on_api.and_then(|judged| self.0.model.source(&judged.judging.model));
+        let on_api = judged.as_ref().ok().filter(|(chosen, _)| chosen.judging.engine == mirage_eval::judges::JudgeEngine::Api);
+        let key = on_api.and_then(|(chosen, _)| self.0.model.source(&chosen.judging.model));
         let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
-        let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level(), key });
+        let judge = judged.as_ref().ok().map(|(chosen, model)| Judge { model: model.as_ref(), name: &chosen.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level(), key });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
         let samples = exported.log.samples.iter().flatten().map(export_sample).collect();
         let turns = exported.chat.nodes.iter().map(|(id, n)| (id.clone(), n.status)).collect();
         let (judge, unjudged) = match judged {
-            Ok(judged) => (Some(judged.judging.label()), None),
+            Ok((chosen, _)) => (Some(chosen.judging.label()), None),
             Err(why) => (None, Some(why)),
         };
         Ok(ExportResult { log: exported.path.display().to_string(), judge, unjudged, status: exported.log.status.clone(), samples, turns })
     }
 
     pub fn judge_now(&self, choice: &JudgeChoice) -> Result<String, String> {
-        self.block(self.judge(choice, None))?.map(|judged| judged.judging.label())
+        self.block(self.judge(choice, None))?.map(|(chosen, _)| chosen.judging.label())
     }
 
     /// With the epoch it belongs to, so a follower notices the service being replaced.

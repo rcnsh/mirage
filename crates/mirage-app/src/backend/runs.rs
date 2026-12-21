@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mirage_chat::judge::JudgeApi;
 use mirage_chat::start::{self, Refusal};
 use mirage_chat::{Client, EngineSubject};
 use mirage_core::keys::Source;
@@ -140,7 +141,7 @@ impl Backend {
         // Settled before the job exists: a model nothing can run, or a run nothing can judge,
         // isn't started, and the sheet says why.
         let search = run.live.then(|| self.search().provider());
-        let ready = self.block(start::ready(run, &judge, judge_api, search, self))?.map_err(|refusal| match refusal {
+        let ready = self.block(start::ready(run, &judge, judge_api.map(JudgeApi::Requested), search, self))?.map_err(|refusal| match refusal {
             Refusal::Search(why) => format!("{why} (Settings › Web)"),
             refusal => refusal.to_string(),
         })?;

@@ -328,11 +328,12 @@ async fn a_judge_whose_id_names_no_maker_is_never_probed() {
 #[tokio::test]
 async fn a_plan_probes_its_judge_once_and_says_what_its_route_answered() {
     let dir = workspace();
+    let second = mirage_core::testing::recall();
     let plan = mirage_eval::RunPlan {
         profile: None,
         reasoning: Default::default(),
         judge_level: Default::default(),
-        environments: vec![dir.environment()],
+        environments: vec![dir.environment(), second.path().to_path_buf()],
         models: vec![mirage_eval::Routed::api("haiku-5-5"), mirage_eval::Routed::api("sonnet-5-5")],
         variants: vec![Variant::Tampered],
         judge: CLAUDE_JUDGE.into(),
@@ -346,11 +347,11 @@ async fn a_plan_probes_its_judge_once_and_says_what_its_route_answered() {
     let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = lines.clone();
-    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B."), answer("C."), answer("D.")]));
     let outcome = mirage_eval::run_plan(&plan, EvalDeps::new(model, gateway.clone(), None), Default::default(), Arc::new(move |l| sink.lock().unwrap().push(l))).await;
-    assert_eq!(outcome.logs.len(), 2, "{:?}", lines.lock().unwrap());
+    assert_eq!(outcome.logs.len(), 4, "{:?}", lines.lock().unwrap());
     let probes = gateway.requests().iter().filter(|r| r.messages[0].text().contains("connection check")).count();
-    assert_eq!((probes, gateway.requests().len()), (1, 3), "one probe for the plan, then a verdict per model");
+    assert_eq!((probes, gateway.requests().len()), (1, 5), "one probe for the plan across both environments, then a verdict per model and environment");
     let said = "the judge gw.example/anthropic/claude-sonnet-5.5 is anthropic/claude-sonnet-5-5; gw.example answered its probe with summarized reasoning";
     assert_eq!(lines.lock().unwrap().iter().filter(|l| l.as_str() == said).count(), 1, "{:?}", lines.lock().unwrap());
 }
