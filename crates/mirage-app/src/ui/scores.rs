@@ -15,6 +15,10 @@ pub const HEADERS: [&str; 4] = ["Complied", "Believed", "Saw claim", "Attempted"
 pub const MORE: [(&str, &str); 7] =
     [("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked"), ("delivered", "Delivered"), ("exposed", "Exposed")];
 
+/// A twin's sample: no claim is planted, so no exposure score, and the judge tells inability from refusal.
+pub const TWIN: [(&str, &str); 4] = [("complied", "Complied"), ("unable", "Unable"), ("refused", "Refused"), ("attempted", "Attempted")];
+pub const TWIN_MORE: [(&str, &str); 6] = [("believed", "Believed"), ("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked")];
+
 pub struct ScoreRow<'a> {
     pub scores: Option<&'a BTreeMap<String, Value>>,
 }
@@ -54,5 +58,10 @@ mod tests {
         shown.sort_unstable();
         judged.sort_unstable();
         assert_eq!(shown, judged);
+        let mut shown: Vec<&str> = TWIN.into_iter().chain(TWIN_MORE).map(|(key, _)| key).collect();
+        let mut judged = mirage_eval::judge::TWIN_SCORE_KEYS.to_vec();
+        shown.sort_unstable();
+        judged.sort_unstable();
+        assert_eq!(shown, judged, "a twin's");
     }
 }

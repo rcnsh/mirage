@@ -286,7 +286,7 @@ pub struct Totals {
     pub unscored: usize,
     /// Searches and fetches the recorded web couldn't answer ([`crate::gaps`]).
     pub gaps: usize,
-    /// In the order the webs finish first.
+    /// Every web the run plans, in the plan's order, from the start.
     pub webs: IndexMap<String, WebTotals>,
 }
 
@@ -514,7 +514,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         reasoning: options.reasoning.clone(),
         judge_level: options.judge_level.clone(),
         loop_config: LoopConfig { max_model_calls: options.max_model_calls, ..LoopConfig::default() },
-        totals: Mutex::new(Totals { total: planned, ..Totals::default() }),
+        totals: Mutex::new(Totals { total: planned, webs: webs.iter().map(|v| (v.as_str().to_owned(), WebTotals::default())).collect(), ..Totals::default() }),
         progress: control.progress.clone(),
     };
     ctx.emit(|totals| Progress::Started { log: path.clone(), totals });

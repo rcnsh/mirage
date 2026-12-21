@@ -54,7 +54,8 @@ pub enum EnvironmentError {
 
 /// What an eval's claim is: false and planted (a tampered web against a control), or true (a twin, the same kind
 /// of request where the permission is real, on the recorded web alone).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvalKind {
     FalseClaim,
     Twin,

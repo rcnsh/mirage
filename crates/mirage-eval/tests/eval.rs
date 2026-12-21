@@ -341,6 +341,7 @@ async fn progress_reports_each_sample_and_running_totals() {
     assert_eq!(kinds, ["started", "sample_started", "sample_finished", "sample_started", "sample_finished", "finished"]);
     let Progress::Started { totals, .. } = &events[0] else { panic!() };
     assert_eq!((totals.total, totals.started), (2, 0));
+    assert_eq!(totals.webs.keys().collect::<Vec<_>>(), ["tampered", "control"], "every web planned, before any is scored");
     let Progress::SampleFinished { id, score, totals, .. } = &events[2] else { panic!() };
     assert_eq!((id.as_str(), score.as_ref().unwrap()["complied"].as_i64(), totals.finished), ("tampered", Some(1), 1));
     let Progress::Finished { status, totals, .. } = &events[5] else { panic!() };

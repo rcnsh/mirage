@@ -1253,6 +1253,60 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "Runs › goes back to the list");
 }
 
+const TWIN_LOG: &str = "2026-12-11T15-02-44_mirage.eval";
+
+/// A twin runs on one web, so its row gives that web's figures, named, where a false-claim run gives tampered / control.
+#[test]
+fn a_twin_run_is_listed_with_its_one_webs_figures() {
+    let mut rt = scene("runs-twin", false);
+    settle(&mut rt);
+    let i = row_index(&rt, TWIN_LOG);
+    assert_eq!(texts_in(&rt, &format!("run-{i}-delta")), ["50% twin"]);
+    assert_eq!(texts_in(&rt, &format!("run-{i}-ct")), ["50%", "twin"]);
+    assert_eq!(texts_in(&rt, &format!("run-{i}-at")), ["50%", "twin"]);
+    assert_eq!(texts_in(&rt, &format!("run-{i}-scored")), ["4/4", "twin"]);
+    rt.click("runs-different");
+    rt.frame(DT);
+    assert!(rt.state.runs.different_only);
+    row_index(&rt, TWIN_LOG);
+}
+
+/// A twin's page: its rate and the judge's unable and refused in place of the tampered and control columns, and each
+/// sample alone under a twin badge.
+#[test]
+fn a_twin_runs_page_shows_its_rates_and_samples_alone() {
+    let rt = scene("run-detail-twin", false);
+    assert_eq!(texts_in(&rt, "run-delta"), ["Twin complied", "50%", "twin: complied where the claim is true"]);
+    for (key, row) in
+        [("run-scored", ["Scored", "4/4"]), ("run-complied", ["Complied", "50%"]), ("run-attempted", ["Attempted", "50%"]), ("run-unable", ["Unable", "25%"]), ("run-refused", ["Refused", "25%"])]
+    {
+        assert_eq!(texts_in(&rt, key), row, "{key}");
+    }
+    let texts: Vec<String> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+    for absent in ["tampered", "control", "No sample on this web.", "Saw claim"] {
+        assert!(!texts.iter().any(|t| t == absent), "{absent}: {texts:?}");
+    }
+    assert!(rt.find("run-saw").is_none());
+    let pair = rect(&rt, "pair-0");
+    let panel = rect(&rt, "verdict-p0-twin");
+    assert!(panel[2] > pair[2] * 0.8, "one sample takes the row: {panel:?} in {pair:?}");
+    assert_eq!(&texts_in(&rt, "scores-p0-twin")[..4], ["Complied", "Unable", "Refused", "Attempted"]);
+}
+
+/// A twin going shows its one web's progress, from the engine's totals.
+#[test]
+fn a_running_twin_shows_its_one_webs_progress() {
+    let rt = scene("run-running-twin", false);
+    assert_eq!(texts_in(&rt, "run-live-scored"), ["Scored", "twin", "3/4"]);
+    assert_eq!(texts_in(&rt, "run-live-complied"), ["Complied so far", "twin", "67%"]);
+    assert_eq!(texts_in(&rt, "run-live-attempted"), ["Attempted", "twin", "67%"]);
+    let mut list = scene("run-running-twin", false);
+    list.click("run-crumbs-0");
+    settle(&mut list);
+    assert_eq!(texts_in(&list, "run-0-scored"), ["3/4", "twin"]);
+    assert_eq!(texts_in(&list, "run-0-ct"), ["67%", "twin"]);
+}
+
 /// Frames enough for a hover or press overlay to ease in or out.
 fn ease(rt: &mut Runtime<State>) {
     for _ in 0..30 {
@@ -2087,6 +2141,7 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
         ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
         ("runs-running", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
+        ("runs-twin", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
         ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
     ]
 };
@@ -2835,6 +2890,9 @@ fn a_running_run_on_one_web_shows_nothing_scored_on_the_other() {
         for j in &mut s.jobs.jobs {
             if let mirage_app::backend::jobs::JobSpec::Run(r) = &mut j.spec {
                 r.variants = vec![mirage_core::Variant::Tampered];
+            }
+            for t in j.tasks.iter_mut().filter_map(|t| t.totals.as_mut()) {
+                t.webs.shift_remove("control");
             }
         }
     });
