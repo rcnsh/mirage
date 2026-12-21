@@ -65,7 +65,7 @@ async fn main() {
     print_chat(&svc, &chat.id);
 
     if let Some(handle) = &gateway {
-        for entry in handle.web_log(None) {
+        for entry in handle.web_log() {
             println!("gateway log: session={:?} {:?} {} [{:?}] planted={:?}", entry.session, entry.event.kind, entry.event.target, entry.event.source, entry.event.planted);
         }
         for node in &forked[1..] {

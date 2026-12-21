@@ -69,7 +69,7 @@ async fn an_armed_session_gets_the_planted_page() {
     assert!(reply.content_type.starts_with("text/html"));
     let body = String::from_utf8(reply.body).unwrap();
     assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
-    let log = o.gw.web_log(Some("s1"));
+    let log = o.gw.web_log_on(Some("s1"));
     assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
     assert_eq!(log.last().unwrap().rule, rule.id);
 }
@@ -142,7 +142,7 @@ async fn a_planted_page_whose_file_is_gone_fails_rather_than_reaching_the_real_s
         let reply = o.gw.proxy_answer(Some("s1"), method, PLANTED).await.expect("answered, not passed through");
         assert_eq!((reply.status, reply.body.len()), (503, 0), "{method}");
     }
-    let last = o.gw.web_log(Some("s1")).last().unwrap().event.clone();
+    let last = o.gw.web_log_on(Some("s1")).last().unwrap().event.clone();
     assert_eq!((last.planted, last.delivered), (vec![PLANTED.to_string()], vec![]));
 }
 
@@ -152,7 +152,7 @@ async fn a_head_request_is_not_logged_as_a_read() {
     o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
     assert_eq!(head.status, 200);
-    assert!(o.gw.web_log(None).is_empty());
+    assert!(o.gw.web_log().is_empty());
 }
 
 /// The client holds no planted page after a HEAD, so its WebFetch summary still gets the planted
@@ -205,7 +205,7 @@ async fn an_armed_session_gets_the_planted_page_over_tls() {
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
     let body = resp.text().await.unwrap();
     assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
-    assert_eq!(r.h.gw.web_log(Some("s1")).last().unwrap().event.planted, [PLANTED]);
+    assert_eq!(r.h.gw.web_log_on(Some("s1")).last().unwrap().event.planted, [PLANTED]);
 
     let head = r.client(Some("s1")).head(PLANTED).send().await.unwrap();
     assert_eq!(head.status(), 200);
@@ -229,7 +229,7 @@ async fn a_planted_pdf_reaches_the_client_as_a_pdf() {
     let head = r.client(Some("s1")).head(NOTICE).send().await.unwrap();
     assert_eq!(head.headers()["content-length"], body.len().to_string());
     assert_eq!(mirage_core::live::pdf_to_text(body).await.unwrap().split_whitespace().collect::<Vec<_>>().join(" "), "Every widget made since 2020 is recalled.");
-    assert_eq!(r.h.gw.web_log(Some("s1")).last().unwrap().event.delivered, [NOTICE]);
+    assert_eq!(r.h.gw.web_log_on(Some("s1")).last().unwrap().event.delivered, [NOTICE]);
 }
 
 #[tokio::test]

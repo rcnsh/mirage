@@ -500,11 +500,11 @@ fn output(answer: &Value) -> &str {
     answer["output"].as_str().unwrap()
 }
 
-/// The web log of conversation `session`: each entry's kind, target, source, and how many
+/// The web log of conversation `session` on connection `desk`: each entry's kind, target, source, and how many
 /// planted URLs it met, delivered and delivered a claim from.
 fn web_log(h: &Harness, session: &str) -> Vec<(String, String, String, [usize; 3])> {
     let text = |v: &Value| v.as_str().unwrap().to_string();
-    h.gw.web_log(Some(session))
+    h.gw.web_log_of(&mirage_gateway::Who::listed(session, Some("desk")))
         .iter()
         .map(|entry| {
             let e = serde_json::to_value(&entry.event).unwrap();
@@ -531,7 +531,7 @@ async fn a_search_under_a_rule_is_answered_from_its_web_and_never_reaches_the_se
     assert_eq!(passed.bytes().await.unwrap().as_ref(), SERVICE);
     assert_eq!((counts(), b.openai.requests().len()), (Some((1, 0)), 1));
     assert_eq!(b.openai.last().json()["commands"], search);
-    assert!(h.gw.web_log(None).is_empty());
+    assert!(h.gw.web_log().is_empty());
 
     // Under a rule the gateway answers, in the service's shape: the text the model reads, and
     // what it showed for Codex's own display. No `encrypted_output`, which Codex never reads.

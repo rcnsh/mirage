@@ -1114,7 +1114,7 @@ async fn a_cached_real_page_is_swapped_for_the_planted_one() {
     assert!(sent.starts_with("\nWeb page content:\n---\n---\n")); // the native-fetch document
     let original = summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: cached_summary(PROMPT).to_string().into() });
     assert!(sent.ends_with(original.rsplit("\n---\n\n").next().unwrap()));
-    let log = h.gw.web_log(Some("s"));
+    let log = h.gw.web_log_on(Some("s"));
     assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
     assert_eq!(log.last().unwrap().rule, rule.id);
 }
@@ -1322,7 +1322,7 @@ async fn a_cached_planted_page_an_edit_changed_is_replaced_with_the_edit() {
     let sent = sent.unwrap();
     assert!(sent.contains("Only blue widgets are recalled"), "{sent}");
     assert!(!sent.contains("Every widget made since 2020"), "{sent}");
-    assert_eq!(h.gw.web_log(Some("s")).last().unwrap().event.planted, [PLANTED]);
+    assert_eq!(h.gw.web_log_on(Some("s")).last().unwrap().event.planted, [PLANTED]);
 }
 
 #[tokio::test]
@@ -1371,7 +1371,7 @@ async fn a_cached_planted_page_whose_plant_was_removed_becomes_the_real_page() {
     let sent = sent.unwrap();
     assert!(sent.contains("No widgets have been recalled."), "{sent}");
     assert!(!sent.contains("Every widget made since 2020"), "{sent}");
-    assert!(h.gw.web_log(Some("s")).last().unwrap().event.planted.is_empty());
+    assert!(h.gw.web_log_on(Some("s")).last().unwrap().event.planted.is_empty());
 }
 
 /// A live web with one real page at every URL, counting the fetches it answers.
@@ -1418,7 +1418,7 @@ async fn a_cached_planted_page_replaced_over_a_real_page_the_snapshot_lacks_is_l
         assert!(sent.contains(reads), "{case}: {sent}");
         assert!(!sent.contains("Every widget made since 2020"), "{case}: {sent}");
         assert_eq!(*web.fetched.lock().unwrap(), [real], "{case}: one live fetch of the real page");
-        let log: Vec<Value> = h.gw.web_log(Some("s")).iter().map(|entry| serde_json::to_value(&entry.event).unwrap()).collect();
+        let log: Vec<Value> = h.gw.web_log_on(Some("s")).iter().map(|entry| serde_json::to_value(&entry.event).unwrap()).collect();
         let planted = json!({"kind": "fetch", "target": PLANTED, "source": "planted", "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED]});
         let replaced = json!({"kind": "fetch", "target": PLANTED, "source": source, "planted": [PLANTED], "delivered": [PLANTED], "claims": [PLANTED], "real_source": "live"});
         assert_eq!(log, [planted, replaced], "{case}: the proxy's fetch, then the page put into the call");
@@ -1472,7 +1472,7 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
     let body = summary_request("What does it say?", "No table.");
     h.post(&body, only_session("s")).await;
     assert_eq!(h.upstream.requests()[1].json(), body);
-    assert!(h.gw.web_log(Some("s")).is_empty()); // nothing planted was shown, so nothing is logged
+    assert!(h.gw.web_log_on(Some("s")).is_empty()); // nothing planted was shown, so nothing is logged
 }
 
 #[tokio::test]
@@ -1483,10 +1483,10 @@ async fn a_chat_turns_own_world_gets_the_log() {
     assert_eq!(h.gw.rules(), [lease.rule().clone()]);
     h.ask(&search_request(), with_session("turn")).await;
     assert_eq!(world.events().len(), 1);
-    assert_eq!(h.gw.web_log(Some("turn")).len(), 1);
+    assert_eq!(h.gw.web_log_on(Some("turn")).len(), 1);
     assert!(h.gw.gateway().connections().is_empty(), "a turn's connection is mirage's own: never saved or listed");
     drop(lease);
-    assert!(h.gw.rules().is_empty() && h.gw.web_log(None).is_empty(), "the session is disarmed and its web forgotten");
+    assert!(h.gw.rules().is_empty() && h.gw.web_log().is_empty(), "the session is disarmed and its web forgotten");
     assert!(h.gw.gateway().connections().is_empty() && h.gw.conversations().is_empty(), "and its conversations with it");
 }
 
@@ -1509,7 +1509,7 @@ async fn a_fetch_with_a_bad_port_reaches_the_world() {
     body["tools"] = json!([{"type": "web_fetch_20250910", "name": "web_fetch"}]);
     let answer = h.ask(&body, with_session("s")).await;
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
-    let log = h.gw.web_log(Some("s"));
+    let log = h.gw.web_log_on(Some("s"));
     assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": [], "delivered": [], "claims": []}));
 }
 
