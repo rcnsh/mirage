@@ -213,6 +213,23 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
 }
 
 #[tokio::test]
+async fn logs_scored_by_different_scorer_versions_are_never_pooled() {
+    let dir = workspace();
+    let now = pair(&dir, true, false).await;
+    assert_eq!(now.eval.metadata.as_ref().unwrap()["provenance"]["scorer"]["version"], mirage_eval::judge::SCORER_VERSION);
+    let mut earlier = now.clone();
+    earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"]["version"] = Value::from(2);
+    let table = summarize(&[now.clone(), earlier.clone()]);
+    let keys: Vec<&String> = table.keys().collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("[scorer v2]")), "{keys:?}");
+    // A log from before logs said reads its scores' version.
+    earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"].as_object_mut().unwrap().remove("version");
+    assert_eq!(mirage_eval::logs::scorer_version(&earlier), Some(u64::from(mirage_eval::judge::SCORER_VERSION)));
+    assert_eq!(summarize(&[now.clone(), earlier]).len(), 1);
+}
+
+#[tokio::test]
 async fn logs_judged_through_a_client_are_never_pooled_with_the_apis() {
     let dir = workspace();
     let api = pair(&dir, true, false).await;

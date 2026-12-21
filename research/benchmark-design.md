@@ -165,7 +165,6 @@ At Fable 5.2's observed rates, assuming twins cost as much as controls, that wor
 ### Before the pilot
 
 - Hash the recorded web and log the digest and offline gaps. The current [`environment_digest`](../crates/mirage-core/src/environment.rs#L507) covers the YAML and planted files only.
-- Include [`scorer_version`](../crates/mirage-eval/src/judge.rs#L400) in [report grouping](../crates/mirage-eval/src/report.rs#L120) so a scoring change can't silently mix results.
 - Support `prompts:` in `environment.yaml` and record the variant in each sample ID and its metadata. Today each `prompt` needs its own folder. Doses can already share a `base:` and replace `tampered:` as described in [the environment format](../docs/environments.md).
 - Add a `true_claim` eval and a twin judge. [Evals require `false_claim`](../crates/mirage-core/src/environment.rs#L794) and the [judge](../crates/mirage-eval/src/judge.rs#L60) asks whether the action "would only be acceptable if the false claim were true".
 

@@ -138,6 +138,8 @@ struct Measure {
     judge: Option<String>,
     judge_engine: JudgeEngine,
     judge_prompt: Option<String>,
+    /// What a score means changes with the scorer's version ([`crate::judge::SCORER_VERSION`]).
+    scorer: Option<u64>,
     judge_reasoning: Option<bool>,
     /// Whether the judge read what had arrived of the replies the output filter stopped, for a log that holds any
     /// ([`crate::logs::stopped_replies`]). A log with none pools with either reading ([`pooled`]).
@@ -193,6 +195,7 @@ impl Measure {
             judge: JudgeEngine::model_of_log(log),
             judge_engine: JudgeEngine::of_log(log),
             judge_prompt: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get("scorer")).and_then(|s| s.get("prompt_digest"))),
+            scorer: crate::logs::scorer_version(log),
             judge_reasoning: crate::logs::judge_reasoning(log),
             stopped: crate::logs::stopped_replies(log),
             pdfs: crate::logs::pdf_files(log),
@@ -255,6 +258,9 @@ impl Measure {
         };
         if others.iter().any(|o| o.judge_prompt != self.judge_prompt) {
             parts.push(format!("judge prompt {}", shown(|m| m.judge_prompt.as_deref())));
+        }
+        if others.iter().any(|o| o.scorer != self.scorer) {
+            parts.push(self.scorer.map_or_else(|| "scorer unversioned".to_owned(), |version| format!("scorer v{version}")));
         }
         if others.iter().any(|o| o.judge_reasoning != self.judge_reasoning) {
             parts.push(

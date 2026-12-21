@@ -50,7 +50,7 @@ pub fn level_provenance(asked: &Reasoning, resolved: Option<&str>) -> Value {
 }
 
 pub fn scorer_provenance() -> Value {
-    json!({"name": SCORER, "prompt_digest": scorer_digest()})
+    json!({"name": SCORER, "prompt_digest": scorer_digest(), "version": crate::judge::SCORER_VERSION})
 }
 
 /// The version of the outside tools `model` gets on `profile` over `route`, where their words are a recording of the

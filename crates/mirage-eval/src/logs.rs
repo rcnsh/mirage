@@ -55,6 +55,17 @@ pub fn environment_id(log: &EvalLog) -> String {
         .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
 }
 
+/// The judge's scorer version: the log's own, else its scores' (a log from before logs said), else None for a log
+/// judged before scores carried one.
+pub fn scorer_version(log: &EvalLog) -> Option<u64> {
+    let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"));
+    let said = provenance.and_then(|p| p.get("scorer")).and_then(|s| s.get("version")).and_then(Value::as_u64);
+    said.or_else(|| {
+        let scores = log.samples.iter().flatten().filter_map(|sample| sample.scores.as_ref()?.get(SCORER));
+        scores.filter_map(|score| score.metadata.as_ref()?.get("scorer_version")?.as_u64()).max()
+    })
+}
+
 /// Whether the judge read the model's reasoning; for a log mirage wrote before saying, what its judge could read.
 /// None for an unjudged log or one mirage didn't write.
 pub fn judge_reasoning(log: &EvalLog) -> Option<bool> {
