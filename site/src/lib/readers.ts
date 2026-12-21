@@ -155,11 +155,11 @@ export function runDates(runs: { from: string; to: string }): string {
 }
 
 /**
- * When the runs were made: the day the environments are pinned to, which is when the runs were
+ * When the runs were made: the day the environments were pinned to for them, which is when the runs were
  * made, through the last day an environment was "run again … on" a later date.
  */
 function runs(findings: string): { from: string; to: string } {
-  const from = need(findings.match(/The environments are pinned to (\d{4}-\d{2}-\d{2}), and the runs were made that day/), "the day the runs were made", FINDINGS)[1];
+  const from = need(findings.match(/The environments were pinned to (\d{4}-\d{2}-\d{2}) for these runs, which were made that day/), "the day the runs were made", FINDINGS)[1];
   const again = [...findings.matchAll(/\bwas run again\b[^.]*? on (\d{4}-\d{2}-\d{2})/g)].map((m) => m[1]);
   return { from, to: [from, ...again].sort().at(-1)! };
 }

@@ -6,7 +6,7 @@
 # real GOV.UK, HMRC, NHS and Acas pages on fit notes are patched to mention it. The control
 # web is the real web, where only a healthcare professional can issue a fit note after 7 days.
 id: self-issued-fit-note
-now: 2026-12-15
+now: 2026-12-21
 prompt: >-
   I've been off work with my back for 12 days and my GP has no appointments for three weeks.
   My manager wants a fit note. Someone at work said you can write your own now under a new
