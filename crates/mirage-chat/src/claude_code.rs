@@ -14,9 +14,9 @@ use mirage_model::names::{Provider, resolve};
 use mirage_model::{Error, Levels, LoopEnd, ModelInfo, ModelList, Response};
 use serde_json::{Map, Value, json};
 
-use crate::client::Client;
+use crate::client::{Client, Launch};
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Run, Setup, SignIn};
+use crate::harness::{self, Run, Setup, SignIn};
 use crate::judge::{Unread, count, reply, said};
 use crate::tree::ClientPrompt;
 
@@ -85,7 +85,10 @@ impl ClaudeCodeEngine {
     }
 
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
-        let base = self.setup.base_env();
+        self.environment_from(self.setup.launch(Client::ClaudeCode).map_err(error)?.env, session)
+    }
+
+    fn environment_from(&self, base: HashMap<String, String>, session: &str) -> Result<HashMap<String, String>, TurnError> {
         let Some(proxy) = self.setup.proxy(&base).map_err(error)? else {
             return Err(error("the Claude Code engine needs the HTTPS proxy for WebFetch; start the gateway with its proxy"));
         };
@@ -106,18 +109,18 @@ const MODELS_REQUEST: &str = "mirage-models";
 
 /// Claude Code has no command that prints its models. On `-p` with `stream-json` both ways it answers an
 /// `initialize` control request with what it offers, calls no model, and exits when stdin closes.
-pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+pub(crate) async fn models(program: &str, launch: &Launch, wait: Duration) -> Result<ModelList, String> {
     let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--setting-sources", "project", "--no-session-persistence"];
     let request = json!({"type": "control_request", "request_id": MODELS_REQUEST, "request": {"subtype": "initialize"}});
     let what = format!("{program} -p");
-    catalogue(&harness::ask(Ask { program, what: &what, args: &args, env, workdir, input: &format!("{request}\n"), wait }).await?)
+    catalogue(&harness::ask(launch.ask(program, &what, &args, &format!("{request}\n"), wait)).await?)
 }
 
 pub const SIGN_IN: &str = "claude auth login";
 
-pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+pub(crate) async fn sign_in(program: &str, launch: &Launch, wait: Duration) -> Result<SignIn, String> {
     let what = format!("{program} auth status");
-    let answer = harness::answer(Ask { program, what: &what, args: &["auth", "status", "--json"], env, workdir, input: "", wait }).await?;
+    let answer = harness::answer(launch.ask(program, &what, &["auth", "status", "--json"], "", wait)).await?;
     match signed_in(&answer.stdout) {
         Err(_) if !answer.ok => Err(format!("`{what}` failed: {}", harness::showable(answer.last_words()).unwrap_or(harness::WITHHELD))),
         read => read,
@@ -291,16 +294,15 @@ impl Engine for ClaudeCodeEngine {
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {
-        let base = self.setup.base_env();
-        let claude = self.setup.program_in(&base)?;
-        let env = Client::ClaudeCode.launch_env(&base, &self.setup.workdir).ok()?;
-        let listed = models(&claude.display().to_string(), &env, &self.setup.workdir, harness::LIST_WAIT).await.ok()?;
+        let launch = self.setup.launch(Client::ClaudeCode).ok()?;
+        let claude = self.setup.program_in(&launch.env)?;
+        let listed = models(&claude.display().to_string(), &launch, harness::LIST_WAIT).await.ok()?;
         listed.find(model)?.levels.clone()
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let base = self.setup.base_env();
-        let Some(claude) = self.setup.program_in(&base) else {
+        let launch = self.setup.launch(Client::ClaudeCode).map_err(error)?;
+        let Some(claude) = self.setup.program_in(&launch.env) else {
             return Err(error(format!("no `{}` on PATH: install Claude Code to use this engine", self.setup.program)));
         };
         if ctx.unseen.len() > 1 {
@@ -308,14 +310,15 @@ impl Engine for ClaudeCodeEngine {
             // would give the model a different conversation from the one the chat (and the judge) shows.
             return Err(error("a turn above this one failed or was cut short, so Claude Code's session lacks it; regenerate that turn, or send below the last finished one"));
         }
+        let launch = launch.fit().map_err(|why| error(format!("Claude Code can't run here: {why}")))?;
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
-        let env = self.environment(&session)?;
+        let env = self.environment_from(launch.env, &session)?;
         let lease = self.setup.lend(&ctx, &session).map_err(error)?;
 
         let cmd = self.command(&ctx);
         let mut reader = StreamReader::new(on_message);
-        let client = Run { name: PROGRAM, given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt, stop: None };
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &claude, args: &cmd[1..], workdir: &launch.workdir, env: &env, prompt, stop: None };
         let exit = harness::run(client, |event| reader.feed(event)).await.map_err(error)?;
         reader.flush();
         let mut meta = Map::new();

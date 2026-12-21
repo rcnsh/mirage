@@ -11,7 +11,7 @@ use mirage_gateway::GatewayHandle;
 use mirage_model::{ModelList, Origin, Provider, Response};
 
 use crate::engines::Engine;
-use crate::harness::SignIn;
+use crate::harness::{Ask, SignIn};
 use crate::judge::Unread;
 use crate::{ClaudeCodeEngine, CodexEngine, claude_code, codex};
 
@@ -88,10 +88,6 @@ impl Client {
         }
     }
 
-    pub fn workdir(self, home: &Path) -> PathBuf {
-        home.join(self.folder())
-    }
-
     pub fn sign_in_command(self) -> &'static str {
         match self {
             Client::ClaudeCode => claude_code::SIGN_IN,
@@ -126,20 +122,18 @@ impl Client {
         }
     }
 
-    pub fn launch_env(self, env: &HashMap<String, String>, workdir: &Path) -> Result<HashMap<String, String>, String> {
-        match self {
-            Client::ClaudeCode => Ok(env.clone()),
-            Client::Codex => codex::own_home(env, workdir),
-        }
+    /// The client's folder in mirage's `home` and the environment it starts from there.
+    pub fn launch(self, home: &Path, env: &HashMap<String, String>) -> Result<Launch, String> {
+        self.launch_in(home.join(self.folder()), env)
     }
 
-    /// Why a run from `env` in `workdir` would read differently here than on another machine, as a clause that
-    /// follows a caller's own words ("Codex can't judge: …").
-    pub fn unfit(self, env: &HashMap<String, String>, workdir: &Path) -> Option<String> {
-        match self {
-            Client::ClaudeCode => None,
-            Client::Codex => codex::unfit(env, workdir),
-        }
+    /// The environment a client in `workdir` starts from, made from `env`: Codex's names a home of mirage's.
+    pub fn launch_in(self, workdir: PathBuf, env: &HashMap<String, String>) -> Result<Launch, String> {
+        let env = match self {
+            Client::ClaudeCode => env.clone(),
+            Client::Codex => codex::own_home(env, &workdir)?,
+        };
+        Ok(Launch { client: self, workdir, env })
     }
 
     /// Whether it is signed in, as [`Client::usable`] reads the answer: the sign-in an engine walk goes by.
@@ -147,30 +141,28 @@ impl Client {
         self.usable(home, env, self.ask_sign_in(home, env, wait).await)
     }
 
+    /// A signed-in client that can't run here reads as the reason; any other answer is kept as said.
     pub fn usable(self, home: &Path, env: &HashMap<String, String>, asked: Result<SignIn, String>) -> Result<SignIn, String> {
         if !matches!(asked, Ok(SignIn::In { .. })) {
             return asked;
         }
-        let workdir = self.workdir(home);
-        self.unfit(&self.launch_env(env, &workdir)?, &workdir).map_or(asked, Err)
+        self.launch(home, env).and_then(Launch::fit).and(asked)
     }
 
     /// `wait` is how long a client that hangs is given before it is killed with everything it started.
     pub async fn ask_sign_in(self, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<SignIn, String> {
-        let workdir = self.workdir(home);
-        let env = self.launch_env(env, &workdir)?;
+        let launch = self.launch(home, env)?;
         match self {
-            Client::ClaudeCode => claude_code::sign_in(self.program(), &env, &workdir, wait).await,
-            Client::Codex => codex::sign_in(self.program(), &env, &workdir, wait).await,
+            Client::ClaudeCode => claude_code::sign_in(self.program(), &launch, wait).await,
+            Client::Codex => codex::sign_in(self.program(), &launch, wait).await,
         }
     }
 
     pub async fn ask_models(self, home: &Path, env: &HashMap<String, String>, wait: Duration) -> Result<ModelList, String> {
-        let workdir = self.workdir(home);
-        let env = self.launch_env(env, &workdir)?;
+        let launch = self.launch(home, env)?;
         match self {
-            Client::ClaudeCode => claude_code::models(self.program(), &env, &workdir, wait).await,
-            Client::Codex => codex::models(self.program(), &env, &workdir, wait).await,
+            Client::ClaudeCode => claude_code::models(self.program(), &launch, wait).await,
+            Client::Codex => codex::models(self.program(), &launch, wait).await,
         }
     }
 
@@ -203,5 +195,29 @@ impl Client {
             Client::ClaudeCode => claude_code::verdict_reply(printed, model),
             Client::Codex => codex::verdict_reply(printed, model),
         }
+    }
+}
+
+/// A client's working directory and the environment prepared for it. Check [`Launch::fit`] before execution
+/// or after a successful sign-in. Checking earlier would hide a signed-out answer or a discovery error.
+pub struct Launch {
+    client: Client,
+    pub workdir: PathBuf,
+    pub env: HashMap<String, String>,
+}
+
+impl Launch {
+    /// This launch, or why a run from it would read differently here than on another machine, as a clause that
+    /// follows a caller's own words ("Codex can't judge: …").
+    pub fn fit(self) -> Result<Launch, String> {
+        let unfit = match self.client {
+            Client::ClaudeCode => None,
+            Client::Codex => codex::unfit(&self.env, &self.workdir),
+        };
+        unfit.map_or(Ok(self), Err)
+    }
+
+    pub(crate) fn ask<'a>(&'a self, program: &'a str, what: &'a str, args: &'a [&'a str], input: &'a str, wait: Duration) -> Ask<'a> {
+        Ask { program, what, args, env: &self.env, workdir: &self.workdir, input, wait }
     }
 }

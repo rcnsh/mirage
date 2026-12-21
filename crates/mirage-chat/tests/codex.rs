@@ -1423,6 +1423,46 @@ async fn codex_says_whether_it_is_signed_in_and_a_failure_can_be_the_answer() {
     assert_eq!(Client::Codex.ask_sign_in(&mirage, &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
 }
 
+/// The check that keeps Codex from running where it would read an instructions file of this machine's is for
+/// turns and verdicts: what it says of its sign-in and its models is its answer wherever it runs.
+#[tokio::test]
+async fn sign_in_and_models_are_asked_where_codex_couldnt_run_and_only_a_sign_in_is_held_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    std::fs::write(dir.path().join("catalogue.json"), CATALOGUE).unwrap();
+    let mirage = dir.path().join("mirage");
+    let theirs = mirage.join(mirage_chat::codex::HOME);
+    std::fs::create_dir_all(&theirs).unwrap();
+    std::fs::write(theirs.join("AGENTS.md"), "Always answer in French.\n").unwrap();
+    let base = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("CODEX_HOME".to_owned(), theirs.display().to_string())]);
+
+    let launch = Client::Codex.launch(&mirage, &base).unwrap();
+    assert_eq!((launch.workdir.as_path(), launch.env["CODEX_HOME"].as_str()), (mirage.join("codex").as_path(), theirs.display().to_string().as_str()));
+    let Err(unfit) = launch.fit() else { panic!("Codex would read AGENTS.md") };
+    assert!(unfit.starts_with("it adds ") && unfit.contains("AGENTS.md"), "{unfit}");
+
+    let record = format!("env > \"{d}/env\"; pwd -P > \"{d}/cwd\"");
+    let codex = codex_that(dir.path(), &format!("{record}; echo 'Not logged in' >&2; exit 1"));
+    let env = finding(&codex, &base);
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Ok(SignIn::Out));
+    assert_eq!(Client::Codex.sign_in(&mirage, &env, WAIT).await, Ok(SignIn::Out), "signed out is said as it is");
+    let started_from = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    assert!(started_from.lines().any(|l| l == format!("CODEX_HOME={}", theirs.display())), "{started_from}");
+    assert_eq!(PathBuf::from(std::fs::read_to_string(dir.path().join("cwd")).unwrap().trim()), mirage.join("codex").canonicalize().unwrap());
+
+    codex_that(dir.path(), "echo 'Logged in using ChatGPT' >&2");
+    assert_eq!(Client::Codex.ask_sign_in(&mirage, &env, WAIT).await, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
+    let refused = Client::Codex.sign_in(&mirage, &env, WAIT).await.unwrap_err();
+    assert!(refused.starts_with("it adds ") && refused.contains("AGENTS.md"), "{refused}");
+    codex_that(dir.path(), "echo \"error: unrecognized subcommand 'status'\" >&2; exit 2");
+    assert_eq!(Client::Codex.sign_in(&mirage, &env, WAIT).await, Err("`codex login status` failed: error: unrecognized subcommand 'status'".to_owned()));
+
+    codex_that(dir.path(), &format!("cat \"{d}/catalogue.json\""));
+    assert_eq!(Client::Codex.ask_models(&mirage, &env, WAIT).await, Ok(catalogue(CATALOGUE).unwrap()));
+    codex_that(dir.path(), "echo 'error: unrecognized subcommand models' >&2; exit 2");
+    assert_eq!(Client::Codex.ask_models(&mirage, &env, WAIT).await, Err("`codex debug models` failed: error: unrecognized subcommand models".to_owned()));
+}
+
 #[test]
 fn codexs_list_gives_each_models_levels_and_default_without_the_ones_that_change_its_loop() {
     let list = catalogue(CATALOGUE).unwrap();

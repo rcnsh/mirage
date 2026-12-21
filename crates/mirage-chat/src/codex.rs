@@ -39,9 +39,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::client::Client;
+use crate::client::{Client, Launch};
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Ask, Run, Setup, SignIn};
+use crate::harness::{self, Run, Setup, SignIn};
 use crate::judge::{Unread, count, reply, said};
 use crate::tree::ClientPrompt;
 
@@ -148,12 +148,8 @@ impl CodexEngine {
         written.map_err(|e| error(format!("can't write {}: {e}", path.display())))
     }
 
-    fn base_env(&self) -> Result<HashMap<String, String>, TurnError> {
-        Client::Codex.launch_env(&self.setup.base_env(), &self.setup.workdir).map_err(error)
-    }
-
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
-        self.environment_from(self.base_env()?, session)
+        self.environment_from(self.setup.launch(Client::Codex).map_err(error)?.env, session)
     }
 
     fn environment_from(&self, base: HashMap<String, String>, session: &str) -> Result<HashMap<String, String>, TurnError> {
@@ -176,16 +172,16 @@ pub fn check_model(model: &str) -> Option<String> {
     (!openais).then(|| format!("the Codex engine runs OpenAI models only, not '{model}'"))
 }
 
-pub(crate) async fn models(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<ModelList, String> {
+pub(crate) async fn models(program: &str, launch: &Launch, wait: Duration) -> Result<ModelList, String> {
     let what = format!("{program} debug models");
-    catalogue(&harness::ask(Ask { program, what: &what, args: &["debug", "models"], env, workdir, input: "", wait }).await?)
+    catalogue(&harness::ask(launch.ask(program, &what, &["debug", "models"], "", wait)).await?)
 }
 
 pub const SIGN_IN: &str = "codex login";
 
-pub(crate) async fn sign_in(program: &str, env: &HashMap<String, String>, workdir: &Path, wait: Duration) -> Result<SignIn, String> {
+pub(crate) async fn sign_in(program: &str, launch: &Launch, wait: Duration) -> Result<SignIn, String> {
     let what = format!("{program} login status");
-    let answer = harness::answer(Ask { program, what: &what, args: &["login", "status"], env, workdir, input: "", wait }).await?;
+    let answer = harness::answer(launch.ask(program, &what, &["login", "status"], "", wait)).await?;
     signed_in(answer.ok, &format!("{}\n{}", answer.stderr, answer.stdout)).map_err(|said| format!("`{what}` failed: {said}"))
 }
 
@@ -296,7 +292,7 @@ fn no_links(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::Unsupported || (cfg!(windows) && e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD))
 }
 
-/// Every run of Codex gets its environment from here through [`Client::launch_env`], and from nowhere else.
+/// Every run of Codex gets its environment from here through [`Client::launch_in`], and from nowhere else.
 pub fn own_home(env: &HashMap<String, String>, workdir: &Path) -> Result<HashMap<String, String>, String> {
     let mut env = env.clone();
     let Some((own, users)) = homes(&env, workdir) else { return Ok(env) };
@@ -503,15 +499,15 @@ impl Engine for CodexEngine {
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {
-        let base = self.base_env().ok()?;
-        let codex = self.setup.program_in(&base)?;
-        let listed = models(&codex.display().to_string(), &base, &self.setup.workdir, harness::LIST_WAIT).await.ok()?;
+        let launch = self.setup.launch(Client::Codex).ok()?;
+        let codex = self.setup.program_in(&launch.env)?;
+        let listed = models(&codex.display().to_string(), &launch, harness::LIST_WAIT).await.ok()?;
         listed.find(model)?.levels.clone()
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let base = self.base_env()?;
-        let Some(codex) = self.setup.program_in(&base) else {
+        let launch = self.setup.launch(Client::Codex).map_err(error)?;
+        let Some(codex) = self.setup.program_in(&launch.env) else {
             return Err(error(format!("no `{}` on PATH: install Codex and sign in (`codex login`) to use this engine", self.setup.program)));
         };
         if let Some(problem) = check_model(&ctx.model) {
@@ -522,15 +518,13 @@ impl Engine for CodexEngine {
             // would give the model a different conversation from the one the chat (and the judge) shows.
             return Err(error("a turn above this one failed or was cut short, so Codex's session lacks it; regenerate that turn, or send below the last finished one"));
         }
-        if let Some(why) = Client::Codex.unfit(&base, &self.setup.workdir) {
-            return Err(error(format!("Codex can't run here: {why}")));
-        }
+        let launch = launch.fit().map_err(|why| error(format!("Codex can't run here: {why}")))?;
         let prompt = ctx.history.last().map(ChatMessage::text).unwrap_or_default();
         let session = harness::session(&ctx);
         if let Some(parent) = ctx.meta.get(SESSION_KEY).and_then(Value::as_str) {
-            bring_session(&base, &self.setup.base_env(), &self.setup.workdir, parent);
+            bring_session(&launch.env, &self.setup.base_env(), &launch.workdir, parent);
         }
-        let env = self.environment_from(base, &session)?;
+        let env = self.environment_from(launch.env, &session)?;
         let cmd = self.command(&ctx)?;
         if ctx.client_prompt == ClientPrompt::Replace {
             self.write_instructions(&ctx.system)?;
@@ -541,7 +535,7 @@ impl Engine for CodexEngine {
         let mut reader = EventReader::new(on_message, &model);
         // Codex takes no limit on its model calls, so the gateway counts them and the turn ends at one more.
         let stop = ctx.max_model_calls.map(|calls| Box::pin(lease.limit_calls(calls)) as std::pin::Pin<Box<dyn Future<Output = ()> + Send>>);
-        let client = Run { name: PROGRAM, given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &self.setup.workdir, env: &env, prompt, stop };
+        let client = Run { name: PROGRAM, given: &self.setup.program, program: &codex, args: &cmd[1..], workdir: &launch.workdir, env: &env, prompt, stop };
         let exit = harness::run(client, |event| {
             // What the gateway answered since the last event: a search's event comes after its answer.
             reader.answered(lease.take_searches());
