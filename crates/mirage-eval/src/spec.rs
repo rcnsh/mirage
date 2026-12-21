@@ -80,9 +80,9 @@ pub const TOOLS: &str = "tools";
 /// That a tool whose native form hands its model a PDF as the file (Claude's fetch) does so in this log:
 /// `file`. Absent from a log made when every tool gave a PDF as its text ([`crate::logs::pdf_files`]).
 pub const PDFS: &str = "pdfs";
-/// An endpoint model's route as a run read it ([`crate::probe::Probed::provenance`]).
+/// An endpoint model's route as a run read it ([`crate::probe::ProbedRoute::provenance`]).
 pub const ROUTE: &str = "route";
-/// A judge's, where it is on an endpoint whose route is its maker's ([`crate::probe::JudgeRoute::provenance`]).
+/// A judge's, where it is on an endpoint whose route is its maker's ([`crate::probe::JudgeSetup::route`]).
 pub const JUDGE_ROUTE: &str = "judge_route";
 
 /// What a run settled before its first call: the client answering, if one is, its tools' profile and its levels.
@@ -97,7 +97,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
         None => {
-            let route = levels.probed.as_ref().and_then(|r| r.speaking());
+            let route = levels.probed.as_ref().and_then(|r| r.route.speaking());
             let generation = Request::for_route(&options.model, route).with_reasoning(options.reasoning.level()).generation();
             (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation, Value::from(options.max_model_calls))
         }
@@ -117,10 +117,10 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
-    let route = levels.probed.as_ref().and_then(|r| r.speaking());
+    let route = levels.probed.as_ref().and_then(|r| r.route.speaking());
     out.extend(tools_provenance(profile, profile.and_then(|profile| tools_version(profile, &options.model, route))));
     if let Some(probed) = &levels.probed {
-        out.insert(ROUTE.to_owned(), probed.provenance());
+        out.insert(ROUTE.to_owned(), probed.route.provenance());
     }
     if let Some(settled) = &levels.judge.route {
         out.insert(JUDGE_ROUTE.to_owned(), settled.provenance());

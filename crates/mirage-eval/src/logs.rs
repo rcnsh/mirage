@@ -67,7 +67,7 @@ pub fn judge_reasoning(log: &EvalLog) -> Option<bool> {
     mirages.then(|| JudgeEngine::subject_of_log(log) == JudgeEngine::Codex)
 }
 
-/// Whether the judge's requests carried its maker's settings over an endpoint ([`crate::probe::JudgeRoute`]): a
+/// Whether the judge's requests carried its maker's settings over an endpoint ([`crate::probe::ProbedRoute`]): a
 /// judge on its maker's own API, through a client or on a plain endpoint request reads as false.
 pub fn judge_makers(log: &EvalLog) -> bool {
     let route = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).and_then(|p| p.get(crate::spec::JUDGE_ROUTE));
