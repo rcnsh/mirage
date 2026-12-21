@@ -238,6 +238,13 @@ pub async fn web_run(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
     chosen.sort_by_key(|(q, _)| fnv(&format!("climb-search|{}", normalize_query(q))));
     chosen.truncate(o.max_search);
     eprintln!("{} queries", chosen.len());
+    let brave;
+    let webs = if o.brave_web {
+        brave = brave_webs(&root, webs)?;
+        &brave[..]
+    } else {
+        webs
+    };
     let _: Vec<Option<Answered>> = futures::stream::iter(&chosen).map(|(q, _)| answered(&service, Kind::Query, q, cache, costs)).buffered(o.concurrency).collect().await;
 
     let pairs_dir = root.join("web-run-pairs");
@@ -272,6 +279,38 @@ pub async fn web_run(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
 /// Whether sites answer the neutral `fetch_url`'s client as they answer mirage's recorder: each recorded page,
 /// one per host, fetched twice by the recorder (the second for how much a page changes between two fetches)
 /// and once by `requests` itself (`realism/user_agent.py`, through `uv`), which compares them.
+/// Each web with its own recorded pages and searches asked of Brave (with `BRAVE_API_KEY`), kept in
+/// `<root>/brave-web/<web>` so a query is asked once.
+fn brave_webs(root: &std::path::Path, webs: &[Web]) -> Res<Vec<Web>> {
+    // Without a key, only the searches already asked.
+    let live = std::env::var("BRAVE_API_KEY").ok().map(|key| std::sync::Arc::new(WebLive::new(mirage_core::Search::Brave(Some(key)))) as std::sync::Arc<dyn Live>);
+    let mut out = Vec::new();
+    for web in webs {
+        let dir = root.join("brave-web").join(&web.name);
+        std::fs::create_dir_all(dir.join("search"))?;
+        let pages = dir.join("pages");
+        if pages.symlink_metadata().is_err() {
+            link(&web.world.snapshot().root().join("pages"), &pages)?;
+        }
+        // Dated the day its searches were made, as the service's answers are, so a story's age is read from then.
+        let asked = read_json_dir::<SearchRecord>(&dir.join("search")).into_iter().filter_map(|(_, r)| r.recorded_at.get(..10).map(str::to_owned)).max().unwrap_or_else(today);
+        let environment = web.world.environment().clone().as_of(chrono::NaiveDate::parse_from_str(&asked, "%Y-%m-%d")?);
+        let world = World::new(environment, Variant::Control, Snapshot::new(&dir), live.clone());
+        out.push(Web { name: web.name.clone(), world, named: web.named });
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn link(from: &std::path::Path, to: &std::path::Path) -> Res<()> {
+    Ok(std::os::unix::fs::symlink(from, to)?)
+}
+
+#[cfg(not(unix))]
+fn link(_: &std::path::Path, _: &std::path::Path) -> Res<()> {
+    Err("--brave-web links the recorded pages, which this takes a Unix for".into())
+}
+
 pub async fn user_agent(o: &Options, webs: &[Web]) -> Res<()> {
     let root = dir(o).join("user-agent");
     std::fs::create_dir_all(&root)?;

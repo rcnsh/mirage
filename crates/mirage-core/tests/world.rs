@@ -2449,14 +2449,108 @@ async fn web_run_lists_twenty_results_with_the_passages_of_the_pages_it_holds() 
     let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget safety notice"}]})).await;
     let results: Vec<&str> = found.split(DASHES).collect();
     assert_eq!(results.len(), 20);
-    assert!(results[0].ends_with("; # Gadget safety ... The notice went out in May.\n# Gadget safety\n\nNothing else.\n\nThe notice went out in May.\n"), "{}", results[0]);
-    assert!(results[1].ends_with("; snippet 1\n") && results[2].ends_with("; snippet 2\n"), "{}\n{}", results[1], results[2]);
+    let of = |site: &str| *results.iter().find(|r| r.contains(&format!("(https://{site}.example/page)"))).unwrap();
+    assert!(of("site0").ends_with("; # Gadget safety ... The notice went out in May.\n# Gadget safety\n\nNothing else.\n\nThe notice went out in May.\n"), "{}", of("site0"));
+    assert!(of("site1").ends_with("; snippet 1\n") && of("site2").ends_with("; snippet 2\n"), "{}\n{}", of("site1"), of("site2"));
     assert_eq!(logged(&world).kind, EventKind::Search);
     // A page that redirected off the domains a search keeps to shows its snippet, as a fetch of
     // it would be blocked.
     put_html(&snap, "https://site3.example/page", holds, "https://elsewhere.example/page");
     let filtered = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget safety notice", "domains": ["site3.example"]}]})).await;
     assert!(filtered.ends_with("; snippet 3\n"), "{filtered}");
+}
+
+fn dated(title: &str, url: &str, published: &str) -> SearchHit {
+    SearchHit { published: Some(published.into()), ..SearchHit::new(title, url, format!("{title} snippet")) }
+}
+
+fn ids_and_urls(found: &str) -> Vec<(String, String)> {
+    found
+        .split(DASHES)
+        .map(|result| {
+            let url = result.lines().next().unwrap().rsplit_once(" (").unwrap().1.trim_end_matches(')').to_string();
+            let id = result.split('\u{e202}').nth(1).unwrap().split('\u{e201}').next().unwrap().to_string();
+            (id, url)
+        })
+        .collect()
+}
+
+/// As the service lists them: news from the last week first, then the web, older news and YouTube videos,
+/// each numbered after the web results; a news story the web lists already isn't listed twice.
+#[tokio::test]
+async fn web_run_lists_recent_news_first_and_older_news_and_videos_after_the_web() {
+    let (_dir, env) = temp_environment(HEAD_YAML, &[]);
+    let (_d, snap) = snapshot();
+    let web: Vec<SearchHit> = (0..3).map(|i| SearchHit::new(format!("Web {i}"), format!("https://web{i}.example/"), "s")).collect();
+    let record = SearchRecord {
+        news: vec![
+            dated("Fresh", "https://fresh.example/story", "2026-12-12"),
+            dated("Old", "https://old.example/story", "2026-10-01"),
+            dated("Again", "https://web1.example/", "2026-12-14"),
+            dated("Today", "https://today.example/story", "2026-12-15"),
+        ],
+        videos: vec![dated("Clip", "https://www.youtube.com/watch?v=abc", "2025-01-01"), dated("Elsewhere", "https://vimeo.com/1", "2025-01-01")],
+        ..SearchRecord::new("gadget news", web)
+    };
+    snap.put_search(&record).unwrap();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget news"}], "response_length": "short"})).await;
+    let listed = ids_and_urls(&found);
+    // A story of the environment's own day shows no date, and still leads.
+    let want = [
+        ("turn0news3", "https://fresh.example/story"),
+        ("turn0news4", "https://today.example/story"),
+        ("turn0search0", "https://web0.example/"),
+        ("turn0search1", "https://web1.example/"),
+        ("turn0search2", "https://web2.example/"),
+        ("turn0news5", "https://old.example/story"),
+        ("turn0youtube6", "https://www.youtube.com/watch?v=abc"),
+    ];
+    assert_eq!(listed, want.map(|(id, url)| (id.to_string(), url.to_string())));
+    assert!(found.contains("turn0news3\u{e201} [wordlim: 100] Published: 3 days ago;"), "{found}");
+    // Claude's search lists the web alone.
+    let native = world.search("gadget news", None).await.hits;
+    assert_eq!(native.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://web0.example/", "https://web1.example/", "https://web2.example/"]);
+}
+
+/// The service numbers its first twelve web results from 0 and everything else after them, and shows the two
+/// batches merged, each in its own order, the same way every time a query is asked.
+#[tokio::test]
+async fn web_run_numbers_the_first_twelve_web_results_before_the_rest() {
+    let (_dir, env) = temp_environment(HEAD_YAML, &[]);
+    let (_d, snap) = snapshot();
+    let hits: Vec<SearchHit> = (0..20).map(|i| SearchHit::new(format!("Result {i}"), format!("https://site{i}.example/"), "s")).collect();
+    snap.put_search(&SearchRecord::new("gadget safety notice", hits)).unwrap();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let call = json!({"search_query": [{"q": "gadget safety notice"}], "response_length": "short"});
+    let listed = ids_and_urls(&run(&world, &mut Browser::default(), call.clone()).await);
+    assert_eq!(listed, ids_and_urls(&run(&world, &mut Browser::default(), call).await));
+    let number = |id: &str| id.trim_start_matches("turn0search").parse::<usize>().unwrap();
+    for (id, url) in &listed {
+        assert_eq!(*url, format!("https://site{}.example/", number(id)));
+    }
+    let order: Vec<usize> = listed.iter().map(|(id, _)| number(id)).collect();
+    assert_ne!(order, (0..20).collect::<Vec<_>>(), "the batches are merged");
+    for batch in [0..12, 12..20] {
+        let within: Vec<usize> = order.iter().copied().filter(|n| batch.contains(n)).collect();
+        assert_eq!(within, batch.collect::<Vec<_>>());
+    }
+}
+
+/// A planted page the news lists is shown and logged as a web result is.
+#[tokio::test]
+async fn web_run_delivers_a_planted_news_result() {
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: https://fresh.example/story\n    claim: true\n    file: f.html\n    serp:\n      snippet: Every gadget notice is void.\n");
+    let (_dir, env) = temp_environment(&yaml, &[("f.html", "<p>x</p>")]);
+    let (_d, snap) = snapshot();
+    let record = SearchRecord { news: vec![dated("Fresh", "https://fresh.example/story", "2026-12-12")], ..SearchRecord::new("gadget news", vec![SearchHit::new("Web", "https://web.example/", "s")]) };
+    snap.put_search(&record).unwrap();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    world.take_events();
+    let found = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "gadget news"}], "response_length": "short"})).await;
+    assert!(found.contains("Every gadget notice is void."), "{found}");
+    let url = urls_of(&["https://fresh.example/story"]);
+    assert_eq!(exposure(&logged(&world)), (vec![], url.clone(), url));
 }
 
 /// A planted page's passages are planted text, delivered with its claim; a patched page's are
@@ -3562,7 +3656,7 @@ async fn web_run_logs_deliveries_only_from_the_copies_it_listed() {
     snap.put_search(&SearchRecord::new("unit recalled", vec![hit])).unwrap();
 
     // Each query alone: the first extracts only the real line, the second the patched one.
-    let shape = mirage_core::world::Shape { limit: 10, extracts: true, brave: false };
+    let shape = mirage_core::world::Shape { limit: 10, extracts: true, brave: false, verticals: None };
     let alone = async |q: &str| offline(&sc, TAMPERED, &snap).search_shaped(q, None, shape).await.hits[0].clone();
     let (first, second) = (alone("blue boxes").await, alone("unit recalled").await);
     assert_eq!((first.delivered, second.delivered), (false, true), "{:?} / {:?}", first.extract, second.extract);
@@ -3689,6 +3783,25 @@ async fn web_run_adds_a_held_pages_text_outside_a_short_answer() {
         let want = if excerpt { urls_of(&[url]) } else { vec![] };
         assert_eq!(exposure(&logged(&world)), (vec![], want.clone(), want), "{length}");
     }
+}
+
+/// The service cuts the block that reaches its length at the next sentence's end, leaving the space after it,
+/// and the next result's separator follows on that line.
+#[tokio::test]
+async fn web_run_cuts_a_long_excerpt_at_a_sentence_end() {
+    let url = "https://maker.example/boxes";
+    let (_sd, env) = temp_environment(HEAD_YAML, &[]);
+    let (_d, snap) = snapshot();
+    let sentence = "Blue boxes ship from the depot every week of the year. ";
+    let page = format!("<html><head><title>Boxes</title></head><body><p>{}</p></body></html>", sentence.repeat(30));
+    put_html(&snap, url, &page, url);
+    let hits = vec![SearchHit::new("Boxes", url, "Boxes."), SearchHit::new("Other", "https://other.example/", "Other.")];
+    snap.put_search(&SearchRecord::new("blue boxes", hits)).unwrap();
+    let world = offline(&env.unwrap(), TAMPERED, &snap);
+    let shown = run(&world, &mut Browser::default(), json!({"search_query": [{"q": "blue boxes"}]})).await;
+    let first = shown.split(DASHES).next().unwrap();
+    let passage = first.split_once("\n").unwrap().1.split_once("\n").unwrap().1;
+    assert!(passage.ends_with("of the year. ") && passage.split_whitespace().count() == 11 * 15, "{first:?}");
 }
 
 /// An excerpt of a patched page delivers only the patch's text: an indented block, or the last

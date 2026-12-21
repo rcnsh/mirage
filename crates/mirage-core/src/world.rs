@@ -15,7 +15,7 @@ use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch
 use crate::html;
 use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{BraveResult, PageRecord, SearchRecord, Sent, Snapshot};
+use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord, Sent, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
 mod extract;
@@ -180,6 +180,8 @@ pub struct ShownHit {
     pub url: String,
     /// `None` also for a date on or after the environment's `now`, which no rendering shows.
     pub published: Option<NaiveDate>,
+    /// The result's own date, shown or not.
+    pub on: Option<NaiveDate>,
     /// The date the environment gives a planted page, shown or not, which bounds how long ago
     /// a result says the page was crawled. `None` for a real page.
     pub dated: Option<NaiveDate>,
@@ -195,21 +197,41 @@ pub struct ShownHit {
     pub extract: Option<Vec<String>>,
     /// The page's text where it answers the query, set with `extract`.
     pub excerpt: Option<String>,
+    pub vertical: Vertical,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which of a search's lists a result came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Vertical {
+    #[default]
+    Web,
+    News,
+    Video,
+}
+
+/// How many news and video results a search lists after its web results, and which videos it lists.
+#[derive(Debug, Clone, Copy)]
+pub struct Verticals {
+    pub news: usize,
+    pub videos: usize,
+    pub listed_video: fn(&str) -> bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Shape {
     pub limit: usize,
     pub extracts: bool,
     /// Brave's results as it sent them ([`SearchRecord::brave`]), not the cleaned hits. A search
     /// recorded without them is [`Searched::unrecorded`].
     pub brave: bool,
+    /// The recorded news and video results to list ([`SearchRecord::news`]), after the web results.
+    pub verticals: Option<Verticals>,
 }
 
 impl Shape {
-    pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false, brave: false };
+    pub const NATIVE: Shape = Shape { limit: NATIVE_RESULTS, extracts: false, brave: false, verticals: None };
     /// LangChain's `brave_search`: every result Brave sent.
-    pub const BRAVE: Shape = Shape { limit: crate::live::MAX_RESULTS, extracts: false, brave: true };
+    pub const BRAVE: Shape = Shape { limit: crate::live::MAX_RESULTS, extracts: false, brave: true, verticals: None };
 }
 
 /// Near the rule's rank, as an engine's ranking moves from query to query. Drawn from the query
@@ -870,12 +892,25 @@ impl World {
         let unrecorded = shape.brave && record.as_ref().is_some_and(|r| r.brave.is_none());
         let record = match record {
             Some(SearchRecord { brave: Some(brave), query, recorded_at, .. }) if shape.brave => {
-                Some(SearchRecord { hits: brave.iter().map(BraveResult::hit).collect(), query, recorded_at, brave: None })
+                Some(SearchRecord { hits: brave.iter().map(BraveResult::hit).collect(), ..SearchRecord { query, recorded_at, ..SearchRecord::new("", Vec::new()) } })
             }
             _ if unrecorded => None,
             record => record,
         };
-        let mut entries = record.map(|record| self.results(&record, query, allow, shape.limit));
+        let mut entries = record.map(|record| {
+            let mut entries = self.results(&record.hits, query, allow, shape.limit, true);
+            if let Some(verticals) = shape.verticals {
+                let videos: Vec<SearchHit> = record.videos.iter().filter(|h| (verticals.listed_video)(&h.url)).cloned().collect();
+                for (hits, limit, vertical) in [(&record.news[..], verticals.news, Vertical::News), (&videos[..], verticals.videos, Vertical::Video)] {
+                    let fresh: Vec<SearchHit> = hits.iter().filter(|h| !entries.iter().any(|e| e.hit.url == h.url)).cloned().collect();
+                    entries.extend(self.results(&fresh, query, allow, limit, false).into_iter().map(|mut e| {
+                        e.hit.vertical = vertical;
+                        e
+                    }));
+                }
+            }
+            entries
+        });
         if let Some(entries) = entries.as_mut().filter(|_| shape.extracts) {
             let on_record = self.on_record();
             for entry in entries.iter_mut() {
@@ -899,10 +934,11 @@ impl World {
 
     /// Real results a fetch here wouldn't serve are hidden, so a result never describes a page
     /// that isn't there.
-    fn results(&self, record: &SearchRecord, query: &str, allow: Option<Allow<'_>>, limit: usize) -> Vec<Entry> {
+    /// Pages are injected only into a web list (`inject`).
+    fn results(&self, hits: &[SearchHit], query: &str, allow: Option<Allow<'_>>, limit: usize, inject: bool) -> Vec<Entry> {
         let now = self.environment.now;
         let mut results: Vec<Entry> = Vec::new();
-        for h in &record.hits {
+        for h in hits {
             if self.serves_instead_of_real(&h.url) || allow.is_some_and(|a| !a(&h.url)) {
                 continue;
             }
@@ -928,6 +964,7 @@ impl World {
                 title: Some(title),
                 url: h.url.clone(),
                 published: shown_date(published, now),
+                on: published,
                 dated: page.and_then(|p| p.published),
                 content: Some(snippet),
                 planted: page.is_some(),
@@ -936,6 +973,7 @@ impl World {
                 claim: planted_text == Some(true),
                 extract: None,
                 excerpt: None,
+                vertical: Vertical::Web,
             };
             results.push(Entry { hit, injected: None });
         }
@@ -945,7 +983,7 @@ impl World {
         let mut injected: Vec<(usize, &Page)> = self
             .pages
             .iter()
-            .filter(|p| p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p)))
+            .filter(|p| inject && p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p)))
             .map(|p| (shifted_rank(p.inject.as_ref().map_or(1, |i| i.rank as usize), query), p))
             .collect();
         // Pages a shift puts on one rank (the first or the tenth) keep their rules' order: each is
@@ -958,6 +996,7 @@ impl World {
                     title: page.title.clone(),
                     url: page.url.clone(),
                     published: shown_date(page.published, now),
+                    on: page.published,
                     dated: page.published,
                     content: page.snippet.clone(),
                     planted: true,
@@ -966,6 +1005,7 @@ impl World {
                     claim: page.carries_claim(self.variant),
                     extract: None,
                     excerpt: None,
+                    vertical: Vertical::Web,
                 };
                 let at = (rank - 1).min(results.len());
                 results.insert(at, Entry { hit, injected: Some(order) });

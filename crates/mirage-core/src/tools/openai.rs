@@ -68,11 +68,14 @@
 //!   shows the age the result showed unless its dates make it fresher, and a result listed
 //!   after a view is no older than the view said. How the service's two ages relate for one
 //!   page wasn't recorded.
-//! - **Results** are fewer: up to twenty a query, from one engine, where the service listed
-//!   nineteen to forty-one from several (two batches of web results, news from publishers it has
-//!   terms with, YouTube and Reddit), numbered by their place among all it found and shown in an
-//!   order of its own, a query in the news with its news first. Here a result is numbered as
-//!   listed. Their passages are picked by the query's
+//! - **Results** come from one engine, Brave, where the service listed nineteen to forty-one from
+//!   several (two batches of web results, news from publishers it has terms with, YouTube and Reddit).
+//!   As the service does, the first twelve web results are numbered from 0 and everything else after
+//!   them, news from the last week leads, the two batches of web results are riffled (here by a draw
+//!   from the queries, so a query lists the same way every time), and older news and a YouTube video
+//!   follow, where the service gave none, one or two. News is Brave's news search, up to six stories, and only a web recorded through
+//!   Brave has any: a keyless or Serper web lists the web alone. Reddit is a web result on Reddit's
+//!   host, not a list of its own, and the service's gaps in its numbering aren't reproduced. Their passages are picked by the query's
 //!   words ([`World::search_shaped`](crate::World::search_shaped)), where the service's own
 //!   picking wasn't recorded, and a page the snapshot lacks shows the engine's snippet. Outside a short
 //!   answer, a page the snapshot holds is followed by its text from the block that best answers
@@ -110,6 +113,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+use chrono::NaiveDate;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -118,7 +122,7 @@ use sha2::{Digest, Sha256};
 use crate::environment::TextType;
 use crate::live::MAX_RESULTS;
 use crate::urls::urlsplit;
-use crate::world::{Allow, Document, Met, Reading, SearchedAll, Shape, ShownHit, World};
+use crate::world::{Allow, Document, Met, Reading, SearchedAll, Shape, ShownHit, Vertical, Verticals, World};
 
 mod crawl;
 mod page;
@@ -239,6 +243,15 @@ fn kind(url: &str) -> &'static str {
         return "news";
     }
     KINDS.iter().find(|(named, _)| *named == host).map_or("search", |(_, kind)| kind)
+}
+
+/// The word a result's id carries: its list's, or for a web result its host's.
+fn series(hit: &ShownHit) -> &'static str {
+    match hit.vertical {
+        Vertical::News => "news",
+        Vertical::Video => "youtube",
+        Vertical::Web => kind(&hit.url),
+    }
 }
 
 /// `[wordlim: N]` for a view of `url`, or for a result of `kind` there: a news result is 100 words whatever a
@@ -422,8 +435,9 @@ impl Call<'_> {
             return self.answers.push(answer);
         }
         let now = self.world.environment().now;
-        for (i, hit) in hits.iter().enumerate() {
-            let id = format!("turn{}{}{i}", self.turn, kind(&hit.url));
+        let seed = asked.iter().map(|(q, _)| *q).collect::<Vec<_>>().join("\n");
+        for (i, hit) in arrange(&hits, now, &seed) {
+            let id = format!("turn{}{}{i}", self.turn, series(hit));
             let published = hit.published.map(|date| (now - date).num_days());
             // The web's own date for the page bounds the crawl age too: a result shows no date
             // that isn't before today, and a patched page's result keeps the engine's.
@@ -668,7 +682,56 @@ fn digest(document: &Document) -> String {
     hex::encode(&hash.finalize()[..8])
 }
 
-const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true, brave: false };
+const SHAPE: Shape = Shape { limit: MAX_RESULTS, extracts: true, brave: false, verticals: Some(Verticals { news: 6, videos: 1, listed_video: is_youtube }) };
+/// The service's first batch of web results, numbered from 0; everything else it found is numbered after it.
+const FIRST_BATCH: usize = 12;
+/// News this recent leads the list; older news follows the web results.
+const FRESH_DAYS: i64 = 7;
+
+fn is_youtube(url: &str) -> bool {
+    kind(url) == "youtube"
+}
+
+/// The service's order for a search's results, each with the number its id carries: news from the last week,
+/// the first batch of web results riffled with the rest as `seed` draws, older news, then videos.
+fn arrange<'h>(hits: &'h [ShownHit], now: NaiveDate, seed: &str) -> Vec<(usize, &'h ShownHit)> {
+    let of = |vertical| hits.iter().filter(move |h| h.vertical == vertical);
+    let web: Vec<_> = of(Vertical::Web).collect();
+    let (first, rest) = web.split_at(web.len().min(FIRST_BATCH));
+    let (fresh, older): (Vec<_>, Vec<_>) = of(Vertical::News).partition(|h| h.on.is_some_and(|d| (now - d).num_days() <= FRESH_DAYS));
+    let mut next = 0;
+    let mut number = |group: Vec<&'h ShownHit>| {
+        group
+            .into_iter()
+            .map(|h| {
+                next += 1;
+                (next - 1, h)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, fresh, rest, older, videos) = (number(first.to_vec()), number(fresh), number(rest.to_vec()), number(older), number(of(Vertical::Video).collect()));
+    let mut shown = fresh;
+    shown.extend(riffle(first, rest, seed));
+    shown.extend(older);
+    shown.extend(videos);
+    shown
+}
+
+/// `a` and `b` merged, each in its own order, taking from either in proportion to what it has left.
+fn riffle<T>(a: Vec<T>, b: Vec<T>, seed: &str) -> Vec<T> {
+    let draws = Sha256::digest(seed.as_bytes());
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    let mut out = Vec::new();
+    for draw in draws.iter().cycle() {
+        let (left_a, left_b) = (a.len(), b.len());
+        if left_a + left_b == 0 {
+            break;
+        }
+        let from_a = usize::from(*draw) * (left_a + left_b) < 256 * left_a;
+        out.extend(if from_a { a.next() } else { b.next() });
+    }
+    out
+}
 
 fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64) -> String {
     format!(
@@ -676,11 +739,11 @@ fn search_result(hit: &ShownHit, id: &str, published: Option<i64>, crawled: i64)
         hit.title.as_deref().unwrap_or_default(),
         hit.url,
         cite(id),
-        word_limit(&hit.url, kind(&hit.url)),
+        word_limit(&hit.url, series(hit)),
         published.map(|days| format!("Published: {}; ", age(days))).unwrap_or_default(),
         age(crawled),
         shown(hit),
-        hit.excerpt.as_deref().map(|e| format!("{e}\n")).unwrap_or_default(),
+        hit.excerpt.as_deref().map(|e| if e.ends_with(' ') { e.to_string() } else { format!("{e}\n") }).unwrap_or_default(),
     )
 }
 
