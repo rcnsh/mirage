@@ -227,6 +227,9 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             return outcome;
         }
     };
+    // Pinned before the first probe: a model that changes under the plan (Settings in the app) answers every
+    // probe and sample from the client it started with.
+    let mut deps = deps.pinned();
     // Every model's level and the judge's are checked before any run starts, so a plan never stops part-way on one.
     let mut resolved = std::collections::HashMap::new();
     let mut judge = None;
@@ -257,7 +260,6 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
         }
     }
     judge.iter().flat_map(|judge: &crate::probe::JudgeSetup| judge.notes()).for_each(|note| on_line(note.clone()));
-    let mut deps = deps.pinned();
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());

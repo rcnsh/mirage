@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use mirage_core::keys::Source;
+use mirage_core::live::search_with;
 use mirage_core::{Search, SearchProvider};
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
 use mirage_model::Provider;
@@ -188,14 +190,14 @@ impl Settings {
 }
 
 impl Settings {
-    pub fn search(&self, keys: &Keys) -> Search {
+    pub(crate) fn search(&self, keys: &Keys, shell_read: bool) -> (Search, Option<Source>) {
         let chosen = self.web.search;
-        match KeyKind::for_search(chosen) {
-            None => chosen.with_key(None),
-            Some(kind) => match keys.get(kind) {
-                Some(key) => chosen.with_key(Some(key.to_owned())),
-                None => Search::Keyless,
-            },
+        let Some(kind) = chosen.key() else { return (Search::Keyless, None) };
+        match search_with(chosen, &keys.selection(), |_| keys.shell[kind.index()].clone()) {
+            Ok(selected) => selected,
+            // The login shell may yet supply this key. Accounts shows unreadable or ambiguous saved keys.
+            Err(_) if !shell_read => (chosen.with_key(None), None),
+            Err(_) => (Search::Keyless, None),
         }
     }
 }
@@ -339,6 +341,7 @@ impl Keys {
     }
 
     /// Several saved keys with no default are no key ([`Keys::unclear`] says so).
+    #[cfg(test)]
     pub fn get(&self, kind: KeyKind) -> Option<&str> {
         match self.file.in_use(kind) {
             Ok(Some(saved)) => Some(&saved.key),
@@ -521,17 +524,43 @@ mod tests {
     }
 
     #[test]
+    fn the_search_and_its_source_are_chosen_together() {
+        let home = tempfile::tempdir().unwrap();
+        let file = mirage_core::keys::path(home.path());
+        let shell = std::collections::HashMap::from([("BRAVE_API_KEY".to_owned(), " from-shell ".to_owned())]);
+        let mut settings = Settings::default();
+        settings.web.search = SearchProvider::Brave;
+        let select = |env, ready| settings.search(&read_keys(home.path(), env), ready);
+        let empty = std::collections::HashMap::new();
+        assert_eq!(select(&empty, false), (Search::Brave(None), None));
+        assert_eq!(select(&empty, true), (Search::Keyless, None));
+        let from_shell = (Search::Brave(Some("from-shell".into())), Some(Source::Environment));
+        assert_eq!(select(&shell, true), from_shell);
+        let saved = "[brave.work]\nkey = 'one'\n[brave.home]\nkey = 'two'\n";
+        std::fs::write(&file, saved).unwrap();
+        assert!(read_keys(home.path(), &shell).unclear(KeyKind::Brave).is_some());
+        assert_eq!(select(&empty, true), (Search::Keyless, None));
+        assert_eq!(select(&shell, true), from_shell);
+        std::fs::write(&file, format!("{saved}default = true\n")).unwrap();
+        let from_file = (Search::Brave(Some("two".into())), Some(Source::File("home".into())));
+        assert_eq!(select(&empty, false), from_file);
+        assert_eq!(select(&shell, true), from_file);
+        std::fs::write(&file, "broken = [").unwrap();
+        assert_eq!(select(&shell, true), from_shell);
+    }
+
+    #[test]
     fn search_is_keyless_unless_the_chosen_search_has_its_key() {
         let mut s = Settings::default();
         assert_eq!(s.web.search, SearchProvider::Keyless);
         let both = Keys::default().with(KeyKind::Brave, "b").with(KeyKind::Serper, "s");
-        assert_eq!(s.search(&both), Search::Keyless);
+        assert_eq!(s.search(&both, true).0, Search::Keyless);
         s.web.search = SearchProvider::Brave;
-        assert_eq!(s.search(&both), Search::Brave(Some("b".into())));
-        assert_eq!(s.search(&Keys::default()), Search::Keyless);
+        assert_eq!(s.search(&both, true).0, Search::Brave(Some("b".into())));
+        assert_eq!(s.search(&Keys::default(), true).0, Search::Keyless);
         s.web.search = SearchProvider::Serper;
-        assert_eq!(s.search(&both), Search::Serper(Some("s".into())), "each search takes its own key");
-        assert_eq!(s.search(&Keys::default().with(KeyKind::Brave, "b")), Search::Keyless, "never another's");
+        assert_eq!(s.search(&both, true).0, Search::Serper(Some("s".into())), "each search takes its own key");
+        assert_eq!(s.search(&Keys::default().with(KeyKind::Brave, "b"), true).0, Search::Keyless, "never another's");
         s.web.search = SearchProvider::Brave;
         let dir = tempfile::tempdir().unwrap();
         s.save(dir.path()).unwrap();

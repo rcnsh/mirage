@@ -165,7 +165,7 @@ impl Backend {
         // model list.
         let keys = settings::read_keys(&options.home, &env);
         let model = Arc::new(SettingsModel::new(models, endpoints, &keys, &env));
-        let live = Arc::new(SearchLive::new(web, search_for(&settings, &keys, false)));
+        let live = Arc::new(SearchLive::new(web, settings.search(&keys, false)));
         let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
@@ -264,7 +264,7 @@ impl Backend {
     /// one to run always sees the latest of each.
     fn sync_search(&self) {
         let _sync = self.0.search_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let search = search_for(&self.settings(), &self.keys(), self.0.shell_read.load(Ordering::SeqCst));
+        let search = self.settings().search(&self.keys(), self.0.shell_read.load(Ordering::SeqCst));
         self.0.live.set(search);
     }
 
@@ -597,17 +597,6 @@ impl Backend {
     }
 }
 
-/// A key only the login shell holds arrives with its environment, so until that is read a chosen
-/// search with no key yet waits for it (its searches fail and nothing is recorded) rather than
-/// recording keyless results the user didn't choose.
-fn search_for(settings: &Settings, keys: &Keys, shell_read: bool) -> Search {
-    let chosen = settings.web.search;
-    if !shell_read && KeyKind::for_search(chosen).is_some_and(|kind| keys.get(kind).is_none()) {
-        return chosen.with_key(None);
-    }
-    settings.search(keys)
-}
-
 const LOGIN_ITEMS: &str = if cfg!(windows) { "Settings › Apps › Startup" } else { "System Settings › General › Login Items" };
 
 #[derive(Default)]
@@ -829,13 +818,13 @@ mod tests {
         let mut s = b.settings();
         let mut brave = s.clone();
         brave.web.search = SearchProvider::Brave;
-        assert_eq!(search_for(&brave, &Keys::default(), false), Search::Brave(None), "before the shell is read, Brave waits for a key it may hold");
-        assert_eq!(search_for(&brave, &Keys::default().with(KeyKind::Brave, "b"), false), Search::Brave(Some("b".into())), "a saved key needs no waiting");
-        assert_eq!(search_for(&brave, &Keys::default(), true), Search::Keyless);
+        assert_eq!(brave.search(&Keys::default(), false).0, Search::Brave(None), "before the shell is read, Brave waits for a key it may hold");
+        assert_eq!(brave.search(&Keys::default().with(KeyKind::Brave, "b"), false).0, Search::Brave(Some("b".into())), "a saved key needs no waiting");
+        assert_eq!(brave.search(&Keys::default(), true).0, Search::Keyless);
         let mut serper = s.clone();
         serper.web.search = SearchProvider::Serper;
-        assert_eq!(search_for(&serper, &Keys::default(), false), Search::Serper(None), "and so does Serper");
-        assert_eq!(search_for(&serper, &Keys::default().with(KeyKind::Serper, "s"), true), Search::Serper(Some("s".into())));
+        assert_eq!(serper.search(&Keys::default(), false).0, Search::Serper(None), "and so does Serper");
+        assert_eq!(serper.search(&Keys::default().with(KeyKind::Serper, "s"), true).0, Search::Serper(Some("s".into())));
         assert_eq!(
             search_line(SearchProvider::Serper, &Search::Keyless),
             "Google through Serper is chosen but has no key, so searching Yahoo without a key (its results page). Add the key in Settings › Web."
@@ -1308,6 +1297,23 @@ mod tests {
         }
     }
 
+    /// [`Answering`] on an endpoint whose route speaks the API given, so a model on it is probed.
+    struct OnRoute(Arc<Answering>, mirage_model::Api);
+
+    #[async_trait::async_trait]
+    impl Model for OnRoute {
+        async fn generate(&self, request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
+            self.0.generate(request).await
+        }
+        fn provenance(&self) -> mirage_model::ModelProvenance {
+            self.0.provenance()
+        }
+        async fn route(&self, model: &str) -> Option<mirage_model::Route> {
+            let (host, slug) = mirage_model::names::endpoint(model)?;
+            Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.1, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
+        }
+    }
+
     fn with_recall(home: &Path, repo: &Path, recall: &mirage_core::testing::TestEnvironment, outside: Outside) -> Backend {
         let mut o = options(home, repo);
         if let Some(s) = &mut o.settings {
@@ -1356,9 +1362,13 @@ mod tests {
 
     fn run_to_end(b: &Backend, request: JobRequest) -> JobInfo {
         let id = b.start_job(request).unwrap().id;
+        ended(b, &id)
+    }
+
+    fn ended(b: &Backend, id: &str) -> JobInfo {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
+            let mut tail = b.job_tail(id, u64::MAX).expect("the job is listed");
             if let Some(job) = tail.ended {
                 return job;
             }
@@ -2532,20 +2542,6 @@ mod tests {
     /// the API it settled on.
     #[test]
     fn a_chat_on_an_endpoint_probes_its_route_once_and_speaks_its_api() {
-        struct OnRoute(Arc<Answering>, mirage_model::Api);
-        #[async_trait::async_trait]
-        impl Model for OnRoute {
-            async fn generate(&self, request: &mirage_model::Request) -> Result<mirage_model::Response, mirage_model::Error> {
-                self.0.generate(request).await
-            }
-            fn provenance(&self) -> mirage_model::ModelProvenance {
-                self.0.provenance()
-            }
-            async fn route(&self, model: &str) -> Option<mirage_model::Route> {
-                let (host, slug) = mirage_model::names::endpoint(model)?;
-                Some(mirage_model::Route { host, slug: slug.to_owned(), api: self.1, identity: mirage_model::identify(slug, None), levels: None, unlisted: None })
-            }
-        }
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let recall = mirage_core::testing::recall();
         let (messages, responses) = (Answering::new("https://messages.test"), Answering::new("https://responses.test"));
@@ -2580,6 +2576,78 @@ mod tests {
         assert_eq!(calls(), (2, 2));
         let copy = b.chat_duplicate(&other.chat.id).unwrap();
         assert_eq!((calls(), copy.chat.api), ((2, 3), Some(mirage_model::Api::Responses)), "a copy speaks the same API and reads its own route");
+        b.shutdown();
+    }
+
+    /// An endpoint with the keys `first` and `second`, `first` its default, each answered by its own
+    /// client in any API: what the default switching to `second` mid-start reaches shows in their counts.
+    fn two_keys(home: &Path, repo: &Path, recall: &mirage_core::testing::TestEnvironment) -> (Backend, Arc<Answering>, Arc<Answering>) {
+        let (first, second) = (Answering::new("https://first.test"), Answering::new("https://second.test"));
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let (first, second) = (first.clone(), second.clone());
+            move |_, key, _| {
+                let client = if key.ok_or("no key")?.name == "first" { first.clone() } else { second.clone() };
+                Ok(ModelCalls::to(Arc::new(OnRoute(client, mirage_model::Api::Messages))))
+            }
+        });
+        let b = with_recall(home, repo, recall, Outside { endpoints, ..offline() });
+        let host = b.save_endpoint("https://gw.example", Some("Gateway"), &[mirage_core::keys::Api::Messages]).unwrap();
+        b.save_endpoint_key(&host, "first", "dummy1").unwrap();
+        b.save_endpoint_key(&host, "second", "dummy2").unwrap();
+        b.set_default_endpoint_key(&host, "first").unwrap();
+        (b, first, second)
+    }
+
+    const ON_GATEWAY: &str = "gw.example/anthropic/claude-sonnet-5.5";
+
+    /// Every call, the log and the Copy command name `first`, and the next run takes `second`.
+    fn all_on_first(b: &Backend, job: &JobInfo, first: &Answering, second: &Answering, request: JobRequest) {
+        assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
+        let calls = first.calls.load(Ordering::SeqCst);
+        assert_eq!((calls, second.calls.load(Ordering::SeqCst)), (6, 0), "two probes, two turns and two verdicts, all on the key it recorded");
+        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
+        assert_eq!(provenance["keys"], json!({"gw.example": {"source": "file", "name": "first"}}), "{provenance}");
+        assert!(job.command.ends_with(" --key gw.example=first"), "{}", job.command);
+        let next = run_to_end(b, request);
+        assert_eq!(next.status, JobStatus::Done, "{:?}", next.summary);
+        assert_eq!((first.calls.load(Ordering::SeqCst), second.calls.load(Ordering::SeqCst)), (calls, 6), "a new run takes the new default");
+        assert!(next.command.ends_with(" --key gw.example=second"), "{}", next.command);
+    }
+
+    fn on_gateway(api: Option<mirage_model::Api>) -> JobRequest {
+        let mut request = recall_request_through(Routed { model: ON_GATEWAY.into(), engine: JudgeEngine::Api, api }, api_judge(ON_GATEWAY));
+        if let JobRequest::Run { offline, judge_api, .. } = &mut request {
+            *offline = true;
+            *judge_api = api;
+        }
+        request
+    }
+
+    #[test]
+    fn a_run_keeps_the_endpoint_key_it_recorded_when_the_default_changes_during_its_first_probe() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (b, first, second) = two_keys(home.path(), repo.path(), &recall);
+        let later = b.clone();
+        *first.first.lock().unwrap() = Some(Box::new(move || later.set_default_endpoint_key("gw.example", "second").unwrap()));
+        let job = run_to_end(&b, on_gateway(None));
+        all_on_first(&b, &job, &first, &second, on_gateway(None));
+        b.shutdown();
+    }
+
+    #[test]
+    fn a_run_keeps_the_endpoint_key_it_recorded_when_the_default_changes_before_it_starts() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let (b, first, second) = two_keys(home.path(), repo.path(), &recall);
+        let request = on_gateway(Some(mirage_model::Api::Messages));
+        let prepared = b.prepare_run(request.clone()).unwrap();
+        let id = prepared.id.clone();
+        b.set_default_endpoint_key("gw.example", "second").unwrap();
+        b.spawn_run(prepared);
+        let job = ended(&b, &id);
+        all_on_first(&b, &job, &first, &second, request);
         b.shutdown();
     }
 }
