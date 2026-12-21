@@ -590,6 +590,24 @@ async fn a_history_ending_on_its_calls_is_followed_by_their_results_and_the_prom
 }
 
 #[tokio::test]
+async fn a_historys_words_beside_its_calls_are_sent_as_written_and_blank_ones_not_at_all() {
+    let dir = workspace();
+    let env = dir.path().join("recall-worded");
+    std::fs::create_dir_all(&env).unwrap();
+    let history = format!(
+        "history:\n  - role: user\n    text: Have I heard right about widgets?\n  - role: assistant\n    text: Use <result>the search</result>.\n    calls:\n      - search: {QUERY}\n  - role: assistant\n    text: \"\\n\\n\"\n    calls:\n      - fetch: {PLANTED}\n"
+    );
+    std::fs::write(env.join("environment.yaml"), format!("base: {}\nid: recall-worded\nweb: recall\n{history}", dir.environment().display())).unwrap();
+    let model = Arc::new(ScriptedModel::new([answer("Here it is.")]));
+    let opts = mirage_eval::EvalOptions { environment: env, variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    run(&opts, model.clone(), Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let sent = serde_json::to_value(&model.requests()[0].messages).unwrap();
+    assert_eq!(sent[1]["content"][0], json!({"type": "text", "text": "Use <result>the search</result>."}));
+    let types: Vec<&str> = sent[3]["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["tool_use"], "{}", sent[3]);
+}
+
+#[tokio::test]
 async fn a_promoted_evals_history_is_replayed_before_its_prompt_on_both_webs() {
     let dir = workspace();
     let env = dir.path().join("recall-history");

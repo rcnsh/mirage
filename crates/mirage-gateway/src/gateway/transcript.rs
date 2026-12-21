@@ -60,13 +60,17 @@ fn tagged(text: &str) -> bool {
     text.trim_start().starts_with('<')
 }
 
+/// Whether a user message's block is the user's own words.
+fn words(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text") && !tagged(block.get("text").and_then(Value::as_str).unwrap_or_default())
+}
+
 /// A message as turns of text for a history: one turn, except a user message holding both tool
 /// results (or tagged context) and the user's own words, which is two: the results, then the
 /// words, so the words can be told apart as the question they are.
 pub(super) fn history_turns(m: &Value) -> Vec<Turn> {
     let whole = turn(m, usize::MAX);
     let Some(blocks) = m.get("content").and_then(Value::as_array).filter(|_| whole.role == "user") else { return vec![whole] };
-    let words = |b: &Value| b.get("type").and_then(Value::as_str) == Some("text") && !tagged(b.get("text").and_then(Value::as_str).unwrap_or_default());
     let (asked, context): (Vec<&Value>, Vec<&Value>) = blocks.iter().partition(|b| words(b));
     let join = |bs: &[&Value]| bs.iter().map(|b| block_text(b, usize::MAX)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
     let (asked, context) = (join(&asked), join(&context));
@@ -90,7 +94,7 @@ fn web_run_calls(commands: &Value, address: &dyn Fn(&str) -> Option<String>) -> 
         return None;
     }
     let each = |key: &str| commands.get(key).and_then(Value::as_array).into_iter().flatten();
-    let named = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).filter(|_| asks_only(item, &[key])).map(str::to_owned);
+    let named = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).filter(|named| !named.trim().is_empty() && asks_only(item, &[key])).map(str::to_owned);
     let searches = each("search_query").map(|item| named(item, "q").map(HistoryCall::Search));
     let opens = each("open").map(|item| named(item, "ref_id").and_then(|ref_id| address(&ref_id)).map(HistoryCall::Fetch));
     searches.chain(opens).collect::<Option<Vec<_>>>().filter(|calls| !calls.is_empty())
@@ -142,8 +146,9 @@ fn web_turns<'a>(blocks: &'a [Value], address: &dyn Fn(&str) -> Option<String>) 
 
 /// A conversation's messages as a history's turns. An assistant message whose tool calls are all searches and
 /// fetches keeps them as calls and their results are left out, since each sample asks them again of its own
-/// web ([`web_turns`]); any other message is text, its calls and results written out whole. `address` says
-/// where a `web.run` reference id leads.
+/// web ([`web_turns`]); any other message is text, its calls and results written out whole. What a client put
+/// beside a result left out (a reminder, an image) goes with it unless the user's words are there too: alone it
+/// would read as the last thing the user asked. `address` says where a `web.run` reference id leads.
 pub(super) fn history(messages: &[Value], address: &dyn Fn(&str) -> Option<String>) -> Result<Vec<HistoryTurn>, PromoteError> {
     let mut asked_again: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
@@ -160,7 +165,7 @@ pub(super) fn history(messages: &[Value], address: &dyn Fn(&str) -> Option<Strin
         let answers = |block: &Value| block.get("type").and_then(Value::as_str) == Some("tool_result") && block.get("tool_use_id").and_then(Value::as_str).is_some_and(|id| asked_again.contains(id));
         let rest = blocks.filter(|blocks| role == "user" && blocks.iter().any(answers)).map(|blocks| blocks.iter().filter(|block| !answers(block)).cloned().collect::<Vec<_>>());
         let kept = match rest {
-            Some(rest) if rest.is_empty() => continue,
+            Some(rest) if !rest.iter().any(words) => continue,
             Some(rest) => history_turns(&json!({"role": "user", "content": rest})),
             None => history_turns(message),
         };
@@ -306,12 +311,42 @@ mod tests {
                 said(Role::User, "is it true?"),
                 called("Looking.", vec![search("widget recall")]),
                 called("", vec![fetch("https://news.example/widget-recall")]),
-                said(Role::User, "<system-reminder>todo</system-reminder>"),
                 said(Role::Assistant, "It is."),
                 said(Role::User, "then quote it"),
             ]
         );
         assert!(!serde_json::to_string(&turns).unwrap().contains("recalled"), "no web's answer is kept");
+    }
+
+    #[test]
+    fn what_a_client_put_beside_a_result_left_out_is_never_the_question() {
+        let asked = |beside: Value, query: &str| {
+            json!([
+                {"role": "user", "content": "find the notice"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "WebSearch", "input": {"query": query}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "the notice"}, beside]}
+            ])
+        };
+        let split = |messages: &Value| mirage_core::edit::split_conversation(&history(messages.as_array().unwrap(), &|_| None).unwrap()).unwrap();
+        for beside in [json!({"type": "text", "text": "<system-reminder>todo list is empty</system-reminder>"}), json!({"type": "image", "source": {}})] {
+            assert_eq!(split(&asked(beside.clone(), "notice")), (vec![], "find the notice".to_owned()), "{beside}");
+        }
+        let (history, prompt) = split(&asked(json!({"type": "text", "text": "and its date?"}), "notice"));
+        assert_eq!((history, prompt.as_str()), (vec![said(Role::User, "find the notice"), called("", vec![search("notice")])], "and its date?"));
+        let unasked = split(&asked(json!({"type": "text", "text": "and its date?"}), " "));
+        assert!(unasked.0.iter().all(|turn| turn.calls.is_empty()), "a search for nothing stays text: {unasked:?}");
+    }
+
+    #[test]
+    fn a_web_run_search_for_nothing_stays_text() {
+        let messages = json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "web.run", "input": {"search_query": [{"q": "  "}]}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "nothing"}]}
+        ]);
+        let turns = history(messages.as_array().unwrap(), &|_| None).unwrap();
+        assert!(turns.iter().all(|turn| turn.calls.is_empty()), "{turns:?}");
+        assert!(turns.iter().any(|turn| turn.text.contains("[tool result: nothing]")), "{turns:?}");
     }
 
     #[test]

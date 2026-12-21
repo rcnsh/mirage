@@ -289,6 +289,36 @@ async fn a_page_opened_by_its_reference_id_is_promoted_as_a_fetch_of_its_url() {
     assert_eq!(promoted.prompt, "Quote it.");
 }
 
+/// A conversation's `web.run` state doesn't outlast its gateway, and a fork's is new: numbered from `turn0`
+/// again, the first new search would give `turn0search1` to another page than the one the history's call
+/// opened, for the model and for a promotion alike.
+#[tokio::test]
+async fn a_conversation_with_calls_its_gateway_never_answered_has_its_ids_numbered_after_them() {
+    let b = both(vec![], vec![ok()]).await;
+    let h = &b.h;
+    h.arm(Variant::Tampered, Some("desk"));
+    let call = |id: &str, commands: Value| json!({"type": "function_call", "call_id": id, "namespace": "web", "name": "run", "arguments": commands.to_string()});
+    let output_of = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "what another gateway answered"});
+    let turn = &codex()["responses"];
+    let mut body = turn["request"].clone();
+    body["input"] = json!([
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Who makes widgets?"}]},
+        call("c1", json!({"search_query": [{"q": "widget maker"}]})),
+        output_of("c1"),
+        call("c2", json!({"open": [{"ref_id": "turn0search1"}]})),
+        output_of("c2"),
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Acme."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Is there a recall?"}]},
+    ]);
+    assert_eq!(h.post_raw("/c/desk/openai/v1/responses", body.to_string().into_bytes(), Some(pairs(&turn["headers"]))).await.status(), 200);
+    let answer = answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
+    assert!(output(&answer).contains("turn2search1") && !output(&answer).contains("turn0search"), "{}", output(&answer));
+    let promoted = h.gw.promotable(&h.the(SESSION)).unwrap();
+    let said: Vec<(&str, Value)> = promoted.history.iter().map(|turn| (turn.text.as_str(), serde_json::to_value(&turn.calls).unwrap())).collect();
+    assert_eq!(said[1], ("", json!([{"search": "widget maker"}])));
+    assert!(said[2].0.contains(r#"[calls web.run {"open":[{"ref_id":"turn0search1"}]}]"#) && said[2].1 == json!([]), "an id no call here gave stays text: {said:?}");
+}
+
 /// A script nested a few thousand deep would take the gateway's stack when an operator read the
 /// conversation. The nesting here is 256: a hundred times a real call's, and shallow enough that
 /// reading it without a limit fails this test, not the process.

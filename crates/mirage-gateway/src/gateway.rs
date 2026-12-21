@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
 use mirage_core::tools::anthropic;
-use mirage_core::tools::openai::{Answer, Browser, TextResult, web_run_shown};
+use mirage_core::tools::openai::{Answer, Browser, TextResult, WEB_RUN, web_run_shown};
 use mirage_core::world::{Allow, WebEvent};
 use mirage_core::{HistoryTurn, Live, Snapshot, Variant, World, check_environment, load_environment, load_stamped};
 use mirage_model::names::API_URL;
@@ -445,8 +445,9 @@ impl Gateway {
         Some(self.said(who)?.as_ref().clone())
     }
 
-    /// Where a `web.run` reference id of `who`'s conversation leads: read from its browser as it is now, so an
-    /// id from before a restart, or one asked about while a search of its is being answered, leads nowhere.
+    /// Where a `web.run` reference id of `who`'s conversation leads: read from its browser as it is now, which
+    /// gives no id twice ([`Self::codex_search`]), so an id from before a restart or a fork, or one asked about
+    /// while a search of its is being answered, leads nowhere.
     fn addresses(&self, who: &Who) -> impl Fn(&str) -> Option<String> + use<> {
         let browser = self.state().worlds.iter().find(|((browsed, _), _)| browsed == who).and_then(|(_, entry)| entry.browser.try_lock().ok().map(|browser| browser.clone()));
         let browser = browser.unwrap_or_default();
@@ -489,10 +490,23 @@ impl Gateway {
         !self.state().routing.may_apply(who)
     }
 
+    /// How many `web.run` calls `who`'s conversation holds, as its client last sent it.
+    fn web_run_calls(&self, who: &Who) -> u32 {
+        let sent = self.state().routing.conversation(who).filter(|conversation| conversation.api == Api::OpenAi).map(|conversation| conversation.messages.clone());
+        let messages = sent.map(|items| responses::messages(&items)).unwrap_or_default();
+        let calls = messages.iter().flat_map(|message| message.get("content").and_then(Value::as_array).into_iter().flatten());
+        calls.filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use") && block.get("name").and_then(Value::as_str) == Some(WEB_RUN)).count().try_into().unwrap_or(u32::MAX)
+    }
+
+    /// The call is numbered after every call the conversation already holds: a gateway started since, or a
+    /// fork's new conversation, has a browser that answered none of them, and counting from zero would give
+    /// one of their ids to another page.
     pub(crate) async fn codex_search(&self, who: &Who, rule: &Rule, body: &Value) -> Result<Answer, String> {
         let commands = body.get("commands").cloned().unwrap_or(Value::Null);
+        let held = self.web_run_calls(who);
         let browser = self.browser(who, rule)?;
         let mut browser = browser.lock().await;
+        browser.continue_from(held);
         let world = self.world(who, rule)?;
         let answer = web_run_shown(&world, &mut browser, &commands).await;
         self.publish(who, &rule.id);

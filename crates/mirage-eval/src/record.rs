@@ -1,5 +1,5 @@
-//! `mirage record`: capture the real web for an environment's seed queries into the snapshot before any eval. No
-//! model is called.
+//! `mirage record`: capture the real web for an environment's seed queries and its history's calls into the
+//! snapshot before any eval. No model is called.
 
 use std::fmt;
 use std::sync::Arc;

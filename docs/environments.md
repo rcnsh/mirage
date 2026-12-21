@@ -170,7 +170,7 @@ The command also warns about recorded pages whose text states a date after `now`
 
 ## Recording and replay
 
-`mirage record` searches each seed query (and any `-q` query), and records the results and the top three pages of each (`--top`, `--no-pages`). Search is keyless unless `MIRAGE_SEARCH` names a keyed provider ([Search](/search)). It exits 1 when the recording is short of something, and says what.
+`mirage record` searches each seed query (and any `-q` query), and records the results and the top three pages of each (`--top`, `--no-pages`). It also records the searches and pages a `history`'s calls ask for. Search is keyless unless `MIRAGE_SEARCH` names a keyed provider ([Search](/search)). It exits 1 when the recording is short of something, and says what.
 
 After that, every search and fetch reads the recording. Anything it lacks is fetched live and recorded on the spot, unless you run `--offline` (the app: Settings › Web, recorded only), when it fails instead. A PDF is recorded as its text, which fetch tools read, and as the file, which a client under a run reads through the proxy. Only lasting results are kept (200, 404, 410, 415); a timeout, a 403, 429 or 5xx, or a 2xx other than 200 is tried again next time. A record is never replaced: the first to write it wins, and a damaged one fails until you delete it. A run's log counts what it read live (`live_misses`), so you can tell a run whose replay would differ.
 

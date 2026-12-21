@@ -66,10 +66,11 @@ pub async fn replay(history: &[HistoryTurn], subject: Subject<'_>, world: Arc<Wo
                 ToolUseBlock::new(call_id(&provider, asked, call), name, input)
             })
             .collect();
-        let said = (!turn.text.is_empty()).then(|| ContentBlock::text(turn.text.clone()));
+        let said = (!turn.text.trim().is_empty()).then(|| ContentBlock::text(turn.text.clone()));
         let reply = Response::new(said.into_iter().chain(calls.iter().cloned().map(ContentBlock::ToolUse)).collect(), StopReason::ToolUse);
-        // No model said it in this sample, so it names none and isn't marked as generated.
-        let assistant = AssistantMessage { model: None, source: None, ..assistant_message(&reply, &provider, true) };
+        // Given as a turn without calls is: the history's words unstripped, and no model named, since none said
+        // them in this sample.
+        let assistant = AssistantMessage { model: None, ..assistant_message(&reply, &provider, false) };
         let named: HashMap<String, String> = assistant.tool_calls.iter().flatten().map(|call| (call.id.clone(), call.function.clone())).collect();
         messages.push(ChatMessage::Assistant(assistant));
         let mut results = Vec::new();
