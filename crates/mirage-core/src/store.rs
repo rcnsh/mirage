@@ -77,11 +77,17 @@ pub struct SearchRecord {
     /// Brave's results as sent, for a search recorded through Brave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brave: Option<Vec<BraveResult>>,
+    /// Brave's news results for the query, recorded beside its web results; only `web.run` lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<SearchHit>,
+    /// Brave's video results, as `news`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<SearchHit>,
 }
 
 impl SearchRecord {
     pub fn new(query: impl Into<String>, hits: Vec<SearchHit>) -> Self {
-        SearchRecord { query: query.into(), hits, recorded_at: now_iso(), brave: None }
+        SearchRecord { query: query.into(), hits, recorded_at: now_iso(), brave: None, news: Vec::new(), videos: Vec::new() }
     }
 }
 

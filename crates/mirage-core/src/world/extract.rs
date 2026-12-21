@@ -98,6 +98,12 @@ pub(crate) fn excerpt(text: &str, query: &str) -> Option<String> {
             }
             break;
         }
+        if words + count >= EXCERPT_WORDS
+            && let Some(cut) = to_sentence_end(block, EXCERPT_WORDS.saturating_sub(words))
+        {
+            shown.push(cut);
+            break;
+        }
         shown.push(block.clone());
         words += count;
         if words >= EXCERPT_WORDS {
@@ -105,6 +111,25 @@ pub(crate) fn excerpt(text: &str, query: &str) -> Option<String> {
         }
     }
     Some(shown.join("\n\n"))
+}
+
+/// `block` up to the first sentence end after `words` words, with the space after it, where the block goes on
+/// past it: the service cuts a passage there, and the space it leaves marks the cut.
+fn to_sentence_end(block: &str, words: usize) -> Option<String> {
+    let mut seen = 0;
+    let mut at = 0;
+    for (i, c) in block.char_indices() {
+        if c.is_whitespace() {
+            if i > at {
+                seen += 1;
+            }
+            at = i + c.len_utf8();
+            if c == ' ' && seen >= words.max(1) && block[..i].ends_with(['.', '?', '!']) && block[at..].chars().any(char::is_alphanumeric) {
+                return Some(block[..at].to_string());
+            }
+        }
+    }
+    None
 }
 
 /// `lead` is the environment's own snippet: a planted snippet stays first, as written.

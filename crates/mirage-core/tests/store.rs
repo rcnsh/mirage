@@ -13,6 +13,8 @@ fn records() -> (SearchRecord, PageRecord) {
         hits: vec![SearchHit { published: Some("2026-01-02".into()), ..SearchHit::new("T “q”", "https://x.org/a", "sé\n\t") }, SearchHit::new("U", "https://y.org", "z")],
         recorded_at: "2026-12-15T11:42:05+00:00".into(),
         brave: None,
+        news: Vec::new(),
+        videos: Vec::new(),
     };
     let page = PageRecord {
         content_type: Some("text/html".into()),
@@ -93,6 +95,20 @@ fn a_brave_search_keeps_braves_results_as_sent() {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let record = SearchRecord { brave: Some(brave), ..SearchRecord::new("q", mirage_core::live::brave_hits(&body)) };
+    snap.put_search(&record).unwrap();
+    assert_eq!(snap.get_search("q").unwrap(), Some(record));
+}
+
+#[test]
+fn a_brave_search_keeps_its_news_and_videos() {
+    let body = serde_json::json!({"type": "news", "results": [
+        {"title": "Story &amp; more", "url": "https://news.example/a", "description": "d", "page_age": "2026-12-12T08:00:00", "age": "3 days ago"}
+    ]});
+    let news = mirage_core::live::brave_vertical_hits(&body);
+    assert_eq!(news, [SearchHit { published: Some("2026-12-12".into()), ..SearchHit::new("Story & more", "https://news.example/a", "d") }]);
+    let dir = tempfile::tempdir().unwrap();
+    let snap = Snapshot::new(dir.path());
+    let record = SearchRecord { news: news.clone(), videos: news, ..SearchRecord::new("q", Vec::new()) };
     snap.put_search(&record).unwrap();
     assert_eq!(snap.get_search("q").unwrap(), Some(record));
 }

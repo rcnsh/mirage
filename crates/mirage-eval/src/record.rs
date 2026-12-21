@@ -194,7 +194,7 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
     let mut pages: Vec<String> = Vec::new();
     for query in queries {
         // Every result recorded, so the count is the record's and `top` can reach past the tenth.
-        let searched = world.search_shaped(query, None, Shape { limit: MAX_RESULTS, extracts: false, brave: false }).await;
+        let searched = world.search_shaped(query, None, Shape { limit: MAX_RESULTS, extracts: false, brave: false, verticals: None }).await;
         if searched.unavailable {
             say(RecordLine::SearchFailed { query: query.clone(), error_code: Searched::UNAVAILABLE.to_owned() }, &mut lines);
             continue;

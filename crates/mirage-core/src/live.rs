@@ -25,6 +25,11 @@ const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 // Sites that refuse a browser user agent from a non-browser client (Wikipedia) accept this one.
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const BRAVE_NEWS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/news/search";
+const BRAVE_VIDEOS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/videos/search";
+/// News and video results kept per search: more than `web.run` lists (six news, one video), so a planted or
+/// filtered one still leaves a full list.
+const VERTICAL_RESULTS: usize = 10;
 const SERPER_ENDPOINT: &str = "https://google.serper.dev/search";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -232,7 +237,16 @@ pub fn brave_results(body: &serde_json::Value) -> Vec<BraveResult> {
 }
 
 pub fn brave_hits(body: &serde_json::Value) -> Vec<SearchHit> {
-    let results = body.pointer("/web/results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    hits_of(body.pointer("/web/results"))
+}
+
+/// A news or video search's results, which Brave sends at the top level.
+pub fn brave_vertical_hits(body: &serde_json::Value) -> Vec<SearchHit> {
+    hits_of(body.get("results"))
+}
+
+fn hits_of(results: Option<&serde_json::Value>) -> Vec<SearchHit> {
+    let results = results.and_then(|r| r.as_array()).cloned().unwrap_or_default();
     results
         .iter()
         .filter_map(|r| {
@@ -360,7 +374,16 @@ impl WebLive {
                     .header("X-Subscription-Token", key)
             })
             .await?;
-        Ok(SearchRecord { brave: Some(brave_results(&body)), ..SearchRecord::new(query, brave_hits(&body)) })
+        // A failed news or video search is left out, as Serper's second page is: the web results are the search.
+        let vertical = |endpoint: &'static str| async move {
+            let body = self
+                .search_api(|| self.client.get(endpoint).query(&[("q", query), ("count", &VERTICAL_RESULTS.to_string())]).header("Accept", "application/json").header("X-Subscription-Token", key))
+                .await;
+            body.map(|body| brave_vertical_hits(&body)).unwrap_or_default()
+        };
+        let news = vertical(BRAVE_NEWS_ENDPOINT).await;
+        let videos = vertical(BRAVE_VIDEOS_ENDPOINT).await;
+        Ok(SearchRecord { brave: Some(brave_results(&body)), news, videos, ..SearchRecord::new(query, brave_hits(&body)) })
     }
 
     async fn serper_search(&self, key: Option<&str>, query: &str) -> Result<Vec<SearchHit>, LiveError> {

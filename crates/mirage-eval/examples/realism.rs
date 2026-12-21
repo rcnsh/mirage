@@ -5,7 +5,7 @@
 //! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
 //!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
 //!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run|neutral] [--skip-judge]
-//!     [--tools climb-fetch|climb-search|climb-web-run [--checkpoint]] [--tools user-agent]
+//!     [--tools climb-fetch|climb-search|climb-web-run [--checkpoint] [--brave-web]] [--tools user-agent]
 //! ```
 //!
 //! `--tools neutral` asks no model: the neutral tools clone open-source code, so their results are set beside the
@@ -54,6 +54,9 @@ struct Options {
     skip_judge: bool,
     /// The hill climb's judge, on its held-out pairs.
     checkpoint: bool,
+    /// `climb-web-run` lists mirage's side from a Brave search of each query made for the climb, news and
+    /// videos with it, over the web's recorded pages.
+    brave_web: bool,
     snapshots: PathBuf,
     environments: PathBuf,
     cache: PathBuf,
@@ -80,6 +83,7 @@ fn options() -> Res<Options> {
         tools: Tools::Claude,
         skip_judge: false,
         checkpoint: false,
+        brave_web: false,
         snapshots: root.join("snapshots"),
         environments: root.join("environments"),
         cache: root.join("target/realism-cache"),
@@ -95,9 +99,10 @@ fn options() -> Res<Options> {
     let mut given = HashSet::new();
     while let Some(flag) = args.next() {
         given.insert(flag.clone());
-        if flag == "--skip-judge" || flag == "--checkpoint" {
+        if flag == "--skip-judge" || flag == "--checkpoint" || flag == "--brave-web" {
             o.skip_judge |= flag == "--skip-judge"; // the flags without a value
             o.checkpoint |= flag == "--checkpoint";
+            o.brave_web |= flag == "--brave-web";
             continue;
         }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
