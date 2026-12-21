@@ -153,22 +153,9 @@ impl Backend {
             let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
             (self.0.model.pin(), self.0.live.pinned())
         };
-        let search_used = ready.plan.live.then_some(&pinned.search);
-        let mut keys = calls.sources(ready.on_api());
-        if ready.plan.live {
-            keys.extend(pinned.key());
-        }
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&ready.plan, ready.judge())), search_used, &keys);
-        let judge = self.judged_on(ready.judging.clone(), ready.judge_api, None, |api| calls.model(api)).model;
-        let mut deps = EvalDeps::new(calls.model(None), judge, ready.plan.live.then_some(pinned.web));
-        for client in clients {
-            deps = deps.through(client);
-        }
-        for api in ready.plan.models.iter().filter_map(|m| m.api) {
-            deps = deps.speaking(api, calls.model(Some(api)));
-        }
-        // As `mirage run` records them.
-        deps.record_sources(search_used.map(Search::provider), &keys);
+        let web = ready.plan.live.then(|| pinned.live());
+        let (deps, keys) = ready.deps(&*calls, |client| self.client_judge(client), clients, web.as_ref());
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&ready.plan, ready.judge())), ready.plan.live.then_some(&pinned.search), &keys);
         let notes = ready.notes();
         let writing = Writers::start(&self.0.writers, &ready.plan.log_dir);
         Ok(PreparedRun { id, run: ready.plan, deps, notes, cancel, writing })

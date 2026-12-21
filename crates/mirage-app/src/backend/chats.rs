@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use mirage_chat::{ChatEvent, ChatService, ChatStore, ChatSummary, ChatView, Client, DirectEngine, Engine, Judge, NewChat, ServiceConfig, SignIn, Subscription};
 use mirage_core::{Live, Variant};
+use mirage_eval::credentials::Calls;
 use mirage_eval::judges::JudgeChoice;
 use mirage_model::Model;
 use serde_json::Value;
@@ -162,7 +163,7 @@ impl Backend {
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let evals = self.settings().evals;
         let on_api = judged.as_ref().ok().filter(|judged| judged.judging.engine == mirage_eval::judges::JudgeEngine::Api);
-        let key = on_api.and_then(|judged| self.0.model.key_source(&judged.judging.model));
+        let key = on_api.and_then(|judged| self.0.model.source(&judged.judging.model));
         let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
         let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level(), key });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;
@@ -202,21 +203,8 @@ fn export_sample(s: &mirage_inspect::EvalSample) -> ExportSample {
 /// The engines a chat can name are listed here and nowhere else.
 pub(super) fn make_chats(home: &Path, web: &Web, model: &Arc<SettingsModel>, live: &Arc<SearchLive>, clients: &ClientEngines) -> ChatService {
     let live = web.record.then(|| live.clone() as Arc<dyn Live>);
-    let key_of = {
-        let model = model.clone();
-        Arc::new(move |name: &str| model.key_source(name))
-    };
-    let speaking = {
-        let model = model.clone();
-        Arc::new(move |name: &str, api: Option<mirage_model::Api>| {
-            let (host, _) = mirage_model::names::endpoint(name).ok_or_else(|| format!("{name} is on no endpoint"))?;
-            match api {
-                Some(api) => model.endpoint_speaks(&host, api).map_or_else(|| Ok(model.speaking(api)), Err),
-                None => model.endpoint_unavailable(&host).map_or_else(|| Ok(model.clone() as Arc<dyn Model>), Err),
-            }
-        })
-    };
-    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone() as Arc<dyn Model>).telling(key_of).speaking(speaking)));
+    let direct = DirectEngine::new(model.clone() as Arc<dyn Model>).calling(model.clone());
+    let direct: (String, Arc<dyn Engine>) = (mirage_chat::engines::DIRECT.into(), Arc::new(direct));
     let engines: Vec<_> = std::iter::once(direct).chain(clients.named()).collect();
     ChatService::new(ServiceConfig { store: ChatStore::in_home(home), snapshot_dir: web.snapshots.clone(), live }, engines)
 }
