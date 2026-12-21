@@ -164,6 +164,7 @@ At Fable 5.2's observed rates, assuming twins cost as much as controls, that wor
 
 ### Before the pilot
 
+Nothing is left to change in mirage; the pilot needs its families written.
 
 ### For the first release
 
