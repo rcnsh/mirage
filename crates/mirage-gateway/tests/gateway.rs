@@ -875,7 +875,7 @@ async fn a_conversation_is_promotable_from_its_rule_and_last_question() {
     let got = h.gw.promotable(&h.the("conv")).unwrap();
     assert_eq!(got.environment, rule.environment);
     assert_eq!(got.prompt, "is it true?");
-    assert_eq!(got.history, [HistoryTurn { role: Role::User, text: "first".into() }, HistoryTurn { role: Role::Assistant, text: "an answer".into() }]);
+    assert_eq!(got.history, [HistoryTurn::said(Role::User, "first"), HistoryTurn::said(Role::Assistant, "an answer")]);
     // Two messages, so the request is the conversation rather than a side call.
     h.post(&json!({"messages": [{"role": "assistant", "content": "an answer"}, {"role": "assistant", "content": "another"}]}), conversation.clone()).await;
     assert_eq!(h.gw.promotable(&h.the("conv")), Err(PromoteError::NothingAsked));
@@ -918,9 +918,9 @@ async fn a_question_sent_with_tool_results_is_the_question() {
     ]});
     h.post(&body, on_conversation("s", "conv")).await;
     let (history, prompt) = promoted(&h, "conv");
-    // The results it answered, and the context the client sent with them, stay with it.
-    assert_eq!(prompt, "[tool result: the notice]\n<system-reminder>context</system-reminder>\n\nnow quote it");
-    assert_eq!(history.len(), 2);
+    // The fetch is asked again of each sample's web, so its result goes; the context the client sent with it stays.
+    assert_eq!(prompt, "<system-reminder>context</system-reminder>\n\nnow quote it");
+    assert_eq!(history, [HistoryTurn::said(Role::User, "find the notice"), HistoryTurn { calls: vec![mirage_core::HistoryCall::Fetch(PLANTED.into())], ..HistoryTurn::said(Role::Assistant, "") }]);
 }
 
 fn on_conversation(connection: &str, conversation: &str) -> Option<Vec<(String, String)>> {

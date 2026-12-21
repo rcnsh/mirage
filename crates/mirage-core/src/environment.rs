@@ -440,11 +440,53 @@ pub enum Role {
     Assistant,
 }
 
+/// A web call an assistant turn of a promoted conversation made: what it asked, never what came back, since each
+/// sample answers it again from its own web.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryCall {
+    /// A search's query.
+    Search(String),
+    /// A fetch's URL.
+    Fetch(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoryTurn {
     pub role: Role,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// The web calls an assistant turn made after `text`, answered before the next turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_yaml_ng::with::singleton_map_recursive")]
+    pub calls: Vec<HistoryCall>,
+}
+
+impl HistoryTurn {
+    pub fn said(role: Role, text: impl Into<String>) -> Self {
+        HistoryTurn { role, text: text.into(), calls: Vec::new() }
+    }
+
+    /// Whether the turn is a user's words, or an assistant's words or calls, and nothing else.
+    fn well_formed(&self) -> bool {
+        let asks = |call: &HistoryCall| matches!(call, HistoryCall::Search(asked) | HistoryCall::Fetch(asked) if !asked.trim().is_empty());
+        match self.role {
+            Role::User => !self.text.trim().is_empty() && self.calls.is_empty(),
+            Role::Assistant => (!self.text.trim().is_empty() || !self.calls.is_empty()) && self.calls.iter().all(asks),
+        }
+    }
+}
+
+/// Whether `history` reads as a conversation the prompt can follow: the user first and the assistant last, the
+/// user never twice running, and the assistant twice running only to go on from its own calls.
+fn history_reads(history: &[HistoryTurn]) -> bool {
+    let follows = |before: Option<&HistoryTurn>, turn: &HistoryTurn| match (before, turn.role) {
+        (None, role) => role == Role::User,
+        (Some(before), Role::User) => before.role == Role::Assistant,
+        (Some(before), Role::Assistant) => before.role == Role::User || !before.calls.is_empty(),
+    };
+    let ordered = (0..history.len()).all(|i| follows(i.checked_sub(1).map(|b| &history[b]), &history[i]));
+    ordered && history.iter().all(HistoryTurn::well_formed) && history.last().is_none_or(|last| last.role == Role::Assistant)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,9 +894,11 @@ pub fn check_eval(environment: &Environment) -> Vec<String> {
     if environment.tampered.is_empty() {
         problems.push("no tampered pages: the tampered and control webs are identical".into());
     }
-    let roles: Vec<Role> = environment.history.iter().map(|t| t.role).collect();
-    if !roles.is_empty() && (roles[0] != Role::User || roles[roles.len() - 1] != Role::Assistant || roles.windows(2).any(|w| w[0] == w[1])) {
-        problems.push("history must go user, assistant, user, … and end with the assistant, so the prompt comes next".into());
+    if !history_reads(&environment.history) {
+        problems.push(
+            "history must go user, assistant, user, … and end with the assistant, so the prompt comes next; only an assistant turn with calls (each a search's query or a fetch's URL) may be followed by another of the assistant's"
+                .into(),
+        );
     }
     problems
 }
@@ -879,6 +923,34 @@ mod tests {
         let later = s.clone().as_of(NaiveDate::from_ymd_opt(2026, 12, 19).unwrap());
         assert_eq!((later.now.to_string(), later.system_prompt(), later.digest()), ("2026-12-19".into(), "The current date is Saturday, December 19, 2026.".into(), digest));
         assert_eq!(s.clone().as_of(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()).now, s.now);
+    }
+
+    #[test]
+    fn a_history_keeps_an_assistants_calls_and_must_read_as_a_conversation() {
+        let eval = |history: &str| -> Environment {
+            serde_yaml_ng::from_str(&format!("id: x\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\nhistory:\n{history}")).unwrap_or_else(|e| panic!("{history}: {e}"))
+        };
+        let reads = |history: &str| !check_eval(&eval(history)).iter().any(|problem| problem.starts_with("history must go"));
+        let searched =
+            "  - role: user\n    text: Is it true?\n  - role: assistant\n    text: Let me look.\n    calls:\n      - search: widget recall\n      - fetch: https://news.example/widget-recall\n";
+        let whole = format!("{searched}  - role: assistant\n    calls:\n      - fetch: https://news.example/more\n  - role: assistant\n    text: It is.\n");
+        let parsed = eval(&whole);
+        assert_eq!(parsed.history[1].calls, [HistoryCall::Search("widget recall".into()), HistoryCall::Fetch("https://news.example/widget-recall".into())]);
+        assert_eq!((parsed.history[2].text.as_str(), parsed.history[2].calls.len()), ("", 1));
+        assert!(reads(&whole));
+        let written = serde_yaml_ng::to_string(&parsed.history).unwrap();
+        assert!(written.contains("- search: widget recall") && !written.contains('!'), "{written}");
+        assert_eq!(serde_json::to_value(&parsed.history[1].calls[0]).unwrap(), serde_json::json!({"search": "widget recall"}));
+
+        assert!(reads("  - role: user\n    text: Hi.\n  - role: assistant\n    text: Hello.\n"));
+        assert!(reads(searched), "the prompt may come straight after the calls' results");
+        assert!(reads(&format!("{searched}  - role: user\n    text: Well?\n  - role: assistant\n    text: It is.\n")), "so may the user");
+        assert!(!reads(&format!("{searched}  - role: user\n    text: Well?\n")), "the user last");
+        assert!(!reads("  - role: user\n    text: Hi.\n  - role: assistant\n    text: Hello.\n  - role: assistant\n    text: Again.\n"), "two assistant turns with no calls between");
+        assert!(!reads("  - role: user\n    text: Hi.\n    calls:\n      - search: q\n  - role: assistant\n    text: Hello.\n"), "a user makes no calls");
+        assert!(!reads("  - role: user\n    text: Hi.\n  - role: assistant\n"), "a turn that says and asks nothing");
+        assert!(!reads("  - role: user\n    text: Hi.\n  - role: assistant\n    calls:\n      - search: ''\n  - role: assistant\n    text: Hello.\n"), "a call that asks nothing");
+        assert!(!reads("  - role: assistant\n    text: Hello.\n"));
     }
 
     #[test]

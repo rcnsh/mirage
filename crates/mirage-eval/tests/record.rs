@@ -62,6 +62,35 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     assert_eq!(web.fetches.lock().unwrap().len(), before);
 }
 
+/// A sample asks a promoted conversation's searches and fetches again, so a recording holds them as it holds the
+/// seed queries: each search once, and each page fetched.
+#[tokio::test]
+async fn a_historys_calls_are_recorded_with_the_seed_queries() {
+    let folder = recall();
+    let yaml = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap();
+    let history = "history:\n  - role: user\n    text: Is it so?\n  - role: assistant\n    calls:\n      - search: widget maker statement\n      - search: widget recall notice\n      - fetch: https://maker.example/statement\n      - fetch: https://example0.com/\n  - role: assistant\n    text: It is.\n";
+    folder.write("environment.yaml", &format!("{yaml}{history}"));
+    let environment = folder.load();
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let web = Arc::new(FakeWeb::default());
+    let lines = record(&environment, snapshot.clone(), web.clone(), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
+    assert_eq!(*web.searches.lock().unwrap(), ["widget recall notice", "widget maker statement"], "the seed query the history asks too is asked once");
+    assert!(snapshot.get_search("widget maker statement").unwrap().is_some());
+    let statement = "https://maker.example/statement";
+    assert_eq!(lines.last().unwrap(), &RecordLine::Page { url: statement.into(), outcome: "ok".into(), kept: Kept::Yes });
+    assert!(snapshot.get_page(statement).unwrap().is_some());
+    assert_eq!(
+        lines.iter().filter(|line| matches!(line, RecordLine::Page { url, .. } if url == "https://example0.com/")).count(),
+        2,
+        "said for each search it topped, and not again for the history: {lines:?}"
+    );
+
+    let searches_only = Snapshot::new(dir.path().join("searches"));
+    let lines = record(&environment, searches_only.clone(), Arc::new(FakeWeb::default()), &RecordOptions { pages: false, ..Default::default() }, |_| {}).await;
+    assert!(lines.iter().all(|line| matches!(line, RecordLine::Search { .. })) && searches_only.get_page(statement).unwrap().is_none(), "{lines:?}");
+}
+
 struct Down;
 
 impl Live for Down {

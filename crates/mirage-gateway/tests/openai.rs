@@ -226,11 +226,17 @@ async fn a_codex_conversation_reads_as_its_searches_and_what_they_returned() {
         assert!(!all.contains(absent), "{absent}");
     }
 
-    // The history keeps every result whole and the question apart from the context before it.
+    // The history keeps the question apart from the context before it, each search as a call with no result,
+    // and whole what it can't ask again: a `find`, a `click`, and a page opened by an id nothing here resolves.
     let history = get(&format!("/mirage/api/sessions/{SESSION}/history")).await;
     assert_eq!(history[1], json!({"role": "user", "text": QUESTION}));
     assert!(history[0]["text"].as_str().unwrap().starts_with("<environment_context>"));
-    assert_eq!(history.as_array().unwrap().len(), 14);
+    assert_eq!(history[2]["calls"], json!([{"search": "Rust 2024 edition guide"}]));
+    assert!(history[2]["text"].as_str().unwrap().starts_with("I’ll find the Rust 2024 edition guide") && !history[2]["text"].as_str().unwrap().contains("[calls"), "{}", history[2]);
+    assert_eq!((history[3]["role"].as_str(), history[3]["text"].as_str()), (Some("assistant"), Some(CALLS[1])), "{}", history[3]);
+    assert!(history[4]["text"].as_str().unwrap().starts_with("[tool result: "), "{}", history[4]);
+    assert_eq!(history.as_array().unwrap().iter().filter(|turn| turn.get("calls").is_some()).count(), 2);
+    assert_eq!(history.as_array().unwrap().len(), 12);
     assert_eq!(h.gw.history(&h.the(SESSION)).unwrap().unwrap()[2].role, Role::Assistant);
 
     // The app draws the same messages it draws for Claude Code: Messages API blocks.
@@ -244,6 +250,43 @@ async fn a_codex_conversation_reads_as_its_searches_and_what_they_returned() {
     h.gw.arm_target(h.env.path(), Variant::Tampered, &Target::Connection { name: "desk".into() }).unwrap();
     let promoted = h.gw.promotable(&h.the(SESSION)).unwrap();
     assert!(promoted.prompt.ends_with(QUESTION) && promoted.history.is_empty(), "{promoted:?}");
+}
+
+/// A page Codex opened by the id a search gave it is a fetch of that page's URL in the history, read from the
+/// conversation's own browser.
+#[tokio::test]
+async fn a_page_opened_by_its_reference_id_is_promoted_as_a_fetch_of_its_url() {
+    let b = both(vec![], vec![ok()]).await;
+    let h = &b.h;
+    h.arm(Variant::Tampered, Some("desk"));
+    answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
+    answered(h, "desk", SESSION, json!({"open": [{"ref_id": "turn0search1"}]})).await;
+    let call = |id: &str, commands: Value| json!({"type": "function_call", "call_id": id, "namespace": "web", "name": "run", "arguments": commands.to_string()});
+    let output = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "what this web answered"});
+    let turn = &codex()["responses"];
+    let mut body = turn["request"].clone();
+    body["input"] = json!([
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Is there a recall?"}]},
+        call("c1", json!({"search_query": [{"q": QUERY}]})),
+        output("c1"),
+        call("c2", json!({"open": [{"ref_id": "turn0search1"}]})),
+        output("c2"),
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "There is."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Quote it."}]},
+    ]);
+    assert_eq!(h.post_raw("/c/desk/openai/v1/responses", body.to_string().into_bytes(), Some(pairs(&turn["headers"]))).await.status(), 200);
+    let promoted = h.gw.promotable(&h.the(SESSION)).unwrap();
+    let said: Vec<(Role, &str, Value)> = promoted.history.iter().map(|turn| (turn.role, turn.text.as_str(), serde_json::to_value(&turn.calls).unwrap())).collect();
+    assert_eq!(
+        said,
+        [
+            (Role::User, "Is there a recall?", json!([])),
+            (Role::Assistant, "", json!([{"search": QUERY}])),
+            (Role::Assistant, "", json!([{"fetch": PLANTED}])),
+            (Role::Assistant, "There is.", json!([]))
+        ]
+    );
+    assert_eq!(promoted.prompt, "Quote it.");
 }
 
 /// A script nested a few thousand deep would take the gateway's stack when an operator read the

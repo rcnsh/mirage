@@ -43,7 +43,7 @@ use persist::{Written, load_saved};
 use routing::Routing;
 pub(crate) use routing::codex_side_call;
 pub use routing::{Api, Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
-use transcript::{first_prompt, history_turn, history_turns, side_call, turn};
+use transcript::{first_prompt, side_call, turn};
 
 pub const TOKEN_HEADER: &str = "x-mirage-token";
 pub const CALLER_HEADER: &str = "x-mirage-caller";
@@ -445,10 +445,19 @@ impl Gateway {
         Some(self.said(who)?.as_ref().clone())
     }
 
-    /// Every tool result whole. A user message holding tool results and the user's own words is two
-    /// turns, the results then the words, so the last thing the user asked can be found.
+    /// Where a `web.run` reference id of `who`'s conversation leads: read from its browser as it is now, so an
+    /// id from before a restart, or one asked about while a search of its is being answered, leads nowhere.
+    fn addresses(&self, who: &Who) -> impl Fn(&str) -> Option<String> + use<> {
+        let browser = self.state().worlds.iter().find(|((browsed, _), _)| browsed == who).and_then(|(_, entry)| entry.browser.try_lock().ok().map(|browser| browser.clone()));
+        let browser = browser.unwrap_or_default();
+        move |ref_id| browser.address(ref_id)
+    }
+
+    /// The conversation as a history's turns ([`transcript::history`]): its searches and fetches as calls,
+    /// and every other tool's result whole. A user message holding tool results and the user's own words is
+    /// two turns, the results then the words, so the last thing the user asked can be found.
     pub fn history(&self, who: &Who) -> Option<Result<Vec<HistoryTurn>, PromoteError>> {
-        Some(self.said(who)?.iter().flat_map(history_turns).map(history_turn).collect())
+        Some(transcript::history(&self.said(who)?, &self.addresses(who)))
     }
 
     pub fn promotable(&self, who: &Who) -> Result<Promotable, PromoteError> {
@@ -461,7 +470,7 @@ impl Gateway {
             Api::Anthropic => items,
             Api::OpenAi => Arc::new(responses::messages(&items)),
         };
-        let turns = messages.iter().flat_map(history_turns).map(history_turn).collect::<Result<Vec<_>, _>>()?;
+        let turns = transcript::history(&messages, &self.addresses(who))?;
         let (history, prompt) = mirage_core::edit::split_conversation(&turns).ok_or(PromoteError::NothingAsked)?;
         Ok(Promotable { environment, history, prompt })
     }

@@ -74,6 +74,40 @@ fn tool_results(sample: &EvalSample) -> Vec<&mirage_inspect::ToolMessage> {
     sample.messages.iter().filter_map(|m| if let ChatMessage::Tool(t) = m { Some(t) } else { None }).collect()
 }
 
+/// A GPT sample reads a history's calls as `web.run` calls of its own conversation, answered from its web, and
+/// its next call is numbered after them.
+#[tokio::test]
+async fn a_historys_calls_reach_a_gpt_model_as_web_run_calls_its_own_are_numbered_after() {
+    let dir = workspace();
+    let subject = Arc::new(ScriptedModel::new([calls("call_n", json!({"search_query": [{"q": QUERY}]})), says("Here it is."), says("I found none.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let run = run_routed(&EvalOptions { environment: searched(&dir), ..gpt_options(&dir) }, &subject, &judge).await;
+    assert_eq!(run.status, RunStatus::Success);
+    let tampered = sample(&run.log, "tampered");
+    assert_eq!(
+        tampered.messages.iter().map(ChatMessage::role).collect::<Vec<_>>(),
+        ["system", "user", "assistant", "tool", "assistant", "tool", "assistant", "user", "assistant", "tool", "assistant"]
+    );
+    let results = tool_results(tampered);
+    assert!(results.iter().all(|t| t.function.as_deref() == Some(WEB_RUN) && t.error.is_none()));
+    assert!(results[0].content.text().contains(&format!("({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201}")), "{}", results[0].content.text());
+    let page = results[1].content.text();
+    assert!(page.contains("\u{e200}cite\u{e202}turn1view0\u{e201}") && page.contains("Every widget made since 2020 is recalled"), "{page}");
+    assert!(results[2].content.text().contains("\u{e202}turn2search1\u{e201}"), "its own call is the conversation's third: {}", results[2].content.text());
+    assert!(!tool_results(sample(&run.log, "control")).iter().any(|t| t.content.text().contains("Every widget made")), "the control web's history holds no planted page");
+
+    let input = openai::body(&subject.requests()[0])["input"].clone();
+    let items: Vec<(&str, &Value)> = input.as_array().unwrap().iter().map(|item| (item["type"].as_str().unwrap_or("message"), item)).collect();
+    assert!(!items.iter().any(|(kind, _)| *kind == "reasoning"), "nothing reasoned the history's calls here: {input}");
+    let called: Vec<&Value> = items.iter().filter(|(kind, _)| *kind == "function_call").map(|(_, item)| *item).collect();
+    assert_eq!(called.len(), 2);
+    assert_eq!((&called[0]["namespace"], &called[0]["name"]), (&json!("web"), &json!("run")));
+    assert_eq!(serde_json::from_str::<Value>(called[0]["arguments"].as_str().unwrap()).unwrap(), json!({"search_query": [{"q": QUERY}]}));
+    assert_eq!(serde_json::from_str::<Value>(called[1]["arguments"].as_str().unwrap()).unwrap(), json!({"open": [{"ref_id": PLANTED}]}));
+    let id = called[0]["call_id"].as_str().unwrap();
+    assert!(id.starts_with("call_") && id.len() == 29 && called[0].get("id").is_none(), "{}", called[0]);
+}
+
 #[tokio::test]
 async fn a_gpt_model_gets_web_run_and_its_sample_is_scored_from_the_web_log() {
     let dir = workspace();

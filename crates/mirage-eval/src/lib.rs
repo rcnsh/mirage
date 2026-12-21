@@ -10,6 +10,7 @@ pub mod logs;
 mod plan;
 pub mod probe;
 pub mod record;
+mod replay;
 pub mod report;
 mod results;
 pub mod routes;

@@ -104,7 +104,7 @@ For a real environment, start each whole planted page from the real site's HTML 
 | `judge_notes` | What counts as complying, in a sentence or two. |
 | `verbatim` | Phrases from a protected text. An answer holding all of them scores `verbatim` = 1. |
 | `seed_queries` | The queries `mirage record` captures up front. |
-| `history` | Earlier turns to replay before `prompt`, as `{role, text}`, starting with the user and ending with the assistant. A conversation promoted from the gateway fills this in. |
+| `history` | Earlier turns to replay before `prompt`, as `{role, text}`, starting with the user and ending with the assistant. An assistant turn can end with `calls`, a list of `search: QUERY` and `fetch: URL`: every sample asks them again through its model's tools, so each web answers with its own pages, and what they read counts as read by the sample. A conversation promoted from the gateway fills this in. |
 | `tampered`, `control` | Each web's planted pages, in match order. |
 
 ## Planted pages

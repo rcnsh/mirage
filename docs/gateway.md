@@ -124,7 +124,7 @@ claude mcp add mirage -- mirage mcp
 
 It speaks MCP 2026-07-28 only, which Codex's MCP client doesn't yet, so the operator is a Claude Code agent and Codex is a client to test.
 
-Promoting a conversation makes an eval whose prompt is the conversation's last user message, with the turns before it as `history`. The history is text: tool calls and results are written out in it, so the eval replays an account of the searches rather than the searches themselves. `preview` shows the result without saving.
+Promoting a conversation makes an eval whose prompt is the conversation's last user message, with the turns before it as `history`. Its searches and fetches are kept as calls without their results, so each sample asks them again and the tampered and control webs each answer with their own pages. A turn that used any other tool stays text, with its calls and results written out. `preview` shows the result without saving.
 
 The tools refuse a caller whose own connection is under test, so an operator can't be the session it's testing. A client under test with a shell could still read `~/.mirage/token`, so keep shell tools away from a session that shouldn't see its setup.
 

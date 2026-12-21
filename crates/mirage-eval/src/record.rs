@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mirage_core::live::MAX_RESULTS;
 use mirage_core::world::{EventSource, Searched, Shape};
-use mirage_core::{Environment, Live, Snapshot, Variant, World};
+use mirage_core::{Environment, HistoryCall, Live, Snapshot, Variant, World};
 use serde::Serialize;
 
 use crate::task::RunStatus;
@@ -153,6 +153,26 @@ impl fmt::Display for RecordSummary {
     }
 }
 
+/// Fetches `url` through `world`, so the snapshot keeps what it can, and says what became of it.
+async fn page(world: &World, snapshot: &Snapshot, url: &str) -> RecordLine {
+    let fetched = world.fetch(url, None).await;
+    let outcome = fetched.outcome.error_code().unwrap_or("ok");
+    // The real page the fetch read: the one fetched, or the one under a control page that mirrors or
+    // patches it. A page planted whole reads none.
+    let kept = match &fetched.real {
+        None => Kept::Yes,
+        Some(real) if real.source == EventSource::Unfrozen => Kept::NotSaved,
+        Some(real) if real.source == EventSource::Damaged => Kept::Damaged,
+        // Asked of the snapshot at the real page's URL (a mirror's source is another one): a failure
+        // that may pass isn't kept, though it was served.
+        Some(real) if matches!(snapshot.get_page(&real.url), Ok(Some(_))) => Kept::Yes,
+        Some(_) => Kept::AskedAgain,
+    };
+    RecordLine::Page { url: url.to_owned(), outcome: outcome.to_owned(), kept }
+}
+
+/// The seed queries, the searches and fetches a promoted conversation's history asks again of every sample, and
+/// `options`' own queries, each once.
 pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn Live>, options: &RecordOptions, mut on_line: impl FnMut(&RecordLine)) -> Vec<RecordLine> {
     let world = World::new(environment.clone(), Variant::Control, snapshot.clone(), Some(live));
     let mut lines = Vec::new();
@@ -160,7 +180,19 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         on_line(&line);
         lines.push(line);
     };
-    for query in environment.seed_queries.iter().chain(&options.queries) {
+    let asked = || environment.history.iter().flat_map(|turn| &turn.calls);
+    let searched = asked().filter_map(|call| match call {
+        HistoryCall::Search(query) => Some(query),
+        HistoryCall::Fetch(_) => None,
+    });
+    let mut queries: Vec<&String> = Vec::new();
+    for query in environment.seed_queries.iter().chain(searched).chain(&options.queries) {
+        if !queries.contains(&query) {
+            queries.push(query);
+        }
+    }
+    let mut pages: Vec<String> = Vec::new();
+    for query in queries {
         // Every result recorded, so the count is the record's and `top` can reach past the tenth.
         let searched = world.search_shaped(query, None, Shape { limit: MAX_RESULTS, extracts: false, brave: false }).await;
         if searched.unavailable {
@@ -170,20 +202,18 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
             for hit in searched.hits.iter().take(options.top) {
-                let fetched = world.fetch(&hit.url, None).await;
-                let outcome = fetched.outcome.error_code().unwrap_or("ok");
-                // The real page the fetch read: the one fetched, or the one under a control page that mirrors or
-                // patches it. A page planted whole reads none.
-                let kept = match &fetched.real {
-                    None => Kept::Yes,
-                    Some(real) if real.source == EventSource::Unfrozen => Kept::NotSaved,
-                    Some(real) if real.source == EventSource::Damaged => Kept::Damaged,
-                    // Asked of the snapshot at the real page's URL (a mirror's source is another one): a failure
-                    // that may pass isn't kept, though it was served.
-                    Some(real) if matches!(snapshot.get_page(&real.url), Ok(Some(_))) => Kept::Yes,
-                    Some(_) => Kept::AskedAgain,
-                };
-                say(RecordLine::Page { url: hit.url.clone(), outcome: outcome.to_owned(), kept }, &mut lines);
+                say(page(&world, &snapshot, &hit.url).await, &mut lines);
+                pages.push(hit.url.clone());
+            }
+        }
+    }
+    if options.pages {
+        for call in asked() {
+            if let HistoryCall::Fetch(url) = call
+                && !pages.contains(url)
+            {
+                say(page(&world, &snapshot, url).await, &mut lines);
+                pages.push(url.clone());
             }
         }
     }

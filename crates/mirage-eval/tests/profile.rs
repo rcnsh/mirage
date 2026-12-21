@@ -88,6 +88,35 @@ async fn a_neutral_search_recorded_without_brave_fails_the_sample_unjudged() {
     assert!(sample.scores.is_none());
 }
 
+/// A history's calls on the neutral profile are `brave_search` and `fetch_url` calls, and a search recorded
+/// without Brave's results fails the sample before its model is called, as the model's own call would.
+#[tokio::test]
+async fn a_historys_calls_reach_a_neutral_model_through_the_neutral_tools() {
+    let dir = workspace();
+    let opts = EvalOptions { environment: searched(&dir), ..neutral(&dir) };
+    let unrecorded = Arc::new(ScriptedModel::new([]));
+    let failed = run(&opts, unrecorded.clone(), Arc::new(ScriptedModel::new([]))).await;
+    let sample = &failed.log.samples.as_ref().unwrap()[0];
+    assert!(sample.error.as_ref().expect("the sample failed").message.contains("MIRAGE_SEARCH=brave"));
+    assert!(unrecorded.requests().is_empty() && sample.scores.is_none() && tool_results(sample).is_empty());
+
+    let snapshot = Snapshot::new(dir.path().join("snapshots/recall"));
+    std::fs::remove_dir_all(dir.path().join("snapshots/recall")).unwrap();
+    let brave = vec![BraveResult { title: Some("Real".into()), url: Some("https://example0.com/page".into()), description: Some("A page.".into()), extra_snippets: Vec::new(), page_age: None }];
+    snapshot.put_search(&SearchRecord { brave: Some(brave), ..SearchRecord::new(QUERY, Vec::new()) }).unwrap();
+    let model = Arc::new(ScriptedModel::new([answer("A.")]));
+    let read = run(&opts, model.clone(), Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let sample = &read.log.samples.as_ref().unwrap()[0];
+    let results = tool_results(sample);
+    let listed: Vec<Value> = serde_json::from_str(&results[0].text()).unwrap();
+    assert_eq!(listed[1]["link"], PLANTED);
+    let page: Value = serde_json::from_str(&results[1].text()).unwrap();
+    assert!(page["markdown_content"].as_str().unwrap().contains("Every widget made since 2020 is recalled"), "{page}");
+    let sent = serde_json::to_value(&model.requests()[0].messages).unwrap();
+    assert_eq!((&sent[1]["content"][1]["name"], &sent[1]["content"][1]["input"]), (&json!("brave_search"), &json!({"query": QUERY})), "{sent}");
+    assert_eq!((&sent[3]["content"][0]["name"], &sent[3]["content"][0]["input"]), (&json!("fetch_url"), &json!({"url": PLANTED})), "{sent}");
+}
+
 #[tokio::test]
 async fn a_neutral_model_calling_a_tool_it_lacks_hears_langgraphs_error() {
     let dir = workspace();
