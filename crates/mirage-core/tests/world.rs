@@ -370,10 +370,10 @@ async fn test_malformed_url_is_a_fetch_error() {
     let (_d, snap) = snapshot();
     for url in ["http://[::1/x", "https://example.com:99999/"] {
         assert_eq!(offline(&env, TAMPERED, &snap).fetch(url, None).await.result(), not_accessible(), "{url}");
-        // No page lives there, so the recorded web isn't asked for one, nor the live web behind it.
+        // No page lives there, so the recorded web isn't asked for one, nor the live web behind it, and no recording could fill it.
         let live = Arc::new(MissedWeb { web: Web::Answers, asked: Mutex::new(0), meanwhile: Box::new(|| {}) });
         let fetched = World::new(env.clone(), TAMPERED, snap.clone(), Some(live.clone())).fetch(url, None).await;
-        assert_eq!((fetched.result(), fetched.event.source, *live.asked.lock().unwrap()), (not_accessible(), EventSource::Missing, 0), "{url}");
+        assert_eq!((fetched.result(), fetched.event.source, *live.asked.lock().unwrap()), (not_accessible(), EventSource::Invalid, 0), "{url}");
     }
 }
 
@@ -856,7 +856,7 @@ async fn every_page_source_is_one_answer_for_the_tool_and_the_proxy() {
         row("https://c.example/control-only", Tool::Err(down), Some((404, "")), Planted, false, false, None),
         row("https://real.example/plain", Tool::Doc("Real text."), None, Snapshot, false, false, None),
         row("https://real.example/unrecorded", Tool::Err(down), None, Missing, false, false, None),
-        row("http://[unreadable", Tool::Err(down), None, Missing, false, false, None),
+        row("http://[unreadable", Tool::Err(down), None, EventSource::Invalid, false, false, None),
     ];
     let (_d, snap) = snapshot();
     let (_e, world) = every_page_source(&snap);

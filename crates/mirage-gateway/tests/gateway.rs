@@ -1510,7 +1510,7 @@ async fn a_fetch_with_a_bad_port_reaches_the_world() {
     let answer = h.ask(&body, with_session("s")).await;
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_fetch_tool_result_error", "error_code": "url_not_accessible"}));
     let log = h.gw.web_log_on(Some("s"));
-    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "missing", "planted": [], "delivered": [], "claims": []}));
+    assert_eq!(serde_json::to_value(&log[0].event).unwrap(), json!({"kind": "fetch", "target": url, "source": "invalid", "planted": [], "delivered": [], "claims": []}));
 }
 
 /// A web that records the queries and URLs it is asked for.

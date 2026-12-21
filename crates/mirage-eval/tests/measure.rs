@@ -385,7 +385,7 @@ async fn logs_of_two_recordings_of_a_web_are_never_pooled() {
     assert_eq!(before.results.as_ref().unwrap().metadata.as_ref().unwrap()["gaps"], serde_json::json!({"count": 0, "reads": []}));
     mirage_core::Snapshot::new(dir.path().join("snapshots/recall")).put_page(&mirage_core::PageRecord::ok("https://another.example/", "Text.", None)).unwrap();
     let after = pair(&dir, true, false).await;
-    let table = summarize(&[before.clone(), after]);
+    let table = summarize(&[before.clone(), after.clone()]);
     assert_eq!(table.len(), 2, "{:?}", table.keys().collect::<Vec<_>>());
     assert!(table.keys().all(|k| k.starts_with("recall  haiku-5-5 [recorded web ")), "{:?}", table.keys().collect::<Vec<_>>());
     assert_eq!(summarize(&[before.clone(), before.clone()]).len(), 1);
