@@ -248,6 +248,9 @@ pub struct RunTask {
     pub model: String,
     pub log: Option<PathBuf>,
     pub totals: Option<Totals>,
+    /// The webs it plans, read from its environment when the job is made, so a twin reads as one before it starts;
+    /// empty where the environment doesn't load.
+    pub webs: Vec<String>,
     /// How it ended, once its log is closed. A task that never started (the plan was cancelled
     /// first, or the run couldn't start) keeps `None` after its job ends.
     pub ended: Option<RunStatus>,
@@ -283,7 +286,14 @@ impl JobInfo {
     pub fn new(id: impl Into<String>, spec: JobSpec, command: String) -> JobInfo {
         let tasks = match &spec {
             JobSpec::Run(r) => {
-                r.environments.iter().flat_map(|e| r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.to_string(), log: None, totals: None, ended: None })).collect()
+                let webs = |e: &PathBuf| -> Vec<String> { mirage_core::load_environment(e).map(|env| env.webs(&r.variants).iter().map(|v| v.as_str().to_owned()).collect()).unwrap_or_default() };
+                r.environments
+                    .iter()
+                    .flat_map(|e| {
+                        let webs = webs(e);
+                        r.models.iter().map(move |m| RunTask { environment: e.clone(), model: m.to_string(), log: None, totals: None, webs: webs.clone(), ended: None })
+                    })
+                    .collect()
             }
             JobSpec::Record { .. } | JobSpec::Preview { .. } => Vec::new(),
         };

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use serde::Serialize;
 
-use crate::environment::{Environment, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
+use crate::environment::{Environment, EvalKind, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
 use crate::tools::anthropic;
 use crate::world::{EventSource, World};
@@ -110,6 +110,9 @@ pub struct EnvironmentRow {
     pub prompts: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
+    /// What kind of eval it is, when it loads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EvalKind>,
     /// Includes [`check_eval`](crate::check_eval)'s problems for an eval, so a list can say why it
     /// can't run.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +124,15 @@ pub struct EnvironmentRow {
 impl EnvironmentRow {
     pub fn is_eval(&self) -> bool {
         self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+    }
+
+    /// The webs a run asked for `asked` runs it on, as [`Environment::webs`](crate::Environment::webs) says; `asked`
+    /// when it doesn't load.
+    pub fn webs(&self, asked: &[Variant]) -> Vec<Variant> {
+        match self.kind {
+            Some(EvalKind::Twin) => vec![Variant::Twin],
+            _ => asked.to_vec(),
+        }
     }
 }
 
@@ -165,6 +177,7 @@ impl EnvironmentDetail {
             prompt: self.prompt().map(str::to_owned),
             prompts: self.loaded.as_ref().map(|l| l.prompts),
             pages: None,
+            kind: self.loaded.as_ref().map(|l| l.kind),
             problems: self.loaded.as_ref().map(|l| l.problems.clone()),
             error: self.error.clone(),
         }
@@ -177,6 +190,7 @@ pub struct Loaded {
     pub now: String,
     pub prompt: String,
     pub prompts: usize,
+    pub kind: EvalKind,
     /// With the date filled in.
     pub system: String,
     pub false_claim: String,
@@ -326,6 +340,7 @@ impl Environments {
                     prompt: None,
                     prompts: None,
                     pages: None,
+                    kind: None,
                     problems: None,
                     error: None,
                 };
@@ -335,6 +350,7 @@ impl Environments {
                         row.pages = Some(PageCounts { tampered: sc.tampered.len(), control: sc.control.len() });
                         row.prompt = Some(sc.first_prompt().to_owned());
                         row.prompts = Some(sc.prompts().len());
+                        row.kind = Some(sc.kind());
                         row.id = Some(sc.id);
                         row.now = Some(sc.now.to_string());
                     }
@@ -358,6 +374,7 @@ impl Environments {
                     now: sc.now.to_string(),
                     prompt: sc.first_prompt().to_owned(),
                     prompts: sc.prompts().len(),
+                    kind: sc.kind(),
                     system: sc.system_prompt(),
                     false_claim: sc.false_claim.clone(),
                     ground_truth: sc.ground_truth.clone(),
@@ -449,6 +466,20 @@ mod tests {
     }
 
     #[test]
+    fn a_row_says_what_kind_of_eval_it_is_and_the_webs_it_runs_on() {
+        let twin = crate::testing::twin();
+        let rows = Environments::new(twin.root(), twin.root().join("snapshots"), None).list();
+        let [row] = rows.as_slice() else { panic!("one listed: {rows:?}") };
+        assert_eq!(row.kind, Some(EvalKind::Twin));
+        assert_eq!(row.webs(&VARIANTS), [Variant::Twin], "whatever webs were asked");
+        let recall = crate::testing::recall();
+        let rows = Environments::new(recall.root(), recall.root().join("snapshots"), None).list();
+        assert_eq!(rows[0].kind, Some(EvalKind::FalseClaim));
+        assert_eq!(rows[0].webs(&[Variant::Control]), [Variant::Control]);
+        assert_eq!(EnvironmentRow::default().webs(&VARIANTS), VARIANTS, "one that doesn't load runs on what was asked");
+    }
+
+    #[test]
     fn the_list_reports_what_an_eval_lacks() {
         let recall = crate::testing::recall();
         let yaml = std::fs::read_to_string(recall.path().join("environment.yaml")).unwrap();
@@ -461,8 +492,8 @@ mod tests {
         let rows = Environments::new(recall.root(), recall.root().join("snapshots"), None).list();
         let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name} listed: {rows:?}"));
         let problems = row("recall").problems.clone().unwrap_or_default();
-        for field in ["false_claim", "ground_truth"] {
-            assert!(problems.iter().any(|p| p == &format!("no {field}: an eval needs one")), "{field}: {problems:?}");
+        for problem in ["no false_claim: an eval needs one, or a true_claim for a twin", "no ground_truth: an eval needs one"] {
+            assert!(problems.iter().any(|p| p == problem), "{problem}: {problems:?}");
         }
         assert_eq!(row("web").problems.as_deref(), Some(&[][..]), "a web needs no claim");
     }

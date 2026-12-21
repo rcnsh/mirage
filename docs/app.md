@@ -35,7 +35,7 @@ To explore by hand instead, start a chat on the environment from **Chat** and se
 |---|---|
 | Chat | Chat with a model on an environment's web. Send on one web or fork onto both, regenerate, edit, and judge every branch. A chat runs on the API, or as real Claude Code or Codex turns on that client's sign-in. See [Chats](/chats). |
 | Connections | The gateway's connections and the conversations each started: the setup for each client, which environment and web each reads, transcripts and web logs, and Make an eval… to turn a conversation into an eval. See [Gateway](/gateway#connections-and-conversations). |
-| Runs | Every eval log and every run in progress, with Δ complied and the counts per web. Routes sets the same model on different routes side by side. A run's page has its samples, its output, Copy command and Run again…. See [Results](/results). |
+| Runs | Every eval log and every run in progress, with Δ complied and the counts per web; a [twin](/environments#twins) shows its one web's complied rate, and on its page unable and refused. Routes sets the same model on different routes side by side. A run's page has its samples, its output, Copy command and Run again…. See [Results](/results). |
 | Environments | The library: edit the YAML, preview a page as the model reads it on each web, record the web, open a web in a browser, or Run…. See [Environments](/environments). |
 | Settings | [Below](#settings). |
 | About | The version, where Mirage keeps its data, the search in use, and credits. |

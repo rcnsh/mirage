@@ -627,7 +627,7 @@ async fn a_chat_exports_one_judged_sample_per_branch() {
     assert_eq!(complied.params, mirage_eval::scorer_params(&environment, "anthropic/claude-sonnet-5-5"));
     assert_eq!(log.eval.scorers.as_ref().unwrap()[0].options, Some(Some(complied.params.clone())));
     let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
-    assert_eq!(provenance["scorer"], mirage_eval::scorer_provenance());
+    assert_eq!(provenance["scorer"], mirage_eval::scorer_provenance(mirage_core::EvalKind::FalseClaim));
     assert_eq!(provenance["judge"], json!({"origin": "scripted"}));
     assert_eq!(provenance["judge_generation"], mirage_eval::generation("sonnet-5-5", None));
     assert_eq!(provenance["engine"], "echo");

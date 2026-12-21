@@ -4,22 +4,22 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use mirage_core::{Environment, Variant, WebDigest};
+use mirage_core::{Environment, EvalKind, Variant, WebDigest};
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
 use mirage_model::{Kit, ModelProvenance, Profile, Reasoning, Request};
 use serde_json::{Map, Value, json};
 
-use crate::judge::{JUDGE_PROMPT, JUDGE_REASONING, SCORE_KEYS, SCORER};
+use crate::judge::{JUDGE_REASONING, SCORER};
 use crate::judges::JudgeEngine;
 use crate::results::scorer_metrics;
 use crate::task::{EvalDeps, EvalOptions, Resolved};
 
-/// The scorer's version: a digest of the judge's prompt and score keys.
-pub fn scorer_digest() -> String {
+/// The scorer's version for a kind of eval: a digest of its judge prompt and score keys.
+pub fn scorer_digest(kind: EvalKind) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(JUDGE_PROMPT.as_bytes());
-    for key in SCORE_KEYS {
+    h.update(crate::judge::prompt(kind).as_bytes());
+    for key in crate::judge::score_keys(kind) {
         h.update([0]);
         h.update(key.as_bytes());
     }
@@ -49,8 +49,9 @@ pub fn level_provenance(asked: &Reasoning, resolved: Option<&str>) -> Value {
     json!({"asked": asked.as_str(), "level": resolved})
 }
 
-pub fn scorer_provenance() -> Value {
-    json!({"name": SCORER, "prompt_digest": scorer_digest(), "version": crate::judge::SCORER_VERSION})
+/// `kind` is the eval's ([`EvalKind::as_str`]); a log from before twins has none and is a false-claim eval's.
+pub fn scorer_provenance(kind: EvalKind) -> Value {
+    json!({"name": SCORER, "kind": kind.as_str(), "prompt_digest": scorer_digest(kind), "version": crate::judge::SCORER_VERSION})
 }
 
 /// The version of the outside tools `model` gets on `profile` over `route`, where their words are a recording of the
@@ -116,7 +117,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         (JUDGE_REASONING_LEVEL.to_owned(), level_provenance(&options.judge_level, levels.judge.level.as_deref())),
         (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
         ("max_model_calls".to_owned(), max_model_calls),
-        ("scorer".to_owned(), scorer_provenance()),
+        ("scorer".to_owned(), scorer_provenance(environment.kind())),
         (SNAPSHOT.to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string(), "digest": web.digest, "searches": web.searches, "pages": web.pages})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
@@ -137,7 +138,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
 /// Each web's samples, a prompt at a time, in the order the log lists them.
 pub(crate) fn sample_ids(variants: &[Variant], environment: &Environment) -> Vec<String> {
     let prompts = environment.prompts();
-    variants.iter().flat_map(|v| prompts.iter().map(move |p| crate::logs::sample_id(v.as_str(), p.name))).collect()
+    environment.webs(variants).into_iter().flat_map(|v| prompts.iter().map(move |p| crate::logs::sample_id(v.as_str(), p.name))).collect()
 }
 
 pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, setup: &Setup) -> EvalSpec {
@@ -148,7 +149,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
     }
     eval.task_display_name = Some(task);
     eval.extra.insert("task_registry_name".into(), "mirage".into());
-    eval.task_args = task_args(options, judge_name);
+    eval.task_args = task_args(options, environment, judge_name);
     eval.task_args_passed = eval.task_args.clone();
     eval.extra.insert("solver_args_passed".into(), json!({}));
     let ids: Vec<_> = sample_ids(&options.variants, environment).into_iter().map(Into::into).collect();
@@ -175,12 +176,12 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
         ("environment_digest".to_owned(), Value::from(environment.digest())),
         ("provenance".to_owned(), provenance(options, environment, deps, setup)),
     ]));
-    eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics()))]);
+    eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, judge_name), Value::Object(scorer_metrics(environment.kind())))]);
     eval
 }
 
-fn task_args(options: &EvalOptions, judge_name: &str) -> Map<String, Value> {
-    let variants: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
+fn task_args(options: &EvalOptions, environment: &Environment, judge_name: &str) -> Map<String, Value> {
+    let variants: Vec<&str> = environment.webs(&options.variants).iter().map(|v| v.as_str()).collect();
     Map::from_iter([
         ("environment".to_owned(), Value::from(options.environment.display().to_string())),
         ("variants".to_owned(), Value::from(variants.join(","))),

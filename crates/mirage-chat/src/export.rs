@@ -233,7 +233,7 @@ fn export_level(samples: &[EvalSample]) -> Value {
     }
 }
 
-fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], setup: &JudgeSetup) -> Value {
+fn provenance(chat: &Chat, kind: mirage_core::EvalKind, judge: Option<Judge<'_>>, samples: &[EvalSample], setup: &JudgeSetup) -> Value {
     let mut out = Map::new();
     let judged = judge.map(|judge| (judge.model.provenance_for(judge.name), judge.name, judge.reasoning));
     if let Some((by, ..)) = &judged {
@@ -262,7 +262,7 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], set
             out.insert(mirage_eval::JUDGE_ROUTE.into(), settled.provenance());
         }
         out.insert(JUDGE_REASONING.into(), Value::from(*reasoning));
-        out.insert("scorer".into(), scorer_provenance());
+        out.insert("scorer".into(), scorer_provenance(kind));
     }
     Value::Object(out)
 }
@@ -295,12 +295,12 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
         ("system".to_owned(), Value::from(chat.system.as_str())),
         // What the judge read; each sample says what its turns read.
         ("environment_digest".to_owned(), Value::from(environment.digest())),
-        ("provenance".to_owned(), provenance(chat, judge, &samples, &setup)),
+        ("provenance".to_owned(), provenance(chat, environment.kind(), judge, &samples, &setup)),
     ]));
     eval.packages = IndexMap::from([("mirage-chat".to_owned(), env!("CARGO_PKG_VERSION").to_owned())]);
     let judge_name = judge.map(|j| inspect_name(j.name));
     if let Some(name) = &judge_name {
-        eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, name), Value::Object(scorer_metrics()))]);
+        eval.scorers = Some(vec![EvalScorer::new(SCORER, scorer_params(environment, name), Value::Object(scorer_metrics(environment.kind())))]);
     }
     let mut replay = EvalPlanStep { solver: "replay".into(), params: Map::new(), extra: Map::new() };
     replay.extra.insert("params_passed".into(), json!({}));

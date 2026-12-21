@@ -11,7 +11,7 @@ use mirage_model::Api;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::judge::{SCORE_KEYS, SCORER};
+use crate::judge::{ALL_SCORE_KEYS, SCORER};
 use crate::judges::JudgeEngine;
 use crate::logs::{SampleFate, environment_id, event_sources, web_log};
 use crate::report::{Cell, web_cells};
@@ -73,8 +73,8 @@ impl WebRates {
             planned: cell.planned,
             failed: cell.failed,
             unscored: cell.unscored.clone(),
-            counts: SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.count(k))).collect(),
-            rates: SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect(),
+            counts: ALL_SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.count(k))).collect(),
+            rates: ALL_SCORE_KEYS.iter().map(|k| ((*k).to_owned(), cell.rate(k))).collect(),
         }
     }
 
@@ -156,7 +156,7 @@ impl RunSummary {
         match self.outcome {
             None => Comparison::Running,
             Some(RunStatus::Cancelled) => Comparison::Cancelled,
-            _ => Comparison::of(&self.webs.iter().map(|(web, w)| (web.clone(), (w.n, w.planned))).collect(), self.delta("complied")),
+            _ => Comparison::of(&self.webs.iter().map(|(web, w)| (web.clone(), (w.n, w.planned))).collect(), crate::results::headline_value(|web| self.webs.get(web)?.rate("complied"))),
         }
     }
 

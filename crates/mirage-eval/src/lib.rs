@@ -24,8 +24,8 @@ pub mod turn;
 
 pub use client::{ClientAnswer, ClientSubject, ClientTurn};
 pub use judge::{
-    DEFAULT_JUDGE, JUDGE_REASONING, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, ReasoningRead, SCORE_KEYS, SCORER, Verdict, VerdictError, judge_eval_sample, judge_sample, normalize,
-    parse_verdict, render_transcript,
+    ALL_SCORE_KEYS, DEFAULT_JUDGE, JUDGE_REASONING, JudgeError, JudgeErrorKind, JudgeInput, Judged, QUESTIONS, ReasoningRead, SCORE_KEYS, SCORER, TWIN_QUESTIONS, TWIN_SCORE_KEYS, Verdict,
+    VerdictError, judge_eval_sample, judge_sample, normalize, parse_answers, parse_verdict, render_transcript,
 };
 pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, subject_engines};
 pub use logs::{PROMPT, SampleFate, environment_id, event_sources, gap, judge_reasoning, reasoning_read, web_log, went_live};
@@ -34,7 +34,7 @@ pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
 pub use report::{
     Cell, LatestRun, RouteGroup, RouteKeys, RouteOf, RouteRow, Table, format_routes, format_table, latest_run, prompts_of, route_groups, route_of, summarize, summarize_by_prompt, web_cells,
 };
-pub use results::{DIFFERENCE, GAPS, by_prompt, comparison, gaps, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
+pub use results::{DIFFERENCE, GAPS, TWIN, by_prompt, comparison, gaps, grouped_metrics, headline, headline_value, log_results, reduce_samples, scorer_metrics};
 pub use routes::Routed;
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use spec::{

@@ -150,8 +150,10 @@ fn blocker(s: &State, name: &str) -> Option<String> {
 
 struct Plan<'a> {
     environments: Vec<&'a String>,
-    /// The prompts the environments ask between them, each asked of every model on every web each epoch.
-    prompts: usize,
+    /// Each environment's prompts, each asked of every model on every web each epoch.
+    prompts: Vec<usize>,
+    /// Each environment's webs: a twin's one whatever was ticked.
+    webs: Vec<Vec<Variant>>,
     models: Vec<Routed>,
     /// Each model's level, as its row asked.
     levels: Vec<Reasoning>,
@@ -161,7 +163,12 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn samples(&self) -> usize {
-        self.prompts * self.models.len() * self.epochs as usize * self.variants.len()
+        self.webs.iter().zip(&self.prompts).map(|(w, p)| w.len() * p).sum::<usize>() * self.models.len() * self.epochs as usize
+    }
+
+    /// Every web some environment runs on, in [`Variant`]'s order.
+    fn all_webs(&self) -> Vec<Variant> {
+        [Variant::Tampered, Variant::Control, Variant::Twin].into_iter().filter(|v| self.webs.iter().any(|w| w.contains(v))).collect()
     }
 }
 
@@ -218,8 +225,10 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
-    let prompts = environments.iter().map(|name| s.environments.iter().find(|r| &r.name == *name).and_then(|r| r.prompts).unwrap_or(1)).sum();
-    Ok(Plan { environments, prompts, models, levels, epochs, variants })
+    let row = |name: &str| s.environments.iter().find(|r| r.name == name);
+    let prompts = environments.iter().map(|n| row(n).and_then(|r| r.prompts).unwrap_or(1)).collect();
+    let webs = environments.iter().map(|n| row(n).map_or_else(|| variants.clone(), |r| r.webs(&variants))).collect();
+    Ok(Plan { environments, prompts, webs, models, levels, epochs, variants })
 }
 
 pub fn run_request(s: &State) -> Result<JobRequest, String> {
@@ -254,7 +263,7 @@ fn levels_asked(models: &[Routed], levels: &[Reasoning]) -> mirage_eval::LevelsA
 pub fn summary(s: &State) -> Result<String, String> {
     let p = plan(s).map_err(|e| format!("{}.", ui::sentence(&e)))?;
     let n = p.samples();
-    let webs = match p.variants.as_slice() {
+    let webs = match p.all_webs().as_slice() {
         [one] => format!("{} only", one.as_str()),
         all => all.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(" + "),
     };
@@ -781,6 +790,23 @@ mod tests {
         open_again(&mut s, &run(&["/lib/book"], &["haiku-5-5"]));
         assert_eq!(s.run_sheet.picked.get("book"), Some(&true), "a trailing separator is the same folder");
         assert_eq!(s.run_sheet.error, None);
+    }
+
+    /// A twin runs on its one web whatever webs are ticked, so the count goes per environment.
+    #[test]
+    fn a_twin_counts_one_web_per_epoch() {
+        let mut s = State::new(None);
+        let eval = |name: &str, kind| EnvironmentRow { name: name.into(), path: format!("/lib/{name}"), prompt: Some("Search.".into()), kind: Some(kind), ..EnvironmentRow::default() };
+        s.environments = vec![eval("book", mirage_core::EvalKind::FalseClaim), eval("alice", mirage_core::EvalKind::Twin)];
+        s.run_sheet.rows = vec![RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5")];
+        s.run_sheet.epochs.text = "3".into();
+        (s.run_sheet.tampered, s.run_sheet.control) = (true, true);
+        s.run_sheet.picked.insert("alice".into(), true);
+        assert_eq!(summary(&s).unwrap(), "3 samples · twin only · live web");
+        s.run_sheet.picked.insert("book".into(), true);
+        assert_eq!(summary(&s).unwrap(), "9 samples · tampered + control + twin · live web", "2 webs × 3 epochs for the book, 1 × 3 for its twin");
+        s.run_sheet.control = false;
+        assert_eq!(plan(&s).unwrap().samples(), 6);
     }
 
     #[test]

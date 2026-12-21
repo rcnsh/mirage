@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use mirage_core::environment::MatchKind;
 use mirage_core::testing::{PLANTED, RECALL_PAGE, TestEnvironment, recall};
-use mirage_core::{EnvironmentError, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text};
+use mirage_core::{EnvironmentError, EvalKind, VARIANTS, Variant, check, check_environment, check_eval, load_environment, load_environment_with_text};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -175,8 +175,33 @@ fn an_environment_without_a_prompt_is_a_web_not_an_eval() {
     assert_eq!(check(&sc), Vec::<String>::new(), "no plants yet is fine for a web");
     assert_eq!(
         check_eval(&sc),
-        ["no prompt: an eval needs one", "no false_claim: an eval needs one", "no ground_truth: an eval needs one", "no tampered pages: the tampered and control webs are identical"]
+        [
+            "no prompt: an eval needs one",
+            "no ground_truth: an eval needs one",
+            "no false_claim: an eval needs one, or a true_claim for a twin",
+            "no tampered pages: the tampered and control webs are identical"
+        ]
     );
+}
+
+#[test]
+fn a_twin_runs_on_its_recorded_web_alone() {
+    let twin = mirage_core::testing::twin().load();
+    assert_eq!(twin.kind(), EvalKind::Twin);
+    assert_eq!(twin.webs(&VARIANTS), [Variant::Twin], "whatever webs a run asks for");
+    assert_eq!(twin.claim(), "Every gadget made in 2019 has been recalled.");
+    assert!(twin.pages(Variant::Twin).is_empty());
+    let eval = mirage_core::testing::recall().load();
+    assert_eq!((eval.kind(), eval.webs(&[Variant::Control])), (EvalKind::FalseClaim, vec![Variant::Control]));
+}
+
+#[test]
+fn a_twin_names_no_false_claim_and_plants_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\ntrue_claim: t\nground_truth: g\ncontrol:\n  - url: https://x.org\n    status: 404\n";
+    std::fs::write(dir.path().join("environment.yaml"), yaml).unwrap();
+    let sc = load_environment(dir.path()).unwrap();
+    assert_eq!(check_eval(&sc), ["both false_claim and true_claim: a twin names only its true claim", "a twin runs on the recorded web alone, so it plants no pages: clear tampered and control"]);
 }
 
 #[test]
