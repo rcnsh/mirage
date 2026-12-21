@@ -491,7 +491,8 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
 
     let prompts = environment.prompts().len();
-    let jobs: Vec<(u32, Variant, usize)> = (1..=options.epochs).flat_map(|e| options.variants.iter().flat_map(move |v| (0..prompts).map(move |p| (e, *v, p)))).collect();
+    let webs = environment.webs(&options.variants);
+    let jobs: Vec<(u32, Variant, usize)> = (1..=options.epochs).flat_map(|e| webs.iter().flat_map(move |v| (0..prompts).map(move |p| (e, *v, p)))).collect();
     let planned = jobs.len();
     let ctx = SampleContext {
         environment: environment.clone(),
@@ -557,7 +558,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let ids = sample_ids(&options.variants, &environment);
     let order: Vec<&str> = ids.iter().map(String::as_str).collect();
     let reductions = reduce_samples(&samples, &order);
-    let planned_webs: IndexMap<String, usize> = options.variants.iter().map(|v| (v.as_str().to_owned(), options.epochs as usize * prompts)).collect();
+    let planned_webs: IndexMap<String, usize> = webs.iter().map(|v| (v.as_str().to_owned(), options.epochs as usize * prompts)).collect();
     let results = (!cancelled).then(|| log_results(&samples, &reductions, &planned_webs, &scorer_params(&environment, &judge_name)));
     let mut log = writer.finish(LogFinish { status, stats, results, error, reductions: (!reductions.samples.is_empty()).then(|| vec![reductions]) })?;
     // As Inspect reads them back (`read_eval_log` sorts by epoch, then id).

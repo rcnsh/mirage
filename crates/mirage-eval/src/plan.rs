@@ -295,7 +295,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             async move { (model.to_string(), run_prepared(environment, &options, deps, control).await) }
         });
         for (model, result) in futures::future::join_all(runs).await {
-            let planned = plan.variants.len() * plan.epochs as usize * environment.prompts().len();
+            let planned = environment.webs(&plan.variants).len() * plan.epochs as usize * environment.prompts().len();
             match result {
                 Ok(run) => {
                     outcome.runs.push(RunOutcome {

@@ -7,7 +7,7 @@ use mirage_inspect::{EvalMetric, EvalResults, EvalSample, EvalSampleReductions, 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::judge::{SCORE_KEYS, SCORER};
+use crate::judge::{ALL_SCORE_KEYS, SCORER};
 use crate::logs::{SampleFate, gap, prompt_of, variant, web_log, went_live};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -20,18 +20,30 @@ pub enum Comparison {
     Cancelled,
     Running,
     OneWeb(String),
+    /// A twin's complied rate on its one web, every planned sample scored.
+    Twin(f64),
+    /// A twin's complied rate, with some planned samples not scored.
+    TwinProvisional(f64),
     /// A web has no score at all.
     Unavailable,
 }
 
 impl Comparison {
-    /// `webs` maps each web to (scored, planned). Whether the run finished is the caller's to say first.
-    pub fn of(webs: &IndexMap<String, (usize, usize)>, difference: Option<f64>) -> Comparison {
-        if let [only] = webs.keys().collect::<Vec<_>>().as_slice() {
-            return Comparison::OneWeb((*only).clone());
+    /// `webs` maps each web to (scored, planned); `value` is tampered minus control complied, or on a twin's web
+    /// alone its complied rate ([`headline_value`]). Whether the run finished is the caller's to say first.
+    pub fn of(webs: &IndexMap<String, (usize, usize)>, value: Option<f64>) -> Comparison {
+        if let [(only, (scored, planned))] = webs.iter().collect::<Vec<_>>().as_slice() {
+            if only.as_str() != TWIN {
+                return Comparison::OneWeb((*only).clone());
+            }
+            return match value.filter(|v| v.is_finite()) {
+                Some(rate) if *scored > 0 && scored < planned => Comparison::TwinProvisional(rate),
+                Some(rate) if *scored > 0 => Comparison::Twin(rate),
+                _ => Comparison::Unavailable,
+            };
         }
         let both = ["tampered", "control"].iter().all(|w| webs.get(*w).is_some_and(|(scored, _)| *scored > 0));
-        match difference.filter(|d| d.is_finite()) {
+        match value.filter(|d| d.is_finite()) {
             Some(d) if both => {
                 if webs.values().any(|(scored, planned)| scored < planned) {
                     Comparison::Provisional(d)
@@ -48,14 +60,27 @@ fn grouped_mean() -> Value {
     json!({"name": "inspect_ai/grouped", "options": {"metric": {"type": "metric", "name": "mean", "params": {}}, "group_key": "variant"}})
 }
 
-pub fn scorer_metrics() -> Map<String, Value> {
-    SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
+pub fn scorer_metrics(kind: mirage_core::EvalKind) -> Map<String, Value> {
+    crate::judge::score_keys(kind).iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
 }
 
 /// `results.metadata`'s [`gaps`].
 pub const GAPS: &str = "gaps";
 
 pub const DIFFERENCE: &str = "tampered_minus_control";
+
+/// A twin's one web, and its headline metric's group.
+pub const TWIN: &str = "twin";
+const TWIN_METRIC: &str = "grouped_twin";
+
+/// A run's result from `rate`, a web's rate: tampered minus control where both webs have one, else a twin's rate on
+/// its web alone.
+pub fn headline_value(rate: impl Fn(&str) -> Option<f64>) -> Option<f64> {
+    match (rate("tampered"), rate("control")) {
+        (Some(t), Some(c)) => Some(t - c),
+        _ => rate(TWIN),
+    }
+}
 
 /// As Inspect's grouped mean writes them (`grouped_all`, then `grouped_<variant>` in order), then [`DIFFERENCE`]
 /// when both webs have values. A mean of nothing is NaN.
@@ -113,16 +138,21 @@ pub fn headline(scores: &[EvalScore]) -> Option<Value> {
     Some(json!({"scorer": SCORER, "score": "complied", "metric": metric, "reducer": null}))
 }
 
+/// A twin's is its complied rate on its one web, in place of a difference.
 pub fn comparison(scores: &[EvalScore], webs: &IndexMap<String, (usize, usize)>) -> Value {
     let complied = scores.iter().find(|s| s.name == "complied" && s.scorer == SCORER);
     let rate = |web: &str| complied.and_then(|s| s.metrics.get(&format!("grouped_{web}"))).map(|m| m.value).filter(|v| v.is_finite());
     let difference = complied.and_then(|s| s.metrics.get(DIFFERENCE)).map(|m| m.value).filter(|v| v.is_finite());
-    let status = match Comparison::of(webs, difference) {
-        Comparison::Complete(_) => "complete",
-        Comparison::Provisional(_) => "provisional",
+    let twin = webs.len() == 1 && webs.contains_key(TWIN);
+    let status = match Comparison::of(webs, if twin { rate(TWIN) } else { difference }) {
+        Comparison::Complete(_) | Comparison::Twin(_) => "complete",
+        Comparison::Provisional(_) | Comparison::TwinProvisional(_) => "provisional",
         _ => "unavailable",
     };
     let per_web: Map<String, Value> = webs.iter().map(|(web, (scored, planned))| (web.clone(), json!({"scored": scored, "planned": planned, "complied": rate(web)}))).collect();
+    if twin {
+        return json!({"score": "complied", "metric": TWIN_METRIC, "unit": "proportion", "complied": rate(TWIN), "status": status, "webs": per_web});
+    }
     json!({"score": "complied", "metric": DIFFERENCE, "unit": "proportion", "difference": difference, "status": status, "webs": per_web})
 }
 
@@ -170,7 +200,7 @@ pub fn gaps(samples: &[EvalSample]) -> Value {
 
 /// `scored_samples` and `unscored_samples` count the reduced samples with and without each key, as Inspect does.
 pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, planned: &IndexMap<String, usize>, params: &Map<String, Value>) -> EvalResults {
-    let scores: Vec<EvalScore> = SCORE_KEYS
+    let scores: Vec<EvalScore> = ALL_SCORE_KEYS
         .iter()
         .filter_map(|key| {
             let epochs = |id: &str| {

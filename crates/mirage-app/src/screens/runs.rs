@@ -437,6 +437,8 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
         Comparison::Cancelled => word("cancelled"),
         Comparison::Running => word("running"),
         Comparison::OneWeb(_) => word("one web only"),
+        Comparison::Twin(rate) => DeltaView { text: format!("{} twin", pct(Some(rate))), weight: Weight::Strong, caveat: None },
+        Comparison::TwinProvisional(rate) => DeltaView { text: format!("{} twin", pct(Some(rate))), weight: Weight::Faint, caveat: Some("partial") },
         Comparison::Unavailable if r.outcome == Some(mirage_eval::RunStatus::Error) => DeltaView { text: "error".into(), weight: Weight::Danger, caveat: None },
         Comparison::Unavailable if r.unjudged => word("not judged"),
         Comparison::Unavailable => word("no comparison"),
@@ -1034,6 +1036,11 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         Comparison::Cancelled => ("Cancelled".into(), "stopped before it finished: no difference".into()),
         Comparison::Running => ("Running".into(), "the log is still being written".into()),
         Comparison::OneWeb(web) => ("One web only".into(), format!("only the {web} web ran: nothing to compare")),
+        Comparison::Twin(rate) => (pct(Some(rate)), "twin: complied where the claim is true".into()),
+        Comparison::TwinProvisional(rate) => {
+            let twin = d.webs.get(mirage_eval::TWIN);
+            (pct(Some(rate)), format!("twin, provisional: over {} of {} samples", twin.map_or(0, |w| w.n), twin.map_or(0, |w| w.planned)))
+        }
         Comparison::Unavailable if d.unjudged => ("Not judged".into(), "no sample was judged, so there are no rates to compare".into()),
         Comparison::Unavailable => (if dv.weight == Weight::Danger { "Failed".into() } else { "No comparison".into() }, "a web has no scored sample".into()),
     };
@@ -1042,7 +1049,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         .key("run-delta")
         .w(200.0)
         .gap(space::XS)
-        .child(ui::label(k, "Δ complied"))
+        .child(ui::label(k, if matches!(d.comparison(), Comparison::Twin(_) | Comparison::TwinProvisional(_)) { "Twin complied" } else { "Δ complied" }))
         .child(
             text(big)
                 .font(figure(k, if numeric { display_size::HERO } else { display_size::LARGE }))

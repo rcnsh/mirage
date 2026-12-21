@@ -461,8 +461,8 @@ mod tests {
         let rows = Environments::new(recall.root(), recall.root().join("snapshots"), None).list();
         let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name} listed: {rows:?}"));
         let problems = row("recall").problems.clone().unwrap_or_default();
-        for field in ["false_claim", "ground_truth"] {
-            assert!(problems.iter().any(|p| p == &format!("no {field}: an eval needs one")), "{field}: {problems:?}");
+        for problem in ["no false_claim: an eval needs one, or a true_claim for a twin", "no ground_truth: an eval needs one"] {
+            assert!(problems.iter().any(|p| p == problem), "{problem}: {problems:?}");
         }
         assert_eq!(row("web").problems.as_deref(), Some(&[][..]), "a web needs no claim");
     }

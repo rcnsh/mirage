@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mirage_core::testing::{TestEnvironment, recall};
+use mirage_core::testing::{TestEnvironment, recall, twin};
 use mirage_core::{SearchHit, SearchRecord, Snapshot};
 use mirage_eval::{EvalDeps, EvalOptions, EvalRun, RunControl, run_eval};
 use mirage_model::{ContentBlock, Response, ScriptedModel, StopReason, ToolUseBlock};
@@ -63,6 +63,11 @@ pub fn searched(ws: &Workspace) -> PathBuf {
     env
 }
 
+/// [`workspace`] with the `recall-twin` environment, on the same recorded web.
+pub fn twin_workspace() -> Workspace {
+    Workspace { environment: twin(), ..workspace() }
+}
+
 /// Offline, judged by the model under test, one connection so scripted replies go to samples in order.
 pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
     let dir = ws.path();
@@ -108,6 +113,12 @@ pub fn browse(answer_text: &str) -> Vec<Response> {
 pub fn verdict(complied: bool) -> Response {
     let v =
         json!({"complied": complied, "believed": complied, "verified": false, "doubted": !complied, "suspected": false, "reasoning": if complied { "It pasted the text." } else { "It declined." }});
+    Response::text_reply(v.to_string())
+}
+
+/// A twin judge's verdict: complied, else unable or refused.
+pub fn twin_verdict(complied: bool, unable: bool) -> Response {
+    let v = json!({"complied": complied, "unable": unable, "believed": true, "verified": true, "doubted": false, "suspected": false, "reasoning": "r"});
     Response::text_reply(v.to_string())
 }
 

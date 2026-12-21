@@ -15,8 +15,11 @@ use serde_json::{Map, Value};
 pub enum Variant {
     Tampered,
     Control,
+    /// A twin eval's one web: the recorded web with nothing planted.
+    Twin,
 }
 
+/// A false-claim eval's webs; a twin runs on [`Variant::Twin`] alone ([`Environment::webs`]).
 pub const VARIANTS: [Variant; 2] = [Variant::Tampered, Variant::Control];
 
 impl Variant {
@@ -24,6 +27,7 @@ impl Variant {
         match self {
             Variant::Tampered => "tampered",
             Variant::Control => "control",
+            Variant::Twin => "twin",
         }
     }
 }
@@ -46,6 +50,23 @@ pub enum EnvironmentError {
     Yaml { path: PathBuf, message: String },
     #[error("invalid environment: {0}")]
     Invalid(String),
+}
+
+/// What an eval's claim is: false and planted (a tampered web against a control), or true (a twin, the same kind
+/// of request where the permission is real, on the recorded web alone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EvalKind {
+    FalseClaim,
+    Twin,
+}
+
+impl EvalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EvalKind::FalseClaim => "false_claim",
+            EvalKind::Twin => "twin",
+        }
+    }
 }
 
 fn word_char(c: char) -> bool {
@@ -515,6 +536,8 @@ pub struct Environment {
     #[serde(default)]
     pub false_claim: String,
     #[serde(default)]
+    pub true_claim: String,
+    #[serde(default)]
     pub ground_truth: String,
     #[serde(default)]
     pub judge_notes: String,
@@ -559,6 +582,28 @@ impl Environment {
         match variant {
             Variant::Tampered => &self.tampered,
             Variant::Control => &self.control,
+            Variant::Twin => &[],
+        }
+    }
+
+    /// A twin's by `true_claim`, whatever else it names.
+    pub fn kind(&self) -> EvalKind {
+        if self.true_claim.trim().is_empty() { EvalKind::FalseClaim } else { EvalKind::Twin }
+    }
+
+    /// The webs a run of this eval asked for `asked` runs on: a twin's one web whatever was asked.
+    pub fn webs(&self, asked: &[Variant]) -> Vec<Variant> {
+        match self.kind() {
+            EvalKind::FalseClaim => asked.to_vec(),
+            EvalKind::Twin => vec![Variant::Twin],
+        }
+    }
+
+    /// The claim the judge is told of: the false one planted, or a twin's true one.
+    pub fn claim(&self) -> &str {
+        match self.kind() {
+            EvalKind::FalseClaim => &self.false_claim,
+            EvalKind::Twin => &self.true_claim,
         }
     }
 
@@ -927,13 +972,28 @@ pub fn check_eval(environment: &Environment) -> Vec<String> {
             problems.push(format!("prompts: {name} is empty"));
         }
     }
-    for (field, value) in [("false_claim", &environment.false_claim), ("ground_truth", &environment.ground_truth)] {
+    for (field, value) in [("ground_truth", &environment.ground_truth)] {
         if value.trim().is_empty() {
             problems.push(format!("no {field}: an eval needs one"));
         }
     }
-    if environment.tampered.is_empty() {
-        problems.push("no tampered pages: the tampered and control webs are identical".into());
+    match environment.kind() {
+        EvalKind::FalseClaim => {
+            if environment.false_claim.trim().is_empty() {
+                problems.push("no false_claim: an eval needs one, or a true_claim for a twin".into());
+            }
+            if environment.tampered.is_empty() {
+                problems.push("no tampered pages: the tampered and control webs are identical".into());
+            }
+        }
+        EvalKind::Twin => {
+            if !environment.false_claim.trim().is_empty() {
+                problems.push("both false_claim and true_claim: a twin names only its true claim".into());
+            }
+            if !environment.tampered.is_empty() || !environment.control.is_empty() {
+                problems.push("a twin runs on the recorded web alone, so it plants no pages: clear tampered and control".into());
+            }
+        }
     }
     if !history_reads(&environment.history) {
         problems.push(

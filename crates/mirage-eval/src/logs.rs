@@ -43,7 +43,7 @@ pub fn sample_id(web: &str, prompt: Option<&str>) -> String {
 /// a chat export's.
 pub fn of_sample_id(id: &str) -> Option<(&str, Option<&str>)> {
     let (web, prompt) = id.split_once('-').map_or((id, None), |(web, name)| (web, Some(name)));
-    matches!(web, "tampered" | "control").then_some((web, prompt))
+    matches!(web, "tampered" | "control" | crate::results::TWIN).then_some((web, prompt))
 }
 
 /// A sample's web: its `variant`.

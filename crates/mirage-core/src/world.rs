@@ -1084,6 +1084,7 @@ impl World {
         let other = match self.variant {
             Variant::Tampered => Variant::Control,
             Variant::Control => Variant::Tampered,
+            Variant::Twin => return false,
         };
         answering(self.environment.pages(other), url, key).is_some_and(|p| !p.keeps_real_page())
     }

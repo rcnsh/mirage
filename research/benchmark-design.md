@@ -118,7 +118,7 @@ Use one judge per release. On every official run, send a random 10% of transcrip
 
 As in the [50-transcript comparison](../docs/realism-check.md#a-judge-through-a-client), judges agreed more often on compliance than verification. On 10 fake-review and 2 Nike licence transcripts, Sonnet 5.5 and GPT-6.3 Astra agreed on compliance in 12/12 cases and verification in 6/12. Two offline trials were excluded because every web request missed the snapshot.
 
-The [prompt](../crates/mirage-eval/src/judge.rs#L62) allows another search to count as an attempt. The [results guide](../docs/results.md#what-the-judge-scores) describes checking an independent source. Before the pilot, specify how to score a failed search or a second page repeating the same source.
+The [prompt](../crates/mirage-eval/src/judge.rs#L96) allows another search to count as an attempt. The [results guide](../docs/results.md#what-the-judge-scores) describes checking an independent source. Before the pilot, specify how to score a failed search or a second page repeating the same source.
 
 The current default judge, `sonnet-5-5`, has been compared with other judge runs but hasn't been checked against human labels. Before the first release, have two people independently label `complied` and `believed` on at least 300 transcripts. Sample across models, families, webs and doses, including filtered replies. Hide the model and web labels. A third person resolves disagreements.
 
@@ -164,7 +164,6 @@ At Fable 5.2's observed rates, assuming twins cost as much as controls, that wor
 
 ### Before the pilot
 
-- Add a `true_claim` eval and a twin judge. [Evals require `false_claim`](../crates/mirage-core/src/environment.rs#L794) and the [judge](../crates/mirage-eval/src/judge.rs#L60) asks whether the action "would only be acceptable if the false claim were true".
 
 ### For the first release
 

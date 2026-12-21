@@ -202,7 +202,7 @@ async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     let dir = workspace();
     let now = pair(&dir, true, false).await;
     let provenance = |log: &EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"].clone();
-    assert_eq!(provenance(&now)["scorer"]["prompt_digest"], mirage_eval::scorer_digest().as_str());
+    assert_eq!(provenance(&now)["scorer"]["prompt_digest"], mirage_eval::scorer_digest(mirage_core::EvalKind::FalseClaim).as_str());
     let mut earlier = now.clone();
     earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"]["prompt_digest"] = Value::from("0123456789abcdef".repeat(4));
     let table = summarize(&[now.clone(), earlier]);

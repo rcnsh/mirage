@@ -36,6 +36,7 @@ impl DiskAction {
             DiskAction::Record => "Record",
             DiskAction::Browse(Variant::Tampered) => "Open tampered",
             DiskAction::Browse(Variant::Control) => "Open control",
+            DiskAction::Browse(Variant::Twin) => "Open twin",
         }
     }
 }
