@@ -233,7 +233,7 @@ fn provenance(chat: &Chat, judge: Option<Judge<'_>>, samples: &[EvalSample], set
     if !chat.client_prompt.is_kept() {
         out.insert("client_prompt".into(), Value::from(chat.client_prompt.as_str()));
     }
-    out.extend(mirage_eval::tools_provenance(chat.profile));
+    out.extend(mirage_eval::tools_provenance(chat.profile, &chat.model, chat.route.as_ref().and_then(crate::tree::ChatRoute::speaking)));
     if let Some(route) = &chat.route {
         out.insert(mirage_eval::ROUTE.into(), route.provenance());
     }

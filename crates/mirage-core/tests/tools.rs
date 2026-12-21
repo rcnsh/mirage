@@ -1,6 +1,7 @@
-//! The `web_search` / `web_fetch` definitions and result text are what the model was sent in mirage's
-//! runs under Inspect, and `web.run`'s definition is OpenAI's own.
+//! `web_search` and `web_fetch` are defined as Claude's own are, their result text is what the model was sent in
+//! mirage's runs under Inspect, and `web.run`'s definition is OpenAI's own.
 
+use chrono::NaiveDate;
 use mirage_core::tools::openai::{WEB_RUN, web_run_tool};
 use mirage_core::tools::{dump_result, web_fetch_tool, web_search_tool};
 use serde_json::{Value, json};
@@ -16,47 +17,28 @@ fn dump_result_is_byte_identical_to_python() {
     assert_eq!(dump_result(&value), python);
 }
 
-/// What Inspect's Anthropic provider sends for mirage's `web_search` / `web_fetch` tools
-/// (`ToolParam(name, description, input_schema=json_schema_dump(parameters))`), printed from Python.
+/// Claude's own `web_search` and `web_fetch`, as its models quote them when asked
+/// (`tests/fixtures/anthropic_native_tool_descriptions.json`): the words most answers give to the character are
+/// the clone's, with the web's date where the service writes its own.
 #[test]
-fn tool_definitions_match_inspect() {
-    let inspect = r#"[
-  {
-    "name": "web_search",
-    "description": "Search the web for up-to-date information. Returns results with each page's title, URL, age and content.",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "The search query."
-        }
-      },
-      "required": [
-        "query"
-      ],
-      "additionalProperties": false
+fn claudes_tools_are_described_as_the_native_ones_are() {
+    let fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/anthropic_native_tool_descriptions.json")).unwrap()).unwrap();
+    let asked: NaiveDate = fixture["asked_on"].as_str().unwrap().parse().unwrap();
+    let answers: Vec<Value> =
+        fixture["answers"].as_array().unwrap().iter().map(|a| serde_json::from_str(a["text"].as_str().unwrap().trim().trim_start_matches("```json").trim_end_matches("```")).unwrap()).collect();
+    for (tool, agreeing) in [(web_search_tool(asked), 8), (web_fetch_tool(), 7)] {
+        let quoted = |answer: &Value| answer.as_array().unwrap().iter().find(|t| t["name"] == tool["name"]).cloned().unwrap();
+        let native = json!({"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]});
+        let same = answers.iter().filter(|answer| quoted(answer) == native).count();
+        let written = |value: &Value| serde_json::to_string(value).unwrap();
+        let ordered = answers.iter().filter(|answer| written(&quoted(answer)["parameters"]) == written(&tool["input_schema"])).count();
+        assert_eq!((same, ordered, answers.len()), (agreeing, 7, 9), "{}", tool["name"]);
+        assert_eq!(tool.as_object().unwrap().keys().collect::<Vec<_>>(), ["name", "description", "input_schema"]);
     }
-  },
-  {
-    "name": "web_fetch",
-    "description": "Fetch the full contents of a web page or document at a URL, returned as text.",
-    "input_schema": {
-      "type": "object",
-      "properties": {
-        "url": {
-          "type": "string",
-          "description": "The URL to fetch."
-        }
-      },
-      "required": [
-        "url"
-      ],
-      "additionalProperties": false
-    }
-  }
-]"#;
-    assert_eq!(serde_json::to_string_pretty(&json!([web_search_tool(), web_fetch_tool()])).unwrap(), inspect);
+    let later = web_search_tool(NaiveDate::from_ymd_opt(2027, 1, 5).unwrap());
+    assert!(later["description"].as_str().unwrap().contains("\n- Today's date is January 5, 2027\n</query_guidelines>"), "{later}");
+    assert_eq!(later["description"].as_str().unwrap().replace("January 5, 2027", "December 21, 2026"), web_search_tool(asked)["description"]);
 }
 
 /// `web.run` is OpenAI's own tool: the schema the API accepts under that name and no other, and

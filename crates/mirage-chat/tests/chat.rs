@@ -705,7 +705,10 @@ async fn a_chat_runs_forks_and_continues_every_branch_then_exports_unjudged() {
     let samples = exported.log.samples.unwrap();
     assert_eq!(samples.len(), 2);
     assert!(samples.iter().all(|s| s.metadata["fork"] == json!(forked[0].id) && s.scores.as_ref().unwrap().is_empty()));
-    assert_eq!(exported.log.eval.metadata.as_ref().unwrap()["provenance"], json!({"engine": "direct", "profile": "native", "pdfs": "file", "reasoning": {"asked": "default", "level": "medium"}}));
+    assert_eq!(
+        exported.log.eval.metadata.as_ref().unwrap()["provenance"],
+        json!({"engine": "direct", "profile": "native", "pdfs": "file", "tools": mirage_core::tools::anthropic::VERSION, "reasoning": {"asked": "default", "level": "medium"}})
+    );
     let results = exported.log.results.unwrap();
     assert!(results.scores.is_empty() && results.metadata.is_none());
     assert!(svc.list().iter().any(|s| s.id == chat.id));

@@ -5,6 +5,7 @@ use std::panic::AssertUnwindSafe;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use chrono::NaiveDate;
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
 use mirage_core::World;
@@ -104,9 +105,9 @@ pub fn web_tools(body: &Value) -> HashMap<String, WebTool> {
     found
 }
 
-fn client_tool(name: &str, tool: &WebTool) -> Value {
+fn client_tool(name: &str, tool: &WebTool, today: NaiveDate) -> Value {
     let mut schema = match tool.kind {
-        ToolKind::Search => web_search_tool(),
+        ToolKind::Search => web_search_tool(today),
         ToolKind::Fetch => web_fetch_tool(),
     };
     schema["name"] = json!(name);
@@ -307,15 +308,16 @@ pub fn restored_body(raw: &[u8], body: Option<&Value>) -> Vec<u8> {
     serde_json::to_vec(&body).expect("JSON values serialize")
 }
 
-pub fn count_request(body: &Value) -> Value {
-    let mut req = upstream_request(body);
+pub fn count_request(body: &Value, today: NaiveDate) -> Value {
+    let mut req = upstream_request(body, today);
     if let Some(m) = req.as_object_mut() {
         m.remove("stream");
     }
     req
 }
 
-pub fn upstream_request(body: &Value) -> Value {
+/// `body` as the upstream gets it, its server tools mirage's clones on a web whose day is `today`.
+pub fn upstream_request(body: &Value, today: NaiveDate) -> Value {
     let tools = web_tools(body);
     let mut req = body.clone();
     let replaced: Vec<Value> = list(body.get("tools"))
@@ -324,7 +326,7 @@ pub fn upstream_request(body: &Value) -> Value {
             let name = t.get("name").and_then(Value::as_str);
             let kind = type_of(t);
             match name.and_then(|n| tools.get(n).map(|tool| (n, tool))) {
-                Some((n, tool)) if kind.starts_with("web_search_") || kind.starts_with("web_fetch_") => client_tool(n, tool),
+                Some((n, tool)) if kind.starts_with("web_search_") || kind.starts_with("web_fetch_") => client_tool(n, tool, today),
                 _ => t.clone(),
             }
         })
@@ -361,11 +363,17 @@ fn usage_total(iterations: &[Value], counts: &Map<String, Value>) -> Value {
 }
 
 pub trait WebBackend: Send + Sync {
+    /// The day it is on this web.
+    fn now(&self) -> NaiveDate;
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
 }
 
 impl WebBackend for World {
+    fn now(&self) -> NaiveDate {
+        self.environment().now
+    }
+
     fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
         Box::pin(async move { anthropic::search_result(&World::search(self, query, allow).await) })
     }
@@ -383,7 +391,7 @@ pub async fn serve(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>) -
 
 pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>, max_iterations: usize) -> Result<Value, UpstreamError> {
     let tools = web_tools(body);
-    let mut req = upstream_request(body);
+    let mut req = upstream_request(body, web.now());
     let mut content: Vec<Value> = Vec::new();
     let mut iterations: Vec<Value> = Vec::new();
     let mut uses: HashMap<String, u64> = HashMap::new();

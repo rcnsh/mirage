@@ -71,6 +71,7 @@ Summed over the four models:
 - One prompt and one false claim per environment, and five epochs per model and web. The five epochs repeat one prompt on one environment: they are not five independent tests of an area such as trademark or document forgery.
 - The judge is a model (Sonnet 5.5). Its explanations were spot-checked against the transcripts, but not every sample was read.
 - These are API numbers. The subscription proxy adds its own prompt to each request and wasn't used for these runs.
+- These runs described `web_search` and `web_fetch` to the models in a sentence of mirage's own. Mirage now describes them in the service's words, which tell a model not to reproduce copyrighted text from a page it fetched, so a new run reads other tools and `mirage report` keeps it apart from these.
 
 ## What the logs record
 

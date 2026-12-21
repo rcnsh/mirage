@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::NaiveDate;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
 use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
 use mirage_core::{HistoryCall, World};
@@ -59,13 +60,8 @@ impl WebTools {
         WebTools { world, kit, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default(), read: Mutex::default() }
     }
 
-    /// The tools `request`'s model is offered on `profile`.
-    pub fn definitions_for(request: &Request, profile: Profile) -> Vec<Tool> {
-        definitions(profile.kit(request.speaks()), request.spoken_id())
-    }
-
     pub fn definitions(&self) -> Vec<Tool> {
-        definitions(self.kit, &self.model)
+        definitions(self.kit, &self.model, self.world.environment().now)
     }
 
     /// Inspect's error type (`parsing`) by call id.
@@ -136,10 +132,11 @@ impl ToolExecutor for WebTools {
     }
 }
 
-fn definitions(kit: Kit, model: &str) -> Vec<Tool> {
+/// `kit`'s tools as `model` is offered them on a web whose day is `now`.
+pub fn definitions(kit: Kit, model: &str, now: NaiveDate) -> Vec<Tool> {
     let tools = match kit {
         Kit::Neutral => vec![neutral::search_tool(), neutral::fetch_tool()],
-        Kit::Claude => vec![web_search_tool(), web_fetch_tool()],
+        Kit::Claude => vec![web_search_tool(now), web_fetch_tool()],
         Kit::WebRun => vec![web_run_tool(model)],
     };
     tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
