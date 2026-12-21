@@ -14,6 +14,7 @@ use mirage_inspect::ModelUsage;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+use crate::client::{Client, Launch};
 use crate::engines::TurnContext;
 
 const STDERR_KEEP: usize = 4000;
@@ -96,6 +97,10 @@ impl Setup {
         self.env.clone().unwrap_or_else(|| std::env::vars().collect())
     }
 
+    pub fn launch(&self, client: Client) -> Result<Launch, String> {
+        client.launch_in(self.workdir.clone(), &self.base_env())
+    }
+
     /// On Windows the program is `name.exe` or npm's `name.cmd`, so the client is run by the path found.
     pub fn program_in(&self, base: &HashMap<String, String>) -> Option<PathBuf> {
         mirage_core::os::which(&self.program, mirage_core::os::path_in(base))
@@ -112,9 +117,7 @@ impl Setup {
     pub fn lend(&self, ctx: &TurnContext, session: &str) -> Result<Lease, String> {
         let mut browser = crate::engines::browser_of(&ctx.meta);
         browser.continue_from(mirage_eval::turn::web_run_calls(&ctx.history));
-        let lease = self.gateway.lend_from(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id), browser).map_err(|e| e.0)?;
-        std::fs::create_dir_all(&self.workdir).map_err(|e| format!("can't make {}: {e}", self.workdir.display()))?;
-        Ok(lease)
+        self.gateway.lend_from(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id), browser).map_err(|e| e.0)
     }
 }
 
@@ -148,6 +151,7 @@ impl Exit {
 
 pub(crate) async fn run(client: Run<'_>, mut event: impl FnMut(&Map<String, Value>)) -> Result<Exit, String> {
     let name = client.name;
+    std::fs::create_dir_all(client.workdir).map_err(|e| format!("can't make {}: {e}", client.workdir.display()))?;
     let mut command = mirage_core::os::command(client.program);
     command.args(client.args).current_dir(client.workdir).env_clear().envs(client.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // The program is often a launcher that runs the real client as its child, so the turn holds

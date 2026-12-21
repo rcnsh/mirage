@@ -714,6 +714,18 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     assert_eq!(sign_in(&nowhere).await, Err("no `claude` on PATH".to_owned()));
 }
 
+#[test]
+fn claude_code_starts_from_the_environment_given_in_its_own_folder_and_is_fit_to_run() {
+    let dir = tempfile::tempdir().unwrap();
+    // Where Codex's home couldn't be made: Claude Code is never held to it.
+    std::fs::write(dir.path().join(mirage_chat::codex::HOME), "").unwrap();
+    let env = HashMap::from([("CLAUDE_CONFIG_DIR".to_owned(), "/somewhere".to_owned())]);
+    let launch = Client::ClaudeCode.launch(dir.path(), &env).unwrap().fit().unwrap();
+    assert_eq!((launch.workdir, launch.env), (dir.path().join("claude-code"), env.clone()));
+    assert_eq!(Client::ClaudeCode.usable(dir.path(), &env, Ok(SignIn::In { with: None })), Ok(SignIn::In { with: None }));
+    assert!(Client::Codex.launch(dir.path(), &env).is_err_and(|e| e.starts_with("mirage couldn't make Codex's home, ")));
+}
+
 #[tokio::test]
 async fn a_run_through_claude_code_is_one_new_session_per_sample() {
     use mirage_chat::EngineSubject;

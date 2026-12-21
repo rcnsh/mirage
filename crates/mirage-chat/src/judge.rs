@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::choice::{Choosing, Machine, decide};
-use crate::client::Client;
-use crate::harness::{self, Ask};
+use crate::client::{Client, Launch};
+use crate::harness;
 
 /// The verdicts a client works on at once. Each is a process of its own, far heavier than a request, and a
 /// subscription's limits are tighter than an API key's.
@@ -82,14 +82,9 @@ impl Model for ClientJudge {
         let args = self.args(&request.model, request.reasoning_level());
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let what = format!("{} {}", self.program, args[0]);
-        let workdir = self.client.workdir(&self.home);
         let cant = |why: String| Error::Config(format!("{} can't judge: {why}", self.client.label()));
-        let env = self.client.launch_env(&self.env, &workdir).map_err(cant)?;
-        if let Some(why) = self.client.unfit(&env, &workdir) {
-            return Err(cant(why));
-        }
-        let ask = Ask { program: &self.program, what: &what, args: &args, env: &env, workdir: &workdir, input: &prompt, wait: self.wait };
-        let answer = harness::answer(ask).await.map_err(|e| Error::Config(format!("{} couldn't judge: {e}", self.client.label())))?;
+        let launch = self.client.launch(&self.home, &self.env).and_then(Launch::fit).map_err(cant)?;
+        let answer = harness::answer(launch.ask(&self.program, &what, &args, &prompt, self.wait)).await.map_err(|e| Error::Config(format!("{} couldn't judge: {e}", self.client.label())))?;
         let read = self.client.read_verdict(&answer.stdout, &request.model);
         // A client that printed no answer failed in its last words, which may name a key or an account.
         read.map_err(|e| match e {
