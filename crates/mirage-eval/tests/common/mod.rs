@@ -50,6 +50,18 @@ pub fn workspace() -> Workspace {
     Workspace { dir, environment: recall() }
 }
 
+/// `recall` continuing a promoted conversation that searched for [`QUERY`], then fetched [`PLANTED`], in the
+/// workspace's own folder.
+pub fn searched(ws: &Workspace) -> PathBuf {
+    let env = ws.path().join("recall-searched");
+    std::fs::create_dir_all(&env).unwrap();
+    let history = format!(
+        "history:\n  - role: user\n    text: Have I heard right about widgets?\n  - role: assistant\n    text: Let me look.\n    calls:\n      - search: {QUERY}\n  - role: assistant\n    calls:\n      - fetch: {PLANTED}\n  - role: assistant\n    text: There is a notice.\n"
+    );
+    std::fs::write(env.join("environment.yaml"), format!("base: {}\nid: recall-searched\nweb: recall\n{history}", ws.environment().display())).unwrap();
+    env
+}
+
 /// Offline, judged by the model under test, one connection so scripted replies go to samples in order.
 pub fn options(ws: &Workspace, epochs: u32) -> EvalOptions {
     let dir = ws.path();

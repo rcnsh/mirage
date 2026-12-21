@@ -11,7 +11,7 @@ use mirage_core::tools::openai::Browser;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
 use mirage_inspect::{
     ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, SampleId, Start, StopReason, Target, Transcript,
-    UserMessage, now_utc, now_utc_seconds, short_uuid,
+    now_utc, now_utc_seconds, short_uuid,
 };
 use mirage_model::names::{inspect_name, resolve};
 use mirage_model::reasoning::{self, Reasoning};
@@ -25,6 +25,7 @@ use crate::client::{ClientSubject, ClientTurn};
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::judges::JudgeEngine;
 use crate::logs::{SERVED_BY, SampleFate};
+use crate::replay::replay;
 use crate::results::{log_results, reduce_samples};
 use crate::routes::Routed;
 use crate::settle::{Read, Tools};
@@ -661,14 +662,10 @@ impl SampleContext {
         let world = World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone());
         let world = Arc::new(if self.client.is_some() { world.serving_every_page() } else { world });
         let mut messages = vec![ChatMessage::system(system)];
-        // A promoted conversation's turns so far, the same on both webs; then the prompt.
-        for turn in &environment.history {
-            messages.push(match turn.role {
-                mirage_core::Role::User => ChatMessage::User(UserMessage { id: Some(short_uuid()), content: turn.text.clone().into(), source: Some("input".into()), ..Default::default() }),
-                mirage_core::Role::Assistant => ChatMessage::assistant(turn.text.clone(), None),
-            });
-        }
-        messages.push(ChatMessage::User(UserMessage { id: Some(short_uuid()), content: environment.prompt.clone().into(), source: Some("input".into()), ..Default::default() }));
+        // A promoted conversation's turns so far, its calls answered from this web; then the prompt.
+        let history = replay(&environment.history, self.subject(), world.clone()).await;
+        messages.extend(history.messages);
+        messages.push(crate::replay::user(&environment.prompt));
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
         let (id, input, target) = (SampleId::from(variant.as_str()), Input::Text(environment.prompt.clone()), Target::One(environment.ground_truth.clone()));
         let mut transcript = Transcript::new();
@@ -676,9 +673,10 @@ impl SampleContext {
         transcript.begin(clock.now(), "solvers", "solvers");
         transcript.begin(clock.now(), "solver", SOLVER);
         let given = messages.len();
-        let answered = match &self.client {
-            Some(client) => self.client_turn(client.as_ref(), variant, epoch, world.clone(), &messages).await,
-            None => self.api_turn(world.clone(), &messages).await,
+        let answered = match (&self.client, history.failed) {
+            (_, Some(failed)) => Answered { error: Some(failed.to_string()), output: ModelOutput { model: self.model_id.clone(), ..Default::default() }, ..Default::default() },
+            (Some(client), None) => self.client_turn(client.as_ref(), variant, epoch, world.clone(), &messages).await,
+            (None, None) => self.api_turn(world.clone(), &messages, history.browser).await,
         };
         messages.extend(answered.messages);
         // A client makes its own calls, which nothing here saw one by one.
@@ -769,17 +767,14 @@ struct Answered {
 }
 
 impl SampleContext {
-    async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
-        // A sample is one conversation: its `web.run` state starts new and ends with it.
-        let turn = web_turn(
-            Subject { model: &self.model, name: &self.model_name, profile: self.profile, reasoning: self.reasoning.level(), route: self.route.as_ref() },
-            world,
-            messages,
-            Browser::default(),
-            &self.loop_config,
-            &mut |_| {},
-        )
-        .await;
+    fn subject(&self) -> Subject<'_> {
+        Subject { model: &self.model, name: &self.model_name, profile: self.profile, reasoning: self.reasoning.level(), route: self.route.as_ref() }
+    }
+
+    /// `browser` is the sample's `web.run` state: one conversation's, new unless its history made calls, and
+    /// ended with it.
+    async fn api_turn(&self, world: Arc<World>, messages: &[ChatMessage], browser: Browser) -> Answered {
+        let turn = web_turn(self.subject(), world, messages, browser, &self.loop_config, &mut |_| {}).await;
         let responses = turn.responses;
         let mut metadata = Map::new();
         let mut served: Vec<&str> = Vec::new();

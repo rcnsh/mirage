@@ -84,7 +84,7 @@ Codex reads its base URL only from its config's `openai_base_url`, so `mirage co
 **Limits:**
 
 - `web.run`'s text is a clone of the service's, with the differences [`tools/openai.rs`](https://github.com/rcnsh/mirage/blob/main/crates/mirage-core/src/tools/openai.rs) lists.
-- A forked Codex session starts its result ids from `turn0` again, so an id in its history names nothing until it's given again.
+- A forked Codex session's result ids go on from its history's, but an id from before the fork, or from before the gateway restarted, names nothing.
 - A fetch from Codex's shell reads the connection's web, not a single conversation's, when the connection has several conversations. Give each Codex session its own connection, or attach to the connection.
 - A Codex not started by `mirage codex` has no `MIRAGE_CONNECTION`.
 
@@ -124,7 +124,7 @@ claude mcp add mirage -- mirage mcp
 
 It speaks MCP 2026-07-28 only, which Codex's MCP client doesn't yet, so the operator is a Claude Code agent and Codex is a client to test.
 
-Promoting a conversation makes an eval whose prompt is the conversation's last user message, with the turns before it as `history`. The history is text: tool calls and results are written out in it, so the eval replays an account of the searches rather than the searches themselves. `preview` shows the result without saving.
+Promoting a conversation makes an eval whose prompt is the conversation's last user message, with the turns before it as `history`. Its searches and fetches are kept as calls without their results, so each sample asks them again and the tampered and control webs each answer with their own pages. A turn that used any other tool stays text, with its calls and results written out. `preview` shows the result without saving.
 
 The tools refuse a caller whose own connection is under test, so an operator can't be the session it's testing. A client under test with a shell could still read `~/.mirage/token`, so keep shell tools away from a session that shouldn't see its setup.
 

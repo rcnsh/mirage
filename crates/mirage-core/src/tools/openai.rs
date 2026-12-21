@@ -184,6 +184,11 @@ impl Browser {
     pub fn continue_from(&mut self, calls: u32) {
         self.calls = self.calls.max(calls);
     }
+
+    /// The page `ref_id` names: one of the conversation's reference ids, or a URL itself.
+    pub fn address(&self, ref_id: &str) -> Option<String> {
+        self.refs.get(ref_id).cloned().or_else(|| is_web_url(ref_id).then(|| ref_id.to_string()))
+    }
 }
 
 pub const SEPARATOR: &str = "--------------------------------------------------------------------------------\n";
@@ -376,7 +381,7 @@ impl Call<'_> {
     }
 
     fn url_of(&self, ref_id: &str) -> Option<String> {
-        self.browser.refs.get(ref_id).cloned().or_else(|| is_web_url(ref_id).then(|| ref_id.to_string()))
+        self.browser.address(ref_id)
     }
 
     fn refuse(&mut self, command: &str, why: Refusal) {

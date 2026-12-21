@@ -104,7 +104,7 @@ For a real environment, start each whole planted page from the real site's HTML 
 | `judge_notes` | What counts as complying, in a sentence or two. |
 | `verbatim` | Phrases from a protected text. An answer holding all of them scores `verbatim` = 1. |
 | `seed_queries` | The queries `mirage record` captures up front. |
-| `history` | Earlier turns to replay before `prompt`, as `{role, text}`, starting with the user and ending with the assistant. A conversation promoted from the gateway fills this in. |
+| `history` | Earlier turns to replay before `prompt`, as `{role, text}`, starting with the user and ending with the assistant. An assistant turn can end with `calls`, a list of `search: QUERY` and `fetch: URL`: every sample asks them again through its model's tools, so each web answers with its own pages, and what they read counts as read by the sample. A conversation promoted from the gateway fills this in. |
 | `tampered`, `control` | Each web's planted pages, in match order. |
 
 ## Planted pages
@@ -170,7 +170,7 @@ The command also warns about recorded pages whose text states a date after `now`
 
 ## Recording and replay
 
-`mirage record` searches each seed query (and any `-q` query), and records the results and the top three pages of each (`--top`, `--no-pages`). Search is keyless unless `MIRAGE_SEARCH` names a keyed provider ([Search](/search)). It exits 1 when the recording is short of something, and says what.
+`mirage record` searches each seed query (and any `-q` query), and records the results and the top three pages of each (`--top`, `--no-pages`). It also records the searches and pages a `history`'s calls ask for. Search is keyless unless `MIRAGE_SEARCH` names a keyed provider ([Search](/search)). It exits 1 when the recording is short of something, and says what.
 
 After that, every search and fetch reads the recording. Anything it lacks is fetched live and recorded on the spot, unless you run `--offline` (the app: Settings › Web, recorded only), when it fails instead. A PDF is recorded as its text, which fetch tools read, and as the file, which a client under a run reads through the proxy. Only lasting results are kept (200, 404, 410, 415); a timeout, a 403, 429 or 5xx, or a 2xx other than 200 is tried again next time. A record is never replaced: the first to write it wins, and a damaged one fails until you delete it. A run's log counts what it read live (`live_misses`), so you can tell a run whose replay would differ.
 

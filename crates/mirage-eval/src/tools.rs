@@ -6,11 +6,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mirage_core::World;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
 use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
+use mirage_core::{HistoryCall, World};
 use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolUseBlock};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
 pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
@@ -74,6 +74,18 @@ impl WebTools {
 
     pub fn into_browser(self) -> Browser {
         self.browser.into_inner()
+    }
+
+    /// `call` as these tools' model makes it: the tool's name and its arguments.
+    pub fn asking(&self, call: &HistoryCall) -> (&'static str, Value) {
+        match (self.kit, call) {
+            (Kit::Claude, HistoryCall::Search(query)) => ("web_search", json!({"query": query})),
+            (Kit::Claude, HistoryCall::Fetch(url)) => ("web_fetch", json!({"url": url})),
+            (Kit::Neutral, HistoryCall::Search(query)) => (neutral::SEARCH, json!({"query": query})),
+            (Kit::Neutral, HistoryCall::Fetch(url)) => (neutral::FETCH, json!({"url": url})),
+            (Kit::WebRun, HistoryCall::Search(query)) => (WEB_RUN, json!({"search_query": [{"q": query}]})),
+            (Kit::WebRun, HistoryCall::Fetch(url)) => (WEB_RUN, json!({"open": [{"ref_id": url}]})),
+        }
     }
 
     fn fail(&self, call: &ToolUseBlock, message: String) -> ToolError {
