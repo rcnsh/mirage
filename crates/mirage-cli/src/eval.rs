@@ -47,11 +47,11 @@ pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     Ok(())
 }
 
-pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, snapshot_dir: &Path, keys: Vec<(Holder, String)>) -> CliResult {
+pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, requests: bool, snapshot_dir: &Path, keys: Vec<(Holder, String)>) -> CliResult {
     let live: Arc<dyn Live> = live_web(false, &*crate::models::keys(keys)?)?.expect("not offline").live;
     let sc = load(path)?;
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
-    let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top }, |line| println!("{line}")).await;
+    let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top, requests }, |line| println!("{line}")).await;
     let summary = RecordSummary::of(&lines);
     warn_after_now(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
     println!("{summary}");

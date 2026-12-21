@@ -216,7 +216,15 @@ async fn a_report_never_pools_two_profiles_or_two_versions_of_the_tools() {
 
     let mut bumped = neutral.clone();
     bumped.eval.metadata.as_mut().unwrap()["provenance"]["tools"] = Value::from("langchain-community 0.5.0 brave_search");
-    let table = summarize(&[neutral, bumped]);
+    let table = summarize(&[neutral.clone(), bumped]);
     assert_eq!(table.len(), 2);
     assert!(table.keys().any(|k| k.ends_with("[tools langchain-community 0.5.0 brave_search]")), "{:?}", table.keys().collect::<Vec<_>>());
+
+    // A fetch that read the browser's record where the web had none as `requests` was answered.
+    let mut stood_in = neutral.clone();
+    let sample = &mut stood_in.samples.as_mut().unwrap()[0];
+    let fetch = serde_json::json!({"kind": "fetch", "target": "https://example1.com/page", "source": "snapshot", "as_browser": true});
+    sample.store.insert("web_events".into(), Value::Array(vec![fetch]));
+    let table = summarize(&[neutral, stood_in]);
+    assert_eq!(table.keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [pages as requests got them]", "recall  haiku-5-5 [some pages the browser's]"]);
 }

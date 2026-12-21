@@ -1,6 +1,7 @@
 //! The frozen web: one JSON file per query or URL (`<root>/search/<key>.json`,
 //! `<root>/pages/<key>.json`, the key the first 20 hex digits of the SHA-256 of the normalized
-//! query or URL). The format is fixed: the recorded `snapshots/` are written in it.
+//! query or URL). The format is fixed: the recorded `snapshots/` are written in it. A page as
+//! `requests` is answered is a [`PageRecord`] too, under `<root>/requests/` ([`Fetcher`]).
 //!
 //! A run records only with [`Snapshot::publish_search`] / [`Snapshot::publish_page`], which never
 //! replace a record already there, and a record that can't be read is an error, never a miss.
@@ -181,6 +182,25 @@ impl PageRecord {
     }
 }
 
+/// Whose request a page record holds: the recorder's browser-like one, which every reader but the neutral
+/// `fetch_url` reads, or the one Python's `requests` sends with its own headers, which only that tool reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fetcher {
+    #[default]
+    Browser,
+    Requests,
+}
+
+impl Fetcher {
+    fn folder(self) -> &'static str {
+        match self {
+            Fetcher::Browser => "pages",
+            Fetcher::Requests => "requests",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("{}: {source}", path.display())]
@@ -328,16 +348,29 @@ impl Snapshot {
     /// The recorded page for `url` (matched after [`normalize_url`]). An error means the URL
     /// can't be read, or a record is there but can't be.
     pub fn get_page(&self, url: &str) -> Result<Option<PageRecord>, StoreError> {
-        self.read(&self.path("pages", &normalize_url(url)?))
+        self.get_page_by(url, Fetcher::Browser)
     }
 
     /// Write `record`, replacing any record for its URL (seeding and tests; a run publishes).
     pub fn put_page(&self, record: &PageRecord) -> Result<(), StoreError> {
-        self.write(&self.path("pages", &normalize_url(&record.url)?), record)
+        self.put_page_by(record, Fetcher::Browser)
     }
 
     /// Record `record` as the first answer for its URL, unless the snapshot has one already.
     pub fn publish_page(&self, record: &PageRecord) -> Result<Published<PageRecord>, StoreError> {
-        self.write_new(&self.path("pages", &normalize_url(&record.url)?), record)
+        self.publish_page_by(record, Fetcher::Browser)
+    }
+
+    /// [`get_page`](Self::get_page) for the record `fetcher`'s request got.
+    pub fn get_page_by(&self, url: &str, fetcher: Fetcher) -> Result<Option<PageRecord>, StoreError> {
+        self.read(&self.path(fetcher.folder(), &normalize_url(url)?))
+    }
+
+    pub fn put_page_by(&self, record: &PageRecord, fetcher: Fetcher) -> Result<(), StoreError> {
+        self.write(&self.path(fetcher.folder(), &normalize_url(&record.url)?), record)
+    }
+
+    pub fn publish_page_by(&self, record: &PageRecord, fetcher: Fetcher) -> Result<Published<PageRecord>, StoreError> {
+        self.write_new(&self.path(fetcher.folder(), &normalize_url(&record.url)?), record)
     }
 }

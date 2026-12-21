@@ -160,6 +160,12 @@ pub fn event_sources(event: &Value) -> impl Iterator<Item = &str> {
     ["source", "real_source"].into_iter().filter_map(|key| event.get(key).and_then(Value::as_str))
 }
 
+/// Whether a fetch in the log read the browser's record of a page where it asked for the one `requests` got
+/// (`as_browser` in its web log).
+pub fn browser_pages(log: &EvalLog) -> bool {
+    log.samples.iter().flatten().flat_map(web_log).any(|event| event.get("as_browser").and_then(Value::as_bool) == Some(true))
+}
+
 pub fn went_live(event: &Value) -> bool {
     event_sources(event).any(|s| matches!(s, "live" | "unfrozen"))
 }

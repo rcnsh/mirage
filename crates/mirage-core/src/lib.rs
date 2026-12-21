@@ -31,5 +31,5 @@ pub use environment::{
 };
 pub use library::{Environments, LibraryError};
 pub use live::{Live, LiveError, Search, SearchConfigError, SearchProvider, WebLive};
-pub use store::{BraveResult, PageRecord, SearchHit, SearchRecord, Sent, Snapshot, Unanswered, WebDigest};
+pub use store::{BraveResult, Fetcher, PageRecord, SearchHit, SearchRecord, Sent, Snapshot, Unanswered, WebDigest};
 pub use world::{FetchFailure, RawPage, WebEvent, World};

@@ -50,6 +50,8 @@ A model on its API gets the web tools of a profile. `native`, the default where 
 
 `brave_search` shows Brave's own results, which only a search through Brave records, so a neutral run's live searches need `MIRAGE_SEARCH=brave`; on a web recorded another way, a search the snapshot holds without them fails its sample rather than show the model something the tool wouldn't. So does a search the web can't answer, a call to `brave_search` without its one argument, `query`, and a call with another beside it, since the real tool raises there, ending the agent's run.
 
+`fetch_url` reads each page as Python's `requests` was answered, kept apart from the page every other reader reads, since sites answer the two differently ([recording](/environments#recording-and-replay)).
+
 The log records the profile (`provenance.profile`) and the version of the tools it clones (`provenance.tools`; none for `web.run`, which is OpenAI's own), and `mirage report` never pools two of either.
 
 ## Reasoning levels

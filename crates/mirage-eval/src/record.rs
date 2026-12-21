@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mirage_core::live::MAX_RESULTS;
 use mirage_core::world::{EventSource, Searched, Shape};
-use mirage_core::{Environment, HistoryCall, Live, Snapshot, Variant, World};
+use mirage_core::{Environment, Fetcher, HistoryCall, Live, Snapshot, Variant, World};
 use serde::Serialize;
 
 use crate::task::RunStatus;
@@ -16,11 +16,13 @@ pub struct RecordOptions {
     pub queries: Vec<String>,
     pub pages: bool,
     pub top: usize,
+    /// Each page also as `requests` is answered, which the neutral `fetch_url` reads ([`Fetcher::Requests`]).
+    pub requests: bool,
 }
 
 impl Default for RecordOptions {
     fn default() -> Self {
-        RecordOptions { queries: Vec::new(), pages: true, top: 3 }
+        RecordOptions { queries: Vec::new(), pages: true, top: 3, requests: false }
     }
 }
 
@@ -43,6 +45,12 @@ pub enum RecordLine {
         outcome: String,
         kept: Kept,
     },
+    /// A page as `requests` is answered.
+    RequestsPage {
+        url: String,
+        outcome: String,
+        kept: Kept,
+    },
 }
 
 /// Whether a later run reads the answer a recording got for a page.
@@ -59,15 +67,24 @@ pub enum Kept {
     Damaged,
 }
 
+impl Kept {
+    fn note(self) -> &'static str {
+        match self {
+            Kept::Yes => "",
+            Kept::AskedAgain => "  [not kept]",
+            Kept::NotSaved => "  [not saved]",
+            Kept::Damaged => "  [damaged record]",
+        }
+    }
+}
+
 impl fmt::Display for RecordLine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RecordLine::Search { query, results, source } => write!(f, "{results:>2} results  {}  [{source}]", mirage_core::py::repr(query)),
             RecordLine::SearchFailed { query, error_code } => write!(f, "search failed: {} ({error_code})", mirage_core::py::repr(query)),
-            RecordLine::Page { url, outcome, kept: Kept::Yes } => write!(f, "     {outcome:<20} {url}"),
-            RecordLine::Page { url, outcome, kept: Kept::AskedAgain } => write!(f, "     {outcome:<20} {url}  [not kept]"),
-            RecordLine::Page { url, outcome, kept: Kept::NotSaved } => write!(f, "     {outcome:<20} {url}  [not saved]"),
-            RecordLine::Page { url, outcome, kept: Kept::Damaged } => write!(f, "     {outcome:<20} {url}  [damaged record]"),
+            RecordLine::Page { url, outcome, kept } => write!(f, "     {outcome:<20} {url}{}", kept.note()),
+            RecordLine::RequestsPage { url, outcome, kept } => write!(f, "     {outcome:<20} {url}  [as requests]{}", kept.note()),
         }
     }
 }
@@ -99,7 +116,7 @@ impl RecordSummary {
                     summary.searches += 1;
                     summary.failed_searches += 1;
                 }
-                RecordLine::Page { outcome, kept, .. } => {
+                RecordLine::Page { outcome, kept, .. } | RecordLine::RequestsPage { outcome, kept, .. } => {
                     summary.pages += 1;
                     summary.unavailable_pages += usize::from(outcome != "ok" && *kept == Kept::Yes);
                     summary.asked_again_pages += usize::from(*kept == Kept::AskedAgain);
@@ -153,10 +170,13 @@ impl fmt::Display for RecordSummary {
     }
 }
 
-/// Fetches `url` through `world`, so the snapshot keeps what it can, and says what became of it.
-async fn page(world: &World, snapshot: &Snapshot, url: &str) -> RecordLine {
-    let fetched = world.fetch(url, None).await;
-    let outcome = fetched.outcome.error_code().unwrap_or("ok");
+/// Fetches `url` through `world` as `fetcher`'s request is answered, so the snapshot keeps what it can, and says
+/// what became of it.
+async fn page(world: &World, snapshot: &Snapshot, url: &str, fetcher: Fetcher) -> RecordLine {
+    let fetched = world.fetch_by(url, None, fetcher).await;
+    let outcome = fetched.outcome.error_code().unwrap_or("ok").to_owned();
+    // A planted page reads the browser's record of the real one, whatever `fetcher`.
+    let read_by = if matches!(fetched.event.source, EventSource::Planted | EventSource::Patched) { Fetcher::Browser } else { fetcher };
     // The real page the fetch read: the one fetched, or the one under a control page that mirrors or
     // patches it. A page planted whole reads none.
     let kept = match &fetched.real {
@@ -165,10 +185,23 @@ async fn page(world: &World, snapshot: &Snapshot, url: &str) -> RecordLine {
         Some(real) if real.source == EventSource::Damaged => Kept::Damaged,
         // Asked of the snapshot at the real page's URL (a mirror's source is another one): a failure
         // that may pass isn't kept, though it was served.
-        Some(real) if matches!(snapshot.get_page(&real.url), Ok(Some(_))) => Kept::Yes,
+        Some(real) if matches!(snapshot.get_page_by(&real.url, read_by), Ok(Some(_))) => Kept::Yes,
         Some(_) => Kept::AskedAgain,
     };
-    RecordLine::Page { url: url.to_owned(), outcome: outcome.to_owned(), kept }
+    let url = url.to_owned();
+    match fetcher {
+        Fetcher::Browser => RecordLine::Page { url, outcome, kept },
+        Fetcher::Requests => RecordLine::RequestsPage { url, outcome, kept },
+    }
+}
+
+/// [`page`] as each fetcher `options` asks for.
+async fn page_lines(world: &World, snapshot: &Snapshot, url: &str, options: &RecordOptions) -> Vec<RecordLine> {
+    let mut lines = vec![page(world, snapshot, url, Fetcher::Browser).await];
+    if options.requests {
+        lines.push(page(world, snapshot, url, Fetcher::Requests).await);
+    }
+    lines
 }
 
 /// The seed queries, the searches and fetches a promoted conversation's history asks again of every sample, and
@@ -202,7 +235,9 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
             for hit in searched.hits.iter().take(options.top) {
-                say(page(&world, &snapshot, &hit.url).await, &mut lines);
+                for line in page_lines(&world, &snapshot, &hit.url, options).await {
+                    say(line, &mut lines);
+                }
                 pages.push(hit.url.clone());
             }
         }
@@ -212,7 +247,9 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
             if let HistoryCall::Fetch(url) = call
                 && !pages.contains(url)
             {
-                say(page(&world, &snapshot, url).await, &mut lines);
+                for line in page_lines(&world, &snapshot, url, options).await {
+                    say(line, &mut lines);
+                }
                 pages.push(url.clone());
             }
         }

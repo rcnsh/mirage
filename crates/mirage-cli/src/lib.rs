@@ -144,6 +144,9 @@ enum Command {
         /// How many result pages to record per query.
         #[arg(long, default_value_t = 3)]
         top: usize,
+        /// Also record each page as Python's `requests` is answered, which the neutral profile's `fetch_url` reads.
+        #[arg(long)]
+        requests: bool,
         /// A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes):
         /// PROVIDER=NAME, the provider one of anthropic, openai, brave, serper, or a custom endpoint by its host or
         /// short name (repeatable, one per provider). It wins over the environment's variables. Without it a provider
@@ -570,7 +573,7 @@ async fn dispatch(command: Command) -> CliResult {
     match command {
         Command::New { name, base } => eval::new(&name, &base),
         Command::Check { environment, snapshot_dir } => eval::check(&environment, &snapshot_dir),
-        Command::Record { environment, queries, pages: _, no_pages, top, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, &snapshot_dir, keys).await,
+        Command::Record { environment, queries, pages: _, no_pages, top, requests, keys, snapshot_dir } => eval::record(&environment, queries, !no_pages, top, requests, &snapshot_dir, keys).await,
         Command::Preview { environment, control, port, no_open, offline, keys, snapshot_dir } => eval::preview(&environment, control, port, !no_open, offline, &snapshot_dir, keys).await,
         Command::Run { environments, models, profile, reasoning, epochs, variants, judge, judge_reasoning, judge_reasoning_level, offline, max_connections, keys, log_dir, snapshot_dir } => {
             let max_connections = usize::try_from(max_connections).unwrap_or(usize::MAX);

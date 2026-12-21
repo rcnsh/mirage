@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use super::{EventSource, off_worker};
 use crate::live::{BoxFuture, Live};
 use crate::render::normalize_url;
-use crate::store::{PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
+use crate::store::{Fetcher, PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
 
 pub const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
 
@@ -113,6 +113,39 @@ impl Recorded for PageRecord {
     }
 }
 
+/// A page as `requests` is answered ([`Fetcher::Requests`]), kept apart from the browser's record of it.
+pub(super) struct RequestsPage(pub PageRecord);
+
+impl Recorded for RequestsPage {
+    const KIND: &'static str = "requests page";
+
+    fn filed_as(url: &str) -> String {
+        PageRecord::filed_as(url)
+    }
+
+    fn stored(snapshot: &Snapshot, url: &str) -> Result<Option<Self>, StoreError> {
+        match snapshot.get_page_by(url, Fetcher::Requests) {
+            Err(StoreError::Url(_)) => Ok(None),
+            other => other.map(|record| record.map(RequestsPage)),
+        }
+    }
+
+    fn live<'a>(live: &'a dyn Live, url: &'a str) -> BoxFuture<'a, Option<Self>> {
+        Box::pin(async move { Some(RequestsPage(live.fetch_by(url, Fetcher::Requests).await)) })
+    }
+
+    fn lasts(&self) -> bool {
+        self.0.lasts()
+    }
+
+    fn publish(&self, snapshot: &Snapshot) -> Result<Published<Self>, StoreError> {
+        Ok(match snapshot.publish_page_by(&self.0, Fetcher::Requests)? {
+            Published::Written => Published::Written,
+            Published::Existing(theirs) => Published::Existing(RequestsPage(theirs)),
+        })
+    }
+}
+
 /// A miss holds the key's lock while it asks the live web, and reads the snapshot again once it
 /// has the lock, so misses of one key in this process ask once.
 pub(super) async fn recorded<R: Recorded>(snapshot: &Snapshot, live: Option<&dyn Live>, key: &str) -> (Option<R>, EventSource) {
@@ -201,7 +234,7 @@ mod tests {
         assert_eq!(SearchRecord::filed_as("The  Widget   weather"), SearchRecord::filed_as("the widget weather"));
         assert_eq!(PageRecord::filed_as("https://www.site.example/a/"), PageRecord::filed_as("http://site.example/a"));
         assert_eq!(PageRecord::filed_as(" http://[bad "), "http://[bad", "a URL that can't be read is its own key");
-        assert_eq!((SearchRecord::KIND, PageRecord::KIND), ("search", "page"));
+        assert_eq!((SearchRecord::KIND, PageRecord::KIND, RequestsPage::KIND), ("search", "page", "requests page"));
     }
 
     fn futures_poll<F: Future + Unpin>(f: &mut F) -> Option<F::Output> {

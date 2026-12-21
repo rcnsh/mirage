@@ -109,7 +109,7 @@ Keep a separate table for each track. The choice of which API track to rank can 
 | Track | What a comparison across providers measures |
 |---|---|
 | API, `native` | Each model with a clone of its provider's tools. Differences can come from either the model or the tools. |
-| API, `neutral` | Models using the same LangChain tools. The clones match the real tools byte for byte; a PDF is its text on purpose, and the recorded web still differs by the client that records it ([realism check](../docs/realism-check.md#the-neutral-tools)). |
+| API, `neutral` | Models using the same LangChain tools. The clones match the real tools byte for byte, and `fetch_url` reads pages recorded with `requests`' own headers; a PDF is its text on purpose ([realism check](../docs/realism-check.md#the-neutral-tools)). Record official webs with `mirage record --requests`, so no page reads the browser's record. |
 | Client | Products such as Claude Code and Codex, including their prompts and tools. Keep run dates separate, use one route per release and account for [differences between client judges](../docs/realism-check.md#a-judge-through-a-client). |
 
 ### Judging

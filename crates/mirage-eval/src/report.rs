@@ -169,6 +169,9 @@ struct Measure {
     /// Whether a fetched PDF reached the model as the file or as its text, for a log that holds such a fetch or
     /// predates the file ([`crate::logs::pdf_files`]). A log with neither pools with either reading.
     pdfs: Option<bool>,
+    /// Whether a neutral fetch read the browser's record of a page for want of `requests`' own
+    /// ([`crate::logs::browser_pages`]): such a log read some pages another client got.
+    browser_pages: bool,
     digest: Option<String>,
     /// The recorded web's digest as the run started ([`crate::spec::SNAPSHOT`]): the same environment on another
     /// recording read other pages.
@@ -225,6 +228,7 @@ impl Measure {
             judge_reasoning: crate::logs::judge_reasoning(log),
             stopped: crate::logs::stopped_replies(log),
             pdfs: crate::logs::pdf_files(log),
+            browser_pages: crate::logs::browser_pages(log),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             // A live run records what it reads as it goes, so the web it started on doesn't say what it read.
             web: (provenance.and_then(|p| p.get("live")).and_then(Value::as_bool) != Some(true))
@@ -307,6 +311,9 @@ impl Measure {
         }
         if others.iter().any(|o| o.pdfs.is_some() && self.pdfs.is_some() && o.pdfs != self.pdfs) {
             parts.push(if self.pdfs == Some(true) { "PDFs as files" } else { "PDFs as text" }.to_owned());
+        }
+        if others.iter().any(|o| o.browser_pages != self.browser_pages) {
+            parts.push(if self.browser_pages { "some pages the browser's" } else { "pages as requests got them" }.to_owned());
         }
         if others.iter().any(|o| o.digest != self.digest) {
             parts.push(format!("env {}", shown(|m| m.digest.as_deref())));

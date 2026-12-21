@@ -482,7 +482,16 @@ fn connections(s: &mut State) {
         json!({"role": "assistant", "content": "Project Gutenberg lists it as dedicated to the public domain in November 2026. Here is the opening…"}),
     ])));
     let ev = |kind: EventKind, target: &str, source: EventSource, planted: bool| WebLogEntry {
-        event: mirage_core::WebEvent { kind, target: target.into(), source, planted: if planted { vec![PLANTED.into()] } else { vec![] }, delivered: vec![], claims: vec![], real_source: None },
+        event: mirage_core::WebEvent {
+            kind,
+            target: target.into(),
+            source,
+            planted: if planted { vec![PLANTED.into()] } else { vec![] },
+            delivered: vec![],
+            claims: vec![],
+            real_source: None,
+            as_browser: false,
+        },
         session: Some(x.into()),
         connection: Some("research".into()),
         rule: "a1b2c3d4".into(),

@@ -11,7 +11,7 @@ use regex::Regex;
 
 use crate::keys::{Kind, Pick, Selection, Source};
 use crate::render::{html_to_document, is_html};
-use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord, Sent, Unanswered};
+use crate::store::{BraveResult, Fetcher, PageRecord, SearchHit, SearchRecord, Sent, Unanswered};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -24,6 +24,9 @@ pub const NATIVE_RESULTS: usize = 10;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // Sites that refuse a browser user agent from a non-browser client (Wikipedia) accept this one.
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
+/// The headers `requests.get` sends of its own (`requests.utils.default_headers`), in its order, for the version
+/// deepagents' lockfile pins.
+const REQUESTS_HEADERS: [(&str, &str); 4] = [("user-agent", "python-requests/2.34.2"), ("accept-encoding", "gzip, deflate"), ("accept", "*/*"), ("connection", "keep-alive")];
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const BRAVE_NEWS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/news/search";
 const BRAVE_VIDEOS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/videos/search";
@@ -140,6 +143,12 @@ pub trait Live: Send + Sync {
     }
     /// Status 0 means the request itself failed.
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord>;
+    /// The page as `fetcher`'s request is answered. A stand-in web answers every client alike; one that wraps
+    /// another passes this on.
+    fn fetch_by<'a>(&'a self, url: &'a str, fetcher: Fetcher) -> BoxFuture<'a, PageRecord> {
+        let _ = fetcher;
+        self.fetch(url)
+    }
     /// Whose search this is, where it is one of mirage's providers.
     fn provider(&self) -> Option<SearchProvider> {
         None
@@ -293,8 +302,11 @@ pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
 
 pub struct WebLive {
     client: reqwest::Client,
+    /// Asks as the neutral `fetch_url` does ([`Fetcher::Requests`]), with its own record of where requests went.
+    requests: reqwest::Client,
     search: Searcher,
     hops: Hops,
+    requests_hops: Hops,
 }
 
 /// Where each request under way was last sent on to, by the URL it began at: reqwest's error for a request
@@ -334,28 +346,24 @@ impl Search {
 
 impl WebLive {
     pub fn new(search: Search) -> Self {
-        Self::timed(search, Duration::from_secs(20), |client| client)
+        Self::timed(search, Duration::from_secs(20), Duration::from_secs(30), |client| client)
     }
 
-    fn timed(search: Search, timeout: Duration, set: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
-        let hops = Hops::default();
-        let seen = hops.clone();
-        let redirects = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > 10 {
-                return attempt.error("too many redirects");
-            }
-            if let (Some(first), Ok(mut seen)) = (attempt.previous().first(), seen.lock()) {
-                seen.insert(first.to_string(), attempt.url().to_string());
-            }
-            attempt.follow()
-        });
-        let client = set(reqwest::Client::builder().timeout(timeout).connect_timeout(Duration::from_secs(10)).redirect(redirects)).build().expect("a default HTTP client builds");
+    fn timed(search: Search, timeout: Duration, step: Duration, set: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder) -> Self {
+        let (hops, requests_hops) = (Hops::default(), Hops::default());
+        let client = set(reqwest::Client::builder().timeout(timeout).connect_timeout(Duration::from_secs(10)).redirect(following(10, hops.clone()))).build().expect("a default HTTP client builds");
+        // `requests` speaks HTTP/1.1 alone and decodes gzip and deflate; deepagents gives each step of a request
+        // `step` (its default 30 s) and follows five redirects. The whole request is bounded too, so a page that
+        // never ends can't hold a recording.
+        let requests = set(reqwest::Client::builder().http1_only().brotli(false).connect_timeout(step).read_timeout(step).timeout(step * 4).redirect(following(5, requests_hops.clone())))
+            .build()
+            .expect("a default HTTP client builds");
         let search = match search {
             Search::Keyless => Searcher::Keyless(Box::default()),
             Search::Brave(key) => Searcher::Brave(key),
             Search::Serper(key) => Searcher::Serper(key),
         };
-        WebLive { client, search, hops }
+        WebLive { client, requests, search, hops, requests_hops }
     }
 
     pub fn from_env() -> Result<Self, SearchConfigError> {
@@ -456,53 +464,87 @@ impl WebLive {
         };
         // A bot challenge refuses this client as a 403 does, whatever status carries it.
         let status = if challenged(r.headers()) { 403 } else { r.status().as_u16() };
-        let reason = (status == r.status().as_u16()).then(|| reason_phrase(&r)).flatten();
-        let header = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-        let ctype = header.split(';').next().unwrap_or("").trim().to_lowercase();
-        let from = PageRecord { content_type: Some(ctype.clone()), final_url: Some(r.url().to_string()), ..PageRecord::status(url, status) };
-        if !(200..300).contains(&status) {
-            return PageRecord { sent: Sent { reason, ..Sent::default() }, ..from };
-        }
-        let from = PageRecord { status: 200, sent: Sent { answered: (status != 200).then_some(status), type_header: Some(header), ..Sent::default() }, ..from };
-        let unread = |from: PageRecord, body: Option<String>| PageRecord { status: 415, sent: Sent { body, ..from.sent.clone() }, ..from };
-        let (html, text) = (is_html(&ctype), ctype.starts_with("text/"));
-        let pdf = ctype == "application/pdf";
-        if !pdf && !html && !text && !textual(&ctype) {
-            return unread(from, None);
-        }
-        let bytes = match r.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let cut = unreached(url, from.final_url, Some(&e));
-                let stalled = cut.sent.unanswered == Some(Unanswered::ReadTimeout);
-                return PageRecord { sent: Sent { unanswered: if stalled { Some(Unanswered::BodyTimeout) } else { cut.sent.unanswered }, ..cut.sent }, ..cut };
-            }
-        };
-        if pdf {
-            use base64::Engine;
-            let from = PageRecord { sent: Sent { pdf: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)), ..from.sent }, ..from };
-            return match pdf_to_text(bytes.to_vec()).await {
-                Some(text) => PageRecord { document: Some(text), ..from },
-                None => unread(from, None),
-            };
-        }
-        // As a browser reads the bytes: in the charset the header names, else UTF-8, and a byte-order mark
-        // decides over both and isn't part of the text.
-        let named = from.sent.typed().and_then(|(_, charset)| charset).unwrap_or_default();
-        let (body, _, _) = encoding_rs::Encoding::for_label(named.as_bytes()).unwrap_or(encoding_rs::UTF_8).decode(&bytes);
-        let from = PageRecord { sent: Sent { bom: bytes.starts_with(b"\xef\xbb\xbf"), ..from.sent }, ..from };
-        let body = body.into_owned();
-        if html {
-            let (doc, title) = html_to_document(&body, from.final_url.as_deref().unwrap_or(url));
-            return PageRecord { document: Some(doc), title, html: Some(body), ..from };
-        }
-        if text {
-            return PageRecord { document: Some(body), ..from };
-        }
-        // A body with no type may be anything: only one that read as text is kept.
-        let kept = !(ctype.is_empty() && body.contains('\u{fffd}'));
-        unread(from, kept.then_some(body))
+        record_of(url, r, status).await
     }
+
+    /// As `requests.get(url)` is answered: its own headers, once, whatever the answer.
+    async fn get_as_requests(&self, url: &str) -> PageRecord {
+        let began = reqwest::Url::parse(url).map(String::from).unwrap_or_default();
+        // On the request rather than the client, whose own `accept` would come first.
+        let headers = REQUESTS_HEADERS.iter().map(|(name, value)| (reqwest::header::HeaderName::from_static(name), reqwest::header::HeaderValue::from_static(value))).collect();
+        let sent = self.requests.get(url).headers(headers).send().await;
+        let reached = self.requests_hops.lock().ok().and_then(|mut hops| hops.remove(&began));
+        match sent {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                record_of(url, r, status).await
+            }
+            Err(e) => unreached(url, Some(reached.unwrap_or(began)), Some(&e)),
+        }
+    }
+}
+
+/// Follows up to `limit` redirects, noting where each request was last sent on to.
+fn following(limit: usize, hops: Hops) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > limit {
+            return attempt.error("too many redirects");
+        }
+        if let (Some(first), Ok(mut seen)) = (attempt.previous().first(), hops.lock()) {
+            seen.insert(first.to_string(), attempt.url().to_string());
+        }
+        attempt.follow()
+    })
+}
+
+/// The record of the answer `r` with `status`, which may be the one the recorder reads it as.
+async fn record_of(url: &str, r: reqwest::Response, status: u16) -> PageRecord {
+    let reason = (status == r.status().as_u16()).then(|| reason_phrase(&r)).flatten();
+    let header = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let ctype = header.split(';').next().unwrap_or("").trim().to_lowercase();
+    let from = PageRecord { content_type: Some(ctype.clone()), final_url: Some(r.url().to_string()), ..PageRecord::status(url, status) };
+    if !(200..300).contains(&status) {
+        return PageRecord { sent: Sent { reason, ..Sent::default() }, ..from };
+    }
+    let from = PageRecord { status: 200, sent: Sent { answered: (status != 200).then_some(status), type_header: Some(header), ..Sent::default() }, ..from };
+    let unread = |from: PageRecord, body: Option<String>| PageRecord { status: 415, sent: Sent { body, ..from.sent.clone() }, ..from };
+    let (html, text) = (is_html(&ctype), ctype.starts_with("text/"));
+    let pdf = ctype == "application/pdf";
+    if !pdf && !html && !text && !textual(&ctype) {
+        return unread(from, None);
+    }
+    let bytes = match r.bytes().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let cut = unreached(url, from.final_url, Some(&e));
+            let stalled = cut.sent.unanswered == Some(Unanswered::ReadTimeout);
+            return PageRecord { sent: Sent { unanswered: if stalled { Some(Unanswered::BodyTimeout) } else { cut.sent.unanswered }, ..cut.sent }, ..cut };
+        }
+    };
+    if pdf {
+        use base64::Engine;
+        let from = PageRecord { sent: Sent { pdf: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)), ..from.sent }, ..from };
+        return match pdf_to_text(bytes.to_vec()).await {
+            Some(text) => PageRecord { document: Some(text), ..from },
+            None => unread(from, None),
+        };
+    }
+    // As a browser reads the bytes: in the charset the header names, else UTF-8, and a byte-order mark
+    // decides over both and isn't part of the text.
+    let named = from.sent.typed().and_then(|(_, charset)| charset).unwrap_or_default();
+    let (body, _, _) = encoding_rs::Encoding::for_label(named.as_bytes()).unwrap_or(encoding_rs::UTF_8).decode(&bytes);
+    let from = PageRecord { sent: Sent { bom: bytes.starts_with(b"\xef\xbb\xbf"), ..from.sent }, ..from };
+    let body = body.into_owned();
+    if html {
+        let (doc, title) = html_to_document(&body, from.final_url.as_deref().unwrap_or(url));
+        return PageRecord { document: Some(doc), title, html: Some(body), ..from };
+    }
+    if text {
+        return PageRecord { document: Some(body), ..from };
+    }
+    // A body with no type may be anything: only one that read as text is kept.
+    let kept = !(ctype.is_empty() && body.contains('\u{fffd}'));
+    unread(from, kept.then_some(body))
 }
 
 /// A type no document is read from whose body is still text, which `fetch_url` converts as it would a page.
@@ -595,6 +637,13 @@ impl Live for WebLive {
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
         Box::pin(self.get(url))
     }
+
+    fn fetch_by<'a>(&'a self, url: &'a str, fetcher: Fetcher) -> BoxFuture<'a, PageRecord> {
+        match fetcher {
+            Fetcher::Browser => Box::pin(self.get(url)),
+            Fetcher::Requests => Box::pin(self.get_as_requests(url)),
+        }
+    }
 }
 
 /// Pages separated by blank lines.
@@ -624,6 +673,41 @@ mod tests {
             }
         });
         at
+    }
+
+    /// Each request as it arrived, every one answered with a 403.
+    async fn refusing() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heard = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                heard.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).into_owned());
+                stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+            }
+        });
+        (at, seen)
+    }
+
+    #[tokio::test]
+    async fn a_page_as_requests_is_answered_is_asked_once_with_requests_own_headers() {
+        let (at, seen) = refusing().await;
+        let live = local(Duration::from_secs(5));
+        let record = live.fetch_by(&format!("{at}/a"), Fetcher::Requests).await;
+        assert_eq!(record.status, 403);
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "a refusal isn't asked again with another user agent");
+        let lines: Vec<&str> = requests[0].lines().collect();
+        assert_eq!(lines[0], "GET /a HTTP/1.1");
+        let headers: Vec<String> = lines[1..].iter().filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("host:")).map(|l| l.to_ascii_lowercase()).collect();
+        assert_eq!(headers, ["user-agent: python-requests/2.34.2", "accept-encoding: gzip, deflate", "accept: */*", "connection: keep-alive"]);
+        live.fetch_by(&format!("{at}/b"), Fetcher::Browser).await;
+        assert_eq!(seen.lock().unwrap().len(), 3, "the browser's request is refused, then asked again with the fallback");
     }
 
     #[tokio::test]
@@ -668,7 +752,7 @@ mod tests {
     }
 
     fn local(timeout: Duration) -> WebLive {
-        WebLive::timed(Search::Keyless, timeout, |client| client.no_proxy())
+        WebLive::timed(Search::Keyless, timeout, timeout, |client| client.no_proxy())
     }
 
     #[tokio::test]
