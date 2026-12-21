@@ -150,7 +150,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
                     vec![ChatMessage::Assistant(assistant)]
                 }
             },
-            Role::User => tool_messages(message, &calls, &tools.tools.error_kinds()),
+            Role::User => tool_messages(message, &calls, &tools.tools.error_kinds(), &tools.tools.read_as_text()),
         };
         for m in converted {
             on_message(&m);
@@ -203,7 +203,7 @@ struct Guarded {
 
 #[async_trait]
 impl ToolExecutor for Guarded {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         let started = Started::now();
         match AssertUnwindSafe(self.tools.execute(call)).catch_unwind().await {
             Ok(result) => {

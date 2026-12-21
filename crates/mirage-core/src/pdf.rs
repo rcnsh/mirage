@@ -1,5 +1,5 @@
-//! The PDF the proxy serves for a planted PDF's text, for a client that reads PDFs with its own
-//! reader.
+//! The PDF made from a planted PDF's text, for a reader that takes the file: a client's own PDF
+//! reader through the proxy, and the model Claude's fetch hands it to.
 //!
 //! The same text gives the same bytes (no dates, no ids): the gateway tells a client's cached copy
 //! of a planted page by a digest of what the proxy served. It is set in Courier, one of the fonts

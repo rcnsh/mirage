@@ -203,14 +203,15 @@ impl From<Vec<Content>> for MessageContent {
     }
 }
 
-/// One content part, tagged by `type`. Types not modelled here (audio, video, document, data,
-/// tool_use, and any a newer Inspect adds) are kept whole in [`Content::Other`].
+/// One content part, tagged by `type`. Types not modelled here (audio, video, data, tool_use, and
+/// any a newer Inspect adds) are kept whole in [`Content::Other`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Content {
     Text(ContentText),
     Reasoning(ContentReasoning),
     Image(ContentImage),
+    Document(ContentDocument),
     #[serde(untagged)]
     Other(Map<String, Value>),
 }
@@ -225,6 +226,7 @@ impl Content {
             Self::Text(_) => "text",
             Self::Reasoning(_) => "reasoning",
             Self::Image(_) => "image",
+            Self::Document(_) => "document",
             Self::Other(map) => map.get("type").and_then(Value::as_str).unwrap_or(""),
         }
     }
@@ -260,6 +262,35 @@ pub struct ContentImage {
     pub detail: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// A file, such as a PDF a tool handed its model.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContentDocument {
+    /// A path, or the file as a base64 data URL.
+    pub document: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub citations: bool,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl ContentDocument {
+    /// `data` is the file in base64. Named as Inspect names a file given as a data URL, `document` and the
+    /// type's second part.
+    pub fn inline(mime_type: &str, data: &str) -> Self {
+        let extension = mime_type.rsplit('/').next().unwrap_or_default();
+        ContentDocument { document: format!("data:{mime_type};base64,{data}"), filename: format!("document.{extension}"), mime_type: mime_type.to_owned(), citations: false, extra: Extra::new() }
+    }
+
+    /// The file in base64, where the part holds it as a data URL.
+    pub fn base64(&self) -> Option<&str> {
+        self.document.strip_prefix("data:")?.split_once(";base64,").map(|(_, data)| data)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

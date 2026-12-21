@@ -121,6 +121,49 @@ async fn served_blocks_have_the_native_tools_fields() {
     }
 }
 
+/// A PDF mirage's fetch served is the block Claude's own fetch gives (`anthropic_native_web_fetch_pdf.json`): the
+/// file in base64. The model reads it as the client tool's result holds one, on the turn it was fetched and
+/// again from a history the client sends back.
+#[tokio::test]
+async fn a_fetched_pdf_is_served_as_the_file_and_restored_as_the_model_read_it() {
+    const PDF: &str = "https://example1.com/notice.pdf";
+    let native = fixture("anthropic_native_web_fetch_pdf.json")["content"][1].clone();
+    let h = harness(vec![msg(vec![call("web_fetch", "toolu_1", json!({"url": PDF}))], "tool_use", None).into(), end(vec![text("Read.")]).into(), end(vec![text("Yes.")]).into()]).await;
+    // "%PDF-1.4\n": the record's file is whatever the site sent.
+    let sent = mirage_core::Sent { pdf: Some("JVBERi0xLjQK".into()), ..Default::default() };
+    let record = mirage_core::PageRecord { content_type: Some("application/pdf".into()), sent, ..mirage_core::PageRecord::ok(PDF, "A notice.", None) };
+    mirage_core::Snapshot::new(h.snapshots.path().join(WEB)).put_page(&record).unwrap();
+    h.arm(TAMPERED, None);
+    let mut body = search_request();
+    body["tools"] = json!([{"type": "web_fetch_20250910", "name": "web_fetch"}]);
+    let answer = h.ask(&body, None).await;
+
+    let served = answer["content"].as_array().unwrap().iter().find(|b| b["type"] == "web_fetch_tool_result").unwrap();
+    let shape = |block: &Value| {
+        let mut block = block.clone();
+        for at in ["/tool_use_id", "/content/url", "/content/retrieved_at", "/content/content/source/data"] {
+            *block.pointer_mut(at).unwrap() = json!("");
+        }
+        block.to_string()
+    };
+    assert_eq!(shape(served), shape(&native));
+    assert_eq!(served["content"]["content"]["source"]["data"], "JVBERi0xLjQK");
+
+    let read = |messages: &Value| messages[2]["content"][0].clone();
+    let turn = h.upstream.bodies().last().unwrap()["messages"].clone();
+    let result = read(&turn);
+    let head = dump_result(&json!({"type": "web_fetch_result", "url": PDF, "retrieved_at": served["content"]["retrieved_at"]}));
+    let document = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}});
+    assert_eq!(result, json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": head}, document]}));
+
+    let mut follow_up = body.clone();
+    let messages = follow_up["messages"].as_array_mut().unwrap();
+    messages.push(json!({"role": "assistant", "content": answer["content"]}));
+    messages.push(json!({"role": "user", "content": "sure?"}));
+    h.ask(&follow_up, None).await;
+    assert_eq!(read(&h.upstream.bodies().last().unwrap()["messages"]), result);
+}
+
 #[tokio::test]
 async fn a_returned_history_reaches_upstream_as_the_turns_the_model_saw() {
     let h = harness(vec![

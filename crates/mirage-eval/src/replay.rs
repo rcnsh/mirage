@@ -84,7 +84,7 @@ pub async fn replay(history: &[HistoryTurn], subject: Subject<'_>, world: Arc<Wo
             }
             results.push(tool_result(&call.id, &result));
         }
-        messages.extend(tool_messages(&Message::user_blocks(results), &named, &tools.error_kinds()));
+        messages.extend(tool_messages(&Message::user_blocks(results), &named, &tools.error_kinds(), &tools.read_as_text()));
     }
     Replayed { messages, browser: tools.into_browser(), failed }
 }

@@ -373,6 +373,16 @@ impl Fetched {
     pub fn document(&self) -> Option<&Document> {
         self.outcome.document()
     }
+
+    /// A PDF page's file, in base64: the one recorded, else the one the proxy serves for its text
+    /// ([`Resolution::raw`], [`World::served_page`]). `None` for any other page.
+    pub fn pdf(&self) -> Option<String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let page = self.document().filter(|page| page.media_type == TextType::Pdf.media_type())?;
+        let kept = self.sent.pdf.as_ref().filter(|kept| STANDARD.decode(kept.as_str()).is_ok());
+        Some(kept.cloned().unwrap_or_else(|| STANDARD.encode(crate::pdf::of_text(&page.served))))
+    }
 }
 
 fn truthy(s: &Option<String>) -> Option<&str> {
@@ -555,8 +565,8 @@ impl<'w> Resolution<'w> {
         };
         let (body, content_type) = match planted.kind() {
             Kind::Html => (strip_marker(&text).into_bytes(), format!("{HTML}; charset=utf-8")),
-            // A client reads a PDF with its own PDF reader, so it gets one, holding the text.
-            Kind::Text(TextType::Pdf) => (crate::pdf::of_text(&text), TextType::Pdf.media_type().to_string()),
+            // A client reads a PDF with its own PDF reader, so it gets one, holding the text a fetch tool reads.
+            Kind::Text(TextType::Pdf) => (crate::pdf::of_text(&pdf_text(&text)), TextType::Pdf.media_type().to_string()),
             Kind::Text(text_type) => (text.into_owned().into_bytes(), format!("{}; charset=utf-8", text_type.media_type())),
         };
         Some(RawPage { status: 200, body, content_type })

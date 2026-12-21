@@ -32,5 +32,5 @@ pub use route::{Identity, Route, identify, maker};
 pub use router::Router;
 pub use scripted::{DEFAULT_REPLY, ScriptedModel};
 pub use stream::{Accumulator, SseDecoder, StreamEvent, events_for};
-pub use tool_loop::{LoopConfig, LoopEnd, LoopError, LoopOutcome, Model, ToolError, ToolExecutor, run_tool_loop, tool_result};
+pub use tool_loop::{LoopConfig, LoopEnd, LoopError, LoopOutcome, Model, ToolError, ToolExecutor, ToolOutput, run_tool_loop, tool_result};
 pub use types::{ContentBlock, Message, Request, Response, Role, StopReason, Tool, ToolUseBlock, Usage};

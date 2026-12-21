@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
 use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
 use mirage_core::{HistoryCall, World};
-use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolUseBlock};
+use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolOutput, ToolUseBlock};
 use serde_json::{Value, json};
 
 /// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
@@ -42,6 +42,7 @@ pub struct WebTools {
     /// number.
     browser: tokio::sync::Mutex<Browser>,
     errors: Mutex<HashMap<String, String>>,
+    read: Mutex<HashMap<String, String>>,
 }
 
 impl WebTools {
@@ -55,7 +56,7 @@ impl WebTools {
     }
 
     fn with(kit: Kit, model: &str, world: Arc<World>, browser: Browser) -> Self {
-        WebTools { world, kit, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default() }
+        WebTools { world, kit, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default(), read: Mutex::default() }
     }
 
     /// The tools `request`'s model is offered on `profile`.
@@ -70,6 +71,12 @@ impl WebTools {
     /// Inspect's error type (`parsing`) by call id.
     pub fn error_kinds(&self) -> HashMap<String, String> {
         self.errors.lock().expect("errors lock").clone()
+    }
+
+    /// By call id, the result of a call that handed its model a file, for a reader that takes none: the result
+    /// with the file as its text.
+    pub fn read_as_text(&self) -> HashMap<String, String> {
+        self.read.lock().expect("read lock").clone()
     }
 
     pub fn into_browser(self) -> Browser {
@@ -96,7 +103,7 @@ impl WebTools {
 
 #[async_trait]
 impl ToolExecutor for WebTools {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<ToolOutput, ToolError> {
         let param = match (self.kit, call.name.as_str()) {
             (Kit::Neutral, name) => {
                 let answer = match name {
@@ -104,22 +111,28 @@ impl ToolExecutor for WebTools {
                     neutral::FETCH => neutral::fetch_url(&self.world, &call.input).await,
                     other => Err(neutral::Failure::Call(neutral::unknown_tool(other))),
                 };
-                return answer.map_err(|failure| match failure {
+                return answer.map(ToolOutput::from).map_err(|failure| match failure {
                     neutral::Failure::Call(message) => self.fail(call, message),
                     neutral::Failure::Unanswerable(message) => ToolError::stopping(message),
                 });
             }
             (Kit::WebRun, WEB_RUN) => {
                 let mut browser = self.browser.lock().await;
-                return Ok(web_run(&self.world, &mut browser, &call.input).await);
+                return Ok(web_run(&self.world, &mut browser, &call.input).await.into());
             }
             (Kit::Claude, "web_search") => "query",
             (Kit::Claude, "web_fetch") => "url",
             (_, other) => return Err(self.fail(call, format!("Tool {other} not found"))),
         };
         let value = check_arguments(&call.input, param).map_err(|m| self.fail(call, m))?;
-        let text = if param == "query" { web_search(&self.world, value).await } else { web_fetch(&self.world, value).await };
-        Ok(text)
+        if param == "query" {
+            return Ok(web_search(&self.world, value).await.into());
+        }
+        let fetch = web_fetch(&self.world, value).await;
+        if fetch.given.document.is_some() {
+            self.read.lock().expect("read lock").insert(call.id.clone(), fetch.text);
+        }
+        Ok(ToolOutput { text: fetch.given.text, document: fetch.given.document })
     }
 }
 
@@ -203,7 +216,7 @@ mod tests {
         let environment = folder.load();
         let tools = WebTools::new(Arc::new(World::new(environment, Variant::Control, snapshot, None)));
         let call: ToolUseBlock = serde_json::from_value(json!({"type": "tool_use", "id": "t1", "name": "web_fetch", "input": {"url": url}})).unwrap();
-        let text = tools.execute(&call).await.unwrap();
+        let text = tools.execute(&call).await.unwrap().text;
         assert!(text.len() > MAX_TOOL_OUTPUT && !text.contains("too long to be displayed"));
         assert!(text.contains(&body.trim_end().replace('\n', "\\n")[..1000]));
     }

@@ -169,3 +169,39 @@ fn text_that_reads_as_a_reference_is_kept_as_an_attachment() {
     assert_eq!(built.attachments.get("739fb46010c6cd404cf3e6fe8169dc3f").map(String::as_str), Some("tc://abc"));
     assert!(pooled[3].starts_with("attachment://") && built.attachments.len() == 2, "101 characters, counted as characters");
 }
+
+/// A PDF a tool handed its model is written as inspect_ai 0.3.297 writes one (`condense_sample` on a tool message
+/// of a `ContentText` and a `ContentDocument`): the file once in `attachments`, under Inspect's name for it,
+/// and referred to from the sample's message, the pooled message and the tool event's result.
+#[test]
+fn a_file_in_a_tool_result_is_kept_once_as_an_attachment() {
+    use mirage_inspect::{At, Content, ContentDocument, EvalSample, MessageContent, ModelCall, ToolMessage, ToolRun, Transcript};
+    const KEY: &str = "9d4978e175d996f3006fb639cdf1b5e8";
+    let data = format!("JVBERi0xLjQK{}", "A".repeat(200));
+    let content = MessageContent::Parts(vec![Content::text("head"), Content::Document(ContentDocument::inline("application/pdf", &data))]);
+    let written = serde_json::json!([
+        {"type": "text", "text": "head"},
+        {"type": "document", "document": format!("attachment://{KEY}"), "filename": "document.pdf", "mime_type": "application/pdf", "citations": false},
+    ]);
+    let Content::Document(file) = &serde_json::from_value::<Vec<Content>>(serde_json::to_value(&content).unwrap()).unwrap()[1] else { panic!("a document reads back as one") };
+    assert_eq!(file.base64(), Some(data.as_str()));
+
+    let tool = ChatMessage::Tool(ToolMessage { content: content.clone(), tool_call_id: Some("c1".into()), function: Some("web_fetch".into()), ..Default::default() });
+    let messages = vec![ChatMessage::user("go"), tool];
+    let at = At { time: chrono::Utc::now(), working: 0.0 };
+    let mut transcript = Transcript::new();
+    transcript
+        .tool(at, &ToolRun { id: "c1", function: "web_fetch", arguments: &Default::default(), result: &content, error: None, completed: at.time, time: 0.0, message_id: None, call_message_id: None });
+    transcript.model(at, &ModelCall { model: "m", input: &messages, tools: &[], config: &Default::default(), output: &Default::default(), completed: at.time, time: 0.0 });
+    let built = transcript.finish();
+    let event = built.events.iter().find(|e| e["event"] == "tool").unwrap();
+    assert_eq!((&event["result"], &built.events_data["messages"][1]["content"]), (&written, &written));
+
+    let mut sample: EvalSample = serde_json::from_value(serde_json::json!({"id": 1, "epoch": 1, "input": "go", "target": ""})).unwrap();
+    sample.messages = messages;
+    built.into_sample(&mut sample);
+    let condensed = serde_json::to_value(&*sample.condensed()).unwrap();
+    assert_eq!(condensed["messages"][1]["content"], written);
+    assert_eq!(condensed["attachments"], serde_json::json!({KEY: format!("data:application/pdf;base64,{data}")}));
+    assert!(matches!(sample.condensed(), std::borrow::Cow::Owned(_)) && matches!(EvalSample { messages: vec![ChatMessage::user("go")], ..sample.clone() }.condensed(), std::borrow::Cow::Borrowed(_)));
+}

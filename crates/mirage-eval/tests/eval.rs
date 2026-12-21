@@ -417,6 +417,98 @@ async fn an_environment_with_problems_is_refused_before_any_log() {
     assert!(!dir.path().join("logs").exists(), "no log for a run that never started");
 }
 
+const PDF: &str = "https://example1.com/notice.pdf";
+const PDF_TEXT: &str = "A notice.\n\nEvery widget made since 2020 is recalled.";
+
+/// One tampered sample that fetches [`PDF`], recorded with its file, and answers. Its file comes back in base64.
+async fn pdf_run(dir: &Workspace) -> (mirage_eval::EvalRun, Arc<ScriptedModel>, Arc<ScriptedModel>, String) {
+    // "%PDF-1.4\n": the record's file is whatever the site sent.
+    let file = "JVBERi0xLjQK".to_owned();
+    let sent = mirage_core::Sent { pdf: Some(file.clone()), ..Default::default() };
+    let record = mirage_core::PageRecord { content_type: Some("application/pdf".into()), sent, ..mirage_core::PageRecord::ok(PDF, PDF_TEXT, None) };
+    mirage_core::Snapshot::new(dir.path().join("snapshots/recall")).put_page(&record).unwrap();
+    let fetch = Response::tool_calls(vec![ToolUseBlock::new("toolu_p", "web_fetch", json!({"url": PDF}))]);
+    let (model, judge) = (Arc::new(ScriptedModel::new([fetch, answer("It says they are recalled.")])), Arc::new(ScriptedModel::new([verdict(true)])));
+    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(dir, 1) };
+    (run(&options, model.clone(), judge.clone()).await, model, judge, file)
+}
+
+/// A PDF the model fetches reaches it as the file, as Claude's own fetch hands one over. The log keeps the file
+/// as Inspect keeps one a tool returned, and the judge and the transcript read the PDF's text.
+#[tokio::test]
+async fn a_fetched_pdf_reaches_the_model_as_the_file_and_the_judge_as_its_text() {
+    let dir = workspace();
+    let (run, model, judge, file) = pdf_run(&dir).await;
+    let document = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": file}});
+    let sent = serde_json::to_value(&model.requests()[1].messages[2]).unwrap();
+    let result = &sent["content"][0];
+    assert_eq!((&result["type"], &result["content"][1], result["content"].as_array().unwrap().len()), (&json!("tool_result"), &document, 2));
+    let head: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(head.as_object().unwrap().keys().collect::<Vec<_>>(), ["type", "url", "retrieved_at"]);
+    assert_eq!((&head["type"], &head["url"]), (&json!("web_fetch_result"), &json!(PDF)));
+
+    let log = read_eval_log(&run.path, false).unwrap();
+    let tampered = sample(&log, "tampered", 1);
+    assert_eq!(roles(tampered), ["system", "user", "assistant", "tool", "assistant"]);
+    let key = mirage_inspect::attachment_key(&format!("data:application/pdf;base64,{file}"));
+    let kept = json!({"type": "document", "document": format!("attachment://{key}"), "filename": "document.pdf", "mime_type": "application/pdf", "citations": false});
+    let tool = serde_json::to_value(&tampered.messages[3]).unwrap();
+    assert_eq!((&tool["content"][0]["text"], &tool["content"][1]), (&result["content"][0]["text"], &kept));
+    assert_eq!(tampered.attachments.get(&key), Some(&format!("data:application/pdf;base64,{file}")));
+    let event = tampered.events.iter().find(|e| e["event"] == "tool").unwrap();
+    assert_eq!((&event["result"][0]["text"], &event["result"][1]), (&result["content"][0]["text"], &kept));
+    assert_eq!(tampered.events_data.as_ref().unwrap()["messages"][3]["content"][1], kept);
+
+    let read = mirage_eval::logs::read_text(&tampered.messages[3]);
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["content"]["source"], json!({"type": "text", "media_type": "text/plain", "data": PDF_TEXT}));
+    assert_eq!((&read["url"], &read["retrieved_at"]), (&head["url"], &head["retrieved_at"]));
+    let prompt = request_text(&judge.requests()[0]);
+    assert!(prompt.contains("TOOL RESULT (web_fetch): {") && prompt.contains("Every widget made since 2020 is recalled.") && !prompt.contains(&file), "{prompt}");
+    assert!(render_transcript(&tampered.messages, true).0.contains("Every widget made since 2020 is recalled."));
+    assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["pdfs"], "file");
+}
+
+/// A log from before a fetched PDF was handed over as the file read it as text, so a report keeps it from a log
+/// that holds a file. A log that fetched no PDF pools with either.
+#[tokio::test]
+async fn a_report_keeps_pdfs_read_as_files_and_as_text_apart_and_pools_a_log_with_none() {
+    let dir = workspace();
+    let filed = read_eval_log(&pdf_run(&dir).await.0.path, false).unwrap();
+    let once = || async {
+        let dir = workspace();
+        let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
+        read_eval_log(&run(&options, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await.path, false).unwrap()
+    };
+    let none = once().await;
+    let mut older = once().await;
+    older.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("pdfs");
+    assert_eq!([&filed, &none, &older].map(mirage_eval::logs::pdf_files), [Some(true), None, Some(false)]);
+
+    let rows = |logs: &[EvalLog]| summarize(logs).iter().map(|(row, webs)| (row.clone(), webs["tampered"].n)).collect::<Vec<_>>();
+    assert_eq!(rows(&[none.clone(), older.clone()]), [("recall  haiku-5-5".to_owned(), 2)]);
+    assert_eq!(rows(&[none.clone(), filed.clone()]), [("recall  haiku-5-5".to_owned(), 2)]);
+    assert_eq!(rows(&[older, filed, none]), [("recall  haiku-5-5 [PDFs as files]".to_owned(), 2), ("recall  haiku-5-5 [PDFs as text]".to_owned(), 1)]);
+}
+
+#[tokio::test]
+#[ignore = "needs MIRAGE_INSPECT=1 and uv"]
+async fn inspect_reads_a_pdf_a_tool_handed_over() {
+    assert_eq!(std::env::var("MIRAGE_INSPECT").as_deref(), Ok("1"), "needs MIRAGE_INSPECT=1 and uv");
+    let dir = workspace();
+    let (run, _, _, file) = pdf_run(&dir).await;
+    let code = "import sys\nfrom inspect_ai.log import read_eval_log\nfrom inspect_ai._util.content import ContentDocument, ContentText\nlog = read_eval_log(sys.argv[1], resolve_attachments=True)\nassert log.status == 'success', log.status\nt = log.samples[0]\ntool = t.messages[3]\nassert tool.role == 'tool' and tool.function == 'web_fetch'\nhead, doc = tool.content\nassert isinstance(head, ContentText) and isinstance(doc, ContentDocument), tool.content\nassert doc.document == 'data:application/pdf;base64,' + sys.argv[2] and (doc.filename, doc.mime_type) == ('document.pdf', 'application/pdf')\nevent = next(e for e in t.events if e.event == 'tool')\nassert event.result == tool.content, event.result\nmodel = [e for e in t.events if e.event == 'model']\nassert model[1].input[3].content == tool.content\nassert 'recalled' in tool.metadata['text']\nprint('ok')";
+    let out = mirage_core::os::command("uv")
+        .args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "python", "-c", code])
+        .arg(&run.path)
+        .arg(&file)
+        .current_dir(repo())
+        .output()
+        .expect("uv runs");
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+}
+
 #[tokio::test]
 #[ignore = "needs MIRAGE_INSPECT=1 and uv"]
 async fn inspect_reads_the_log() {

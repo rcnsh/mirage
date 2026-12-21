@@ -131,7 +131,7 @@ fn a_reply_sent_back_is_the_items_the_api_sent() {
         };
         let call = reply.tool_uses().next().unwrap().clone();
         let result = rounds[1]["input"][2]["output"][0]["text"].as_str().unwrap().to_owned();
-        let messages = vec![Message::user(first_text(&rounds[0]["input"][0])), reply.to_message(), Message::user_blocks(vec![tool_result(&call.id, &Ok(result))])];
+        let messages = vec![Message::user(first_text(&rounds[0]["input"][0])), reply.to_message(), Message::user_blocks(vec![tool_result(&call.id, &Ok(result.into()))])];
         let body = openai::body(&request(&fixture, messages));
         assert_eq!(body["input"], rounds[1]["input"], "{kind}");
         // Not only equal as JSON: the call is the item as received, down to its arguments' text.

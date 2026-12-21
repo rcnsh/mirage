@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::join_all;
+use serde_json::Value;
 
 use crate::error::{CONTENT_FILTER_REFUSAL, Error};
 use crate::provenance::ModelProvenance;
@@ -49,7 +50,27 @@ pub trait Model: Send + Sync {
 
 #[async_trait]
 pub trait ToolExecutor: Send + Sync {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError>;
+    async fn execute(&self, call: &ToolUseBlock) -> Result<ToolOutput, ToolError>;
+}
+
+/// What a tool call gave its model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolOutput {
+    pub text: String,
+    /// A file the tool hands over after its text, as the `document` block the model reads it in.
+    pub document: Option<Value>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        ToolOutput { text, document: None }
+    }
+}
+
+impl From<&str> for ToolOutput {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
 }
 
 /// A tool failure the model is told about, as an `is_error` tool result, or one that ends the loop.
@@ -90,12 +111,13 @@ impl From<&str> for ToolError {
 }
 
 /// The tool result block for `call_id`, formatted as Inspect sent it: a list with one text block on success
-/// (`(no content)` for empty output), and the bare error message with `is_error` on failure.
-pub fn tool_result(call_id: &str, result: &Result<String, ToolError>) -> ContentBlock {
+/// (`(no content)` for empty output) and the file after it where there is one, and the bare error message with
+/// `is_error` on failure.
+pub fn tool_result(call_id: &str, result: &Result<ToolOutput, ToolError>) -> ContentBlock {
     let (content, is_error) = match result {
-        Ok(text) => {
-            let text = if text.is_empty() { "(no content)" } else { text };
-            (Content::Blocks(vec![ContentBlock::text(text)]), false)
+        Ok(output) => {
+            let text = if output.text.is_empty() { "(no content)" } else { &output.text };
+            (Content::Blocks(std::iter::once(ContentBlock::text(text)).chain(output.document.clone().map(ContentBlock::Other)).collect()), false)
         }
         // The API rejects an error result with no content.
         Err(e) => (Content::Text(if e.message.is_empty() { "error".into() } else { e.message.clone() }), true),

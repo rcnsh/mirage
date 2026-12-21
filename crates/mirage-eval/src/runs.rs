@@ -468,7 +468,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
 }
 
 fn message_view(m: &ChatMessage) -> MessageView {
-    let mut view = MessageView { role: m.role().to_owned(), text: m.text(), tool_calls: None, function: None, tool_call_id: None };
+    let mut view = MessageView { role: m.role().to_owned(), text: crate::logs::read_text(m), tool_calls: None, function: None, tool_call_id: None };
     match m {
         ChatMessage::Assistant(a) => {
             view.tool_calls = a

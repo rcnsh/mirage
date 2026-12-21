@@ -42,7 +42,8 @@ pub use log::{
     LOG_SCHEMA_VERSION,
 };
 pub use message::{
-    AssistantMessage, ChatMessage, Content, ContentImage, ContentReasoning, ContentText, Extra, MessageContent, SystemMessage, ToolCall, ToolCallContent, ToolCallError, ToolMessage, UserMessage,
+    AssistantMessage, ChatMessage, Content, ContentDocument, ContentImage, ContentReasoning, ContentText, Extra, MessageContent, SystemMessage, ToolCall, ToolCallContent, ToolCallError, ToolMessage,
+    UserMessage,
 };
 pub use output::{ChatCompletionChoice, ModelOutput, ModelUsage, StopReason};
 pub use sample::{EvalError, EvalSample, EvalSampleLimit, EvalSampleSummary, Input, SampleId, Target};

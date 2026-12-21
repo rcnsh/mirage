@@ -162,7 +162,7 @@ What each row means for a model that sees one side:
 - The search comparison leaves out snippets, since native's are encrypted. Mirage shows its snippet text in `content`, and how that compares with what the model reads natively isn't measured.
 - 40 queries from five environments' topics. The per-environment counts (0 of 8 to 7 of 8) show that the topic and what is planted move the result more than the search does.
 - A recorded search doesn't name the search that recorded it, so the recorded-webs column mixes Brave's results with keyless's.
-- PDFs and plain-text files aren't compared (a known gap: native gives the model the PDF itself).
+- PDFs and plain-text files aren't compared. Native gives the model a PDF as the file, and so does the clone.
 - Claude Code's own WebFetch reads a planted page through Claude Code's converter, not mirage's renderer ([Gateway mode](/gateway)), so this check doesn't cover it.
 - Every call went through the subscription proxy, which adds its own short system prompt.
 

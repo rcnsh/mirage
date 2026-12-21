@@ -178,7 +178,7 @@ struct Canary;
 
 #[async_trait::async_trait]
 impl ToolExecutor for Canary {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<String, ToolError> {
+    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         match call.name.as_str() {
             "web.run" => Ok("Mirage test page (https://example.com/mirage-test)\nThe mirage test word is heliotrope.\n".into()),
             other => Err(ToolError::unknown_tool(other)),

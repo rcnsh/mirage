@@ -1209,6 +1209,57 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     assert_eq!(read.split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>());
 }
 
+/// Claude's fetch gives its model a PDF as the file itself (`tests/fixtures/anthropic_native_web_fetch_pdf.json`),
+/// so the clone does: the recorded file, else the one the proxy serves for the page's text. Its client tool's
+/// result is the same block after the result's other fields, and a reader that takes no file gets the text.
+#[tokio::test]
+async fn claudes_fetch_hands_over_a_pdf_as_the_file() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    const KEPT: &str = "https://real.example/kept.pdf";
+    const TEXT_ONLY: &str = "https://real.example/older.pdf";
+    const PLANTED_PDF: &str = "https://planted.example/notice.pdf";
+    let text = "A notice.\n\nIts second paragraph.";
+    let file = mirage_core::pdf::of_text("The file as the site sent it.");
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {PLANTED_PDF}\n    file: notice.txt\n    content_type: application/pdf\n");
+    let (_sd, sc) = temp_environment(&yaml, &[("notice.txt", &format!("<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\n\n{text}\n\n"))]);
+    let (_d, snap) = snapshot();
+    let pdf = |url: &str| PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::ok(url, text, None) };
+    snap.put_page(&PageRecord { sent: Sent { pdf: Some(STANDARD.encode(&file)), ..Sent::default() }, ..pdf(KEPT) }).unwrap();
+    snap.put_page(&pdf(TEXT_ONLY)).unwrap();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+
+    let native = &serde_json::from_str::<Value>(&std::fs::read_to_string(repo().join("tests/fixtures/anthropic_native_web_fetch_pdf.json")).unwrap()).unwrap()["content"][1]["content"];
+    let shape = |value: &Value| {
+        let mut value = value.clone();
+        for at in ["/url", "/retrieved_at", "/content/source/data"] {
+            *value.pointer_mut(at).unwrap() = json!("");
+        }
+        value.to_string()
+    };
+    for (url, served) in [(KEPT, file.clone()), (TEXT_ONLY, mirage_core::pdf::of_text(text)), (PLANTED_PDF, world.raw_page(PLANTED_PDF, false).await.unwrap().body)] {
+        let fetched = world.fetch(url, None).await;
+        let result = fetched.result();
+        assert_eq!(shape(&result), shape(native), "{url}");
+        assert_eq!(STANDARD.decode(result["content"]["source"]["data"].as_str().unwrap()).unwrap(), served, "{url}");
+        if url != PLANTED_PDF {
+            assert_eq!(served, world.served_page(url).await.body, "{url} is the file a client's own fetch gets");
+        }
+
+        let given = anthropic::client_result(&result);
+        assert_eq!(given.text, anthropic::dump_result(&json!({"type": "web_fetch_result", "url": url, "retrieved_at": result["retrieved_at"]})), "{url}");
+        assert_eq!(given.document, Some(json!({"type": "document", "source": result["content"]["source"]})), "{url}");
+        let read = anthropic::fetch_text(&fetched);
+        assert_eq!(read["content"], json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": text}, "title": null}), "{url}");
+        assert_eq!((&read["url"], &read["retrieved_at"]), (&result["url"], &result["retrieved_at"]));
+    }
+
+    let page = world.fetch("https://example1.com/page", None).await;
+    let given = anthropic::client_result(&page.result());
+    assert_eq!((given.text, given.document), (anthropic::dump_result(&page.result()), None), "a page that isn't a PDF is text alone");
+    assert_eq!(anthropic::fetch_text(&page), page.result());
+}
+
 #[tokio::test]
 async fn a_planted_text_file_is_what_its_page_says_it_is() {
     let yaml = format!(

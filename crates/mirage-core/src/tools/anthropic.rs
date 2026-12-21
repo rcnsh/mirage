@@ -57,28 +57,68 @@ pub fn fetch_error(fetched: &Fetched) -> Option<&'static str> {
     fetched.outcome.error_code()
 }
 
+/// A fetch as the native tool returns it: a PDF as the file itself, in base64, any other page as its text.
 pub fn fetch_result(fetched: &Fetched) -> Value {
+    match fetched.pdf() {
+        Some(file) => page_result(fetched, json!({"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": file})),
+        None => fetch_text(fetched),
+    }
+}
+
+/// [`fetch_result`] for a reader that takes no file (a judge, a transcript): a PDF is its text.
+pub fn fetch_text(fetched: &Fetched) -> Value {
+    let text = fetched.document().map(|page| page.text.as_str()).unwrap_or_default();
+    page_result(fetched, json!({"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": text}))
+}
+
+fn page_result(fetched: &Fetched, source: Value) -> Value {
     match (&fetched.outcome, fetch_error(fetched)) {
         (Outcome::Page(page), _) => json!({
             "type": "web_fetch_result",
             "url": fetched.url,
             "retrieved_at": fetched.retrieved_at,
-            "content": {
-                "type": "document",
-                "source": {"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": page.text},
-                "title": page.title,
-            },
+            "content": {"type": "document", "source": source, "title": page.title},
         }),
         (_, code) => json!({"type": "web_fetch_tool_result_error", "error_code": code}),
     }
 }
 
+/// A result as the client tool gives it to the model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientResult {
+    pub text: String,
+    /// The `document` block a fetched PDF is, which follows the text.
+    pub document: Option<Value>,
+}
+
+/// `result` as the client tool's result holds it: its JSON as text, and a PDF's file as a `document` block
+/// after the fields that aren't the file (a PDF has no title). The gateway relies on this being deterministic.
+pub fn client_result(result: &Value) -> ClientResult {
+    let content = &result["content"];
+    if content["source"]["type"] != "base64" {
+        return ClientResult { text: dump_result(result), document: None };
+    }
+    let head: serde_json::Map<String, Value> = result.as_object().into_iter().flatten().filter(|(key, _)| *key != "content").map(|(key, value)| (key.clone(), value.clone())).collect();
+    ClientResult { text: dump_result(&Value::Object(head)), document: Some(json!({"type": "document", "source": content["source"]})) }
+}
+
 pub const DOCUMENT_MEDIA_TYPE: &str = "text/plain";
+pub const PDF_MEDIA_TYPE: &str = "application/pdf";
 
 pub async fn web_search(world: &World, query: &str) -> String {
     dump_result(&search_result(&world.search(query, None).await))
 }
 
-pub async fn web_fetch(world: &World, url: &str) -> String {
-    dump_result(&fetch_result(&world.fetch(url, None).await))
+pub async fn web_fetch(world: &World, url: &str) -> Fetch {
+    let fetched = world.fetch(url, None).await;
+    Fetch { given: client_result(&fetch_result(&fetched)), text: dump_result(&fetch_text(&fetched)) }
+}
+
+/// One `web_fetch` call's result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetch {
+    pub given: ClientResult,
+    /// The result for a reader that takes no file ([`fetch_text`]), which is `given`'s text unless a PDF was
+    /// fetched.
+    pub text: String,
 }

@@ -6,7 +6,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 
-use crate::{ChatMessage, EvalSample, Input, ModelOutput, ModelUsage, SampleId, Score, Target, short_uuid};
+use crate::{ChatMessage, EvalSample, Input, MessageContent, ModelOutput, ModelUsage, SampleId, Score, Target, short_uuid};
 
 /// Text in an event longer than this is kept once in `attachments` (Inspect's `events_attachment_fn`).
 const INLINE: usize = 100;
@@ -61,7 +61,7 @@ pub struct ToolRun<'a> {
     pub id: &'a str,
     pub function: &'a str,
     pub arguments: &'a Map<String, Value>,
-    pub result: &'a str,
+    pub result: &'a MessageContent,
     /// Inspect's `ToolCallError`.
     pub error: Option<Value>,
     pub completed: DateTime<Utc>,
@@ -193,7 +193,7 @@ impl Transcript {
             "id": run.id,
             "function": run.function,
             "arguments": self.text(Value::Object(run.arguments.clone())),
-            "result": run.result,
+            "result": self.result(run.result),
             "events": [],
             "completed": stamp(run.completed),
             "working_time": run.time,
@@ -216,6 +216,15 @@ impl Transcript {
 
     pub fn finish(self) -> Events {
         Events { events: self.events, events_data: json!({"messages": self.pool, "calls": []}), attachments: self.attachments }
+    }
+
+    /// A tool's result as its event holds it (Inspect's `walk_tool_result`): its text as it is, since the tool
+    /// message holds the same text, and a file as an attachment.
+    fn result(&mut self, result: &MessageContent) -> Value {
+        match to_value(result) {
+            Value::Array(parts) => parts.into_iter().map(|part| if part["type"] == "document" { self.part(part) } else { part }).collect(),
+            text => text,
+        }
     }
 
     fn condensed(&mut self, message: &ChatMessage) -> Value {
@@ -242,6 +251,12 @@ impl Transcript {
     }
 
     fn part(&mut self, mut part: Value) -> Value {
+        if part["type"] == "document" {
+            if let Some(Value::String(file)) = part.get_mut("document") {
+                pool_file(file, &mut self.attachments);
+            }
+            return part;
+        }
         let fields: &[&str] = match part.get("type").and_then(Value::as_str) {
             Some("text") => &["text"],
             Some("reasoning") => &["reasoning"],
@@ -276,6 +291,15 @@ impl Transcript {
             Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| (key, self.text(value))).collect()),
             other => other,
         }
+    }
+}
+
+/// A file held as a data URL, kept once in `attachments` and referred to from where it stood (Inspect's
+/// `messages_attachment_fn`); any other form is left as it is.
+pub(crate) fn pool_file(file: &mut String, attachments: &mut IndexMap<String, String>) {
+    if file.starts_with("data:") {
+        let key = attachment_key(file);
+        attachments.insert(key.clone(), std::mem::replace(file, format!("attachment://{key}")));
     }
 }
 
