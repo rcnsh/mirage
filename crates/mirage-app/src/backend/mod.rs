@@ -32,7 +32,6 @@ use mirage_chat::ChatService;
 use mirage_core::{Live, Search};
 use mirage_eval::Runs;
 use mirage_gateway::home::mirage_home;
-use mirage_model::Model;
 use tokio_util::sync::CancellationToken;
 
 use crate::settings::{self, Folders, KeyKind, Keys, Settings};
@@ -451,10 +450,6 @@ impl Backend {
         mirage_model::Provider::ALL.into_iter().filter_map(|provider| self.0.model.unavailable(&provider).map(|why| (provider, why))).collect()
     }
 
-    fn model(&self) -> Arc<dyn Model> {
-        self.0.model.clone()
-    }
-
     fn live(&self, record: bool) -> Option<Arc<dyn Live>> {
         record.then(|| self.0.live.clone() as Arc<dyn Live>)
     }
@@ -692,7 +687,7 @@ mod tests {
     use mirage_eval::Routed;
     use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith};
     use mirage_gateway::Target;
-    use mirage_model::{Provider, ScriptedModel};
+    use mirage_model::{Model, Provider, ScriptedModel};
     use serde_json::json;
 
     use super::gateway::GatewayFailure;
@@ -1678,14 +1673,14 @@ mod tests {
         *claude.first.lock().unwrap() = Some(Box::new(move || {
             later.save_key(KeyKind::OpenAi, "main", "sk-new").unwrap();
         }));
-        let pinned = b.model().pinned().expect("the app's model pins");
+        let pinned = b.0.model.pinned().expect("the app's model pins");
         let (gpt_call, claude_call) = (mirage_model::Request::for_model("gpt-6-luna"), mirage_model::Request::for_model("haiku-5-5"));
         let call = |model: Arc<dyn Model>, request: &mirage_model::Request| b.block(model.generate(request)).expect("the engine runs").map(|_| ()).map_err(|e| e.to_string());
-        assert_eq!(call(b.model(), &gpt_call), Err(WHY.to_owned()), "a call says which key to add");
+        assert_eq!(call(b.0.model.clone(), &gpt_call), Err(WHY.to_owned()), "a call says which key to add");
         assert_eq!(call(pinned.clone(), &claude_call), Ok(()), "Claude models are called all the same");
         assert_eq!(b.uncredentialed(), [], "the key arrived");
         assert_eq!(call(pinned, &gpt_call), Err(WHY.to_owned()), "the pinned model keeps failing as it started");
-        assert_eq!(call(b.model(), &gpt_call), Ok(()), "a call made now goes to the key's client");
+        assert_eq!(call(b.0.model.clone(), &gpt_call), Ok(()), "a call made now goes to the key's client");
         assert_eq!(gpt.calls.load(Ordering::SeqCst), 1);
         b.shutdown();
     }

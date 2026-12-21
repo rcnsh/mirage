@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use mirage_core::World;
 use mirage_core::tools::openai::Browser;
+use mirage_eval::credentials::Calls;
 use mirage_eval::{Subject, TurnFailure, web_turn};
 use mirage_inspect::{ChatMessage, ModelUsage};
 use mirage_model::names::resolve;
@@ -108,12 +109,8 @@ pub trait Engine: Send + Sync {
 pub struct DirectEngine {
     model: Arc<dyn Model>,
     key: Option<KeyOf>,
-    speaking: Option<Speaking>,
+    calls: Option<Arc<dyn Calls>>,
 }
-
-/// The model that calls the endpoint of the model named, in the API given (None is the endpoint's first), or why
-/// that endpoint can't be called so.
-pub type Speaking = Arc<dyn Fn(&str, Option<mirage_model::Api>) -> Result<Arc<dyn Model>, String> + Send + Sync>;
 
 /// Where the key a model's calls send came from, under the provider or endpoint holding it; never a key.
 pub type KeyOf = Arc<dyn Fn(&str) -> Option<(String, mirage_core::keys::Source)> + Send + Sync>;
@@ -138,20 +135,22 @@ pub(crate) fn keep_browser(meta: &mut Map<String, Value>, browser: &Browser) {
 
 impl DirectEngine {
     pub fn new(model: Arc<dyn Model>) -> Self {
-        DirectEngine { model, key: None, speaking: None }
+        DirectEngine { model, key: None, calls: None }
     }
 
-    /// Calls an endpoint's models through `speaking`, so a chat can name an endpoint's other API and one that
-    /// can't be called is refused when the chat is made. Without it every model is called through the engine's
-    /// one model, in whatever API that speaks.
-    pub fn speaking(mut self, speaking: Speaking) -> Self {
-        self.speaking = Some(speaking);
+    /// Calls an endpoint's models through `calls`, so a chat can name an endpoint's other API and one that can't
+    /// be called is refused when the chat is made, and says where each key came from as [`DirectEngine::telling`]
+    /// does. Without it every model is called through the engine's one model, in whatever API that speaks.
+    pub fn calling(mut self, calls: Arc<dyn Calls>) -> Self {
+        let sources = calls.clone();
+        self.key = Some(Arc::new(move |model| sources.source(model)));
+        self.calls = Some(calls);
         self
     }
 
     fn model_for(&self, model: &str, api: Option<mirage_model::Api>) -> Result<Arc<dyn Model>, String> {
-        match &self.speaking {
-            Some(speaking) if mirage_model::names::endpoint(model).is_some() => speaking(model, api),
+        match &self.calls {
+            Some(calls) if mirage_model::names::endpoint(model).is_some() => calls.speaks(model, api).map(|()| calls.model(api)),
             _ => Ok(self.model.clone()),
         }
     }

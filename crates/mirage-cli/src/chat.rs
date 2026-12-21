@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mirage_chat::{ChatEvent, ChatService, ChatStore, Client, DirectEngine, Engine, Judge, NewChat, OnMessage, ServiceConfig, Subscription, Turn, TurnContext, TurnError};
 use mirage_core::{Live, VARIANTS};
+use mirage_eval::credentials::{Calls, Clients};
 use mirage_gateway::home::{default_openai_upstream, default_upstream, mirage_home, new_token, process_env};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ScoreValue;
@@ -92,6 +93,7 @@ pub struct ChatOptions {
 pub struct Chats {
     service: ChatService,
     keys: Arc<mirage_core::keys::Selection>,
+    clients: Arc<Clients<Arc<dyn mirage_model::Model>>>,
     gateway: Arc<LazyGateway>,
 }
 
@@ -101,21 +103,13 @@ impl Chats {
         let home = mirage_home(&process_env());
         let keys = crate::models::keys(options.keys)?;
         let live = live_web(options.offline, &keys)?.map(|web| web.live);
-        let routers = Arc::new(crate::models::Routers::new(keys.clone()));
-        let model = routers.get(None);
-        let speaking = Arc::new(move |name: &str, api| {
-            let router = routers.get(api);
-            router.check(name).map(|()| router as Arc<dyn mirage_model::Model>)
-        });
+        let clients = Arc::new(crate::models::clients(&keys));
         let gateway = Arc::new(LazyGateway { home: home.clone(), snapshot_dir: options.snapshot_dir.clone(), live: live.clone(), handle: Mutex::new(None) });
-        let key_of = {
-            let keys = keys.clone();
-            Arc::new(move |model: &str| mirage_eval::credentials::source(model, &keys, &|name| std::env::var(name).ok()))
-        };
-        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(DirectEngine::new(model.clone()).telling(key_of).speaking(speaking)))];
+        let direct = DirectEngine::new(clients.model(None)).calling(clients.clone());
+        let mut engines: Vec<(String, Arc<dyn Engine>)> = vec![(mirage_chat::engines::DIRECT.into(), Arc::new(direct))];
         engines.extend(Client::ALL.map(|client| Lazy::on(client, &gateway)));
         let service = ChatService::new(ServiceConfig { store: ChatStore::in_home(&home), snapshot_dir: options.snapshot_dir.clone(), live }, engines);
-        Ok(Chats { service, keys, gateway })
+        Ok(Chats { service, keys, clients, gateway })
     }
 
     pub async fn close(&self) {
@@ -380,13 +374,13 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: 
         Some("none") => None,
         named => {
             let named = named.map(|j| crate::models::judge_named(j, &chats.keys)).transpose().map_err(|e| CliError::invalid_value("--judge", e))?;
-            let judged = crate::models::judge(named.as_ref(), &chats.keys, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
+            let judged = crate::models::judge(named.as_ref(), &chats.clients, |line| eprintln!("{line}")).await.map_err(|why| fail(format!("{why} (--judge none exports without judging)")))?;
             eprintln!("judge: {}", judged.0.label());
             Some(judged)
         }
     };
     let on_api = judged.as_ref().filter(|(judging, _)| judging.engine == mirage_eval::judges::JudgeEngine::Api);
-    let key = on_api.and_then(|(judging, _)| mirage_eval::credentials::source(&judging.model, &chats.keys, &|name| std::env::var(name).ok()));
+    let key = on_api.and_then(|(judging, _)| chats.clients.source(&judging.model));
     let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
     let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level(), key });
     let leaves = (!leaves.is_empty()).then_some(leaves);

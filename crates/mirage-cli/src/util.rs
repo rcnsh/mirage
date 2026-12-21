@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use mirage_core::keys::{Kind, Selection, Source};
-use mirage_core::{Live, SearchProvider, WebLive};
+use mirage_core::keys::{Kind, Selection};
+use mirage_core::{SearchProvider, WebLive};
 
 /// `Usage` exits 2, as clap's own usage errors do; `Fail` exits 1.
 #[derive(Debug)]
@@ -47,11 +47,7 @@ pub fn fail(message: impl std::fmt::Display) -> CliError {
     CliError::Fail(message.to_string())
 }
 
-pub struct LiveWeb {
-    pub live: Arc<dyn Live>,
-    pub search: SearchProvider,
-    pub key: Option<Source>,
-}
+pub use mirage_chat::start::LiveWeb;
 
 pub fn live_web(offline: bool, keys: &Selection) -> CliResult<Option<LiveWeb>> {
     if offline {

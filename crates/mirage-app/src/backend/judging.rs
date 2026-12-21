@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use mirage_chat::choice::Machine;
 use mirage_chat::judge::choose;
 use mirage_chat::{Client, SignIn};
+use mirage_eval::credentials::Calls;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
-use mirage_model::names::{endpoint, resolve};
-use mirage_model::{Api, Model, ModelList, Provider};
+use mirage_model::names::endpoint;
+use mirage_model::{Api, Model, ModelList};
 
 use super::Backend;
 
@@ -26,17 +27,11 @@ pub struct Judged {
 #[async_trait]
 impl Machine for Backend {
     fn api(&self, model: &str) -> Result<(), String> {
-        let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
-        let why = match &provider {
-            Provider::Endpoint(host) => self.0.model.endpoint_unavailable(host),
-            provider => self.0.model.unavailable(provider),
-        };
-        why.map_or(Ok(()), Err)
+        self.0.model.api(model)
     }
 
     fn speaks(&self, model: &str, api: Api) -> Result<(), String> {
-        let Some((host, _)) = endpoint(model) else { return Ok(()) };
-        self.0.model.endpoint_speaks(&host, api).map_or(Ok(()), Err)
+        self.0.model.speaks(model, Some(api))
     }
 
     async fn sign_in(&self, client: Client) -> Result<SignIn, String> {
@@ -54,8 +49,8 @@ impl Backend {
     /// The saved API for an endpoint judge, while its endpoint still serves it; else `None`, its first.
     pub(super) fn saved_judge_api(&self, choice: &JudgeChoice, api: Option<Api>) -> Option<Api> {
         let api = api.filter(|_| choice.with.engine() == Some(JudgeEngine::Api))?;
-        let (host, _) = endpoint(&choice.api)?;
-        self.0.model.endpoint_speaks(&host, api).is_none().then_some(api)
+        endpoint(&choice.api)?;
+        self.0.model.speaks(&choice.api, Some(api)).is_ok().then_some(api)
     }
 
     /// `api` is spoken to the judge's endpoint, where it is one and serves it ([`Backend::saved_judge_api`]).
@@ -66,19 +61,16 @@ impl Backend {
 
     /// What judges for `judging`: its client on its sign-in, or the API spoken in `api`.
     pub(super) fn judged(&self, judging: Judging, api: Option<Api>, note: Option<String>) -> Judged {
-        self.judged_on(judging, api, note, |api| match api {
-            None => self.model(),
-            Some(api) => self.0.model.speaking(api),
-        })
-    }
-
-    /// [`Backend::judged`], with an API judge's model from `on_api` given the API spoken to it.
-    pub(super) fn judged_on(&self, judging: Judging, api: Option<Api>, note: Option<String>, on_api: impl FnOnce(Option<Api>) -> Arc<dyn Model>) -> Judged {
         let api = api.filter(|_| judging.engine == JudgeEngine::Api && endpoint(&judging.model).is_some());
         let model = match Client::of(judging.engine) {
-            Some(client) => (self.0.client_judge)(client, self.home(), &self.env()),
-            None => on_api(api),
+            Some(client) => self.client_judge(client),
+            None => self.0.model.model(api),
         };
         Judged { judging, api, model, note }
+    }
+
+    /// `client` judging on its sign-in.
+    pub(super) fn client_judge(&self, client: Client) -> Arc<dyn Model> {
+        (self.0.client_judge)(client, self.home(), &self.env())
     }
 }

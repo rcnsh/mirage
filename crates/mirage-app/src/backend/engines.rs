@@ -15,110 +15,36 @@ use mirage_core::keys::Source;
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, SearchProvider, SearchRecord};
 use mirage_gateway::GatewayHandle;
-use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response, Router};
+use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response};
+
+use mirage_chat::start::LiveWeb;
+use mirage_eval::credentials::{Calls, Clients, Made};
 
 use super::outside::{ClientEngine, EndpointModels, ModelCalls, Models, Web};
 use crate::settings::Keys;
-use mirage_core::keys::Pick;
-use mirage_eval::credentials;
 
-/// A router over one client per provider and one per endpoint in the keys file. A provider with no
-/// credentials has no client: a call to one of its models fails saying which key to add, and the others' are
-/// called all the same.
+/// The clients the keys in Settings give now ([`Clients`]), replaced whenever a key or the environment changes. A
+/// provider with no credentials has no client: a call to one of its models fails saying which key to add, and the
+/// others' are called all the same.
 pub struct SettingsModel {
     models: Models,
     endpoints: EndpointModels,
-    current: RwLock<Current>,
+    current: RwLock<Arc<Clients<ModelCalls>>>,
 }
 
-#[derive(Clone)]
-struct Current {
-    calls: Vec<(Provider, Result<ModelCalls, String>)>,
-    /// By host, in host order, with the label or host a picker shows.
-    endpoints: Vec<(String, String, Result<ModelCalls, String>)>,
-    router: Router,
-    /// As `router`, with every endpoint spoken to in that API.
-    speaking: HashMap<Api, Router>,
-    /// What the keys were picked from, for saying where a model's came from.
-    picked_from: (mirage_core::keys::Selection, HashMap<String, String>),
-}
-
-impl Current {
-    fn of(models: &Models, endpoints: &EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> Current {
-        let selection = keys.selection();
-        let var = |name: &str| env.get(name).cloned();
-        // A keys file that can't say which key is the reason a provider has no client, not a missing key.
-        let made = |provider: &Provider| match credentials::pick(provider, &selection, &var) {
-            Ok(Pick::File(saved)) => models(provider, Some(&saved.key), env),
-            Ok(_) => models(provider, None, env),
-            Err(unclear) => models(provider, None, env).map_err(|_| unclear),
-        };
-        let calls: Vec<(Provider, Result<ModelCalls, String>)> = Provider::ALL
-            .into_iter()
-            .map(|provider| {
-                let calls = made(&provider);
-                (provider, calls)
-            })
-            .collect();
-        let router = calls.iter().fold(Router::new(), |router, (provider, calls)| match calls {
-            Ok(calls) => router.with(provider.clone(), calls.model.clone()),
-            // No client: every call for the provider fails this way, a pinned copy's too.
-            Err(why) => {
-                let why = why.clone();
-                router.lazy(provider.clone(), move || Err(why.clone()))
-            }
-        });
-        let made = |api: Option<Api>| -> Vec<(String, String, Result<ModelCalls, String>)> {
-            keys.file
-                .endpoints()
-                .iter()
-                .map(|endpoint| {
-                    let calls = endpoint.in_use().and_then(|key| endpoints(endpoint, key, api));
-                    (endpoint.host.clone(), endpoint.shown().to_owned(), calls)
-                })
-                .collect()
-        };
-        let routed = |router: Router, made: &[(String, String, Result<ModelCalls, String>)]| {
-            let clients: HashMap<String, Result<Arc<dyn Model>, String>> = made.iter().map(|(host, _, calls)| (host.clone(), calls.as_ref().map(|c| c.model.clone()).map_err(Clone::clone))).collect();
-            router.endpoints(move |host| clients.get(host).cloned().unwrap_or_else(|| Err(no_endpoint(host))))
-        };
-        let speaking = [Api::Messages, Api::Responses].into_iter().map(|api| (api, routed(router.clone(), &made(Some(api))))).collect();
-        let endpoints = made(None);
-        let router = routed(router, &endpoints);
-        Current { calls, endpoints, router, speaking, picked_from: (selection, env.clone()) }
+/// Each provider's client is made as the keys change, so the first call of a run or chat doesn't make one.
+fn made(models: &Models, endpoints: &EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> Arc<Clients<ModelCalls>> {
+    let clients = Clients::new(keys.selection(), env.clone(), models.clone(), endpoints.clone());
+    for provider in Provider::ALL {
+        let _ = clients.provider(&provider);
     }
+    Arc::new(clients)
 }
 
-fn fixed(router: Router) -> Arc<dyn Model> {
-    router.pinned().unwrap_or_else(|| Arc::new(router))
-}
-
-/// [`SettingsModel`] as it was at one moment: a run's clients and the sources of the keys it
-/// records come from the same Settings, whatever changes after.
-pub struct Pinned {
-    model: Arc<dyn Model>,
-    speaking: HashMap<Api, Arc<dyn Model>>,
-    picked_from: (mirage_core::keys::Selection, HashMap<String, String>),
-}
-
-impl Pinned {
-    /// Endpoints spoken to in `api`, or in their first API for None.
-    pub fn model(&self, api: Option<Api>) -> Arc<dyn Model> {
-        match api {
-            None => self.model.clone(),
-            Some(api) => self.speaking.get(&api).cloned().unwrap_or_else(|| fixed(Router::new())),
-        }
+impl Made for ModelCalls {
+    fn model(&self) -> Arc<dyn Model> {
+        self.model.clone()
     }
-
-    /// Where the key each of `models` sends comes from, by holder; never a key.
-    pub fn sources<'m>(&self, models: impl IntoIterator<Item = &'m str>) -> Vec<(String, mirage_core::keys::Source)> {
-        let (selection, env) = &self.picked_from;
-        credentials::sources(models, selection, &|name| env.get(name).cloned())
-    }
-}
-
-fn no_endpoint(host: &str) -> String {
-    format!("the keys file has no endpoint for {host}: add it in Settings › Accounts")
 }
 
 /// One provider's models for the model picker: an API's list, an endpoint's, or a client's own
@@ -176,61 +102,31 @@ impl NoList {
 
 impl SettingsModel {
     pub fn new(models: Models, endpoints: EndpointModels, keys: &Keys, env: &HashMap<String, String>) -> SettingsModel {
-        let current = RwLock::new(Current::of(&models, &endpoints, keys, env));
+        let current = RwLock::new(made(&models, &endpoints, keys, env));
         SettingsModel { models, endpoints, current }
-    }
-
-    /// Where the key `model`'s calls send comes from, under its holder; never a key.
-    pub fn key_source(&self, model: &str) -> Option<(String, mirage_core::keys::Source)> {
-        let (selection, env) = self.current().picked_from;
-        credentials::source(model, &selection, &|name| env.get(name).cloned())
     }
 
     /// A call in flight finishes where it started.
     pub fn update(&self, keys: &Keys, env: &HashMap<String, String>) {
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Current::of(&self.models, &self.endpoints, keys, env);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = made(&self.models, &self.endpoints, keys, env);
     }
 
-    fn current(&self) -> Current {
+    /// Every client as calls go to them now, in each API, with the keys they were made from: a run's calls and
+    /// the sources of the keys it records come from the same Settings, whatever changes after.
+    pub fn pin(&self) -> Arc<Clients<ModelCalls>> {
         self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Every call as [`SettingsModel::pinned`] fixes it, with endpoints spoken to in `api`.
-    pub fn speaking(&self, api: Api) -> Arc<dyn Model> {
-        let router = self.current().speaking.remove(&api).unwrap_or_default();
-        fixed(router)
-    }
-
-    /// Every client as calls go to them now, in each API, with the keys they were made from.
-    pub fn pin(&self) -> Pinned {
-        let current = self.current();
-        let speaking = current.speaking.into_iter().map(|(api, router)| (api, fixed(router))).collect();
-        Pinned { model: fixed(current.router), speaking, picked_from: current.picked_from }
-    }
-
-    /// Why the endpoint at `host` can't be spoken to in `api`: one it doesn't serve, or no client for it.
-    pub fn endpoint_speaks(&self, host: &str, api: Api) -> Option<String> {
-        self.current().speaking.get(&api).and_then(|router| router.endpoint(host).err())
-    }
-
     pub fn unavailable(&self, provider: &Provider) -> Option<String> {
-        self.current().calls.into_iter().find(|(p, _)| p == provider).and_then(|(_, calls)| calls.err())
-    }
-
-    /// Why the endpoint at `host` can't be called: not in the keys file, or its keys name no default.
-    pub fn endpoint_unavailable(&self, host: &str) -> Option<String> {
-        match self.current().endpoints.into_iter().find(|(h, _, _)| h == host) {
-            Some((_, _, calls)) => calls.err(),
-            None => Some(no_endpoint(host)),
-        }
+        self.pin().provider(provider).err()
     }
 
     /// Each provider and endpoint asked at once: one's failure (or missing key) leaves the others' lists as they
     /// are. The providers come first, then the endpoints in host order.
     pub async fn list(&self) -> Vec<ProviderModels> {
-        let current = self.current();
-        let providers = current.calls.into_iter().map(|(provider, calls)| (provider, String::new(), calls));
-        let endpoints = current.endpoints.into_iter().map(|(host, shown, calls)| (Provider::Endpoint(host), shown, calls));
+        let current = self.pin();
+        let providers = Provider::ALL.into_iter().map(|provider| (provider.clone(), String::new(), current.provider(&provider)));
+        let endpoints = current.keys().endpoints().iter().map(|endpoint| (Provider::Endpoint(endpoint.host.clone()), endpoint.shown().to_owned(), current.endpoint(&endpoint.host, None)));
         let asked: Vec<_> = providers
             .chain(endpoints)
             .map(|(provider, shown, calls)| {
@@ -253,11 +149,29 @@ impl SettingsModel {
     }
 }
 
+impl Calls for SettingsModel {
+    fn model(&self, api: Option<Api>) -> Arc<dyn Model> {
+        self.pin().model(api)
+    }
+
+    fn api(&self, model: &str) -> Result<(), String> {
+        self.pin().api(model)
+    }
+
+    fn speaks(&self, model: &str, api: Option<Api>) -> Result<(), String> {
+        self.pin().speaks(model, api)
+    }
+
+    fn source(&self, model: &str) -> Option<(String, Source)> {
+        self.pin().source(model)
+    }
+}
+
 #[async_trait]
 impl Model for SettingsModel {
     async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        let router = self.current().router;
-        router.generate(request).await
+        let model = Calls::model(self, None);
+        model.generate(request).await
     }
 
     /// Every provider's client as calls go to it now, fixed: a run with a GPT subject and a
@@ -265,21 +179,21 @@ impl Model for SettingsModel {
     /// credentials stays one whose calls fail the same way, so a key arriving mid-run doesn't
     /// start answering half of it.
     fn pinned(&self) -> Option<Arc<dyn Model>> {
-        self.current().router.pinned()
+        Calls::model(self, None).pinned()
     }
 
     fn provenance_for(&self, model: &str) -> ModelProvenance {
-        self.current().router.provenance_for(model)
+        Calls::model(self, None).provenance_for(model)
     }
 
     async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
-        let router = self.current().router;
-        router.levels(model).await
+        let calls = Calls::model(self, None);
+        calls.levels(model).await
     }
 
     async fn route(&self, model: &str) -> Option<mirage_model::Route> {
-        let router = self.current().router;
-        router.route(model).await
+        let calls = Calls::model(self, None);
+        calls.route(model).await
     }
 }
 
@@ -298,6 +212,11 @@ pub(super) struct PinnedSearch {
 impl PinnedSearch {
     pub fn key(&self) -> Option<(String, Source)> {
         Some((self.search.provider().key()?.as_str().to_owned(), self.source.clone()?))
+    }
+
+    /// As a run answers its misses from it.
+    pub fn live(&self) -> LiveWeb {
+        LiveWeb { live: self.web.clone(), search: self.search.provider(), key: self.source.clone() }
     }
 }
 

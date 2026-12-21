@@ -9,11 +9,11 @@ use mirage_core::keys::Holder;
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
-use mirage_eval::{CancellationToken, EvalDeps, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
+use mirage_eval::{CancellationToken, ClientSubject, RecordOptions, RecordSummary, RunPlan, RunStatus, format_table, latest_run, run_plan, summarize};
 use mirage_gateway::home::{mirage_home, process_env};
 use mirage_inspect::read_eval_log;
 
-use crate::models::{Here, Routers};
+use crate::models::Here;
 use crate::util::{CliError, CliResult, fail, live_web};
 
 fn load(path: &Path) -> CliResult<mirage_core::Environment> {
@@ -148,33 +148,24 @@ pub async fn run(args: RunArgs) -> CliResult {
     if plan.models.is_empty() {
         return Err(CliError::invalid_value("-m / --models", "name at least one model"));
     }
-    let routers = Routers::new(keys.clone());
-    let here = Here::new(&routers);
+    let clients = crate::models::clients(&keys);
+    let here = Here::new(&clients);
     let choice = crate::models::judge_choice(judge_named.as_ref()).map_err(|e| CliError::invalid_value("--judge", e))?;
     let judge_api = judge_named.as_ref().and_then(|j| j.api);
     let ready = start::ready(plan, &choice, judge_api, web.as_ref().map(|web| web.search), &here).await.map_err(|refusal| fail(here.refusal(&refusal, judge_named.is_some())))?;
     ready.notes().into_iter().for_each(|line| eprintln!("{line}"));
-    let mut deps = EvalDeps::new(routers.get(None), here.judge_model(&ready.judging, ready.judge_api), live.clone());
-    for api in ready.plan.models.iter().filter_map(|m| m.api) {
-        deps = deps.speaking(api, routers.get(Some(api)));
-    }
-    // Where each key came from, never the key.
-    let mut used: Vec<(String, mirage_core::keys::Source)> = mirage_eval::credentials::sources(ready.on_api(), &keys, &|name| std::env::var(name).ok());
-    if let Some((kind, source)) = web.as_ref().and_then(|web| Some((web.search.key()?, web.key.clone()?))) {
-        used.push((kind.as_str().to_owned(), source));
-    }
-    deps.record_sources(web.as_ref().map(|web| web.search), &used);
-    let plan = ready.plan;
     let mut gateway = None;
-    let clients: Vec<Client> = JudgeEngine::ALL.into_iter().filter(|e| plan.models.iter().any(|m| m.engine == *e)).filter_map(Client::of).collect();
-    for client in clients {
+    let mut through: Vec<Arc<dyn ClientSubject>> = Vec::new();
+    for client in JudgeEngine::ALL.into_iter().filter(|e| ready.plan.models.iter().any(|m| m.engine == *e)).filter_map(Client::of) {
         if gateway.is_none() {
             let home = mirage_home(&process_env());
-            gateway = Some((crate::chat::start_gateway(&home, &plan.snapshot_dir, live.clone()).await.map_err(fail)?, home));
+            gateway = Some((crate::chat::start_gateway(&home, &ready.plan.snapshot_dir, live.clone()).await.map_err(fail)?, home));
         }
         let (handle, home) = gateway.as_ref().expect("just started");
-        deps = deps.through(Arc::new(EngineSubject::new(client.engine_on(handle, home, None), client)));
+        through.push(Arc::new(EngineSubject::new(client.engine_on(handle, home, None), client)));
     }
+    let (deps, _) = ready.deps(&clients, |client| here.client_judge(client), through, web.as_ref());
+    let plan = ready.plan;
     let cancel = CancellationToken::new();
     let on_stop = cancel.clone();
     let mut stop = crate::chat::Stop::listen();
