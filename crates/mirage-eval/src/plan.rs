@@ -259,7 +259,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             }
         }
     }
-    judge.iter().flat_map(|judge: &crate::probe::JudgeSetup| judge.notes()).for_each(|note| on_line(note.clone()));
+    judge.iter().flat_map(|judge: &crate::probe::JudgeSetup| &judge.notes).for_each(|note| on_line(note.clone()));
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());

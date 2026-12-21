@@ -1067,12 +1067,20 @@ async fn a_chat_whose_route_refused_its_makers_settings_takes_no_level() {
     let chat = svc.create(claude.route(route)).unwrap();
     let kept = chat.route.as_ref().unwrap();
     assert_eq!((chat.profile, kept.makers, kept.fell_back(), kept.levels()), (Some(mirage_model::Profile::Neutral), false, true, None));
-    assert!(kept.refused().is_some_and(|why| why.contains("thinking: unknown field")), "{}", kept.probe);
+    assert!(kept.refused().is_some_and(|why| why.contains("thinking: unknown field")), "{:?}", kept.probe);
+    let file = dir.path().join("chats").join(format!("{}.json", chat.id));
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!((&saved["route"]["makers"], &saved["route"]["probe"]["answered"]), (&json!(false), &json!(true)), "{}", saved["route"]);
+    assert_eq!(&svc.chat(&chat.id).unwrap().route, &chat.route, "the route reads back from the chat's file as it was settled");
+    saved["route"]["probe"].as_object_mut().unwrap().remove("refused");
+    let older: mirage_chat::Chat = serde_json::from_value(saved).unwrap();
+    let older = older.route.unwrap();
+    assert_eq!((older.refused(), older.fell_back(), older.levels()), (None, true, None), "a chat saved before its probe kept why reads as one that fell back");
 
     let levelled = svc.send_at(&chat.id, None, &[None], "One?", None, &"high".parse().unwrap()).unwrap()[1].clone();
     svc.wait(&chat.id).await.unwrap();
     let error = svc.chat(&chat.id).unwrap().nodes[&levelled.id].error.clone().unwrap_or_default();
-    assert!(error.contains("gw.example refused gw.example/anthropic/claude-sonnet-5.5's maker's settings when this chat was made"), "{error}");
+    assert!(error.contains("gw.example refused gw.example/anthropic/claude-sonnet-5.5's maker's settings, so it runs at default: this chat read its route when it was made"), "{error}");
     assert_eq!(model.replies.requests().len(), 2, "refused before any call");
 
     let plain = svc.send(&chat.id, &[None], "One?", None).unwrap()[1].clone();

@@ -340,5 +340,5 @@ pub async fn export_chat(chat: &Chat, environment: &Environment, log_dir: &Path,
     };
     let mut log = writer.finish(finish)?;
     log.samples = Some(samples);
-    Ok(Exported { path, log, chat: chat.clone(), notes: setup.notes().to_vec() })
+    Ok(Exported { path, log, chat: chat.clone(), notes: setup.notes })
 }

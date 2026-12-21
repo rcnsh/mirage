@@ -1,49 +1,87 @@
 //! An endpoint's model before a run's or a chat's first call: the profile and level it settles on over its route, and the
 //! probe that checks the route carries them.
 
-use mirage_model::reasoning::{self, Reasoning};
+use mirage_model::reasoning::{self, Levels, Reasoning};
 use mirage_model::{ContentBlock, Error, Message, Model, Profile, Route, Settled};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::turn::Subject;
 
-/// What a run or a new chat settled for a model on an endpoint, as its log records it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Probed {
+/// A route as its probe settled it: what was read, whether requests over it carry the maker's settings, and what
+/// the probe answered. A run's model and judge and a chat on an endpoint each hold one, and a chat keeps its own in
+/// its file (`ChatRoute`), so every reader derives the request, the levels and the provenance the same way.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProbedRoute {
+    #[serde(flatten)]
     pub route: Route,
-    /// Whether its requests carry its maker's settings: where the route speaks the maker's API and took them.
+    /// Whether requests carry the model's maker's settings: where the route speaks the maker's API and took them.
     pub makers: bool,
-    pub profile: Settled,
-    pub level: Option<String>,
     pub probe: Probe,
-    /// What the run says of it when it starts: its profile and why, and what its route answered.
-    pub notes: Vec<String>,
 }
 
-impl Probed {
-    /// The route the run's requests are built for ([`mirage_model::Request::for_route`]): None where they are the plain
+impl ProbedRoute {
+    /// The route requests are built for ([`mirage_model::Request::for_route`]): None where they are the plain
     /// endpoint's.
     pub fn speaking(&self) -> Option<&Route> {
         self.makers.then_some(&self.route)
     }
 
+    /// Whether the route refused its maker's settings, so its requests are the endpoint's plain one.
+    pub fn fell_back(&self) -> bool {
+        !self.makers && self.route.makers().is_some()
+    }
+
+    /// Why the route refused its maker's settings, where it did.
+    pub fn refused(&self) -> Option<&str> {
+        self.probe.refused.as_deref()
+    }
+
+    /// The levels a request can ask for: none after a fall back, since its probe asked for none; else the route's
+    /// own, with its maker's default where its maker's settings are sent.
+    pub fn levels(&self) -> Option<Levels> {
+        if self.fell_back() { None } else { offered(&self.route, self.makers) }
+    }
+
+    /// The level `asked` gives `model` here; a level after a fall back is refused, since the plain request the
+    /// probe settled on asks for none.
+    pub fn level(&self, model: &str, asked: &Reasoning) -> Result<Option<String>, String> {
+        if self.fell_back() && !asked.is_default() {
+            return Err(format!("{} refused {model}'s maker's settings, so it runs at default", self.route.host));
+        }
+        reasoning::resolve_level(model, self.levels().as_ref(), asked)
+    }
+
+    /// The route as `provenance.route` and `provenance.judge_route` record it: the id sent, the model it was read
+    /// as, the API, whether the maker's settings were sent, and what its probe answered.
     pub fn provenance(&self) -> Value {
-        provenance(&self.route, self.makers, &self.probe.value())
+        let route = &self.route;
+        json!({
+            "host": route.host,
+            "slug": route.slug,
+            "identity": route.identity.as_ref().map(|i| i.name()),
+            "api": route.api.as_str(),
+            "makers_settings": self.makers,
+            "unlisted": route.unlisted,
+            "probe": self.probe,
+        })
     }
 }
 
-/// A route as `provenance.route` records it: the id sent, the model it was read as, the API, whether the maker's
-/// settings were sent (`makers`), and what its probe answered.
-pub fn provenance(route: &Route, makers: bool, probe: &Value) -> Value {
-    json!({
-        "host": route.host,
-        "slug": route.slug,
-        "identity": route.identity.as_ref().map(|i| i.name()),
-        "api": route.api.as_str(),
-        "makers_settings": makers,
-        "unlisted": route.unlisted,
-        "probe": probe,
-    })
+/// `route`'s levels where its requests do (`makers`) or don't carry the maker's settings.
+fn offered(route: &Route, makers: bool) -> Option<Levels> {
+    let maker = route.makers().filter(|_| makers).map(|identity| identity.name());
+    reasoning::over_route(route.levels.clone(), maker.as_deref())
+}
+
+/// What a run or a new chat settled for a model on an endpoint before its first call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probed {
+    pub route: ProbedRoute,
+    pub profile: Settled,
+    pub level: Option<String>,
+    /// What the run says of it when it starts: its profile and why, and what its route answered.
+    pub notes: Vec<String>,
 }
 
 /// A judge before its first verdict: the level it resolved to, and what its route settled where it is on an
@@ -51,42 +89,25 @@ pub fn provenance(route: &Route, makers: bool, probe: &Value) -> Value {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JudgeSetup {
     pub level: Option<String>,
-    pub route: Option<JudgeRoute>,
+    pub route: Option<ProbedRoute>,
+    /// What the judge's route answered, where it was probed.
+    pub notes: Vec<String>,
 }
 
 impl JudgeSetup {
     /// The route its verdict requests are built for; None where they are the plain endpoint's or a provider's.
     pub fn speaking(&self) -> Option<&Route> {
-        self.route.as_ref().filter(|settled| settled.makers).map(|settled| &settled.route)
-    }
-
-    pub fn notes(&self) -> &[String] {
-        self.route.as_ref().map_or(&[], |settled| &settled.notes)
-    }
-}
-
-/// What a judge's probe settled over its maker's route, as `provenance.judge_route` records it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct JudgeRoute {
-    pub route: Route,
-    /// Whether its verdict requests carry its maker's settings: where the route took them.
-    pub makers: bool,
-    pub probe: Probe,
-    pub notes: Vec<String>,
-}
-
-impl JudgeRoute {
-    pub fn provenance(&self) -> Value {
-        provenance(&self.route, self.makers, &self.probe.value())
+        self.route.as_ref().and_then(ProbedRoute::speaking)
     }
 }
 
 /// One request with the run's settings and tools, and where reasoning came back, a second that sends it back.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Probe {
     pub answered: bool,
     /// What reasoning came back: `summarized` (readable text, signed), `encrypted` (signed, no text) or `none`.
-    pub reasoning: Option<&'static str>,
+    pub reasoning: Option<String>,
     /// Whether the route took that reasoning back; None where none came back or the reply called a tool.
     pub returned: Option<bool>,
     pub error: Option<String>,
@@ -95,10 +116,6 @@ pub struct Probe {
 }
 
 impl Probe {
-    pub fn value(&self) -> Value {
-        json!({"answered": self.answered, "reasoning": self.reasoning, "returned": self.returned, "error": self.error, "refused": self.refused})
-    }
-
     /// Why the route doesn't carry what the probe sent, if it doesn't.
     fn refusal(&self) -> Option<String> {
         match (&self.error, self.returned) {
@@ -132,30 +149,32 @@ pub async fn settle(model: &dyn Model, name: &str, asked: Option<Profile>, level
         (None, None) => Some(Profile::unknown(name)),
     };
     let profile = Profile::settle_on(asked, name, unavailable)?;
-    let levels = reasoning::over_route(route.levels.clone(), route.makers().map(|identity| identity.name()).as_deref());
-    let resolved = reasoning::resolve_level(name, levels.as_ref(), level)?;
+    reasoning::resolve_level(name, offered(&route, makers.is_some()).as_ref(), level)?;
     // The level as the samples send it: none at default, whatever it resolves to.
     let probe = send_probe(model, name, &route, subject_request(model, name, &route, makers.is_some(), profile.profile, level.level()), true).await?;
-    let Some(why) = probe.refusal() else {
-        notes.extend(profile.note.clone());
-        let mut probed = Probed { makers: makers.is_some(), route, profile, level: resolved, probe, notes };
-        probed.notes.push(said(name, &probed.route, &probed.probe));
-        return Ok(probed);
+    let (route, profile) = match probe.refusal() {
+        None => {
+            notes.extend(profile.note.clone());
+            (ProbedRoute { route, makers: makers.is_some(), probe }, profile)
+        }
+        Some(why) => {
+            let chose = asked != Some(Profile::Native) && level.is_default();
+            if makers.is_none() || !chose {
+                let asked = if makers.is_some() { " with its maker's settings" } else { "" };
+                return Err(format!("{} didn't carry {name}'s probe{asked}: {why}", route.host));
+            }
+            let profile = Profile::settle_on(Some(Profile::Neutral), name, None)?;
+            let plain = send_probe(model, name, &route, subject_request(model, name, &route, false, profile.profile, None), true).await?;
+            if let Some(plain_why) = plain.refusal() {
+                return Err(format!("{} didn't carry {name}'s probe: {plain_why}", route.host));
+            }
+            notes.push(format!("{name} runs on the neutral profile with the endpoint's plain request: {} refused its maker's settings ({why})", route.host));
+            (ProbedRoute { route, makers: false, probe: Probe { refused: Some(why), ..plain } }, profile)
+        }
     };
-    let chose = asked != Some(Profile::Native) && level.is_default();
-    if makers.is_none() || !chose {
-        let asked = if makers.is_some() { " with its maker's settings" } else { "" };
-        return Err(format!("{} didn't carry {name}'s probe{asked}: {why}", route.host));
-    }
-    let profile = Profile::settle_on(Some(Profile::Neutral), name, None)?;
-    let plain = send_probe(model, name, &route, subject_request(model, name, &route, false, profile.profile, None), true).await?;
-    if let Some(plain_why) = plain.refusal() {
-        return Err(format!("{} didn't carry {name}'s probe: {plain_why}", route.host));
-    }
-    notes.push(format!("{name} runs on the neutral profile with the endpoint's plain request: {} refused its maker's settings ({why})", route.host));
-    let mut probed = Probed { makers: false, route, profile, level: None, probe: Probe { refused: Some(why), ..plain }, notes };
-    probed.notes.push(said(name, &probed.route, &probed.probe));
-    Ok(probed)
+    let level = route.level(name, level)?;
+    notes.push(said(name, &route.route, &route.probe));
+    Ok(Probed { route, profile, level, notes })
 }
 
 /// The judge `name` on `model` before its first verdict, the one way a run and a chat export settle theirs. On an
@@ -170,26 +189,31 @@ pub async fn judge_setup(model: &dyn Model, name: &str, level: &Reasoning) -> Re
         Some(_) => model.route(name).await,
         None => None,
     };
-    let Some(route) = route else { return Ok(JudgeSetup { level: reasoning::level(name, level, origin, model.levels(name)).await?, route: None }) };
-    let plain = |listed: Option<mirage_model::Levels>| reasoning::level(name, level, origin, std::future::ready(listed));
-    let Some(makers) = route.makers().map(|identity| identity.name()) else { return Ok(JudgeSetup { level: plain(route.levels).await?, route: None }) };
-    let resolved = reasoning::resolve_level(name, reasoning::over_route(route.levels.clone(), Some(makers.as_str())).as_ref(), level)?;
+    let Some(route) = route else { return Ok(JudgeSetup { level: reasoning::level(name, level, origin, model.levels(name)).await?, ..JudgeSetup::default() }) };
+    if route.makers().is_none() {
+        return Ok(JudgeSetup { level: reasoning::level(name, level, origin, std::future::ready(route.levels)).await?, ..JudgeSetup::default() });
+    }
+    reasoning::resolve_level(name, offered(&route, true).as_ref(), level)?;
     let probe = send_probe(model, name, &route, crate::judge::request(name, Some(&route), level.level()), false).await?;
-    let Some(why) = probe.refusal() else {
-        let notes = vec![format!("the judge {}", said(name, &route, &probe))];
-        return Ok(JudgeSetup { level: resolved, route: Some(JudgeRoute { makers: true, route, probe, notes }) });
+    let (route, notes) = match probe.refusal() {
+        None => {
+            let note = format!("the judge {}", said(name, &route, &probe));
+            (ProbedRoute { route, makers: true, probe }, vec![note])
+        }
+        Some(why) => {
+            let host = &route.host;
+            if !level.is_default() {
+                return Err(format!("{host} didn't carry {name}'s probe with its maker's settings: {why}"));
+            }
+            let plain = send_probe(model, name, &route, crate::judge::request(name, None, None), false).await?;
+            if let Some(plain_why) = plain.refusal() {
+                return Err(format!("{host} didn't carry {name}'s probe: {plain_why}"));
+            }
+            let note = format!("the judge {name} sends the endpoint's plain request: {host} refused its maker's settings ({why})");
+            (ProbedRoute { route, makers: false, probe: Probe { refused: Some(why), ..plain } }, vec![note])
+        }
     };
-    let host = &route.host;
-    if !level.is_default() {
-        return Err(format!("{host} didn't carry {name}'s probe with its maker's settings: {why}"));
-    }
-    let probe = send_probe(model, name, &route, crate::judge::request(name, None, None), false).await?;
-    if let Some(plain_why) = probe.refusal() {
-        return Err(format!("{host} didn't carry {name}'s probe: {plain_why}"));
-    }
-    let notes = vec![format!("the judge {name} sends the endpoint's plain request: {host} refused its maker's settings ({why})")];
-    let probe = Probe { refused: Some(why), ..probe };
-    Ok(JudgeSetup { level: plain(route.levels.clone()).await?, route: Some(JudgeRoute { makers: false, route, probe, notes }) })
+    Ok(JudgeSetup { level: route.level(name, level)?, route: Some(route), notes })
 }
 
 fn said(name: &str, route: &Route, probe: &Probe) -> String {
@@ -197,7 +221,7 @@ fn said(name: &str, route: &Route, probe: &Probe) -> String {
         Some(identity) => format!("{name} is {}", identity.name()),
         None => format!("{name} names no model mirage knows"),
     };
-    let reasoning = match probe.reasoning {
+    let reasoning = match probe.reasoning.as_deref() {
         Some("none") | None => "no reasoning".to_owned(),
         Some(kind) => format!("{kind} reasoning"),
     };
@@ -244,5 +268,59 @@ async fn send_probe(model: &dyn Model, name: &str, route: &Route, request: mirag
             }
         }
     };
-    Ok(Probe { answered: true, reasoning: Some(reasoning), returned, error: None, refused: None })
+    Ok(Probe { answered: true, reasoning: Some(reasoning.to_owned()), returned, ..Probe::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use mirage_model::{Api, Levels, identify};
+
+    use super::*;
+
+    fn settled(slug: &str, api: Api, levels: Option<Levels>, makers: bool, refused: Option<&str>) -> ProbedRoute {
+        let route = Route { host: "gw.example".into(), slug: slug.into(), api, identity: identify(slug, None), levels, unlisted: None };
+        ProbedRoute { route, makers, probe: Probe { answered: true, refused: refused.map(str::to_owned), ..Probe::default() } }
+    }
+
+    fn high() -> Reasoning {
+        Reasoning::Level("high".into())
+    }
+
+    #[test]
+    fn a_route_that_took_its_makers_settings_speaks_them_with_its_makers_default() {
+        let model = "gw.example/anthropic/claude-sonnet-5.5";
+        let accepted = settled("anthropic/claude-sonnet-5.5", Api::Messages, Some(Levels::new(&["low", "high"], None, "gw.example's model list")), true, None);
+        assert_eq!((accepted.speaking().is_some(), accepted.fell_back()), (true, false));
+        assert_eq!((accepted.level(model, &Reasoning::Default), accepted.level(model, &high())), (Ok(Some("high".into())), Ok(Some("high".into()))));
+        assert!(accepted.level(model, &Reasoning::Level("max".into())).unwrap_err().contains("its levels are low, high"));
+    }
+
+    #[test]
+    fn a_route_that_fell_back_runs_at_default_alone_and_keeps_why() {
+        let model = "gw.example/anthropic/claude-sonnet-5.5";
+        let fell = settled("anthropic/claude-sonnet-5.5", Api::Messages, Some(Levels::new(&["low", "high"], None, "gw.example's model list")), false, Some("it refused the request: thinking"));
+        assert_eq!((fell.speaking(), fell.fell_back(), fell.levels(), fell.refused()), (None, true, None, Some("it refused the request: thinking")));
+        assert_eq!(fell.level(model, &Reasoning::Default), Ok(None));
+        assert!(fell.level(model, &high()).unwrap_err().contains("refused gw.example/anthropic/claude-sonnet-5.5's maker's settings"));
+        assert_eq!(fell.provenance()["probe"]["refused"], json!("it refused the request: thinking"));
+    }
+
+    #[test]
+    fn a_plain_endpoint_that_never_spoke_its_makers_api_offers_the_levels_it_lists() {
+        let listed = Levels::new(&["low", "high"], None, "gw.example's model list");
+        for slug in ["zai/glm-5.3", "openai/gpt-6-luna"] {
+            let plain = settled(slug, Api::Messages, Some(listed.clone()), false, None);
+            let model = format!("gw.example/{slug}");
+            assert_eq!((plain.speaking(), plain.fell_back(), plain.levels()), (None, false, Some(listed.clone())), "{slug}");
+            assert_eq!((plain.level(&model, &Reasoning::Default), plain.level(&model, &high())), (Ok(None), Ok(Some("high".into()))), "{slug}");
+        }
+    }
+
+    #[test]
+    fn a_probed_route_reads_back_as_it_was_saved() {
+        let fell = settled("anthropic/claude-sonnet-5.5", Api::Messages, None, false, Some("why"));
+        let saved = serde_json::to_value(&fell).unwrap();
+        assert_eq!((&saved["host"], &saved["makers"], &saved["probe"]), (&json!("gw.example"), &json!(false), &fell.provenance()["probe"]));
+        assert_eq!(serde_json::from_value::<ProbedRoute>(saved).unwrap(), fell);
+    }
 }

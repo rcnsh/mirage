@@ -26,7 +26,7 @@ use crate::ChatError;
 use crate::client::Client;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
-use crate::tree::{Chat, ChatRoute, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
+use crate::tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
 
 #[derive(Debug, Clone)]
 pub struct NewChat {
@@ -470,9 +470,10 @@ impl ChatService {
         let (_, routed) = self.subject(&new)?;
         let model = routed.model.clone();
         if let Some(probed) = &new.route {
-            let other = mirage_model::names::endpoint(&model) != Some((probed.route.host.clone(), probed.route.slug.as_str())) || new.api.is_some_and(|api| api != probed.route.api);
+            let route = &probed.route.route;
+            let other = mirage_model::names::endpoint(&model) != Some((route.host.clone(), route.slug.as_str())) || new.api.is_some_and(|api| api != route.api);
             if other || new.profile.is_some_and(|asked| asked != probed.profile.profile) {
-                let (route, profile) = (&probed.route, probed.profile.profile);
+                let profile = probed.profile.profile;
                 return Err(ChatError::Refused(format!("the route read is {}/{}'s in the {} API for the {profile} profile, not this chat's", route.host, route.slug, route.api.as_str())));
             }
         }
@@ -492,8 +493,8 @@ impl ChatService {
         let mut chat = Chat::new(path, model, new.engine, system);
         chat.client_prompt = new.client_prompt;
         chat.profile = tools.profile;
-        chat.api = new.route.as_ref().map(|probed| probed.route.api).or(new.api);
-        chat.route = new.route.as_ref().map(ChatRoute::of);
+        chat.api = new.route.as_ref().map(|probed| probed.route.route.api).or(new.api);
+        chat.route = new.route.map(|probed| probed.route);
         chat.title = new.title;
         chat.web = new.web;
         let _lock = self.inner.store.lock()?;
@@ -1036,7 +1037,10 @@ impl Inner {
             Ok(Prepared { engine, origin, tools, ctx }) => {
                 let digest = ctx.world.environment().digest();
                 let level = match &ctx.route {
-                    Some(route) => route.level(&ctx.model, &ctx.reasoning),
+                    Some(route) => route.level(&ctx.model, &ctx.reasoning).map_err(|why| match route.fell_back() {
+                        true => format!("{why}: this chat read its route when it was made, and a new chat reads it again"),
+                        false => why,
+                    }),
                     None => reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await,
                 };
                 let level = match level {
