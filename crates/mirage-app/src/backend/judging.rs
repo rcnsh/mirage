@@ -66,11 +66,18 @@ impl Backend {
 
     /// What judges for `judging`: its client on its sign-in, or the API spoken in `api`.
     pub(super) fn judged(&self, judging: Judging, api: Option<Api>, note: Option<String>) -> Judged {
+        self.judged_on(judging, api, note, |api| match api {
+            None => self.model(),
+            Some(api) => self.0.model.speaking(api),
+        })
+    }
+
+    /// [`Backend::judged`], with an API judge's model from `on_api` given the API spoken to it.
+    pub(super) fn judged_on(&self, judging: Judging, api: Option<Api>, note: Option<String>, on_api: impl FnOnce(Option<Api>) -> Arc<dyn Model>) -> Judged {
         let api = api.filter(|_| judging.engine == JudgeEngine::Api && endpoint(&judging.model).is_some());
-        let model = match (Client::of(judging.engine), api) {
-            (Some(client), _) => (self.0.client_judge)(client, self.home(), &self.env()),
-            (None, None) => self.model(),
-            (None, Some(api)) => self.0.model.speaking(api),
+        let model = match Client::of(judging.engine) {
+            Some(client) => (self.0.client_judge)(client, self.home(), &self.env()),
+            None => on_api(api),
         };
         Judged { judging, api, model, note }
     }

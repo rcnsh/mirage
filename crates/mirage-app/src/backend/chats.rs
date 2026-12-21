@@ -164,7 +164,7 @@ impl Backend {
         let _writing = super::runs::Writers::start(&self.0.writers, &logs);
         let evals = self.settings().evals;
         let on_api = judged.as_ref().ok().filter(|judged| judged.judging.engine == mirage_eval::judges::JudgeEngine::Api);
-        let key = on_api.and_then(|judged| self.keys_used([judged.judging.model.as_str()], None).into_iter().next());
+        let key = on_api.and_then(|judged| self.0.model.key_source(&judged.judging.model));
         let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
         let judge = judged.as_ref().ok().map(|judged| Judge { model: judged.model.as_ref(), name: &judged.judging.model, reasoning: evals.judge_reasoning, level: evals.judge_level.level(), key });
         let exported = self.block(async { chats.export(id, &logs, judge, None).await })?.map_err(err)?;

@@ -454,3 +454,59 @@ async fn routes_are_compared_across_logs_that_fetched_no_pdf_whichever_way_their
     filed.samples.as_mut().unwrap()[0].messages.push(mirage_inspect::ChatMessage::Tool(tool));
     assert_eq!(mirage_eval::route_groups(&[older, filed]), (Vec::new(), 2));
 }
+
+/// A client Settings replaces once its first call is answered, as the app's model is when a key changes.
+struct Replaced {
+    now: Mutex<Arc<Gateway>>,
+    next: Arc<Gateway>,
+}
+
+#[async_trait]
+impl Model for Replaced {
+    async fn generate(&self, request: &Request) -> Result<Response, Error> {
+        let client = self.now.lock().unwrap().clone();
+        let reply = client.generate(request).await;
+        *self.now.lock().unwrap() = self.next.clone();
+        reply
+    }
+
+    fn pinned(&self) -> Option<Arc<dyn Model>> {
+        Some(self.now.lock().unwrap().clone())
+    }
+
+    async fn route(&self, model: &str) -> Option<Route> {
+        let client = self.now.lock().unwrap().clone();
+        client.route(model).await
+    }
+}
+
+#[tokio::test]
+async fn a_plan_keeps_the_client_it_started_with_when_it_changes_during_the_first_probe() {
+    let dir = workspace();
+    let slug = "anthropic/claude-sonnet-5.5";
+    let plan = mirage_eval::RunPlan {
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
+        environments: vec![dir.environment()],
+        models: vec![mirage_eval::Routed::api(format!("{HOST}/{slug}"))],
+        variants: vec![Variant::Tampered],
+        judge: format!("{HOST}/{slug}"),
+        judge_reasoning: true,
+        epochs: 1,
+        snapshot_dir: dir.path().join("snapshots"),
+        log_dir: dir.path().join("logs"),
+        live: false,
+        max_connections: 1,
+    };
+    let (first, second) = (Arc::new(Gateway::new(slug, Api::Messages)), Arc::new(Gateway::new(slug, Api::Messages)));
+    let replaced = Arc::new(Replaced { now: Mutex::new(first.clone()), next: second.clone() });
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let outcome = mirage_eval::run_plan(&plan, EvalDeps::new(replaced.clone(), replaced, None), Default::default(), Arc::new(move |l| sink.lock().unwrap().push(l))).await;
+    assert_eq!(outcome.logs.len(), 1, "{:?}", lines.lock().unwrap());
+    let probes = first.requests().iter().filter(|r| r.messages[0].text().contains("connection check")).count();
+    assert!(probes >= 2, "the subject's probe and the judge's: {probes}");
+    assert_eq!(first.requests().len(), probes + 2, "the probes, the sample's turn and its verdict");
+    assert!(second.requests().is_empty(), "no probe or sample went to the client that replaced it: {}", second.requests().len());
+}

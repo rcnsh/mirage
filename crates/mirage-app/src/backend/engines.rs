@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use mirage_chat::{Client, Engine, OnMessage, Turn, TurnContext, TurnError};
+use mirage_core::keys::Source;
 use mirage_core::live::BoxFuture;
 use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, SearchProvider, SearchRecord};
 use mirage_gateway::GatewayHandle;
@@ -85,6 +86,34 @@ impl Current {
         let endpoints = made(None);
         let router = routed(router, &endpoints);
         Current { calls, endpoints, router, speaking, picked_from: (selection, env.clone()) }
+    }
+}
+
+fn fixed(router: Router) -> Arc<dyn Model> {
+    router.pinned().unwrap_or_else(|| Arc::new(router))
+}
+
+/// [`SettingsModel`] as it was at one moment: a run's clients and the sources of the keys it
+/// records come from the same Settings, whatever changes after.
+pub struct Pinned {
+    model: Arc<dyn Model>,
+    speaking: HashMap<Api, Arc<dyn Model>>,
+    picked_from: (mirage_core::keys::Selection, HashMap<String, String>),
+}
+
+impl Pinned {
+    /// Endpoints spoken to in `api`, or in their first API for None.
+    pub fn model(&self, api: Option<Api>) -> Arc<dyn Model> {
+        match api {
+            None => self.model.clone(),
+            Some(api) => self.speaking.get(&api).cloned().unwrap_or_else(|| fixed(Router::new())),
+        }
+    }
+
+    /// Where the key each of `models` sends comes from, by holder; never a key.
+    pub fn sources<'m>(&self, models: impl IntoIterator<Item = &'m str>) -> Vec<(String, mirage_core::keys::Source)> {
+        let (selection, env) = &self.picked_from;
+        credentials::sources(models, selection, &|name| env.get(name).cloned())
     }
 }
 
@@ -169,7 +198,14 @@ impl SettingsModel {
     /// Every call as [`SettingsModel::pinned`] fixes it, with endpoints spoken to in `api`.
     pub fn speaking(&self, api: Api) -> Arc<dyn Model> {
         let router = self.current().speaking.remove(&api).unwrap_or_default();
-        router.pinned().unwrap_or_else(|| Arc::new(router))
+        fixed(router)
+    }
+
+    /// Every client as calls go to them now, in each API, with the keys they were made from.
+    pub fn pin(&self) -> Pinned {
+        let current = self.current();
+        let speaking = current.speaking.into_iter().map(|(api, router)| (api, fixed(router))).collect();
+        Pinned { model: fixed(current.router), speaking, picked_from: current.picked_from }
     }
 
     /// Why the endpoint at `host` can't be spoken to in `api`: one it doesn't serve, or no client for it.
@@ -249,35 +285,48 @@ impl Model for SettingsModel {
 
 pub struct SearchLive {
     web: Web,
-    inner: RwLock<(Search, Arc<dyn Live>)>,
+    inner: RwLock<PinnedSearch>,
+}
+
+#[derive(Clone)]
+pub(super) struct PinnedSearch {
+    pub search: Search,
+    pub web: Arc<dyn Live>,
+    source: Option<Source>,
+}
+
+impl PinnedSearch {
+    pub fn key(&self) -> Option<(String, Source)> {
+        Some((self.search.provider().key()?.as_str().to_owned(), self.source.clone()?))
+    }
 }
 
 impl SearchLive {
-    pub fn new(web: Web, search: Search) -> SearchLive {
-        let inner = RwLock::new((search.clone(), web(search)));
+    pub(super) fn new(web: Web, (search, source): (Search, Option<Source>)) -> SearchLive {
+        let inner = RwLock::new(PinnedSearch { web: web(search.clone()), search, source });
         SearchLive { web, inner }
     }
 
-    /// A search already running finishes on the old one.
-    pub fn set(&self, search: Search) {
+    pub(super) fn set(&self, (search, source): (Search, Option<Source>)) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        // The keyless client holds cookies an engine set; keep it while nothing changes.
-        if inner.0 != search {
-            *inner = (search.clone(), (self.web)(search));
+        // Keep the client's cookies when only the name of the key changes.
+        if inner.search != search {
+            inner.web = (self.web)(search.clone());
+            inner.search = search;
         }
+        inner.source = source;
     }
 
     pub fn search(&self) -> Search {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).0.clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).search.clone()
     }
 
-    pub fn pinned(&self) -> (Search, Arc<dyn Live>) {
-        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        (inner.0.clone(), inner.1.clone())
+    pub(super) fn pinned(&self) -> PinnedSearch {
+        super::read(&self.inner)
     }
 
     fn current(&self) -> Arc<dyn Live> {
-        self.inner.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).web.clone()
     }
 }
 
@@ -422,9 +471,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn two_names_for_the_same_search_key_keep_their_own_sources() {
+        let pick = |name: &str| (Search::Brave(Some("same".into())), Some(Source::File(name.into())));
+        let live = SearchLive::new(Arc::new(|_| Arc::new(Brave)), pick("first"));
+        let first = live.pinned();
+        live.set(pick("second"));
+        let second = live.pinned();
+        assert!(Arc::ptr_eq(&first.web, &second.web));
+        assert_eq!(first.key(), Some(("brave".into(), Source::File("first".into()))));
+        assert_eq!(second.key(), Some(("brave".into(), Source::File("second".into()))));
+    }
+
     #[tokio::test]
     async fn the_settings_search_passes_on_braves_own_results_and_says_whose_it_is() {
-        let live = SearchLive::new(Arc::new(|_| Arc::new(Brave) as Arc<dyn Live>), Search::Brave(None));
+        let live = SearchLive::new(Arc::new(|_| Arc::new(Brave) as Arc<dyn Live>), (Search::Brave(None), None));
         let record = live.search_record("q").await.unwrap();
         assert_eq!(record.brave.map(|b| b.len()), Some(1), "the neutral profile's search shows these");
         assert_eq!(live.provider(), Some(SearchProvider::Brave));
