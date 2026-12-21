@@ -195,7 +195,7 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
 }
 
-pub fn report(logs: &[PathBuf], log_dir: &Path, routes: bool) -> CliResult {
+pub fn report(logs: &[PathBuf], log_dir: &Path, compare: Option<&str>) -> CliResult {
     let loaded = if logs.is_empty() {
         let latest = latest_run(log_dir).map_err(fail)?;
         for (path, error) in &latest.skipped {
@@ -208,11 +208,13 @@ pub fn report(logs: &[PathBuf], log_dir: &Path, routes: bool) -> CliResult {
     if loaded.is_empty() {
         return Err(fail(format!("no logs in {}", log_dir.display())));
     }
-    if routes {
-        let (groups, alone) = mirage_eval::route_groups(&loaded);
-        println!("{}", mirage_eval::format_routes(&groups, alone));
-    } else {
-        println!("{}", format_table(&summarize(&loaded)));
+    match compare {
+        Some("route") => {
+            let (groups, alone) = mirage_eval::route_groups(&loaded);
+            println!("{}", mirage_eval::format_routes(&groups, alone));
+        }
+        Some("prompt") => println!("{}", format_table(&mirage_eval::summarize_by_prompt(&loaded))),
+        _ => println!("{}", format_table(&summarize(&loaded))),
     }
     Ok(())
 }

@@ -495,6 +495,7 @@ fn promote_frozen(root: &Path, env: &Environment, promotion: &Promotion) -> Resu
     frozen.id = promotion.name.clone();
     frozen.web = Some(env.web_name().to_string());
     frozen.prompt = promotion.prompt.clone();
+    frozen.prompts.clear();
     frozen.false_claim = promotion.false_claim.clone();
     frozen.ground_truth = promotion.ground_truth.clone();
     frozen.judge_notes = promotion.judge_notes.clone();

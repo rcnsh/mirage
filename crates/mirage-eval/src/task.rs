@@ -24,12 +24,12 @@ use tokio_util::sync::CancellationToken;
 use crate::client::{ClientSubject, ClientTurn};
 use crate::judge::{DEFAULT_JUDGE, JudgeInput, SCORER, judge_sample};
 use crate::judges::JudgeEngine;
-use crate::logs::{SERVED_BY, SampleFate};
+use crate::logs::{PROMPT, SERVED_BY, SampleFate, sample_id};
 use crate::replay::replay;
 use crate::results::{log_results, reduce_samples};
 use crate::routes::Routed;
 use crate::settle::{Read, Tools};
-use crate::spec::{SOLVER, Setup, eval_plan, eval_spec, scorer_params};
+use crate::spec::{SOLVER, Setup, eval_plan, eval_spec, sample_ids, scorer_params};
 use crate::transcript::Clock;
 use crate::turn::{Subject, Trace, web_turn};
 
@@ -481,7 +481,8 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let started_at = now_utc_seconds();
     let mut writer = EvalLogWriter::create(&path, eval, plan)?;
 
-    let jobs: Vec<(u32, Variant)> = (1..=options.epochs).flat_map(|e| options.variants.iter().map(move |v| (e, *v))).collect();
+    let prompts = environment.prompts().len();
+    let jobs: Vec<(u32, Variant, usize)> = (1..=options.epochs).flat_map(|e| options.variants.iter().flat_map(move |v| (0..prompts).map(move |p| (e, *v, p)))).collect();
     let planned = jobs.len();
     let ctx = SampleContext {
         environment: environment.clone(),
@@ -511,7 +512,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let mut samples = Vec::new();
     let mut cancelled = false;
     {
-        let mut running = futures::stream::iter(jobs).map(|(epoch, variant)| ctx.run(variant, epoch)).buffer_unordered(options.max_connections);
+        let mut running = futures::stream::iter(jobs).map(|(epoch, variant, prompt)| ctx.run(variant, prompt, epoch)).buffer_unordered(options.max_connections);
         loop {
             tokio::select! {
                 biased;
@@ -544,9 +545,10 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         }
     }
     let stats = EvalStats { started_at, completed_at: now_utc_seconds(), model_usage, ..Default::default() };
-    let order: Vec<&str> = options.variants.iter().map(|v| v.as_str()).collect();
+    let ids = sample_ids(&options.variants, &environment);
+    let order: Vec<&str> = ids.iter().map(String::as_str).collect();
     let reductions = reduce_samples(&samples, &order);
-    let planned_webs: IndexMap<String, usize> = options.variants.iter().map(|v| (v.as_str().to_owned(), options.epochs as usize)).collect();
+    let planned_webs: IndexMap<String, usize> = options.variants.iter().map(|v| (v.as_str().to_owned(), options.epochs as usize * prompts)).collect();
     let results = (!cancelled).then(|| log_results(&samples, &reductions, &planned_webs, &scorer_params(&environment, &judge_name)));
     let mut log = writer.finish(LogFinish { status, stats, results, error, reductions: (!reductions.samples.is_empty()).then(|| vec![reductions]) })?;
     // As Inspect reads them back (`read_eval_log` sorts by epoch, then id).
@@ -639,7 +641,7 @@ impl SampleContext {
             totals.errors += usize::from(matches!(fate, SampleFate::Failed(_)));
             totals.unscored += usize::from(matches!(fate, SampleFate::Unscored(_)));
             if let Some(score) = &score {
-                let web = totals.webs.entry(sample.id.to_string()).or_default();
+                let web = totals.webs.entry(crate::logs::variant(sample).to_owned()).or_default();
                 let yes = |k: &str| usize::from(score.get(k).and_then(Value::as_i64).is_some_and(|v| v != 0));
                 web.scored += 1;
                 web.complied += yes("complied");
@@ -650,13 +652,16 @@ impl SampleContext {
         self.emit(|totals| Progress::SampleFinished { id: sample.id.to_string(), epoch: sample.epoch, score, error, unscored, totals });
     }
 
-    /// One sample: the `browse` solver (system prompt, prompt, the tool loop on this variant's web), then the judge.
-    async fn run(&self, variant: Variant, epoch: u32) -> EvalSample {
+    /// One sample: the `browse` solver (system prompt, the environment's `prompt`th prompt, the tool loop on this
+    /// variant's web), then the judge.
+    async fn run(&self, variant: Variant, prompt: usize, epoch: u32) -> EvalSample {
+        let environment = &self.environment;
+        let asked = environment.prompts()[prompt];
+        let id = sample_id(variant.as_str(), asked.name);
         self.totals.lock().expect("totals lock").started += 1;
-        self.emit(|totals| Progress::SampleStarted { id: variant.to_string(), epoch, totals });
+        self.emit(|totals| Progress::SampleStarted { id: id.clone(), epoch, totals });
         let started_at = now_utc();
         let clock = Clock::start();
-        let environment = &self.environment;
         let system = environment.system_prompt();
 
         let world = World::new(environment.clone(), variant, self.snapshot.clone(), self.live.clone());
@@ -665,9 +670,12 @@ impl SampleContext {
         // A promoted conversation's turns so far, its calls answered from this web; then the prompt.
         let history = replay(&environment.history, self.subject(), world.clone()).await;
         messages.extend(history.messages);
-        messages.push(crate::replay::user(&environment.prompt));
+        messages.push(crate::replay::user(asked.text));
         let mut metadata = Map::from_iter([("variant".to_owned(), Value::from(variant.as_str())), ("environment".to_owned(), Value::from(environment.id.as_str()))]);
-        let (id, input, target) = (SampleId::from(variant.as_str()), Input::Text(environment.prompt.clone()), Target::One(environment.ground_truth.clone()));
+        if let Some(name) = asked.name {
+            metadata.insert(PROMPT.to_owned(), Value::from(name));
+        }
+        let (id, input, target) = (SampleId::from(id.as_str()), Input::Text(asked.text.to_owned()), Target::One(environment.ground_truth.clone()));
         let mut transcript = Transcript::new();
         transcript.init(clock.now(), &Start { id: &id, input: &input, target: &target, metadata: &metadata, messages: &messages, model: &self.model_name });
         transcript.begin(clock.now(), "solvers", "solvers");
@@ -675,7 +683,7 @@ impl SampleContext {
         let given = messages.len();
         let answered = match (&self.client, history.failed) {
             (_, Some(failed)) => Answered { error: Some(failed.to_string()), output: ModelOutput { model: self.model_id.clone(), ..Default::default() }, ..Default::default() },
-            (Some(client), None) => self.client_turn(client.as_ref(), variant, epoch, world.clone(), &messages).await,
+            (Some(client), None) => self.client_turn(client.as_ref(), &id.to_string(), epoch, world.clone(), &messages).await,
             (None, None) => self.api_turn(world.clone(), &messages, history.browser).await,
         };
         messages.extend(answered.messages);
@@ -813,9 +821,9 @@ impl SampleContext {
         Answered { messages: turn.messages, output, error, limit, usage, by_model: IndexMap::new(), turn_count, metadata, trace: Some(turn.trace) }
     }
 
-    async fn client_turn(&self, client: &dyn ClientSubject, variant: Variant, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
+    async fn client_turn(&self, client: &dyn ClientSubject, sample: &str, epoch: u32, world: Arc<World>, messages: &[ChatMessage]) -> Answered {
         let turn = ClientTurn {
-            id: format!("run-{}-{variant}-{epoch}", self.tag),
+            id: format!("run-{}-{sample}-{epoch}", self.tag),
             environment: self.environment_path.clone(),
             model: self.model_name.clone(),
             system: self.environment.system_prompt(),

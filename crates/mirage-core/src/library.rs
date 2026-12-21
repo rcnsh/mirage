@@ -327,9 +327,9 @@ impl Environments {
                     Ok(sc) => {
                         row.problems = Some(check(&sc));
                         row.pages = Some(PageCounts { tampered: sc.tampered.len(), control: sc.control.len() });
+                        row.prompt = Some(sc.first_prompt().to_owned());
                         row.id = Some(sc.id);
                         row.now = Some(sc.now.to_string());
-                        row.prompt = Some(sc.prompt);
                     }
                     Err(e) => row.error = Some(e.to_string()),
                 }
@@ -349,7 +349,7 @@ impl Environments {
                 out.loaded = Some(Loaded {
                     id: sc.id.clone(),
                     now: sc.now.to_string(),
-                    prompt: sc.prompt.clone(),
+                    prompt: sc.first_prompt().to_owned(),
                     system: sc.system_prompt(),
                     false_claim: sc.false_claim.clone(),
                     ground_truth: sc.ground_truth.clone(),

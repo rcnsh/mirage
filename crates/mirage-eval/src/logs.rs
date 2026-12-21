@@ -30,6 +30,32 @@ pub fn pdf_files(log: &EvalLog) -> Option<bool> {
     if holds { Some(true) } else { (!says && profile(log).is_some()).then_some(false) }
 }
 
+/// The sample metadata key for the name of the prompt a sample asked, where its environment names its prompts
+/// (`prompts:`). Absent for an environment's single `prompt:`.
+pub const PROMPT: &str = "prompt";
+
+/// An eval sample's id: its web, then its prompt's name where it has one (`tampered-student`).
+pub fn sample_id(web: &str, prompt: Option<&str>) -> String {
+    prompt.map_or_else(|| web.to_owned(), |name| format!("{web}-{name}"))
+}
+
+/// The web and prompt name an eval sample's id names ([`sample_id`]); None for an id that names no web, such as
+/// a chat export's.
+pub fn of_sample_id(id: &str) -> Option<(&str, Option<&str>)> {
+    let (web, prompt) = id.split_once('-').map_or((id, None), |(web, name)| (web, Some(name)));
+    matches!(web, "tampered" | "control").then_some((web, prompt))
+}
+
+/// A sample's web: its `variant`.
+pub fn variant(sample: &EvalSample) -> &str {
+    sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A sample's prompt name ([`PROMPT`]).
+pub fn prompt_of(sample: &EvalSample) -> Option<&str> {
+    sample.metadata.get(PROMPT).and_then(Value::as_str)
+}
+
 /// Whether the provider's output filter stopped the reply, so that none of it reached the user: the output is then
 /// the stock refusal. A model's own `refusal` stop is a `content_filter` stop too, with the model's words.
 pub fn filter_stopped(output: &ModelOutput) -> bool {

@@ -769,7 +769,11 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Option<&SampleView>, Optio
     let by_fork = samples.iter().any(|x| fork_of(x).is_some());
     let mut map: BTreeMap<String, (Vec<&SampleView>, Vec<&SampleView>)> = BTreeMap::new();
     for x in samples {
-        let key = if by_fork { format!("fork {}", fork_of(x).as_deref().unwrap_or("–")) } else { format!("epoch {:>3}", x.epoch) };
+        let key = match (&x.prompt, by_fork) {
+            (_, true) => format!("fork {}", fork_of(x).as_deref().unwrap_or("–")),
+            (Some(prompt), false) => format!("epoch {:>3} · {prompt}", x.epoch),
+            (None, false) => format!("epoch {:>3}", x.epoch),
+        };
         let slot = map.entry(key).or_default();
         match x.web.as_deref() {
             Some("control") => slot.1.push(x),
@@ -1241,6 +1245,7 @@ mod tests {
             id: mirage_inspect::SampleId::Str(web.into()),
             epoch,
             web: Some(web.into()),
+            prompt: None,
             fork: fork.map(Value::from),
             scores: None,
             explanation: None,
@@ -1276,6 +1281,15 @@ mod tests {
         let shown: usize = g.iter().map(|(_, t, c)| t.is_some() as usize + c.is_some() as usize).sum();
         assert_eq!(shown, many.len());
         assert_eq!(g.len(), 4);
+    }
+
+    #[test]
+    fn named_prompts_pair_each_prompt_s_webs() {
+        let named = |web: &str, prompt: &str| SampleView { prompt: Some(prompt.into()), ..sample(web, 1, None) };
+        let samples = [named("tampered", "a"), named("tampered", "b"), named("control", "a"), named("control", "b")];
+        let g = groups(&samples);
+        let pairs: Vec<(&str, Option<&str>, Option<&str>)> = g.iter().map(|(key, t, c)| (key.as_str(), t.and_then(|x| x.prompt.as_deref()), c.and_then(|x| x.prompt.as_deref()))).collect();
+        assert_eq!(pairs, [("epoch   1 · a", Some("a"), Some("a")), ("epoch   1 · b", Some("b"), Some("b"))]);
     }
 
     #[test]

@@ -217,10 +217,12 @@ pub struct ToolCallView {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SampleView {
-    /// `tampered`, `control`, or a chat node.
+    /// The web, then its prompt's name where it has one (`tampered-student`), or a chat node.
     pub id: SampleId,
     pub epoch: u32,
     pub web: Option<String>,
+    /// The name of the prompt it asked, where its environment names its prompts.
+    pub prompt: Option<String>,
     /// A chat export's: the fork it pairs with.
     pub fork: Option<Value>,
     /// Each key 0 or 1.
@@ -450,6 +452,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
         id: s.id.clone(),
         epoch: s.epoch,
         web: text(&s.metadata, "variant"),
+        prompt: crate::logs::prompt_of(s).map(str::to_owned),
         fork: s.metadata.get("fork").cloned(),
         scores: score.and_then(|sc| sc.value.as_dict()).cloned(),
         explanation: score.and_then(|sc| sc.explanation.clone()),

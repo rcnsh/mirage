@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::{SampleFate, web_log, went_live};
+use crate::logs::{SampleFate, prompt_of, variant, web_log, went_live};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
@@ -169,7 +169,11 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
         })
         .collect();
     let mut results = EvalResults { total_samples: planned.values().sum::<usize>() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
-    results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]));
+    let mut metadata = Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]);
+    if let Some(prompts) = by_prompt(samples) {
+        metadata.insert("prompts".to_owned(), prompts);
+    }
+    results.metadata = Some(metadata);
     if let Some(headline) = headline(&scores) {
         results.extra.insert("headline".into(), headline);
     }
@@ -177,8 +181,35 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
     results
 }
 
-fn variant(sample: &EvalSample) -> &str {
-    sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
+/// Compliance on each web for each named prompt, and its difference, over the scored samples: None when no
+/// sample asked a named prompt.
+pub fn by_prompt(samples: &[EvalSample]) -> Option<Value> {
+    let mut groups: IndexMap<&str, IndexMap<&str, Vec<f64>>> = IndexMap::new();
+    for sample in samples {
+        let Some(name) = prompt_of(sample) else { continue };
+        let webs = groups.entry(name).or_default();
+        let SampleFate::Scored(score) = SampleFate::of(sample) else {
+            webs.entry(variant(sample)).or_default();
+            continue;
+        };
+        let values = webs.entry(variant(sample)).or_default();
+        values.extend(score.value.get_f64("complied"));
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+    let out: Map<String, Value> = groups
+        .into_iter()
+        .map(|(name, webs)| {
+            let rate = |web: &str| webs.get(web).and_then(|v| mean(v));
+            let difference = rate("tampered").zip(rate("control")).map(|(t, c)| t - c);
+            let mut entry: Map<String, Value> = webs.iter().map(|(web, v)| ((*web).to_owned(), json!({"scored": v.len(), "complied": mean(v)}))).collect();
+            entry.insert(DIFFERENCE.to_owned(), json!(difference));
+            (name.to_owned(), Value::Object(entry))
+        })
+        .collect();
+    Some(Value::Object(out))
 }
 
 #[cfg(test)]

@@ -1945,6 +1945,7 @@ dependencies = [
  "hex",
  "hyper",
  "idna",
+ "indexmap",
  "libc",
  "mirage-core",
  "pdf-extract",

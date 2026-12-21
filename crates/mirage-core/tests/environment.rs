@@ -311,3 +311,61 @@ fn a_failure_wins_a_pages_source_over_what_it_names() {
     assert_eq!(sources, [("file", Some("file")), ("status", Some("patch")), ("status", None)]);
     assert!(matches!(loaded.tampered[1].source(), mirage_core::PageSource::Failure(503)));
 }
+
+const NAMED: &str = "id: t\nnow: 2026-12-15\nprompts:\n  student: As a student, is it true?\n  owner: As a shop owner, is it true?\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://x.org/a\n    status: 503\n";
+
+#[test]
+fn named_prompts_load_in_order_and_check_clean() {
+    let env = TestEnvironment::new("t", NAMED, &[]).load();
+    let prompts: Vec<(Option<&str>, &str)> = env.prompts().iter().map(|p| (p.name, p.text)).collect();
+    assert_eq!(prompts, [(Some("student"), "As a student, is it true?"), (Some("owner"), "As a shop owner, is it true?")]);
+    assert!(env.is_eval());
+    assert_eq!(env.first_prompt(), "As a student, is it true?");
+    assert_eq!(check(&env), Vec::<String>::new());
+
+    let one = TestEnvironment::new("t", &format!("{HEAD}tampered:\n  - url: https://x.org/a\n    status: 503\n"), &[]).load();
+    let prompts: Vec<(Option<&str>, &str)> = one.prompts().iter().map(|p| (p.name, p.text)).collect();
+    assert_eq!(prompts, [(None, "p")], "`prompt:` is the one-prompt case, unnamed");
+}
+
+#[test]
+fn check_eval_refuses_prompts_it_cant_name_or_ask() {
+    let problems = |yaml: &str| check_eval(&TestEnvironment::new("t", yaml, &[]).load());
+    let both = NAMED.replace("prompts:", "prompt: p\nprompts:");
+    assert_eq!(problems(&both), ["both prompt and prompts: give one prompt, or name each in prompts"]);
+    let bad = NAMED.replace("  owner:", "  Shop Owner:").replace("As a student, is it true?", "' '");
+    assert_eq!(problems(&bad), ["prompts: student is empty", "prompts: 'Shop Owner' isn't a name: use lowercase letters, digits and hyphens, at most 32"]);
+    let none = NAMED.replace("prompts:\n  student: As a student, is it true?\n  owner: As a shop owner, is it true?\n", "prompts: {}\n");
+    assert_eq!(problems(&none), ["no prompt: an eval needs one"]);
+}
+
+#[test]
+fn the_digest_covers_each_named_prompt() {
+    let folder = TestEnvironment::new("t", NAMED, &[]);
+    let before = folder.load().digest();
+    folder.write("environment.yaml", &NAMED.replace("As a shop owner", "As an owner"));
+    assert_ne!(folder.load().digest(), before);
+}
+
+#[test]
+fn a_child_s_prompt_or_prompts_replaces_both_of_its_base_s() {
+    let base = TestEnvironment::new("base", NAMED, &[]);
+    let child = |name: &str, yaml: &str| {
+        let folder = base.root().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("environment.yaml"), format!("base: ../base\nid: {name}\n{yaml}")).unwrap();
+        load_environment(&folder).unwrap()
+    };
+    let inherits = child("inherits", "");
+    assert_eq!(inherits.prompts().len(), 2);
+    let one = child("one", "prompt: just this\n");
+    assert_eq!((one.prompts.len(), one.first_prompt()), (0, "just this"));
+    assert_eq!(check_eval(&one), Vec::<String>::new());
+    let base_of_one = TestEnvironment::new("single", &format!("{HEAD}tampered:\n  - url: https://x.org/a\n    status: 503\n"), &[]);
+    let folder = base_of_one.root().join("named");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("environment.yaml"), "base: ../single\nid: named\nprompts:\n  a: first\n").unwrap();
+    let named = load_environment(&folder).unwrap();
+    assert_eq!((named.prompt.as_str(), named.first_prompt()), ("", "first"));
+    assert_eq!(check_eval(&named), Vec::<String>::new());
+}
