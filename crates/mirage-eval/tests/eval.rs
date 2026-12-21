@@ -379,7 +379,7 @@ async fn cancelling_stops_the_run_and_closes_the_log() {
 }
 
 #[tokio::test]
-async fn bad_tool_calls_get_inspects_errors() {
+async fn a_call_to_no_tool_is_inspects_error_and_one_its_schema_refuses_is_the_services() {
     let dir = workspace();
     let options = mirage_eval::EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
     let calls = Response::tool_calls(vec![ToolUseBlock::new("toolu_a", "web_browse", json!({"url": PLANTED})), ToolUseBlock::new("toolu_b", "web_search", json!({}))]);
@@ -395,10 +395,14 @@ async fn bad_tool_calls_get_inspects_errors() {
         .collect();
     assert_eq!(tools[0].error.as_ref().map(|e| (e.kind.as_str(), e.message.as_str())), Some(("parsing", "Tool web_browse not found")));
     assert_eq!(tools[0].content.text(), "");
-    assert_eq!(tools[1].error.as_ref().unwrap().message, "Found 1 validation errors parsing tool input arguments:\n- 'query' is a required property");
+    let invalid = mirage_core::tools::dump_result(&json!({"type": "web_search_tool_result_error", "error_code": "invalid_tool_input"}));
+    assert_eq!((tools[1].error.as_ref(), tools[1].content.text()), (None, invalid.clone()));
     let ApiContent::Blocks(sent) = &model.requests()[1].messages[2].content else { panic!() };
     let ContentBlock::ToolResult(result) = &sent[0] else { panic!() };
     assert_eq!((result.is_error, result.content.clone()), (Some(true), Some(ApiContent::Text("Tool web_browse not found".into()))));
+    let ContentBlock::ToolResult(result) = &sent[1] else { panic!() };
+    let Some(ApiContent::Blocks(given)) = &result.content else { panic!() };
+    assert!(result.is_error != Some(true) && matches!(&given[..], [ContentBlock::Text(text)] if text.text == invalid), "a result like any other, as the service's is: {result:?}");
 }
 
 #[tokio::test]

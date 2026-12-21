@@ -1209,6 +1209,34 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
     assert_eq!(read.split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>());
 }
 
+/// The service answers a call that doesn't fit its tool's schema `invalid_tool_input`, a query of nothing or of
+/// spaces among them (`tests/fixtures/anthropic_native_invalid_tool_input.json`), and the clones read each recorded
+/// call as it did.
+#[test]
+fn a_call_that_doesnt_fit_claudes_schema_is_invalid_tool_input() {
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(repo().join("tests/fixtures/anthropic_native_invalid_tool_input.json")).unwrap()).unwrap();
+    let read = |name: &str, input: &Value| if name == "web_search" { anthropic::query(input).err() } else { anthropic::url(input).err() };
+    let mut refused = 0;
+    for (case, recorded) in fixture["cases"].as_object().unwrap().iter().chain([(&"past the limit".to_owned(), &fixture["past_the_limit"])]) {
+        for pair in recorded["content"].as_array().unwrap().chunks(2) {
+            let (call, answer) = (&pair[0], &pair[1]["content"]);
+            let invalid = (answer["error_code"] == "invalid_tool_input").then(|| answer.clone());
+            refused += usize::from(invalid.is_some());
+            // What a limit already spent answers says nothing of the call's arguments.
+            if answer["error_code"] != "max_uses_exceeded" {
+                assert_eq!(read(call["name"].as_str().unwrap(), &call["input"]), invalid, "{case}: {}", call["input"]);
+            }
+        }
+    }
+    assert_eq!(refused, 8);
+    assert_eq!((anthropic::query(&json!({"query": "q"})), anthropic::url(&json!({"url": "https://x.org"}))), (Ok("q"), Ok("https://x.org")));
+    // The service's models write a string whatever they are asked for, so no other type is recorded.
+    for input in [json!({"query": 5}), json!({"query": ["q"]}), json!(null), json!("q")] {
+        assert_eq!(read("web_search", &input), Some(json!({"type": "web_search_tool_result_error", "error_code": "invalid_tool_input"})), "{input}");
+    }
+    assert_eq!(read("web_fetch", &json!({"url": null})), Some(json!({"type": "web_fetch_tool_result_error", "error_code": "invalid_tool_input"})));
+}
+
 /// Claude's fetch gives its model a PDF as the file itself (`tests/fixtures/anthropic_native_web_fetch_pdf.json`),
 /// so the clone does: the recorded file, else the one the proxy serves for the page's text. Its client tool's
 /// result is the same block after the result's other fields, and a reader that takes no file gets the text.

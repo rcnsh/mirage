@@ -452,20 +452,28 @@ pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'
             let name = block["name"].as_str().unwrap_or_default();
             let tool = &tools[name];
             let used = uses.entry(name.to_string()).or_insert(0);
-            if tool.max_uses.is_some_and(|max| *used >= max) {
-                planned.push(Planned::Done(error(block, "max_uses_exceeded")));
-                continue;
+            let (key, fits) = match tool.kind {
+                ToolKind::Search => ("web_search_requests", anthropic::query(&block["input"]).is_ok()),
+                ToolKind::Fetch => ("web_fetch_requests", anthropic::url(&block["input"]).is_ok()),
+            };
+            let refused = if tool.max_uses.is_some_and(|max| *used >= max) {
+                Some("max_uses_exceeded")
+            } else if !fits {
+                *used += 1;
+                Some(anthropic::INVALID_INPUT)
+            } else {
+                None
+            };
+            let disallowed = refused.is_none() && tool.kind == ToolKind::Fetch && !tool.allows(arg(block, "url"));
+            // The service counts every fetch call as a request, whatever it answers, and a search only once run.
+            if tool.kind == ToolKind::Fetch || refused.is_none() {
+                counts[key] = json!(counts[key].as_i64().unwrap_or(0) + 1);
             }
-            if tool.kind == ToolKind::Fetch && !tool.allows(&arg(block, "url")) {
-                planned.push(Planned::Done(error(block, "url_not_allowed")));
+            if let Some(code) = refused.or(disallowed.then_some("url_not_allowed")) {
+                planned.push(Planned::Done(error(block, code)));
                 continue;
             }
             *used += 1;
-            let key = match tool.kind {
-                ToolKind::Search => "web_search_requests",
-                ToolKind::Fetch => "web_fetch_requests",
-            };
-            counts[key] = json!(counts[key].as_i64().unwrap_or(0) + 1);
             planned.push(Planned::Run(block, tool));
         }
         let results: Vec<Value> = join_all(planned.into_iter().map(|p| async {
@@ -476,8 +484,8 @@ pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'
                         let allows = |url: &str| tool.allows(url);
                         let allow: Option<Allow<'_>> = if tool.filtered() { Some(&allows) } else { None };
                         let result = match tool.kind {
-                            ToolKind::Search => web.search(&arg(block, "query"), allow).await,
-                            ToolKind::Fetch => web.fetch(&arg(block, "url"), allow).await,
+                            ToolKind::Search => web.search(arg(block, "query"), allow).await,
+                            ToolKind::Fetch => web.fetch(arg(block, "url"), allow).await,
                         };
                         result_block(tool, &server_id(block), &result)
                     };
@@ -535,12 +543,9 @@ fn server_id(block: &Value) -> String {
     format!("{ID_PREFIX}{}", block["id"].as_str().unwrap_or_default())
 }
 
-/// A tool call's string argument, as Python's `str(args.get(key, ""))` reads it.
-fn arg(block: &Value, key: &str) -> String {
-    match block.get("input").and_then(|i| i.get(key)) {
-        None => String::new(),
-        Some(v) => mirage_core::py::value_str(v),
-    }
+/// The one argument of a call that fits its schema ([`anthropic::query`], [`anthropic::url`]).
+fn arg<'a>(block: &'a Value, key: &str) -> &'a str {
+    block["input"][key].as_str().unwrap_or_default()
 }
 
 fn finish(msg: &Value, content: Vec<Value>, stop: Value, iterations: &[Value], counts: &Map<String, Value>) -> Value {

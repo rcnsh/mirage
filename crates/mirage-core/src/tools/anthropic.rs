@@ -9,8 +9,11 @@
 //!   to quote them, so the clone has none of it, and a model is never told to cite its search results.
 //! - The date in `web_search`'s description is written as `December 21, 2026`; how the service writes a day
 //!   before the 10th isn't recorded.
-//! - An argument the schema doesn't name, or a missing one, is a tool error in Inspect's words in a run or chat
-//!   and is answered as any other call by the gateway, where the service answers `invalid_tool_input`.
+//! - The service fetches only a URL the conversation has shown (its user messages and earlier results), and
+//!   answers any other, an empty one among them, `url_not_in_prior_context`; the clone fetches whatever URL it
+//!   is given.
+//! - An argument that isn't a string is answered `invalid_tool_input` on no recording: the service's models
+//!   write a string whatever they are asked for.
 
 use chrono::NaiveDate;
 use serde_json::{Value, json};
@@ -25,7 +28,8 @@ pub fn dump_result(result: &Value) -> String {
     crate::py::dumps_indented(result, b" ")
 }
 
-/// Which words the clones are described in, as a log records them: other words are another measurement.
+/// Which recording of the service the clones follow (their descriptions, and how they answer a call it refuses),
+/// as a log records it: another is another measurement.
 pub const VERSION: &str = "Claude's descriptions of 2026-12-21";
 
 const SEARCH_DESCRIPTION: &str = include_str!("anthropic/web_search_description.md");
@@ -54,6 +58,25 @@ fn tool(name: &str, description: &str, param: &str, param_description: &str) -> 
             "type": "object",
         },
     })
+}
+
+pub const INVALID_INPUT: &str = "invalid_tool_input";
+
+/// `web_search`'s query where the call fits the tool's schema as the service checks it (that argument alone, a
+/// string with more than spaces in it), else the result the service gives the call
+/// (`tests/fixtures/anthropic_native_invalid_tool_input.json`).
+pub fn query(input: &Value) -> Result<&str, Value> {
+    only(input, "query").filter(|query| !query.trim().is_empty()).ok_or_else(|| json!({"type": "web_search_tool_result_error", "error_code": INVALID_INPUT}))
+}
+
+/// `web_fetch`'s URL, as [`query`] reads a search's. An empty one fits the schema: the service answers it as a
+/// URL it hasn't been shown.
+pub fn url(input: &Value) -> Result<&str, Value> {
+    only(input, "url").ok_or_else(|| json!({"type": "web_fetch_tool_result_error", "error_code": INVALID_INPUT}))
+}
+
+fn only<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
+    input.as_object().filter(|arguments| arguments.len() == 1)?.get(name)?.as_str()
 }
 
 pub use crate::dates::page_age;

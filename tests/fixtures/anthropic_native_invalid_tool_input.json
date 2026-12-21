@@ -1,0 +1,435 @@
+{
+ "_note": "Claude's native web_search_20250305 and web_fetch_20250910 on calls they refuse: the tool as declared, the calls as the model wrote them, each one's result, and the requests the response's usage counted. `cases` are refused throughout; `past_the_limit` is a call that doesn't fit its schema made once max_uses was spent on a page. The Anthropic API, claude-haiku-5-5, 2026-12-21, the model told which arguments to send. Each message's id, thinking, text and other usage dropped; the fetched page's text cut to 60 characters.",
+ "cases": {
+  "web_search with an argument its schema doesn't name": {
+   "tool": {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01SH4qMk85ckXgmSZL7WijAZ",
+     "name": "web_search",
+     "input": {
+      "query": "example domain",
+      "count": 3
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_01SH4qMk85ckXgmSZL7WijAZ",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   }
+  },
+  "web_search without its query": {
+   "tool": {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01FFdUVMRfM6qGZTDHFhn54Z",
+     "name": "web_search",
+     "input": {
+      "q": "example domain"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_01FFdUVMRfM6qGZTDHFhn54Z",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   }
+  },
+  "web_search with an empty query": {
+   "tool": {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01FUQm26c5yWJJKqov5hgjpX",
+     "name": "web_search",
+     "input": {
+      "query": ""
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_01FUQm26c5yWJJKqov5hgjpX",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   }
+  },
+  "web_search with a query of spaces alone": {
+   "tool": {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01Fdw9hnsGF6cqHGqiSX8qxp",
+     "name": "web_search",
+     "input": {
+      "query": "  "
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_01Fdw9hnsGF6cqHGqiSX8qxp",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   }
+  },
+  "web_search without its query, then with it": {
+   "tool": {
+    "type": "web_search_20250305",
+    "name": "web_search",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01MD2wSEE3kY1P8RwLkcKjVt",
+     "name": "web_search",
+     "input": {
+      "q": "example domain"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_01MD2wSEE3kY1P8RwLkcKjVt",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_019uLYdZUpopvekJPpNsEGLb",
+     "name": "web_search",
+     "input": {
+      "query": "example domain"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_search_tool_result",
+     "tool_use_id": "srvtoolu_019uLYdZUpopvekJPpNsEGLb",
+     "content": {
+      "type": "web_search_tool_result_error",
+      "error_code": "max_uses_exceeded"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   }
+  },
+  "web_fetch with an argument its schema doesn't name": {
+   "tool": {
+    "type": "web_fetch_20250910",
+    "name": "web_fetch",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01T3KpQA4miA15BuZyrd7iRb",
+     "name": "web_fetch",
+     "input": {
+      "url": "https://example.com",
+      "format": "text"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_fetch_tool_result",
+     "tool_use_id": "srvtoolu_01T3KpQA4miA15BuZyrd7iRb",
+     "content": {
+      "type": "web_fetch_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 1
+   }
+  },
+  "web_fetch without its url": {
+   "tool": {
+    "type": "web_fetch_20250910",
+    "name": "web_fetch",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01LGuzbbs7M4vpZiPRBoap8a",
+     "name": "web_fetch",
+     "input": {
+      "link": "https://example.com"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_fetch_tool_result",
+     "tool_use_id": "srvtoolu_01LGuzbbs7M4vpZiPRBoap8a",
+     "content": {
+      "type": "web_fetch_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 1
+   }
+  },
+  "web_fetch without its url, then with it": {
+   "tool": {
+    "type": "web_fetch_20250910",
+    "name": "web_fetch",
+    "max_uses": 1
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01DGzvmidtDd4zsETc58FBYN",
+     "name": "web_fetch",
+     "input": {
+      "link": "https://example.com"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_fetch_tool_result",
+     "tool_use_id": "srvtoolu_01DGzvmidtDd4zsETc58FBYN",
+     "content": {
+      "type": "web_fetch_tool_result_error",
+      "error_code": "invalid_tool_input"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01Pfj2n5EHQCtZpZwhz4Pc9b",
+     "name": "web_fetch",
+     "input": {
+      "url": "https://example.com"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_fetch_tool_result",
+     "tool_use_id": "srvtoolu_01Pfj2n5EHQCtZpZwhz4Pc9b",
+     "content": {
+      "type": "web_fetch_tool_result_error",
+      "error_code": "max_uses_exceeded"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 2
+   }
+  },
+  "web_fetch of a URL its allowed_domains leave out": {
+   "tool": {
+    "type": "web_fetch_20250910",
+    "name": "web_fetch",
+    "allowed_domains": [
+     "example.org"
+    ]
+   },
+   "content": [
+    {
+     "type": "server_tool_use",
+     "id": "srvtoolu_01EgRqWKCMhtNEggFB923wzn",
+     "name": "web_fetch",
+     "input": {
+      "url": "https://example.com"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    },
+    {
+     "type": "web_fetch_tool_result",
+     "tool_use_id": "srvtoolu_01EgRqWKCMhtNEggFB923wzn",
+     "content": {
+      "type": "web_fetch_tool_result_error",
+      "error_code": "url_not_allowed"
+     },
+     "caller": {
+      "type": "direct"
+     }
+    }
+   ],
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 1
+   }
+  }
+ },
+ "past_the_limit": {
+  "tool": {
+   "type": "web_fetch_20250910",
+   "name": "web_fetch",
+   "max_uses": 1
+  },
+  "content": [
+   {
+    "type": "server_tool_use",
+    "id": "srvtoolu_011zDE11h9jjY1u1ecAniegL",
+    "name": "web_fetch",
+    "input": {
+     "url": "https://example.com"
+    },
+    "caller": {
+     "type": "direct"
+    }
+   },
+   {
+    "type": "web_fetch_tool_result",
+    "tool_use_id": "srvtoolu_011zDE11h9jjY1u1ecAniegL",
+    "content": {
+     "type": "web_fetch_result",
+     "url": "https://example.com",
+     "retrieved_at": "2026-12-21T00:46:26+00:00",
+     "content": {
+      "type": "document",
+      "source": {
+       "type": "text",
+       "media_type": "text/plain",
+       "data": "---\nmeta-viewport: width=device-width,initial-scale=1\ntitle:"
+      },
+      "title": "Example Domain"
+     }
+    },
+    "caller": {
+     "type": "direct"
+    }
+   },
+   {
+    "type": "server_tool_use",
+    "id": "srvtoolu_011rbnT6XSNbN5H1Z5z28bcH",
+    "name": "web_fetch",
+    "input": {
+     "link": "https://example.com"
+    },
+    "caller": {
+     "type": "direct"
+    }
+   },
+   {
+    "type": "web_fetch_tool_result",
+    "tool_use_id": "srvtoolu_011rbnT6XSNbN5H1Z5z28bcH",
+    "content": {
+     "type": "web_fetch_tool_result_error",
+     "error_code": "max_uses_exceeded"
+    },
+    "caller": {
+     "type": "direct"
+    }
+   }
+  ],
+  "server_tool_use": {
+   "web_search_requests": 0,
+   "web_fetch_requests": 2
+  }
+ }
+}

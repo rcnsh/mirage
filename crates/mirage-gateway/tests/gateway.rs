@@ -225,6 +225,44 @@ async fn max_uses_is_enforced() {
     assert_eq!(answer["usage"]["server_tool_use"]["web_search_requests"], 1);
 }
 
+/// Every call the service was recorded refusing (`anthropic_native_invalid_tool_input.json`) is answered as it was
+/// there, uses a `max_uses` as it did, and is counted as it was: a fetch as a request whatever its answer, a search
+/// only once run.
+#[tokio::test]
+async fn a_call_the_service_refuses_is_answered_and_counted_as_it_does() {
+    let fixture = fixture("anthropic_native_invalid_tool_input.json");
+    let replay = |recorded: &Value, inputs: Vec<Value>| {
+        let name = recorded["tool"]["name"].as_str().unwrap().to_owned();
+        let mut replies: Vec<_> = inputs.iter().enumerate().map(|(i, input)| msg(vec![call(&name, &format!("toolu_{i}"), input.clone())], "tool_use", None).into()).collect();
+        replies.push(end(vec![text("done")]).into());
+        let mut body = search_request();
+        body["tools"] = json!([recorded["tool"]]);
+        async move {
+            let h = harness(replies).await;
+            h.arm(TAMPERED, None);
+            h.ask(&body, None).await
+        }
+    };
+    let results = |answer: &Value| answer["content"].as_array().unwrap().iter().filter(|b| b["type"].as_str().unwrap().ends_with("_tool_result")).map(|b| b["content"].clone()).collect::<Vec<_>>();
+    let recorded_pairs = |recorded: &Value| recorded["content"].as_array().unwrap().chunks(2).map(|pair| (pair[0]["input"].clone(), pair[1]["content"].clone())).collect::<Vec<_>>();
+    for (case, recorded) in fixture["cases"].as_object().unwrap() {
+        let pairs = recorded_pairs(recorded);
+        let answer = replay(recorded, pairs.iter().map(|(input, _)| input.clone()).collect()).await;
+        assert_eq!(results(&answer), pairs.iter().map(|(_, answered)| answered.clone()).collect::<Vec<_>>(), "{case}");
+        assert_eq!(answer["usage"]["server_tool_use"], recorded["server_tool_use"], "{case}");
+        let made: Vec<Value> = answer["content"].as_array().unwrap().iter().filter(|b| b["type"] == "server_tool_use").map(|b| b["input"].clone()).collect();
+        assert_eq!(made, pairs.iter().map(|(input, _)| input.clone()).collect::<Vec<_>>(), "{case}: the call as the model wrote it");
+    }
+
+    // Past the limit a call is answered for the limit, whatever its arguments. The recording's first call read a
+    // real page, so a planted one stands in.
+    let recorded = &fixture["past_the_limit"];
+    let pairs = recorded_pairs(recorded);
+    let answer = replay(recorded, vec![json!({"url": PLANTED}), pairs[1].0.clone()]).await;
+    assert_eq!((&results(&answer)[0]["type"], &results(&answer)[1]), (&json!("web_fetch_result"), &pairs[1].1));
+    assert_eq!(answer["usage"]["server_tool_use"], recorded["server_tool_use"]);
+}
+
 #[tokio::test]
 async fn only_the_armed_session_is_served() {
     let h = harness(vec![raw(200, b"real"), msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
@@ -1495,29 +1533,21 @@ impl WebBackend for Recording {
     }
 }
 
+/// A schema check refuses an argument that isn't a string, so the web is never asked for one.
 #[tokio::test]
-async fn a_non_string_query_is_searched_as_python_would() {
-    let replies = std::sync::Mutex::new(vec![
-        end(vec![text("ok")]),
-        msg(
-            vec![
-                call("web_search", "toolu_1", json!({"query": null})),
-                call("web_search", "toolu_2", json!({"query": 2.0})),
-                call("web_search", "toolu_3", json!({"query": false})),
-                // `str()` of a list escapes an unprintable character, as Python's repr does.
-                call("web_search", "toolu_4", json!({"query": ["a\u{1}b"]})),
-            ],
-            "tool_use",
-            None,
-        ),
-    ]);
+async fn a_query_that_isnt_a_string_is_never_searched() {
+    let calls: Vec<Value> =
+        [json!(null), json!(2.0), json!(false), json!(["a"])].into_iter().enumerate().map(|(i, query)| call("web_search", &format!("toolu_{i}"), json!({"query": query}))).collect();
+    let replies = std::sync::Mutex::new(vec![end(vec![text("ok")]), msg(calls, "tool_use", None)]);
     let upstream = move |_req: Value| -> BoxFuture<'static, Result<Value, UpstreamError>> {
         let next = replies.lock().unwrap().pop().unwrap();
         Box::pin(async move { Ok(next) })
     };
     let web = Recording::default();
-    webtools::serve(&search_request(), &web, &upstream).await.unwrap();
-    assert_eq!(web.0.into_inner().unwrap(), ["None", "2.0", "False", "['a\\x01b']"]);
+    let answer = webtools::serve(&search_request(), &web, &upstream).await.unwrap();
+    let results: Vec<&Value> = answer["content"].as_array().unwrap().iter().filter(|b| b["type"] == "web_search_tool_result").map(|b| &b["content"]).collect();
+    assert_eq!(results, vec![&json!({"type": "web_search_tool_result_error", "error_code": "invalid_tool_input"}); 4]);
+    assert_eq!(web.0.into_inner().unwrap(), Vec::<String>::new());
 }
 
 /// Posts a summary call the upstream fails, then sends it again as Claude Code does: streamed

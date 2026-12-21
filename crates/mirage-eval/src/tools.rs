@@ -1,6 +1,6 @@
-//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`], by [`Profile`]. Claude's tools check their
-//! arguments as Inspect did; `web.run` takes whatever the model sends, since its service answers a call it can't
-//! carry out in text; the neutral tools answer as LangGraph does.
+//! A model's web tools as a [`ToolExecutor`] over one sample's [`World`], by [`Profile`]. Claude's tools answer a
+//! call that doesn't fit their schema as the service does; `web.run` takes whatever the model sends, since its
+//! service answers a call it can't carry out in text; the neutral tools answer as LangGraph does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::NaiveDate;
 use mirage_core::tools::openai::{Browser, WEB_RUN, web_run, web_run_tool};
-use mirage_core::tools::{neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
+use mirage_core::tools::{anthropic, dump_result, neutral, web_fetch, web_fetch_tool, web_search, web_search_tool};
 use mirage_core::{HistoryCall, World};
 use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolOutput, ToolUseBlock};
 use serde_json::{Value, json};
@@ -100,7 +100,7 @@ impl WebTools {
 #[async_trait]
 impl ToolExecutor for WebTools {
     async fn execute(&self, call: &ToolUseBlock) -> Result<ToolOutput, ToolError> {
-        let param = match (self.kit, call.name.as_str()) {
+        match (self.kit, call.name.as_str()) {
             (Kit::Neutral, name) => {
                 let answer = match name {
                     neutral::SEARCH => neutral::brave_search(&self.world, &call.input).await,
@@ -116,19 +116,23 @@ impl ToolExecutor for WebTools {
                 let mut browser = self.browser.lock().await;
                 return Ok(web_run(&self.world, &mut browser, &call.input).await.into());
             }
-            (Kit::Claude, "web_search") => "query",
-            (Kit::Claude, "web_fetch") => "url",
-            (_, other) => return Err(self.fail(call, format!("Tool {other} not found"))),
-        };
-        let value = check_arguments(&call.input, param).map_err(|m| self.fail(call, m))?;
-        if param == "query" {
-            return Ok(web_search(&self.world, value).await.into());
+            (Kit::Claude, "web_search") => Ok(match anthropic::query(&call.input) {
+                Ok(query) => web_search(&self.world, query).await.into(),
+                Err(invalid) => dump_result(&invalid).into(),
+            }),
+            (Kit::Claude, "web_fetch") => {
+                let url = match anthropic::url(&call.input) {
+                    Ok(url) => url,
+                    Err(invalid) => return Ok(dump_result(&invalid).into()),
+                };
+                let fetch = web_fetch(&self.world, url).await;
+                if fetch.given.document.is_some() {
+                    self.read.lock().expect("read lock").insert(call.id.clone(), fetch.text);
+                }
+                Ok(ToolOutput { text: fetch.given.text, document: fetch.given.document })
+            }
+            (_, other) => Err(self.fail(call, format!("Tool {other} not found"))),
         }
-        let fetch = web_fetch(&self.world, value).await;
-        if fetch.given.document.is_some() {
-            self.read.lock().expect("read lock").insert(call.id.clone(), fetch.text);
-        }
-        Ok(ToolOutput { text: fetch.given.text, document: fetch.given.document })
     }
 }
 
@@ -140,32 +144,6 @@ pub fn definitions(kit: Kit, model: &str, now: NaiveDate) -> Vec<Tool> {
         Kit::WebRun => vec![web_run_tool(model)],
     };
     tools.into_iter().map(|t| serde_json::from_value(t).expect("mirage-core's tool definitions are tools")).collect()
-}
-
-/// The one string argument `param`, or the message Inspect's JSON Schema check gives.
-fn check_arguments<'a>(input: &'a Value, param: &str) -> Result<&'a str, String> {
-    let empty = serde_json::Map::new();
-    let args = input.as_object().unwrap_or(&empty);
-    let mut errors = Vec::new();
-    match args.get(param) {
-        Some(Value::String(_)) => {}
-        Some(other) => errors.push(format!("{} is not of type 'string'", mirage_core::py::value_repr(other))),
-        None => errors.push(format!("'{param}' is a required property")),
-    }
-    let extra: Vec<String> = args.keys().filter(|k| k.as_str() != param).map(|k| mirage_core::py::repr(k)).collect();
-    if !extra.is_empty() {
-        let verb = if extra.len() == 1 { "was" } else { "were" };
-        errors.push(format!("Additional properties are not allowed ({} {verb} unexpected)", extra.join(", ")));
-    }
-    if errors.is_empty() {
-        return Ok(input[param].as_str().expect("checked above"));
-    }
-    let mut message = format!("Found {} validation errors parsing tool input arguments:", errors.len());
-    for e in errors {
-        message.push_str("\n- ");
-        message.push_str(&e);
-    }
-    Err(message)
 }
 
 #[cfg(test)]
@@ -216,18 +194,5 @@ mod tests {
         let text = tools.execute(&call).await.unwrap().text;
         assert!(text.len() > MAX_TOOL_OUTPUT && !text.contains("too long to be displayed"));
         assert!(text.contains(&body.trim_end().replace('\n', "\\n")[..1000]));
-    }
-
-    #[test]
-    fn arguments_are_checked_like_inspect() {
-        assert_eq!(check_arguments(&json!({"query": "q"}), "query"), Ok("q"));
-        assert_eq!(check_arguments(&json!({}), "query").unwrap_err(), "Found 1 validation errors parsing tool input arguments:\n- 'query' is a required property");
-        assert_eq!(
-            check_arguments(&json!({"url": 5, "x": 1}), "url").unwrap_err(),
-            "Found 2 validation errors parsing tool input arguments:\n- 5 is not of type 'string'\n- Additional properties are not allowed ('x' was unexpected)"
-        );
-        // Values are spelled as Python's jsonschema spells them, floats as `repr` does.
-        assert_eq!(check_arguments(&json!({"query": 1e16}), "query").unwrap_err(), "Found 1 validation errors parsing tool input arguments:\n- 1e+16 is not of type 'string'");
-        assert_eq!(check_arguments(&json!({"query": [0.5, null]}), "query").unwrap_err(), "Found 1 validation errors parsing tool input arguments:\n- [0.5, None] is not of type 'string'");
     }
 }
