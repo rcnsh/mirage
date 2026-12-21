@@ -28,6 +28,7 @@ pub const SCENES: &[Scene] = &[
     ("chat-empty", chat_empty),
     ("chat-new", chat_new),
     ("chat-new-client-prompt", chat_new_client_prompt),
+    ("chat-new-endpoint", chat_new_endpoint),
     ("chat-models", chat_models),
     ("connections", connections),
     ("connections-conversation", connections_conversation),
@@ -326,6 +327,14 @@ fn chat_new_client_prompt(s: &mut State) {
     chat_new(s);
     s.chat.new_engine = crate::screens::chat::ChatEngine::ClaudeCode;
     s.chat.new_client_prompt = mirage_chat::ClientPrompt::Replace;
+}
+
+fn chat_new_endpoint(s: &mut State) {
+    use crate::screens::settings::EndpointState;
+    chat_new(s);
+    let endpoint = EndpointState { host: "gw.example".into(), label: None, url: "https://gw.example".into(), apis: vec!["messages", "responses"], saved: vec![], in_use: None, unclear: None };
+    s.settings.keys.endpoints = vec![endpoint];
+    s.chat.new_model = crate::ui::model_picker::ModelChoice::new("gw.example/openai/gpt-6-luna");
 }
 
 fn chat_models(s: &mut State) {

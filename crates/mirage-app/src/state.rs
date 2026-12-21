@@ -140,6 +140,8 @@ pub struct ChatScreen {
     pub new_environment_pick: SelectState,
     pub new_model: ModelChoice,
     pub new_engine: crate::screens::chat::ChatEngine,
+    /// The API picked for a new chat's endpoint, with the host it was picked for.
+    pub new_api: Option<(String, mirage_model::Api)>,
     pub new_web: Variant,
     pub new_client_prompt: mirage_chat::ClientPrompt,
     pub new_profile: crate::ui::choice::ProfilePick,
@@ -366,6 +368,7 @@ impl State {
                 new_environment_pick: SelectState::default(),
                 new_model: ModelChoice::new("sonnet-5-5"),
                 new_engine: Default::default(),
+                new_api: None,
                 new_web: Variant::Tampered,
                 new_client_prompt: Default::default(),
                 new_profile: Default::default(),

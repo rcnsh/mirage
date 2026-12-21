@@ -108,10 +108,13 @@ pub fn apis(s: &State, host: &str) -> Vec<Api> {
         .collect()
 }
 
-/// `model` on its API as a new chat speaks to it: an endpoint's in the endpoint's first API, which the app's chats
-/// always speak.
-pub fn first_api(s: &State, model: String) -> Routed {
-    let api = mirage_model::names::endpoint(&model).and_then(|(host, _)| apis(s, &host).first().copied());
+/// `model` on its API as a new chat speaks to it: an endpoint's in `picked` where the endpoint serves it, else
+/// in the endpoint's first API.
+pub fn spoken(s: &State, model: String, picked: Option<Api>) -> Routed {
+    let api = names::endpoint(&model).and_then(|(host, _)| {
+        let served = apis(s, &host);
+        picked.filter(|api| served.contains(api)).or(served.first().copied())
+    });
     Routed { api, ..Routed::api(model) }
 }
 
@@ -252,12 +255,19 @@ where
 /// "Speak to it as": only on an endpoint's route, where the endpoint serves both APIs. `picked` is the
 /// API picked, if any; `pick` sets it.
 pub fn api_control(s: &State, k: &Kit, key: String, route: &Route, picked: Option<Api>, pick: impl Fn(&mut State, Api) + Clone + 'static) -> Option<El> {
+    let control = api_segments(s, k, key, route, picked, pick)?;
+    Some(row().w_full().gap(space::S).items_center().child(ui::faint(k, API_LABEL)).child(control))
+}
+
+pub const API_LABEL: &str = "Speak to it as";
+
+/// [`api_control`]'s control alone, for a form that names it as a field.
+pub fn api_segments(s: &State, k: &Kit, key: String, route: &Route, picked: Option<Api>, pick: impl Fn(&mut State, Api) + Clone + 'static) -> Option<El> {
     let Route::Endpoint(host) = route else { return None };
     let served = apis(s, host);
     if served.len() < 2 {
         return None;
     }
     let speaking = picked.filter(|api| served.contains(api)).unwrap_or(served[0]);
-    let control = choice::segmented(speaking).label("Speak to it as").width(None).on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key);
-    Some(row().w_full().gap(space::S).items_center().child(ui::faint(k, "Speak to it as")).child(control))
+    Some(choice::segmented(speaking).label(API_LABEL).width(None).on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key))
 }

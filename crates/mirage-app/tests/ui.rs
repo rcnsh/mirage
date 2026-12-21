@@ -3067,11 +3067,45 @@ fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_
     rt.frame(DT);
     assert_eq!(rt.state.chat.reasoning.as_str(), "xhigh", "its maker's levels, which its route carries");
 
-    let tools = |model: &str, picked| mirage_app::ui::profile::line(picked, &[mirage_app::ui::route_pick::first_api(&rt.state, model.to_owned())]);
+    let tools = |model: &str, picked| mirage_app::ui::profile::line(picked, &[mirage_app::ui::route_pick::spoken(&rt.state, model.to_owned(), None)]);
     assert_eq!(tools(model, ProfilePick::Automatic).unwrap(), format!("{model}@messages: Claude's web_search and web_fetch"), "named with the API it will speak");
     let gpt = "gw.example/openai/gpt-6-luna";
     assert_eq!(tools(gpt, ProfilePick::Automatic).unwrap(), format!("{gpt}@messages: LangChain's brave_search and deepagents' fetch_url"), "GPT's tools are the Responses API's");
     assert!(tools(gpt, ProfilePick::Native).unwrap_err().contains("spoken in the responses API, not the messages API"));
+}
+
+/// A new chat on an endpoint that serves both APIs picks the one it speaks, its Tools follow the pick, and the
+/// pick is that endpoint's alone.
+#[test]
+fn a_new_endpoint_chat_picks_the_api_it_speaks() {
+    use mirage_app::screens::chat::new_request;
+    use mirage_app::screens::settings::EndpointState;
+    use mirage_app::ui::model_picker::ModelChoice;
+    use mirage_model::Api;
+    let gpt = "gw.example/openai/gpt-6-luna";
+    let endpoint = |host: &str, apis| EndpointState { host: host.into(), label: None, url: format!("https://{host}"), apis, saved: vec![], in_use: None, unclear: None };
+    let mut rt = scene_with("chat-new-endpoint", (1280.0, 800.0), |s| s.settings.keys.endpoints.push(endpoint("other.example", vec!["messages", "responses"])));
+    assert_eq!(texts_in(&rt, "new-api"), ["Anthropic Messages", "OpenAI Responses"]);
+    assert_eq!(new_request(&rt.state).unwrap().api, None, "the endpoint's first until one is picked");
+    assert!(texts_in(&rt, "new-chat").iter().any(|t| t.contains("@messages: LangChain's brave_search")), "{:?}", texts_in(&rt, "new-chat"));
+
+    rt.click("new-api/segment1");
+    rt.frame(DT);
+    assert_eq!(new_request(&rt.state).unwrap().api, Some(Api::Responses));
+    assert!(texts_in(&rt, "new-chat").iter().any(|t| t.contains("@responses: GPT's web.run")), "{:?}", texts_in(&rt, "new-chat"));
+
+    rt.state.chat.new_model = ModelChoice::new("other.example/openai/gpt-6-luna");
+    assert_eq!(new_request(&rt.state).unwrap().api, None, "picked for another endpoint");
+    rt.state.chat.new_model = ModelChoice::new(gpt);
+    rt.state.chat.new_engine = mirage_app::screens::chat::ChatEngine::Codex;
+    assert_eq!(new_request(&rt.state).unwrap().api, None, "a client speaks its own API");
+
+    let one = scene_with("chat-new", (1280.0, 800.0), |s| {
+        s.settings.keys.endpoints = vec![endpoint("one.example", vec!["messages"])];
+        s.chat.new_model = ModelChoice::new("one.example/zai/glm-5.3");
+    });
+    assert!(one.find("new-api").is_none(), "nothing to pick where the endpoint serves one API");
+    assert!(scene("chat-new", false).find("new-api").is_none(), "nor on a provider's own API");
 }
 
 /// A chat whose route refused its maker's settings says so beside its tools and offers no level, as its turns

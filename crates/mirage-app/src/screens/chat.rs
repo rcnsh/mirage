@@ -424,25 +424,47 @@ pub fn fit_new_model(s: &mut State) {
     model_picker::fit(Lists::new(&s.models, &s.clients), &s.chat.new_engine.offer(), &mut s.chat.new_model);
 }
 
-pub fn create(s: &mut State) {
-    let Some(name) = s.chat.new_environment.clone() else {
-        s.chat.new_error = Some("pick an environment".into());
-        return;
-    };
-    let model = s.chat.new_model.slug().to_owned();
-    if model.is_empty() {
-        s.chat.new_error = Some("give a model".into());
-        return;
+/// The endpoint a new chat's model is on, where the chat is the API's.
+fn new_endpoint(s: &State) -> Option<String> {
+    if s.chat.new_engine.client().is_some() {
+        return None;
     }
-    let environment = s.environment_path(&name);
-    let (engine, web) = (s.chat.new_engine.name(), s.chat.new_web.as_str());
+    names::endpoint(s.chat.new_model.slug()).map(|(host, _)| host)
+}
+
+/// The API picked for the new chat's endpoint, while the endpoint serves it.
+fn new_api(s: &State) -> Option<mirage_model::Api> {
+    let host = new_endpoint(s)?;
+    let (_, api) = s.chat.new_api.as_ref().filter(|(picked_for, _)| *picked_for == host)?;
+    ui::route_pick::apis(s, &host).contains(api).then_some(*api)
+}
+
+/// The chat the dialog's Start makes.
+pub fn new_request(s: &State) -> Result<mirage_chat::NewChat, String> {
+    let name = s.chat.new_environment.as_ref().ok_or("pick an environment")?;
+    let model = s.chat.new_model.slug();
+    if model.is_empty() {
+        return Err("give a model".into());
+    }
+    let client = s.chat.new_engine.client().is_some();
     // Only a client has a prompt of its own; an API chat keeps the environment's, whatever was picked for a client.
-    let client_prompt = if s.chat.new_engine.client().is_some() { s.chat.new_client_prompt } else { ClientPrompt::Keep };
-    let profile = if s.chat.new_engine.client().is_some() { None } else { s.chat.new_profile.profile() };
+    let client_prompt = if client { s.chat.new_client_prompt } else { ClientPrompt::Keep };
+    let profile = if client { None } else { s.chat.new_profile.profile() };
+    Ok(mirage_chat::NewChat::new(s.environment_path(name), model).engine(s.chat.new_engine.name()).web(s.chat.new_web.as_str()).client_prompt(client_prompt).profile(profile).api(new_api(s)))
+}
+
+pub fn create(s: &mut State) {
+    let new = match new_request(s) {
+        Ok(new) => new,
+        Err(why) => {
+            s.chat.new_error = Some(why);
+            return;
+        }
+    };
     s.chat.creating = true;
     s.chat.new_error = None;
     s.net(
-        move |b| b.chat_create(mirage_chat::NewChat::new(&environment, &model).engine(engine).web(web).client_prompt(client_prompt).profile(profile)),
+        move |b| b.chat_create(new),
         |s, _, r| {
             s.chat.creating = false;
             match r {
@@ -630,15 +652,23 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             "Engine",
             choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| pick_engine(s, ChatEngine::at(i))).build(k).key("new-engine"),
         ))
-        .child(ui::field(k, "Model", model))
-        .child(ui::field(k, "Environment", environment))
-        .child(ui::field(
-            k,
-            "Starting web",
-            choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
-        ));
+        .child(ui::field(k, "Model", model));
+    if let Some(host) = new_endpoint(s) {
+        let pick = {
+            let host = host.clone();
+            move |s: &mut State, api| s.chat.new_api = Some((host.clone(), api))
+        };
+        if let Some(api) = ui::route_pick::api_segments(s, k, "new-api".into(), &ui::route_pick::Route::Endpoint(host), new_api(s), pick) {
+            form = form.child(ui::field(k, ui::route_pick::API_LABEL, api));
+        }
+    }
+    form = form.child(ui::field(k, "Environment", environment)).child(ui::field(
+        k,
+        "Starting web",
+        choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
+    ));
     let model = s.chat.new_model.slug().trim().to_owned();
-    let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![ui::route_pick::first_api(s, model)] };
+    let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![ui::route_pick::spoken(s, model, new_api(s))] };
     form = form.child(ui::field(k, "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
     if let Some(client) = s.chat.new_engine.client() {
         form = form.child(client_prompt_field(s, k, client));
