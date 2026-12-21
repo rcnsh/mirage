@@ -484,8 +484,14 @@ async fn a_report_keeps_pdfs_read_as_files_and_as_text_apart_and_pools_a_log_wit
         let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
         read_eval_log(&run(&options, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await.path, false).unwrap()
     };
-    let none = once().await;
-    let mut older = once().await;
+    // The PDF's run reads a web with the PDF in it; only how the PDF was read sets these logs apart here.
+    let web = filed.eval.metadata.as_ref().unwrap()["provenance"]["snapshot"].clone();
+    let on_filed_web = |mut log: EvalLog| {
+        log.eval.metadata.as_mut().unwrap()["provenance"]["snapshot"] = web.clone();
+        log
+    };
+    let none = on_filed_web(once().await);
+    let mut older = on_filed_web(once().await);
     older.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("pdfs");
     assert_eq!([&filed, &none, &older].map(mirage_eval::logs::pdf_files), [Some(true), None, Some(false)]);
 

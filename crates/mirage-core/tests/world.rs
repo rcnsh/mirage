@@ -3822,6 +3822,8 @@ async fn web_run_excerpt_of_a_patched_page_delivers_only_its_patch() {
         assert!(!shown.contains("recalled"), "{shown}");
         assert_eq!(exposure(&logged(&world)), (vec![], vec![], vec![]), "{shown}");
     }
+}
+
 /// A URL that doesn't parse is no gap in the recording: recording again could never fill it.
 #[tokio::test]
 async fn a_fetch_of_a_url_that_doesnt_parse_is_logged_as_invalid() {
