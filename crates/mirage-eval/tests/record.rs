@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use mirage_core::live::BoxFuture;
 use mirage_core::testing::recall;
-use mirage_core::{Live, LiveError, PageRecord, SearchHit, Snapshot};
+use mirage_core::{Fetcher, Live, LiveError, PageRecord, SearchHit, Snapshot};
 use mirage_eval::{Kept, RecordLine, RecordOptions, RecordSummary, RunStatus, record};
 
 #[derive(Default)]
@@ -60,6 +60,33 @@ async fn record_fills_the_snapshot_with_seed_queries_and_top_pages() {
     let again = record(&environment, snapshot, web.clone(), &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
     assert!(matches!(&again[0], RecordLine::Search { source, .. } if source == "snapshot"));
     assert_eq!(web.fetches.lock().unwrap().len(), before);
+}
+
+/// With `requests` asked for, each page is also recorded as `requests` is answered, apart from the browser's.
+#[tokio::test]
+async fn record_keeps_each_page_as_requests_is_answered_when_asked() {
+    let environment = recall().load();
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let web = Arc::new(FakeWeb::default());
+    let mut heard = Vec::new();
+    let lines = record(&environment, snapshot.clone(), web.clone(), &RecordOptions { top: 3, requests: true, ..Default::default() }, |l| heard.push(l.to_string())).await;
+    let pages: Vec<&RecordLine> = lines.iter().filter(|line| !matches!(line, RecordLine::Search { .. })).collect();
+    assert_eq!(
+        pages[..2],
+        [
+            &RecordLine::Page { url: "https://example0.com/".into(), outcome: "ok".into(), kept: Kept::Yes },
+            &RecordLine::RequestsPage { url: "https://example0.com/".into(), outcome: "ok".into(), kept: Kept::Yes }
+        ]
+    );
+    assert_eq!(pages[5], &RecordLine::RequestsPage { url: "https://example2.com/".into(), outcome: "url_not_accessible".into(), kept: Kept::AskedAgain });
+    assert_eq!(heard[2], format!("     {:<20} https://example0.com/  [as requests]", "ok"));
+    assert_eq!(heard[6], format!("     {:<20} https://example2.com/  [as requests]  [not kept]", "url_not_accessible"));
+    assert!(snapshot.get_page_by("https://example1.com/", Fetcher::Requests).unwrap().is_some_and(|p| p.status == 404));
+    assert_eq!(RecordSummary::of(&lines).pages, 6);
+    let without = Snapshot::new(dir.path().join("without"));
+    record(&environment, without.clone(), web, &RecordOptions { top: 1, ..Default::default() }, |_| {}).await;
+    assert_eq!(without.get_page_by("https://example0.com/", Fetcher::Requests).unwrap(), None, "not unless asked");
 }
 
 /// A sample asks a promoted conversation's searches and fetches again, so a recording holds them as it holds the

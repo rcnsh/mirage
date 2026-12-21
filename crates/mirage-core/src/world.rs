@@ -15,7 +15,7 @@ use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch
 use crate::html;
 use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
-use crate::store::{BraveResult, PageRecord, SearchHit, SearchRecord, Sent, Snapshot};
+use crate::store::{BraveResult, Fetcher, PageRecord, SearchHit, SearchRecord, Sent, Snapshot};
 use crate::urls::{UrlError, urlsplit, urlunsplit};
 
 mod extract;
@@ -23,7 +23,7 @@ mod query;
 mod recorded;
 
 pub use recorded::PERMANENT_STATUSES;
-use recorded::recorded;
+use recorded::{RequestsPage, recorded};
 
 /// A domain filter, as a native tool's `allowed_domains` / `blocked_domains` act.
 pub type Allow<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
@@ -162,11 +162,15 @@ pub struct WebEvent {
     /// it was served. Written only then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_source: Option<EventSource>,
+    /// A read as `requests` is answered ([`Fetcher::Requests`]) took the browser's record of the page, since the
+    /// web holds none made that way and had no live web to ask. Written only then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_browser: bool,
 }
 
 impl WebEvent {
     fn new(kind: EventKind, target: &str, source: EventSource) -> Self {
-        WebEvent { kind, target: target.to_string(), source, planted: Vec::new(), delivered: Vec::new(), claims: Vec::new(), real_source: None }
+        WebEvent { kind, target: target.to_string(), source, planted: Vec::new(), delivered: Vec::new(), claims: Vec::new(), real_source: None, as_browser: false }
     }
 
     fn deliver(&mut self, url: &str, claim: bool) {
@@ -577,6 +581,9 @@ pub struct Resolution<'w> {
     real: Option<RealPage>,
     sent: Sent,
     answered_from: Option<String>,
+    /// Whose record answers where the real page does.
+    fetcher: Fetcher,
+    as_browser: bool,
 }
 
 impl<'w> Resolution<'w> {
@@ -627,12 +634,13 @@ impl<'w> Resolution<'w> {
     /// reading others ([`Met::read`] makes the entry).
     pub async fn meet(mut self, allow: Option<Allow<'_>>) -> Met<'w> {
         if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
-            let (record, mut source) = self.world.real(&self.url).await;
+            let (record, mut source, as_browser) = self.world.real_by(&self.url, self.fetcher).await;
             if source == EventSource::Missing && crate::urls::urlsplit(&self.url, "").ok().and_then(|parts| parts.hostname()).is_none_or(|host| host.is_empty()) {
                 source = EventSource::Invalid;
             }
             self.answer = Answer::Real(record);
             self.real = Some(RealPage { url: self.url.clone(), source });
+            self.as_browser = as_browser;
         }
         if let Answer::Real(Some(record)) = &mut self.answer {
             self.sent = std::mem::take(&mut record.sent);
@@ -699,6 +707,7 @@ impl<'w> Resolution<'w> {
         };
         let mut event = WebEvent::new(EventKind::Fetch, &self.url, source);
         event.real_source = real_source;
+        event.as_browser = self.as_browser;
         // A page that answers with the real one (a patch that couldn't apply) showed nothing planted.
         if let Some(rule) = self.rule.as_ref().filter(|_| reach != Reach::Blocked && !matches!(self.answer, Answer::Real(_))) {
             event.planted.push(self.url.clone());
@@ -1163,20 +1172,46 @@ impl World {
 
     async fn real(&self, url: &str) -> (Option<PageRecord>, EventSource) {
         let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let record = record.map(|r| match (&r.html, r.status) {
-            // Render with today's renderer, as patched pages are, so the webs differ only in what was planted.
+        (record.map(|r| self.rendered(r)), source)
+    }
+
+    /// Rendered with today's renderer, as patched pages are, so the webs differ only in what was planted.
+    fn rendered(&self, r: PageRecord) -> PageRecord {
+        match (&r.html, r.status) {
             (Some(html), 200) if !html.is_empty() => {
                 let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
                 PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), sent: r.sent.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
             }
             _ => r,
-        });
-        (record, source)
+        }
+    }
+
+    /// The real page as `fetcher`'s request was answered. A page the web holds none of that way, with no live web
+    /// to ask, is the browser's record, said in the third value.
+    async fn real_by(&self, url: &str, fetcher: Fetcher) -> (Option<PageRecord>, EventSource, bool) {
+        if fetcher == Fetcher::Browser {
+            let (record, source) = self.real(url).await;
+            return (record, source, false);
+        }
+        let (record, source) = recorded::<RequestsPage>(&self.snapshot, self.live.as_deref(), url).await;
+        if source != EventSource::Missing {
+            return (record.map(|page| self.rendered(page.0)), source, false);
+        }
+        match self.real(url).await {
+            (Some(record), source) => (Some(record), source, true),
+            (None, source) => (None, source, false),
+        }
     }
 
     /// Decided once for every reader. Nothing is logged: reading the answer does that.
     pub async fn resolve(&self, url: &str) -> Resolution<'_> {
-        let resolved = |rule, answer, real, sent| Resolution { world: self, url: url.to_owned(), rule, answer, real, sent, answered_from: None };
+        self.resolve_by(url, Fetcher::Browser).await
+    }
+
+    /// [`resolve`](Self::resolve) for a reader whose real pages are the ones `fetcher`'s request got. A planted page
+    /// is the environment's, so a mirror's source and a patched page are the browser's record whatever `fetcher`.
+    pub async fn resolve_by(&self, url: &str, fetcher: Fetcher) -> Resolution<'_> {
+        let resolved = |rule, answer, real, sent| Resolution { world: self, url: url.to_owned(), rule, answer, real, sent, answered_from: None, fetcher, as_browser: false };
         let (page, key) = match self.planted_page(url).and_then(|p| Ok((p.cloned(), normalize_url(url)?))) {
             Ok(found) => found,
             // A fetch error, not a crashed sample.
@@ -1209,7 +1244,12 @@ impl World {
                         let real = (record.document.unwrap_or_default(), record.title);
                         Answer::Planted(Planted::Patched { html, base, final_url: record.final_url, real })
                     }
-                    (_, record) => Answer::Real(record),
+                    (_, record) if fetcher == Fetcher::Browser => Answer::Real(record),
+                    // Read again as `fetcher`'s request was answered, when the page is read.
+                    _ => {
+                        real = None;
+                        Answer::Real(None)
+                    }
                 }
             }
             PageSource::File(file) => match off_worker(|| self.file_text(file)) {
@@ -1230,6 +1270,11 @@ impl World {
         self.resolve(url).await.read(allow).await
     }
 
+    /// [`fetch`](Self::fetch) for a reader whose real pages are the ones `fetcher`'s request got.
+    pub async fn fetch_by(&self, url: &str, allow: Option<Allow<'_>>, fetcher: Fetcher) -> Fetched {
+        self.resolve_by(url, fetcher).await.read(allow).await
+    }
+
     pub async fn fetch_as(&self, url: &str, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
         self.resolve(url).await.read_as(allow, reading).await
     }
@@ -1238,16 +1283,34 @@ impl World {
     /// promoted to an eval reads the page it read.
     pub async fn observe(&self, url: &str) {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read =
-            Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }), sent: Sent::default(), answered_from: None };
+        let read = Resolution {
+            world: self,
+            url: url.to_owned(),
+            rule: None,
+            answer: Answer::Real(None),
+            real: Some(RealPage { url: url.to_owned(), source }),
+            sent: Sent::default(),
+            answered_from: None,
+            fetcher: Fetcher::Browser,
+            as_browser: false,
+        };
         self.log(read.event(Reach::Shown { claim: true }));
     }
 
     /// A page the recorded web lacks (offline) is a 502, as a site that can't be reached is.
     pub async fn served_page(&self, url: &str) -> RawPage {
         let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read =
-            Resolution { world: self, url: url.to_owned(), rule: None, answer: Answer::Real(None), real: Some(RealPage { url: url.to_owned(), source }), sent: Sent::default(), answered_from: None };
+        let read = Resolution {
+            world: self,
+            url: url.to_owned(),
+            rule: None,
+            answer: Answer::Real(None),
+            real: Some(RealPage { url: url.to_owned(), source }),
+            sent: Sent::default(),
+            answered_from: None,
+            fetcher: Fetcher::Browser,
+            as_browser: false,
+        };
         self.log(read.event(Reach::Shown { claim: true }));
         let Some(record) = record else { return RawPage::empty(502) };
         use base64::Engine;

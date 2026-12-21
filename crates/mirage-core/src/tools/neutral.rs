@@ -3,11 +3,20 @@
 //! LangChain's `deepagents` writes (`libs/code/deepagents_code/tools.py` at `144c2f31`), each as
 //! LangGraph's `ToolNode` hands its result to the model.
 //!
+//! A real page is the web's record of it as `requests` is answered ([`Fetcher::Requests`]): asked with
+//! `requests`' own headers, over HTTP/1.1, following five redirects, so a site that refuses `requests`
+//! refuses it here too. A web recorded before such records has none, and with no live web to ask, the
+//! browser's record stands in, logged as `as_browser` (AGENTS.md, Decisions).
+//!
 //! Where the text differs from the real tools':
 //! - A request that got no answer is worded by how the recorder's client says it failed
-//!   ([`Unanswered`]), in macOS's wording: its limits aren't the tool's (20 s in all and ten redirects,
-//!   against 30 s a step and five), an untrusted certificate is always one whose issuer isn't found, and
-//!   any other failure, like a page the recorded web lacks, is a host that doesn't resolve.
+//!   ([`Unanswered`]), in macOS's wording: it was recorded with the tool's default of 30 s a step
+//!   (and two minutes in all) whatever the call's `timeout`, a browser record standing in has that
+//!   recorder's limits (20 s in all and ten redirects), an untrusted certificate is always one whose
+//!   issuer isn't found, and any other failure, like a page the recorded web lacks, is a host that
+//!   doesn't resolve.
+//! - A cookie a site sets on a redirect isn't sent on to the next address, where `requests`' session
+//!   sends it.
 //! - A URL the request was sent on to is the recorder's client's spelling of it (`%27` where `requests`
 //!   keeps a `'`).
 //! - A failure status gets the standard reason phrase unless the recording kept the site's own, which
@@ -33,14 +42,14 @@ use serde_json::{Value, json};
 
 use sha2::{Digest, Sha256};
 
-use crate::store::{Sent, Unanswered};
+use crate::store::{Fetcher, Sent, Unanswered};
 use crate::world::{FetchFailure, Fetched, Outcome, Searched, Shape, World};
 
 pub const SEARCH: &str = "brave_search";
 pub const FETCH: &str = "fetch_url";
 
 /// The version of these clones a log records: a change to any text here is a new one.
-pub const VERSION: &str = "langchain-community 0.4.2 brave_search, deepagents 144c2f31 fetch_url";
+pub const VERSION: &str = "langchain-community 0.4.2 brave_search, deepagents 144c2f31 fetch_url on pages as requests 2.34.2 is answered";
 
 /// The fetch's default `timeout`, which only its schema shows.
 const TIMEOUT: i64 = 30;
@@ -298,7 +307,7 @@ pub async fn fetch_url(world: &World, input: &Value) -> Result<String, Failure> 
         Some(Value::Bool(b)) => i64::from(*b),
         _ => TIMEOUT,
     };
-    Ok(fetch_result(&world.fetch(url, None).await, timeout))
+    Ok(fetch_result(&world.fetch_by(url, None, Fetcher::Requests).await, timeout))
 }
 
 #[cfg(test)]

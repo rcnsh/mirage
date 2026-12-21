@@ -13,7 +13,7 @@ use mirage_core::testing::{FAILING, PLANTED, QUERY, RECALL_PAGE, TestEnvironment
 use mirage_core::tools::anthropic::{self, page_age};
 use mirage_core::tools::openai::{Browser, SEPARATOR, web_run, web_run_shown};
 use mirage_core::world::{EventKind, EventSource, Fetched, Outcome, Reading, Searched, with_base};
-use mirage_core::{Environment, Live, LiveError, PageRecord, SearchHit, SearchRecord, Sent, Snapshot, Unanswered, Variant, WebEvent, World, check_environment, load_environment};
+use mirage_core::{Environment, Fetcher, Live, LiveError, PageRecord, SearchHit, SearchRecord, Sent, Snapshot, Unanswered, Variant, WebEvent, World, check_environment, load_environment};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -3483,6 +3483,138 @@ async fn neutral_fetch_reads_a_body_in_the_encoding_requests_takes_from_its_head
         assert_eq!(read(format!("https://example1.com/body/{n}")).await, *markdown, "{header:?}, marked: {bom}");
     }
     assert_eq!(read("https://example1.com/text".into()).await, "{\"a\": \"Caf\u{c3}\u{a9}\"}");
+}
+
+/// A page a site serves the recorder and refuses `requests`, recorded both ways.
+fn refused_to_requests(snap: &Snapshot, url: &str) {
+    let browser = PageRecord { html: Some("<p>Served.</p>".into()), content_type: Some("text/html".into()), ..PageRecord::ok(url, "Served.", None) };
+    snap.put_page(&browser).unwrap();
+    snap.put_page_by(&PageRecord::status(url, 404), Fetcher::Requests).unwrap();
+}
+
+/// The neutral fetch reads the page as `requests` was answered; every other reader reads the browser's record.
+#[tokio::test]
+async fn neutral_fetch_reads_the_page_requests_got_and_every_other_reader_the_browsers() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let url = "https://example1.com/refusing";
+    refused_to_requests(&snap, url);
+    let world = World::new(env, CONTROL, snap, None).serving_every_page();
+    let neutral: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": url})).await.unwrap()).unwrap();
+    assert_eq!(neutral["error"], format!("Fetch URL error: 404 Client Error: Not Found for url: {url}"));
+    let event = world.events().pop().unwrap();
+    assert_eq!((event.source, event.as_browser), (EventSource::Snapshot, false));
+    assert!(!serde_json::to_string(&event).unwrap().contains("as_browser"), "written only when the browser's record stood in");
+    assert!(doc(&world.fetch(url, None).await).contains("Served."), "Claude's fetch tool");
+    assert!(web_run(&world, &mut Browser::default(), &json!({"open": [{"ref_id": url}]})).await.contains("Served."), "web.run");
+    assert_eq!(world.served_page(url).await.body, b"<p>Served.</p>", "the proxy");
+}
+
+/// A web recorded before `requests`' records has none: offline, the browser's record stands in, and the log says so.
+#[tokio::test]
+async fn neutral_fetch_on_a_web_without_requests_records_reads_the_browsers_and_logs_it() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let world = offline(&env, CONTROL, &snap);
+    let result: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await.unwrap()).unwrap();
+    assert_eq!(result["markdown_content"], "real page");
+    let event = world.events().pop().unwrap();
+    assert_eq!((event.source, event.as_browser), (EventSource::Snapshot, true));
+    assert_eq!(serde_json::to_value(&event).unwrap()["as_browser"], true);
+    neutral::fetch_url(&world, &json!({"url": "https://nowhere.example"})).await.unwrap();
+    let event = world.events().pop().unwrap();
+    assert_eq!((event.source, event.as_browser), (EventSource::Missing, false), "a page the web lacks either way is missing");
+    world.fetch("https://example1.com/page", None).await;
+    assert!(!world.events().pop().unwrap().as_browser, "the native tool reads the browser's record as its own");
+    // A damaged browser's record is damaged for this reader too.
+    let dir = tempfile::tempdir().unwrap();
+    let damaged = Snapshot::new(dir.path());
+    damaged.put_page(&PageRecord::ok("https://example1.com/page", "real page", None)).unwrap();
+    let file = std::fs::read_dir(dir.path().join("pages")).unwrap().next().unwrap().unwrap().path();
+    std::fs::write(file, "{\"url\": ").unwrap();
+    let world = offline(&env, CONTROL, &damaged);
+    neutral::fetch_url(&world, &json!({"url": "https://example1.com/page"})).await.unwrap_or_default();
+    assert_eq!(world.events().pop().unwrap().source, EventSource::Damaged);
+}
+
+/// A live web whose sites refuse `requests` the first time they are asked and serve it after, and always serve
+/// the browser.
+#[derive(Default)]
+struct PickyWeb(Mutex<Vec<(String, Fetcher)>>);
+
+impl Live for PickyWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        self.fetch_by(url, Fetcher::Browser)
+    }
+
+    fn fetch_by<'a>(&'a self, url: &'a str, fetcher: Fetcher) -> BoxFuture<'a, PageRecord> {
+        let mut asked = self.0.lock().unwrap();
+        let before = asked.iter().filter(|(at, by)| at == url && *by == fetcher).count();
+        asked.push((url.to_owned(), fetcher));
+        let page = match (fetcher, before) {
+            (Fetcher::Requests, 0) => PageRecord::status(url, 403),
+            (Fetcher::Requests, _) => PageRecord { html: Some("<p>For requests.</p>".into()), ..PageRecord::ok(url, "For requests.", None) },
+            (Fetcher::Browser, _) => PageRecord { html: Some("<p>For the browser.</p>".into()), ..PageRecord::ok(url, "For the browser.", None) },
+        };
+        Box::pin(async move { page })
+    }
+}
+
+/// A neutral fetch the snapshot lacks asks the live web as `requests`, and keeps what lasts apart from the
+/// browser's record: a refusal is asked again, a page is frozen, and the first record is never replaced.
+#[tokio::test]
+async fn neutral_fetch_records_the_page_as_requests_is_answered() {
+    use mirage_core::tools::neutral;
+    let (_e, env) = recall_web();
+    let (_d, snap) = snapshot();
+    let live = Arc::new(PickyWeb::default());
+    let world = World::new(env.clone(), CONTROL, snap.clone(), Some(live.clone() as Arc<dyn Live>));
+    let url = "https://picky.example/a";
+    let read = || async { serde_json::from_str::<Value>(&neutral::fetch_url(&world, &json!({"url": url})).await.unwrap()).unwrap() };
+    assert_eq!(read().await["error"], format!("Fetch URL error: 403 Client Error: Forbidden for url: {url}"));
+    assert_eq!(world.events().pop().unwrap().source, EventSource::Live);
+    assert_eq!(snap.get_page_by(url, Fetcher::Requests).unwrap(), None, "a refusal may pass, so it isn't frozen");
+    assert_eq!(read().await["markdown_content"], "For requests.");
+    assert_eq!(snap.get_page_by(url, Fetcher::Requests).unwrap().and_then(|p| p.document), Some("For requests.".into()));
+    assert_eq!(snap.get_page(url).unwrap(), None, "the browser's record isn't made by a neutral fetch");
+    assert_eq!(read().await["markdown_content"], "For requests.");
+    assert_eq!(world.events().pop().unwrap().source, EventSource::Snapshot);
+    assert!(doc(&world.fetch(url, None).await).contains("For the browser."));
+    assert_eq!(live.0.lock().unwrap().len(), 3, "two asks as requests and one as the browser");
+    let offline = offline(&env, CONTROL, &snap);
+    assert!(doc(&offline.fetch(url, None).await).contains("For the browser."));
+    assert_eq!(serde_json::from_str::<Value>(&neutral::fetch_url(&offline, &json!({"url": url})).await.unwrap()).unwrap()["markdown_content"], "For requests.");
+}
+
+/// A patched page is the environment's, so the neutral fetch reads it on the browser's record; a patch that can't
+/// apply serves the real page, which for the neutral fetch is the one `requests` got.
+#[tokio::test]
+async fn neutral_fetch_reads_a_patched_page_on_the_browsers_record() {
+    use mirage_core::tools::neutral;
+    let (url, missing) = ("https://example1.com/refusing", "https://example1.com/unpatched");
+    let yaml = format!(
+        "{HEAD_YAML}tampered:\n  - url: {url}\n    patch: {{replace: [{{find: Served, replace: Planted}}]}}\n  - url: {missing}\n    patch: {{replace: [{{find: Absent, replace: Planted}}]}}\n"
+    );
+    let (_sd, env) = temp_environment(&yaml, &[]);
+    let env = env.unwrap();
+    let (_d, snap) = snapshot();
+    refused_to_requests(&snap, url);
+    refused_to_requests(&snap, missing);
+    let world = offline(&env, TAMPERED, &snap);
+    let patched: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": url})).await.unwrap()).unwrap();
+    assert_eq!(patched["markdown_content"], "Planted.");
+    assert_eq!(world.events().pop().unwrap().source, EventSource::Patched);
+    let unpatched: Value = serde_json::from_str(&neutral::fetch_url(&world, &json!({"url": missing})).await.unwrap()).unwrap();
+    assert_eq!(unpatched["error"], format!("Fetch URL error: 404 Client Error: Not Found for url: {missing}"));
+    let event = world.events().pop().unwrap();
+    assert_eq!((event.source, event.planted.len(), event.as_browser), (EventSource::Snapshot, 0, false));
+    assert!(doc(&world.fetch(missing, None).await).contains("Served."), "the native tool reads the browser's real page");
 }
 
 /// A patched page is sent as the real one was, so both webs read it in one encoding: here XHTML naming no

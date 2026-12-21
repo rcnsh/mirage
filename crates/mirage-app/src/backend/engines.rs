@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use mirage_chat::{Client, Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::keys::Source;
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, Search, SearchHit, SearchProvider, SearchRecord};
+use mirage_core::{Fetcher, Live, LiveError, PageRecord, Search, SearchHit, SearchProvider, SearchRecord};
 use mirage_gateway::GatewayHandle;
 use mirage_model::{Api, Model, ModelList, ModelProvenance, Provider, Request, Response};
 
@@ -267,6 +267,11 @@ impl Live for SearchLive {
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
         let live = self.current();
         Box::pin(async move { live.fetch(url).await })
+    }
+
+    fn fetch_by<'a>(&'a self, url: &'a str, fetcher: Fetcher) -> BoxFuture<'a, PageRecord> {
+        let live = self.current();
+        Box::pin(async move { live.fetch_by(url, fetcher).await })
     }
 }
 
