@@ -10,10 +10,11 @@ use crate::cli_link::CliStatus;
 use crate::clients;
 use mirage_chat::choice::Choosing;
 use mirage_core::SearchProvider;
+use mirage_core::keys::Source;
 
 use mirage_model::Provider;
 
-use crate::settings::{Folders, KeyKind, KeySource, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
+use crate::settings::{Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
@@ -81,12 +82,6 @@ pub fn search_in_use(s: &State) -> &'static str {
     search_choice(p).name
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum InUse {
-    Saved(String),
-    Shell,
-}
-
 /// A custom endpoint as Accounts shows it: names only, never a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointState {
@@ -124,7 +119,7 @@ impl EndpointState {
 pub struct KeyState {
     /// In name order.
     saved: [Vec<String>; KeyKind::ALL.len()],
-    in_use: [Option<InUse>; KeyKind::ALL.len()],
+    in_use: [Option<Source>; KeyKind::ALL.len()],
     unclear: [Option<String>; KeyKind::ALL.len()],
     /// In host order.
     pub endpoints: Vec<EndpointState>,
@@ -135,21 +130,15 @@ impl KeyState {
     pub fn of(keys: &Keys) -> KeyState {
         KeyState {
             saved: KeyKind::ALL.map(|kind| keys.file.of(kind).iter().map(|saved| saved.name.clone()).collect()),
-            in_use: KeyKind::ALL.map(|kind| match keys.source(kind)? {
-                KeySource::File => keys.in_use(kind).map(|name| InUse::Saved(name.to_owned())),
-                KeySource::Env => Some(InUse::Shell),
-            }),
+            in_use: keys.sources(),
             unclear: KeyKind::ALL.map(|kind| keys.unclear(kind)),
             endpoints: keys.file.endpoints().iter().map(EndpointState::of).collect(),
             error: keys.error.as_ref().map(ToString::to_string),
         }
     }
 
-    pub fn with(mut self, kind: KeyKind, source: KeySource) -> KeyState {
-        match source {
-            KeySource::File => return self.with_saved(kind, &["main"], Some("main")),
-            KeySource::Env => self.in_use[kind.index()] = Some(InUse::Shell),
-        }
+    pub fn with_shell_key(mut self, kind: KeyKind) -> KeyState {
+        self.in_use[kind.index()] = Some(Source::Environment);
         self
     }
 
@@ -157,7 +146,7 @@ impl KeyState {
     /// several and no default, none is (scenes and tests).
     pub fn with_saved(mut self, kind: KeyKind, names: &[&str], default: Option<&str>) -> KeyState {
         self.saved[kind.index()] = names.iter().map(|name| (*name).to_owned()).collect();
-        self.in_use[kind.index()] = default.map(|name| InUse::Saved(name.to_owned()));
+        self.in_use[kind.index()] = default.map(|name| Source::File(name.to_owned()));
         self.unclear[kind.index()] = (default.is_none() && names.len() > 1).then(|| format!("{} {}s are saved ({}) and none is the default", names.len(), kind.title(), names.join(", ")));
         self
     }
@@ -168,7 +157,7 @@ impl KeyState {
 
     /// From the shell's environment, not the keys file, so the screen can't remove it.
     pub fn from_env(&self, kind: KeyKind) -> bool {
-        self.in_use[kind.index()] == Some(InUse::Shell)
+        self.in_use[kind.index()] == Some(Source::Environment)
     }
 
     pub fn saved(&self, kind: KeyKind) -> &[String] {
@@ -178,7 +167,7 @@ impl KeyState {
     /// `None` when the key in use is the shell's.
     pub fn in_use(&self, kind: KeyKind) -> Option<&str> {
         match &self.in_use[kind.index()] {
-            Some(InUse::Saved(name)) => Some(name),
+            Some(Source::File(name)) => Some(name),
             _ => None,
         }
     }

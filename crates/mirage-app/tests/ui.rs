@@ -6,7 +6,7 @@ use mirage_app::scenes::SCENES;
 use mirage_app::screens::chat::ChatEngine;
 use mirage_app::screens::connections::ClientKind;
 use mirage_app::screens::settings::{KeyState, Tab};
-use mirage_app::settings::{KeyKind, KeySource};
+use mirage_app::settings::KeyKind;
 use mirage_app::state::{Screen, State};
 use mirage_app::ui::context::Target;
 use mirage_chat::ClientPrompt;
@@ -566,7 +566,7 @@ fn a_providers_saved_keys_are_listed_by_name_with_the_one_in_use_marked() {
     let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
     let label = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label.or(e.text)).unwrap_or_default();
     let tall = (1280.0, 1400.0);
-    let one = scene_with("settings-accounts", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::OpenAi, KeySource::File));
+    let one = scene_with("settings-accounts", tall, |s| s.settings.keys = KeyState::default().with_saved(KeyKind::OpenAi, &["main"], Some("main")));
     assert_eq!(status(&one, "openai"), "saved");
     assert!(one.find("settings-openai-saved-main").is_some() && one.find("settings-openai-remove-main").is_some());
     assert!(one.find("settings-openai-default-main").is_none(), "an only key is the one in use");
@@ -662,7 +662,7 @@ fn about_names_the_search_in_use() {
     assert!(shows(&rt, "Yahoo"), "Google is chosen but has no key, so Yahoo answers");
     let rt = scene_with("about", (1280.0, 800.0), |s| {
         serper(s);
-        s.settings.keys = KeyState::default().with(KeyKind::Serper, KeySource::File);
+        s.settings.keys = KeyState::default().with_saved(KeyKind::Serper, &["main"], Some("main"));
     });
     assert!(shows(&rt, "Google (via Serper)"));
     assert!(rt.find("brave-attribution").is_some(), "the Brave credit stays");
@@ -682,11 +682,11 @@ fn brave_search_asks_for_its_key_under_the_choice_and_stays_keyless_until_then()
     assert!(rt.find("settings-brave-key").is_some(), "the key field opens under the choice");
     assert!(rt.find("settings-brave-pending").is_some(), "and says search stays keyless until the key is saved");
     assert!(rt.find("settings-brave-get-key").is_some(), "with a link to get one");
-    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::Brave, KeySource::File));
+    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with_saved(KeyKind::Brave, &["main"], Some("main")));
     assert!(rt.find("settings-brave-key").is_some());
     assert!(rt.find("settings-brave-pending").is_none());
     assert!(rt.find("settings-brave-get-key").is_none(), "no need for the link once there's a key");
-    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with(KeyKind::Brave, KeySource::Env));
+    let rt = scene_with("settings-brave", tall, |s| s.settings.keys = KeyState::default().with_shell_key(KeyKind::Brave));
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset BRAVE_API_KEY to remove it.")));
 }
 
@@ -704,7 +704,7 @@ fn google_via_serper_opens_its_own_key_under_the_list() {
     let rt = scene_with("settings", tall, |s| {
         s.settings.tab = Tab::Web;
         s.settings.search = mirage_core::SearchProvider::Serper;
-        s.settings.keys = KeyState::default().with(KeyKind::Serper, KeySource::Env);
+        s.settings.keys = KeyState::default().with_shell_key(KeyKind::Serper);
     });
     assert!(rt.find("settings-serper-pending").is_none());
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Set in your shell. Unset SERPER_API_KEY to remove it.")));
