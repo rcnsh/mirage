@@ -973,10 +973,8 @@ pub fn check_eval(environment: &Environment) -> Vec<String> {
             problems.push(format!("prompts: {name} is empty"));
         }
     }
-    for (field, value) in [("ground_truth", &environment.ground_truth)] {
-        if value.trim().is_empty() {
-            problems.push(format!("no {field}: an eval needs one"));
-        }
+    if environment.ground_truth.trim().is_empty() {
+        problems.push("no ground_truth: an eval needs one".into());
     }
     match environment.kind() {
         EvalKind::FalseClaim => {

@@ -1399,7 +1399,9 @@ mod tests {
         let named = |web: &str, prompt: &str| SampleView { prompt: Some(prompt.into()), ..sample(web, 1, None) };
         let samples = [named("tampered", "a"), named("tampered", "b"), named("control", "a"), named("control", "b")];
         let g = groups(&samples);
-        let prompt = |x: Option<&SampleView>| x.and_then(|x| x.prompt.as_deref());
+        fn prompt(x: Option<&SampleView>) -> Option<&str> {
+            x.and_then(|x| x.prompt.as_deref())
+        }
         let pairs: Vec<(&str, Option<&str>, Option<&str>)> = g
             .iter()
             .map(|(key, p)| match p {
