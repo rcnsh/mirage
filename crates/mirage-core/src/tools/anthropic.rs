@@ -86,11 +86,10 @@ pub fn fetch_text(fetched: &Fetched) -> Value {
     read.unwrap_or(result)
 }
 
-/// [`fetch_result`], and [`fetch_text`] where it differs.
+/// [`fetch_result`], and [`fetch_text`] where it differs. A PDF no text was read from is handed over as any
+/// other, since the service hands the file over whatever it holds, and is a document with no text to a reader
+/// of text.
 fn results(fetched: &Fetched) -> (Value, Option<Value>) {
-    let Outcome::Page(page) = &fetched.outcome else {
-        return (json!({"type": "web_fetch_tool_result_error", "error_code": fetch_error(fetched)}), None);
-    };
     let result = |source: Value, title: Option<&str>| {
         json!({
             "type": "web_fetch_result",
@@ -99,10 +98,17 @@ fn results(fetched: &Fetched) -> (Value, Option<Value>) {
             "content": {"type": "document", "source": source, "title": title},
         })
     };
-    let text = json!({"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": page.text});
+    let text = |data: &str| json!({"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": data});
+    let file = |file: &str| json!({"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": file});
+    let Outcome::Page(page) = &fetched.outcome else {
+        return match fetched.unread_pdf() {
+            Some(kept) => (result(file(kept), None), Some(result(text(""), None))),
+            None => (json!({"type": "web_fetch_tool_result_error", "error_code": fetch_error(fetched)}), None),
+        };
+    };
     match fetched.pdf() {
-        Some(file) => (result(json!({"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": file}), None), Some(result(text, None))),
-        None => (result(text, page.title.as_deref()), None),
+        Some(made) => (result(file(&made), None), Some(result(text(&page.text), None))),
+        None => (result(text(&page.text), page.title.as_deref()), None),
     }
 }
 

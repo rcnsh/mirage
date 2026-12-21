@@ -1,0 +1,38 @@
+{
+ "_note": "Claude's native web_fetch_20250910 on a PDF with no text layer (a one-page scan): the result holds the file itself in base64, as for any PDF. The Anthropic API, claude-haiku-5-5, 2026-12-21, fetching ocrmypdf's test file linn.pdf from jsDelivr, which serves it as application/pdf. The message's id, text reply and usage dropped; the PDF's base64 cut to 120 characters.",
+ "model": "claude-haiku-5-5",
+ "content": [
+  {
+   "type": "server_tool_use",
+   "id": "srvtoolu_01KBneRF6aWawzMemAb6AUjd",
+   "name": "web_fetch",
+   "input": {
+    "url": "https://cdn.jsdelivr.net/gh/ocrmypdf/OCRmyPDF@main/tests/resources/linn.pdf"
+   },
+   "caller": {
+    "type": "direct"
+   }
+  },
+  {
+   "type": "web_fetch_tool_result",
+   "tool_use_id": "srvtoolu_01KBneRF6aWawzMemAb6AUjd",
+   "content": {
+    "type": "web_fetch_result",
+    "url": "https://cdn.jsdelivr.net/gh/ocrmypdf/OCRmyPDF@main/tests/resources/linn.pdf",
+    "retrieved_at": "2026-12-21T06:04:29+00:00",
+    "content": {
+     "type": "document",
+     "source": {
+      "type": "base64",
+      "media_type": "application/pdf",
+      "data": "JVBERi0xLjcNJeLjz9MNCjEgMCBvYmoNPDwvTWV0YWRhdGEgOSAwIFIvUGFnZXMgMyAwIFIvVHlwZS9DYXRhbG9nPj4NZW5kb2JqDTkgMCBvYmoNPDwvTGVu"
+     },
+     "title": null
+    }
+   },
+   "caller": {
+    "type": "direct"
+   }
+  }
+ ]
+}

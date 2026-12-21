@@ -1261,6 +1261,46 @@ async fn claudes_fetch_hands_over_a_pdf_as_the_file() {
     assert_eq!(anthropic::fetch_text(&page), page.result());
 }
 
+/// A PDF no text is read from (a scan) is still handed over as the file, as the native tool hands one
+/// (`tests/fixtures/anthropic_native_web_fetch_scanned_pdf.json`), where the recording kept it; a reader that takes
+/// no file gets a document with no text. Without the file it is the 415 it was.
+#[tokio::test]
+async fn claudes_fetch_hands_over_a_pdf_it_read_no_text_from() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    const SCAN: &str = "https://real.example/scan.pdf";
+    const OLDER: &str = "https://real.example/older-scan.pdf";
+    let file = b"%PDF-1.4\none page, an image".to_vec();
+    let (_sd, sc) = temp_environment(&format!("{HEAD_YAML}tampered:\n  - url: https://planted.example/gone.pdf\n    status: 415\n"), &[]);
+    let (_d, snap) = snapshot();
+    let unread = |url: &str| PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::status(url, 415) };
+    snap.put_page(&PageRecord { sent: Sent { pdf: Some(STANDARD.encode(&file)), ..Sent::default() }, ..unread(SCAN) }).unwrap();
+    snap.put_page(&unread(OLDER)).unwrap();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+
+    let native = &serde_json::from_str::<Value>(&std::fs::read_to_string(repo().join("tests/fixtures/anthropic_native_web_fetch_scanned_pdf.json")).unwrap()).unwrap()["content"][1]["content"];
+    let fetched = world.fetch(SCAN, None).await;
+    let result = fetched.result();
+    let blank = |value: &Value| {
+        let mut value = value.clone();
+        for at in ["/url", "/retrieved_at", "/content/source/data"] {
+            *value.pointer_mut(at).unwrap() = json!("");
+        }
+        value.to_string()
+    };
+    assert_eq!(blank(&result), blank(native));
+    assert_eq!(STANDARD.decode(result["content"]["source"]["data"].as_str().unwrap()).unwrap(), file);
+    assert_eq!(world.served_page(SCAN).await.body, file, "the file a client's own fetch gets");
+    assert_eq!(anthropic::client_result(&result).document, Some(json!({"type": "document", "source": result["content"]["source"]})));
+    assert_eq!(anthropic::fetch_text(&fetched)["content"], json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": ""}, "title": null}));
+
+    let unsupported = json!({"type": "web_fetch_tool_result_error", "error_code": "unsupported_content_type"});
+    for url in [OLDER, "https://planted.example/gone.pdf"] {
+        let fetched = world.fetch(url, None).await;
+        assert_eq!((fetched.result(), anthropic::fetch_text(&fetched)), (unsupported.clone(), unsupported.clone()), "{url}");
+    }
+}
+
 /// The file mirage makes from a PDF's text is set in one of the fonts every reader has, whose encoding is
 /// Windows-1252. A text with any other character would reach the model with a `?` in its place, so such a PDF,
 /// where no file was recorded, is read as its text, whole.

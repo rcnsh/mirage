@@ -386,6 +386,13 @@ impl Fetched {
             None => crate::pdf::carries(&page.served).then(|| STANDARD.encode(crate::pdf::of_text(&page.served))),
         }
     }
+
+    /// The recorded file, in base64, of a PDF no text was read from (a scan), which is no page.
+    pub fn unread_pdf(&self) -> Option<&str> {
+        use base64::Engine;
+        let unread = self.outcome == Outcome::Failed(FetchFailure::Status(415));
+        self.sent.pdf.as_deref().filter(|kept| unread && base64::engine::general_purpose::STANDARD.decode(kept).is_ok())
+    }
 }
 
 fn truthy(s: &Option<String>) -> Option<&str> {
@@ -525,7 +532,7 @@ enum Answer {
 ///   its `<base>` ([`raw`](Self::raw)).
 /// - **Failures.** The tool gets the status as a fact ([`Outcome::Failed`]), which its clone
 ///   words as the native tool would (Claude's: `url_not_accessible`, or
-///   `unsupported_content_type` for a 415); the proxy answers with the status itself
+///   `unsupported_content_type` for a 415 but a PDF's kept file); the proxy answers with the status itself
 ///   ([`read`](Self::read), [`raw`](Self::raw)).
 /// - **The real page.** Where nothing is planted, or a patch can't apply, the tool serves the
 ///   recorded page and logs it; the proxy answers nothing, so the client reaches the real web,
