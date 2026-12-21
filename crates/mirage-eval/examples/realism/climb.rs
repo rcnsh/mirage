@@ -268,3 +268,42 @@ pub async fn web_run(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
     }
     Ok(())
 }
+
+/// Whether sites answer the neutral `fetch_url`'s client as they answer mirage's recorder: each recorded page,
+/// one per host, fetched twice by the recorder (the second for how much a page changes between two fetches)
+/// and once by `requests` itself (`realism/user_agent.py`, through `uv`), which compares them.
+pub async fn user_agent(o: &Options, webs: &[Web]) -> Res<()> {
+    let root = dir(o).join("user-agent");
+    std::fs::create_dir_all(&root)?;
+    let live = WebLive::new(mirage_core::Search::Keyless);
+    let mut hosts = HashSet::new();
+    let urls: Vec<String> = candidates(webs, usize::MAX).into_iter().filter(|u| hosts.insert(host(u))).take(o.max_fetch).collect();
+    eprintln!("{} pages, one per host", urls.len());
+    let fetched: Vec<Value> = futures::stream::iter(urls)
+        .map(|url| {
+            let live = &live;
+            async move {
+                let first = live.fetch(&url).await;
+                let second = live.fetch(&url).await;
+                let side = |r: &PageRecord| json!({"status": r.status, "html": r.html, "final_url": r.final_url});
+                json!({"url": url, "first": side(&first), "second": side(&second)})
+            }
+        })
+        .buffer_unordered(o.concurrency)
+        .collect()
+        .await;
+    let recorded = root.join("recorder.json");
+    std::fs::write(&recorded, serde_json::to_string(&fetched)?)?;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/realism/user_agent.py");
+    let status = mirage_core::os::command("uv")
+        .args(["run", "-q", "--with", "requests==2.34.2", "--with", "beautifulsoup4==4.15.0", "python", "-I"])
+        .arg(&script)
+        .arg(&recorded)
+        .arg(root.join("summary.md"))
+        .status()?;
+    if !status.success() {
+        return Err(format!("{} failed", script.display()).into());
+    }
+    println!("{}", std::fs::read_to_string(root.join("summary.md"))?);
+    Ok(())
+}

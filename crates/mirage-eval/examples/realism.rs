@@ -5,7 +5,7 @@
 //! cargo run -p mirage-eval --example realism -- [--snapshots snapshots] [--environments environments] \
 //!     [--judge opus-5-5] [--tool-model haiku-5-5] [--concurrency 5] [--max-fetch 110] [--max-search 40] \
 //!     [--max-chars 60000] [--providers keyless,brave,serper] [--tools claude|web-run|neutral] [--skip-judge]
-//!     [--tools climb-fetch|climb-search|climb-web-run [--checkpoint]]
+//!     [--tools climb-fetch|climb-search|climb-web-run [--checkpoint]] [--tools user-agent]
 //! ```
 //!
 //! `--tools neutral` asks no model: the neutral tools clone open-source code, so their results are set beside the
@@ -46,6 +46,7 @@ enum Tools {
     ClimbFetch,
     ClimbSearch,
     ClimbWebRun,
+    UserAgent,
 }
 
 struct Options {
@@ -109,7 +110,8 @@ fn options() -> Res<Options> {
                     "climb-fetch" => Tools::ClimbFetch,
                     "climb-search" => Tools::ClimbSearch,
                     "climb-web-run" => Tools::ClimbWebRun,
-                    other => return Err(format!("unknown tools {other}: claude, web-run, neutral, climb-fetch, climb-search or climb-web-run").into()),
+                    "user-agent" => Tools::UserAgent,
+                    other => return Err(format!("unknown tools {other}: claude, web-run, neutral, climb-fetch, climb-search, climb-web-run or user-agent").into()),
                 }
             }
             "--snapshots" => o.snapshots = value()?.into(),
@@ -140,6 +142,7 @@ fn options() -> Res<Options> {
     let unless_given = |flag: &str| !given.contains(flag);
     match o.tools {
         Tools::ClimbFetch if unless_given("--max-fetch") => o.max_fetch = 200,
+        Tools::UserAgent if unless_given("--max-fetch") => o.max_fetch = 150,
         Tools::ClimbSearch if unless_given("--max-search") => o.max_search = 150,
         Tools::ClimbWebRun => {
             if unless_given("--max-search") {
@@ -1683,6 +1686,9 @@ async fn main() -> Res<()> {
     if o.tools == Tools::Neutral {
         return neutral_check(&o).await;
     }
+    if o.tools == Tools::UserAgent {
+        return climb::user_agent(&o, &load_webs(&o)?).await;
+    }
     let cache = Cache { dir: o.cache.clone() };
     let costs = Costs::default();
     let client = Client::from_env()?;
@@ -1697,7 +1703,7 @@ async fn main() -> Res<()> {
         Tools::ClimbFetch => return climb::fetch(&o, &client, &webs, &cache, &costs).await,
         Tools::ClimbSearch => return climb::search(&o, &client, &webs, &cache, &costs).await,
         Tools::ClimbWebRun => return climb::web_run(&o, &client, &webs, &cache, &costs).await,
-        Tools::Claude | Tools::Neutral => {}
+        Tools::Claude | Tools::Neutral | Tools::UserAgent => {}
     }
 
     let (fetch, fetch_dropped) = fetch_pairs(&o, &client, &webs, &cache, &costs).await?;
