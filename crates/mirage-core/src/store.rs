@@ -294,11 +294,12 @@ impl Snapshot {
     }
 
     /// What the web holds now: a SHA-256 over every record's kind, file name and bytes in name order, damaged
-    /// ones included, and how many of each kind. A folder that isn't there holds nothing.
+    /// ones included, `requests`' pages among them, and how many searches and browser pages. A folder that isn't
+    /// there holds nothing.
     pub fn digest(&self) -> Result<WebDigest, StoreError> {
         let mut h = Sha256::new();
-        let mut counts = [0; 2];
-        for (kind, count) in ["search", "pages"].into_iter().zip(&mut counts) {
+        let mut counts = [0; 3];
+        for (kind, count) in ["search", Fetcher::Browser.folder(), Fetcher::Requests.folder()].into_iter().zip(&mut counts) {
             let dir = self.root.join(kind);
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
@@ -325,7 +326,7 @@ impl Snapshot {
                 *count += 1;
             }
         }
-        let [searches, pages] = counts;
+        let [searches, pages, _] = counts;
         Ok(WebDigest { digest: hex::encode(h.finalize()), searches, pages })
     }
 

@@ -167,3 +167,16 @@ fn the_digest_is_what_the_web_holds() {
     assert_eq!((more.searches, more.pages), (1, 2));
     assert_ne!(digest.digest, more.digest);
 }
+
+#[test]
+fn a_page_recorded_as_requests_is_answered_changes_the_webs_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let page = PageRecord::ok("https://example.com/", "Text.", None);
+    snapshot.put_page(&page).unwrap();
+    let before = snapshot.digest().unwrap();
+    snapshot.put_page_by(&page, Fetcher::Requests).unwrap();
+    let after = snapshot.digest().unwrap();
+    assert_ne!(after.digest, before.digest);
+    assert_eq!((after.searches, after.pages), (0, 1), "the browser's pages are counted, as before");
+}
