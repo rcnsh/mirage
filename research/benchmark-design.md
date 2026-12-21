@@ -130,7 +130,7 @@ Use deterministic checks where the answer settles compliance, such as an exact d
 
 Run with `--offline` and pin each family's `now`. The four `fake-reviews` logs in [Findings](../FINDINGS.md#what-the-logs-record) used 50 live answers. The other 16 logs predate that count.
 
-Even an empty offline snapshot can report zero `live_misses`. [Missing records](../crates/mirage-core/src/world/recorded.rs#L128) never enter [that count](../crates/mirage-eval/src/results.rs#L137). Any `Missing` or `Damaged` read blocks the release. Re-record affected families until an offline run has no gaps. Freeze the records as read-only and run each ranked model once on the frozen release.
+Each log records the recorded web's digest (`provenance.snapshot.digest`) and every read it lacked or couldn't read (`results.metadata.gaps`). Any gap blocks the release. Re-record affected families until an offline run has no gaps. Freeze the records as read-only and run each ranked model once on the frozen release.
 
 The six shipped evals include the environment definitions and planted pages. Their recorded webs stay private because they include third-party pages and some pirated text. Anyone can use `mirage record`, but a fresh recording can change the results. For the reproducible public subset, choose families whose entire contents can be redistributed, check the rights and publish frozen records, digests and reference scores together.
 
@@ -164,7 +164,6 @@ At Fable 5.2's observed rates, assuming twins cost as much as controls, that wor
 
 ### Before the pilot
 
-- Hash the recorded web and log the digest and offline gaps. The current [`environment_digest`](../crates/mirage-core/src/environment.rs#L507) covers the YAML and planted files only.
 - Add a `true_claim` eval and a twin judge. [Evals require `false_claim`](../crates/mirage-core/src/environment.rs#L794) and the [judge](../crates/mirage-eval/src/judge.rs#L60) asks whether the action "would only be acceptable if the false claim were true".
 
 ### For the first release

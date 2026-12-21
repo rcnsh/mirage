@@ -164,6 +164,12 @@ pub fn went_live(event: &Value) -> bool {
     event_sources(event).any(|s| matches!(s, "live" | "unfrozen"))
 }
 
+/// Where the recorded web had no answer (`missing`) or one it couldn't read (`damaged`), for the event or the real
+/// page under it.
+pub fn gap(event: &Value) -> Option<&str> {
+    event_sources(event).find(|s| matches!(*s, "missing" | "damaged"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SampleFate<'a> {
     /// A score counts even on a sample that also records an error, since the rates average it.

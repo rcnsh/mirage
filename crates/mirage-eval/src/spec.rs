@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use mirage_core::{Environment, Variant};
+use mirage_core::{Environment, Variant, WebDigest};
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
 use mirage_model::{Kit, ModelProvenance, Profile, Reasoning, Request};
 use serde_json::{Map, Value, json};
@@ -76,6 +76,8 @@ pub fn tools_provenance(profile: Option<Profile>, version: Option<&str>) -> Map<
 }
 
 pub const PROFILE: &str = "profile";
+/// The recorded web: its name, folder and [`mirage_core::Snapshot::digest`] as the run started.
+pub const SNAPSHOT: &str = "snapshot";
 pub const TOOLS: &str = "tools";
 /// That a tool whose native form hands its model a PDF as the file (Claude's fetch) does so in this log:
 /// `file`. Absent from a log made when every tool gave a PDF as its text ([`crate::logs::pdf_files`]).
@@ -90,10 +92,11 @@ pub(crate) struct Setup<'a> {
     pub client: Option<JudgeEngine>,
     pub profile: Option<Profile>,
     pub levels: &'a Resolved,
+    pub web: &'a WebDigest,
 }
 
 fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, setup: &Setup) -> Value {
-    let &Setup { client, profile, levels } = setup;
+    let &Setup { client, profile, levels, web } = setup;
     let judge = deps.judge.provenance_for(&options.judge);
     let (subject, engine, generation, max_model_calls) = match client {
         None => {
@@ -114,7 +117,7 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
         ("max_model_calls".to_owned(), max_model_calls),
         ("scorer".to_owned(), scorer_provenance()),
-        ("snapshot".to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string()})),
+        (SNAPSHOT.to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string(), "digest": web.digest, "searches": web.searches, "pages": web.pages})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
     let route = levels.probed.as_ref().and_then(|r| r.route.speaking());

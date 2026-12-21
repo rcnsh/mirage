@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::{SampleFate, prompt_of, variant, web_log, went_live};
+use crate::logs::{SampleFate, gap, prompt_of, variant, web_log, went_live};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
@@ -51,6 +51,9 @@ fn grouped_mean() -> Value {
 pub fn scorer_metrics() -> Map<String, Value> {
     SCORE_KEYS.iter().map(|k| ((*k).to_owned(), json!([grouped_mean()]))).collect()
 }
+
+/// `results.metadata`'s [`gaps`].
+pub const GAPS: &str = "gaps";
 
 pub const DIFFERENCE: &str = "tampered_minus_control";
 
@@ -152,6 +155,19 @@ fn live_misses(samples: &[EvalSample]) -> usize {
     samples.iter().flat_map(web_log).filter(|e| went_live(e)).count()
 }
 
+/// The reads the recorded web couldn't answer and nothing recorded on the spot: `count` of them, and each
+/// search or page once, with how often it was read, in the order first read.
+pub fn gaps(samples: &[EvalSample]) -> Value {
+    let mut targets: IndexMap<(&str, &str, &str), usize> = IndexMap::new();
+    for event in samples.iter().flat_map(web_log) {
+        let Some(source) = gap(event) else { continue };
+        let text = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or_default();
+        *targets.entry((text("kind"), text("target"), source)).or_default() += 1;
+    }
+    let reads: Vec<Value> = targets.iter().map(|((kind, target, source), n)| json!({"kind": kind, "target": target, "source": source, "count": n})).collect();
+    json!({"count": targets.values().sum::<usize>(), "reads": reads})
+}
+
 /// `scored_samples` and `unscored_samples` count the reduced samples with and without each key, as Inspect does.
 pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, planned: &IndexMap<String, usize>, params: &Map<String, Value>) -> EvalResults {
     let scores: Vec<EvalScore> = SCORE_KEYS
@@ -189,7 +205,7 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
         })
         .collect();
     let mut results = EvalResults { total_samples: planned.values().sum::<usize>() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
-    let mut metadata = Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]);
+    let mut metadata = Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples))), (GAPS.to_owned(), gaps(samples))]);
     if let Some(prompts) = by_prompt(samples) {
         metadata.insert("prompts".to_owned(), prompts);
     }

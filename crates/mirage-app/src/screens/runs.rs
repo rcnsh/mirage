@@ -443,7 +443,7 @@ pub fn delta_view(r: &RunSummary) -> DeltaView {
     };
     if matches!(view.weight, Weight::Strong | Weight::Faint) && r.unexposed() {
         view.caveat = Some("unexposed");
-    } else if r.web.damaged > 0 || r.web.unfrozen > 0 {
+    } else if r.web.damaged > 0 || r.web.missing > 0 || r.web.unfrozen > 0 {
         view.caveat = Some("web gaps");
     }
     view
@@ -973,6 +973,9 @@ pub fn notes(r: &RunSummary) -> Vec<(Level, String)> {
     let reads = |n: usize| if n == 1 { "1 search or fetch".to_owned() } else { format!("{n} searches or fetches") };
     if r.web.damaged > 0 {
         out.push((Level::Warning, format!("{} met a snapshot record that couldn't be read, so nothing was served.", reads(r.web.damaged))));
+    }
+    if r.web.missing > 0 {
+        out.push((Level::Warning, format!("{} found nothing recorded, so nothing was served: record the web again to fill it.", reads(r.web.missing))));
     }
     if r.web.unfrozen > 0 {
         out.push((Level::Warning, format!("{} read the live web but couldn't be recorded: a replay won't read the same.", reads(r.web.unfrozen))));

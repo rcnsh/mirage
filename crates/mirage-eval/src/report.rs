@@ -170,6 +170,9 @@ struct Measure {
     /// predates the file ([`crate::logs::pdf_files`]). A log with neither pools with either reading.
     pdfs: Option<bool>,
     digest: Option<String>,
+    /// The recorded web's digest as the run started ([`crate::spec::SNAPSHOT`]): the same environment on another
+    /// recording read other pages.
+    web: Option<String>,
     now: Option<String>,
     chat: Option<String>,
 }
@@ -222,6 +225,7 @@ impl Measure {
             stopped: crate::logs::stopped_replies(log),
             pdfs: crate::logs::pdf_files(log),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
+            web: text(metadata.and_then(|m| m.get("provenance")).and_then(|p| p.get(crate::spec::SNAPSHOT)).and_then(|s| s.get("digest"))),
             now: text(metadata.and_then(|m| m.get("now"))),
             chat: text(metadata.and_then(|m| m.get("chat"))),
         }
@@ -302,6 +306,9 @@ impl Measure {
         }
         if others.iter().any(|o| o.digest != self.digest) {
             parts.push(format!("env {}", shown(|m| m.digest.as_deref())));
+        }
+        if others.iter().any(|o| o.web != self.web) {
+            parts.push(format!("recorded web {}", shown(|m| m.web.as_deref())));
         }
         // An API run keeps the environment's day and a client's run is dated the day it ran, so the day only tells
         // apart rows the engine doesn't.

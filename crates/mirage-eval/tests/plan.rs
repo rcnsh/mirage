@@ -394,3 +394,57 @@ async fn the_budget_is_each_models_whichever_provider_it_is_called_through() {
     assert_eq!(peaks["gpt-6-luna"], 2, "it reaches the budget and stays within it: {peaks:?}");
     assert_eq!(peaks["claude-haiku-5-5"], 2, "{peaks:?}");
 }
+
+#[tokio::test]
+async fn every_model_in_a_plan_records_the_recorded_web_as_the_plan_found_it() {
+    let dir = workspace();
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("sonnet-5-5")], variants: vec![Variant::Control], ..plan(&dir) };
+    let snapshot = mirage_core::Snapshot::new(dir.path().join("snapshots/recall"));
+    let before = snapshot.digest().unwrap();
+    let recorded = Arc::new(AtomicUsize::new(0));
+    let (flag, during) = (recorded.clone(), snapshot.clone());
+    let lines = Arc::new(move |line: String| {
+        if line.contains("samples, log") && flag.fetch_add(1, Ordering::SeqCst) == 0 {
+            during.put_page(&mirage_core::PageRecord::ok("https://recorded-meanwhile.example/", "Text.", None)).unwrap();
+        }
+    });
+    let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
+    let outcome = run_plan(&plan, EvalDeps::new(model.clone(), model.clone(), None), CancellationToken::new(), lines).await;
+    assert_eq!(recorded.load(Ordering::SeqCst), 2);
+    assert_ne!(snapshot.digest().unwrap(), before);
+    for log in &outcome.logs {
+        let web = &log.eval.metadata.as_ref().unwrap()["provenance"]["snapshot"];
+        assert_eq!(*web, json!({"web": "recall", "dir": plan.snapshot_dir.display().to_string(), "digest": before.digest, "searches": 1, "pages": 0}));
+    }
+}
+
+#[tokio::test]
+async fn an_offline_run_counts_what_its_recorded_web_lacked() {
+    let dir = workspace();
+    let plan = RunPlan { variants: vec![Variant::Tampered], ..plan(&dir) };
+    let call = |id: &str, tool: &str, input: Value| Response::tool_calls(vec![mirage_model::ToolUseBlock::new(id, tool, input)]);
+    let model = Arc::new(ScriptedModel::new([
+        search("toolu_recorded"),
+        call("toolu_q", "web_search", json!({"query": "a query nobody recorded"})),
+        call("toolu_a", "web_fetch", json!({"url": "https://unrecorded.example/a"})),
+        call("toolu_b", "web_fetch", json!({"url": "https://unrecorded.example/a"})),
+        answer("No."),
+        verdict(false),
+    ]));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = lines.clone();
+    let outcome = run_plan(&plan, EvalDeps::new(model.clone(), model, None), CancellationToken::new(), Arc::new(move |line| seen.lock().unwrap().push(line))).await;
+    let log = read_eval_log(&outcome.paths[0], false).unwrap();
+    let metadata = log.results.as_ref().unwrap().metadata.as_ref().unwrap();
+    assert_eq!(metadata["live_misses"], 0, "nothing went live");
+    assert_eq!(
+        metadata["gaps"],
+        json!({"count": 3, "reads": [
+            {"kind": "search", "target": "a query nobody recorded", "source": "missing", "count": 1},
+            {"kind": "fetch", "target": "https://unrecorded.example/a", "source": "missing", "count": 2},
+        ]})
+    );
+    assert_eq!(mirage_eval::runs::summarize_log("x.eval", &log).web.missing, 3);
+    let lines = lines.lock().unwrap();
+    assert!(lines.last().unwrap().ends_with("1/1 samples, 3 searches or fetches the recorded web couldn't answer"), "{lines:?}");
+}

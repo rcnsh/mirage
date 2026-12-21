@@ -377,3 +377,16 @@ async fn a_report_keeps_stopped_replies_read_and_unread_apart_and_pools_a_log_wi
     let rows: Vec<(&str, usize)> = two.iter().map(|(row, webs)| (row.as_str(), webs["tampered"].n)).collect();
     assert_eq!(rows, [("recall  haiku-5-5 [judge read refusals for stopped replies]", 1), ("recall  haiku-5-5 [judge read stopped replies]", 2)]);
 }
+
+#[tokio::test]
+async fn logs_of_two_recordings_of_a_web_are_never_pooled() {
+    let dir = workspace();
+    let before = pair(&dir, true, false).await;
+    assert_eq!(before.results.as_ref().unwrap().metadata.as_ref().unwrap()["gaps"], serde_json::json!({"count": 0, "reads": []}));
+    mirage_core::Snapshot::new(dir.path().join("snapshots/recall")).put_page(&mirage_core::PageRecord::ok("https://another.example/", "Text.", None)).unwrap();
+    let after = pair(&dir, true, false).await;
+    let table = summarize(&[before.clone(), after]);
+    assert_eq!(table.len(), 2, "{:?}", table.keys().collect::<Vec<_>>());
+    assert!(table.keys().all(|k| k.starts_with("recall  haiku-5-5 [recorded web ")), "{:?}", table.keys().collect::<Vec<_>>());
+    assert_eq!(summarize(&[before.clone(), before]).len(), 1);
+}

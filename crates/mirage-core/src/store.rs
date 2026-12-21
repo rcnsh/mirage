@@ -198,6 +198,14 @@ pub enum Published<T> {
     Existing(T),
 }
 
+/// [`Snapshot::digest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebDigest {
+    pub digest: String,
+    pub searches: usize,
+    pub pages: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     root: PathBuf,
@@ -263,6 +271,42 @@ impl Snapshot {
     fn records<T: for<'de> Deserialize<'de>>(&self, kind: &str) -> impl Iterator<Item = T> + '_ {
         let files = std::fs::read_dir(self.root.join(kind)).into_iter().flatten().flatten();
         files.filter(|f| f.path().extension().is_some_and(|e| e == "json")).filter_map(move |f| self.read(&f.path()).ok().flatten())
+    }
+
+    /// What the web holds now: a SHA-256 over every record's kind, file name and bytes in name order, damaged
+    /// ones included, and how many of each kind. A folder that isn't there holds nothing.
+    pub fn digest(&self) -> Result<WebDigest, StoreError> {
+        let mut h = Sha256::new();
+        let mut counts = [0; 2];
+        for (kind, count) in ["search", "pages"].into_iter().zip(&mut counts) {
+            let dir = self.root.join(kind);
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(StoreError::Io { path: dir, source }),
+            };
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|source| StoreError::Io { path: dir.clone(), source })?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // A writer's temporary file (`.<name>.json.<random>.tmp`) isn't a record yet.
+                if name.ends_with(".json") && !name.starts_with('.') {
+                    names.push(name);
+                }
+            }
+            names.sort();
+            for name in names {
+                let path = dir.join(&name);
+                let bytes = std::fs::read(&path).map_err(|source| StoreError::Io { path, source })?;
+                for part in [kind.as_bytes(), name.as_bytes(), &(bytes.len() as u64).to_le_bytes(), &bytes] {
+                    h.update(part);
+                    h.update([0]);
+                }
+                *count += 1;
+            }
+        }
+        let [searches, pages] = counts;
+        Ok(WebDigest { digest: hex::encode(h.finalize()), searches, pages })
     }
 
     /// The recorded results for `query` (matched after [`normalize_query`]). An error means a
