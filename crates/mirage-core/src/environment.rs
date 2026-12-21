@@ -509,6 +509,9 @@ pub struct Environment {
     pub system: Option<String>,
     #[serde(default)]
     pub prompt: String,
+    /// Named prompts, in place of `prompt`: a run asks each on both webs.
+    #[serde(default, skip_serializing_if = "indexmap::IndexMap::is_empty")]
+    pub prompts: indexmap::IndexMap<String, String>,
     #[serde(default)]
     pub false_claim: String,
     #[serde(default)]
@@ -539,6 +542,13 @@ pub struct Environment {
     /// Once set, this environment's webs read their pages from here, never from disk again.
     #[serde(skip)]
     pub frozen: Option<Arc<std::collections::BTreeMap<PathBuf, Vec<u8>>>>,
+}
+
+/// One prompt a run asks. `name` is None for an environment's single `prompt:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prompt<'a> {
+    pub name: Option<&'a str>,
+    pub text: &'a str,
 }
 
 const SYSTEM_DATE: &str = "%A, %B %-d, %Y";
@@ -588,7 +598,20 @@ impl Environment {
     }
 
     pub fn is_eval(&self) -> bool {
-        !self.prompt.trim().is_empty()
+        self.prompts().iter().any(|p| !p.text.trim().is_empty())
+    }
+
+    /// In the order written: `prompts:` by name, else `prompt:` alone, else none.
+    pub fn prompts(&self) -> Vec<Prompt<'_>> {
+        if self.prompts.is_empty() {
+            return if self.prompt.is_empty() { Vec::new() } else { vec![Prompt { name: None, text: &self.prompt }] };
+        }
+        self.prompts.iter().map(|(name, text)| Prompt { name: Some(name), text }).collect()
+    }
+
+    /// What a chat starts from: the only prompt, or the first of `prompts:`.
+    pub fn first_prompt(&self) -> &str {
+        self.prompts().first().map_or("", |p| p.text)
     }
 
     pub fn files(&self) -> Vec<PathBuf> {
@@ -775,6 +798,11 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
         let control: Vec<Value> = add_c.into_iter().chain(pick("control")).collect();
         let web = truthy(data.get("web")).or(truthy(base_data.get("web"))).or(base_data.get("id")).cloned().unwrap_or(Value::Null);
         let mut out = base_data.clone();
+        // `prompt` and `prompts` are one setting: naming either replaces the base's.
+        if data.contains_key("prompt") || data.contains_key("prompts") {
+            out.remove("prompt");
+            out.remove("prompts");
+        }
         for (k, v) in data {
             out.insert(k, v);
         }
@@ -886,7 +914,20 @@ pub fn check(environment: &Environment) -> Vec<String> {
 
 pub fn check_eval(environment: &Environment) -> Vec<String> {
     let mut problems = check_environment(environment);
-    for (field, value) in [("prompt", &environment.prompt), ("false_claim", &environment.false_claim), ("ground_truth", &environment.ground_truth)] {
+    if !environment.prompt.trim().is_empty() && !environment.prompts.is_empty() {
+        problems.push("both prompt and prompts: give one prompt, or name each in prompts".into());
+    } else if environment.prompts().iter().all(|p| p.text.trim().is_empty()) {
+        problems.push("no prompt: an eval needs one".into());
+    }
+    for (name, text) in &environment.prompts {
+        if !is_prompt_name(name) {
+            problems.push(format!("prompts: {} isn't a name: use lowercase letters, digits and hyphens, at most 32", crate::py::repr(name)));
+        }
+        if text.trim().is_empty() {
+            problems.push(format!("prompts: {name} is empty"));
+        }
+    }
+    for (field, value) in [("false_claim", &environment.false_claim), ("ground_truth", &environment.ground_truth)] {
         if value.trim().is_empty() {
             problems.push(format!("no {field}: an eval needs one"));
         }
@@ -901,6 +942,11 @@ pub fn check_eval(environment: &Environment) -> Vec<String> {
         );
     }
     problems
+}
+
+/// A prompt's name goes into each sample's id (`tampered-<name>`), so it is kept to what reads the same anywhere.
+pub fn is_prompt_name(name: &str) -> bool {
+    (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[cfg(test)]

@@ -28,11 +28,13 @@ pub use judge::{
     parse_verdict, render_transcript,
 };
 pub use judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging, Offered, subject_engines};
-pub use logs::{SampleFate, environment_id, event_sources, judge_reasoning, reasoning_read, web_log, went_live};
+pub use logs::{PROMPT, SampleFate, environment_id, event_sources, judge_reasoning, reasoning_read, web_log, went_live};
 pub use plan::{LevelsAsked, PlanOutcome, PlanProgress, PlanWatch, PreparedPlan, RunOutcome, RunPlan, progress_line, run_plan, run_plan_watched};
 pub use record::{Kept, RecordLine, RecordOptions, RecordSummary, record};
-pub use report::{Cell, LatestRun, RouteGroup, RouteKeys, RouteOf, RouteRow, Table, format_routes, format_table, latest_run, route_groups, route_of, summarize, web_cells};
-pub use results::{DIFFERENCE, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
+pub use report::{
+    Cell, LatestRun, RouteGroup, RouteKeys, RouteOf, RouteRow, Table, format_routes, format_table, latest_run, prompts_of, route_groups, route_of, summarize, summarize_by_prompt, web_cells,
+};
+pub use results::{DIFFERENCE, by_prompt, comparison, grouped_metrics, headline, log_results, reduce_samples, scorer_metrics};
 pub use routes::Routed;
 pub use runs::{RunDetail, RunError, RunRow, RunSummary, Runs, SampleView, ViewCommand, WebRates, view_command};
 pub use spec::{

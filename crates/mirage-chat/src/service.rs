@@ -795,7 +795,7 @@ impl Inner {
         if interrupted || (foreign && known.is_some()) {
             let revision = self.store.revision(chat_id).ok();
             let mut state = self.lock();
-            let prompt = self.environment(&mut state, &chat.environment).ok().map(|sc| sc.prompt.clone());
+            let prompt = self.environment(&mut state, &chat.environment).ok().map(|sc| sc.first_prompt().to_owned());
             self.publish_other(&mut state, chat_id, ChatEvent::Chat(Box::new(ChatView { chat: chat.clone(), prompt, revision })));
         }
         Ok(chat)
@@ -856,7 +856,7 @@ impl Inner {
             let chat = self.load_locked(chat_id)?;
             (chat, self.store.revision(chat_id).ok())
         };
-        let prompt = self.environment(&mut self.lock(), &chat.environment).ok().map(|sc| sc.prompt.clone());
+        let prompt = self.environment(&mut self.lock(), &chat.environment).ok().map(|sc| sc.first_prompt().to_owned());
         Ok(ChatView { chat, prompt, revision })
     }
 

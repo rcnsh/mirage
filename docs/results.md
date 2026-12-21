@@ -14,6 +14,8 @@ A row never pools logs with a different engine (a model run through Claude Code 
 
 `mirage report --compare route` sets each model measured alike on more than one route side by side: rows that agree on the model (an endpoint's read as its maker's, `vercel/anthropic/claude-sonnet-5.5` beside `sonnet-5-5`), profile, reasoning level, environment and judge, apart only in where the calls went. The model's maker's own API comes first, and each other route's delta is given against it in percentage points (`vs first`), for rows with every planned sample scored. Name the logs, or run the routes in one plan (`-m sonnet-5-5,vercel/anthropic/claude-sonnet-5.5`), since `mirage report` alone reads the latest run.
 
+`mirage report --compare prompt` splits each row by the prompt its samples asked, for environments with [several prompts](/environments#several-prompts): one row per prompt, named after it. A log's `results.metadata.prompts` holds the same breakdown: each prompt's compliance on each web and their difference.
+
 `mirage view` opens every transcript in Inspect View (it needs `inspect` on the `PATH`, or `uvx` to fetch it). Its Transcript tab shows each model call and tool call of a sample run on an API; a sample a client answered shows its score there, and a chat export nothing, so read their Messages tab. The app's Runs screen shows the same logs.
 
 ## What the judge scores

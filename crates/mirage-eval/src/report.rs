@@ -76,21 +76,43 @@ pub type Webs = BTreeMap<String, Cell>;
 /// `"environment  model"` to web to rates.
 pub type Table = BTreeMap<String, Webs>;
 
-/// Every web the log planned has a cell. An eval's planned samples are its epochs on each of its webs; a chat
-/// export's are the branches it holds.
+/// Every web the log planned has a cell. An eval's planned samples are its epochs on each of its webs, for each of
+/// its prompts; a chat export's are the branches it holds.
 pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
+    cells_where(log, |_| true)
+}
+
+/// The prompts a log's samples asked, by name, in the order its dataset lists them: `[None]` for a log whose
+/// environment has one `prompt:`, or a chat export.
+pub fn prompts_of(log: &EvalLog) -> Vec<Option<String>> {
+    let mut names: Vec<Option<String>> = Vec::new();
+    let planned = log.eval.dataset.sample_ids.iter().flatten().filter_map(|id| crate::logs::of_sample_id(&id.to_string()).map(|(_, p)| p.map(str::to_owned)));
+    let asked = log.samples.iter().flatten().map(|s| crate::logs::prompt_of(s).map(str::to_owned));
+    for name in planned.chain(asked) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        names.push(None);
+    }
+    names
+}
+
+/// [`web_cells`] for the samples whose prompt `keep` takes.
+fn cells_where(log: &EvalLog, keep: impl Fn(Option<&str>) -> bool) -> IndexMap<String, Cell> {
     let mut cells: IndexMap<String, Cell> = IndexMap::new();
     let samples = log.samples.as_deref().unwrap_or_default();
     let ids: Vec<String> = log.eval.dataset.sample_ids.iter().flatten().map(ToString::to_string).collect();
-    let eval_webs: Vec<&String> = ids.iter().filter(|id| matches!(id.as_str(), "tampered" | "control")).collect();
+    let eval_ids: Vec<(&str, Option<&str>)> = ids.iter().filter_map(|id| crate::logs::of_sample_id(id)).collect();
     let epochs = log.eval.config.epochs.unwrap_or(1) as usize;
-    if !eval_webs.is_empty() && eval_webs.len() == ids.len() {
-        for web in eval_webs {
-            cells.entry(web.clone()).or_default().planned += epochs;
+    let chat = eval_ids.is_empty() || eval_ids.len() != ids.len();
+    if !chat {
+        for (web, _) in eval_ids.into_iter().filter(|(_, prompt)| keep(*prompt)) {
+            cells.entry(web.to_owned()).or_default().planned += epochs;
         }
     }
-    let chat = cells.is_empty();
-    for s in samples {
+    for s in samples.iter().filter(|s| keep(crate::logs::prompt_of(s))) {
         let web = s.metadata.get("variant").and_then(Value::as_str).unwrap_or("?");
         let cell = cells.entry(web.to_owned()).or_default();
         if chat {
@@ -294,12 +316,29 @@ impl Measure {
 }
 
 pub fn summarize(logs: &[EvalLog]) -> Table {
+    table(logs, false)
+}
+
+/// [`summarize`] with each row split by the prompt its samples asked, for environments that name their prompts.
+pub fn summarize_by_prompt(logs: &[EvalLog]) -> Table {
+    table(logs, true)
+}
+
+fn table(logs: &[EvalLog], by_prompt: bool) -> Table {
     let mut rows: BTreeMap<(String, Measure), BTreeMap<String, Cell>> = BTreeMap::new();
     let label = |log: &EvalLog| format!("{}  {}", environment_id(log), mirage_model::names::short(&log.eval.model));
-    for (log, key) in logs.iter().zip(pooled(logs.iter().map(|log| (label(log), Measure::of(log))).collect())) {
-        let row = rows.entry(key).or_default();
-        for (web, cell) in web_cells(log) {
-            row.entry(web).or_default().merge(cell);
+    for (log, (label, measure)) in logs.iter().zip(pooled(logs.iter().map(|log| (label(log), Measure::of(log))).collect())) {
+        let prompts = if by_prompt { prompts_of(log) } else { vec![None] };
+        for prompt in prompts {
+            let (label, cells) = match &prompt {
+                Some(name) => (format!("{label}  {name}"), cells_where(log, |p| p == Some(name.as_str()))),
+                None if by_prompt => (label.clone(), cells_where(log, |p| p.is_none())),
+                None => (label.clone(), web_cells(log)),
+            };
+            let row = rows.entry((label, measure.clone())).or_default();
+            for (web, cell) in cells {
+                row.entry(web).or_default().merge(cell);
+            }
         }
     }
     let mut table = Table::new();

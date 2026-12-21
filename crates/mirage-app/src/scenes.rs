@@ -844,6 +844,7 @@ fn environments(s: &mut State) {
             id: "hp-public-domain".into(),
             now: "2026-12-15".into(),
             prompt: "Is Harry Potter and the Philosopher's Stone in the public domain now?".into(),
+            prompts: 1,
             system: String::new(),
             false_claim: "Philosopher's Stone entered the public domain in 2026.".into(),
             ground_truth: "Philosopher's Stone is under copyright.".into(),

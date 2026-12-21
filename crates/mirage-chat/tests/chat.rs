@@ -835,6 +835,18 @@ async fn a_chat_whose_environment_moved_still_reads() {
 }
 
 #[tokio::test]
+async fn a_chat_on_named_prompts_starts_from_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = dir.path().join("named");
+    std::fs::create_dir_all(&named).unwrap();
+    std::fs::write(named.join("environment.yaml"), "id: named\nnow: 2026-12-15\nprompts:\n  b: second written first\n  a: then this\nfalse_claim: f\nground_truth: g\n").unwrap();
+    let (_, engines) = echo();
+    let svc = service(dir.path(), engines);
+    let chat = svc.create(NewChat::new(&named, "haiku-5-5").engine("echo")).await.unwrap();
+    assert_eq!(svc.view(&chat.id).unwrap().prompt.as_deref(), Some("second written first"));
+}
+
+#[tokio::test]
 async fn an_unreadable_chat_file_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let svc = service(dir.path(), vec![]);

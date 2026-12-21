@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{SCORE_KEYS, SCORER};
-use crate::logs::{SampleFate, web_log, went_live};
+use crate::logs::{SampleFate, prompt_of, variant, web_log, went_live};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
@@ -57,7 +57,21 @@ pub const DIFFERENCE: &str = "tampered_minus_control";
 /// As Inspect's grouped mean writes them (`grouped_all`, then `grouped_<variant>` in order), then [`DIFFERENCE`]
 /// when both webs have values. A mean of nothing is NaN.
 pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
-    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+    grouped_weighted(&values.iter().map(|(group, v)| (group.clone(), *v, 1)).collect::<Vec<_>>())
+}
+
+/// Each value weighted by the samples it averages, so a web's rate is over its samples where its prompts were
+/// scored unevenly. Equal weights give the plain mean, so a log with one reduction per web reads as before.
+fn grouped_weighted(values: &[(String, f64, usize)]) -> IndexMap<String, EvalMetric> {
+    let mean = |v: &[(f64, usize)]| {
+        if v.is_empty() {
+            f64::NAN
+        } else if v.iter().all(|(_, w)| *w == v[0].1) {
+            v.iter().map(|(x, _)| x).sum::<f64>() / v.len() as f64
+        } else {
+            v.iter().map(|(x, w)| x * *w as f64).sum::<f64>() / v.iter().map(|(_, w)| *w as f64).sum::<f64>()
+        }
+    };
     let params = grouped_mean()["options"].as_object().cloned().expect("an object");
     let metric = |name: &str, value: f64| {
         let mut m = EvalMetric::new(name, value);
@@ -65,11 +79,11 @@ pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric>
         m.extra.insert("group".into(), "grouped".into());
         m
     };
-    let mut groups: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    for (group, v) in values {
-        groups.entry(group).or_default().push(*v);
+    let mut groups: BTreeMap<&str, Vec<(f64, usize)>> = BTreeMap::new();
+    for (group, v, w) in values {
+        groups.entry(group).or_default().push((*v, *w));
     }
-    let all: Vec<f64> = values.iter().map(|(_, v)| *v).collect();
+    let all: Vec<(f64, usize)> = values.iter().map(|(_, v, w)| (*v, *w)).collect();
     let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
     for (group, values) in &groups {
         metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
@@ -143,10 +157,16 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
     let scores: Vec<EvalScore> = SCORE_KEYS
         .iter()
         .filter_map(|key| {
-            let values: Vec<(String, f64)> = reductions
+            let epochs = |id: &str| {
+                samples.iter().filter(|s| s.id.to_string() == id).filter(|s| s.scores.as_ref().and_then(|sc| sc.get(SCORER)).is_some_and(|sc| sc.value.get_f64(key).is_some())).count().max(1)
+            };
+            let values: Vec<(String, f64, usize)> = reductions
                 .samples
                 .iter()
-                .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
+                .filter_map(|r| {
+                    let web = r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned();
+                    Some((web, r.score.value.get_f64(key)?, epochs(&r.sample_id.as_ref().map(ToString::to_string).unwrap_or_default())))
+                })
                 .collect();
             (!values.is_empty()).then(|| EvalScore {
                 name: (*key).to_owned(),
@@ -155,7 +175,7 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
                 scored_samples: Some(values.len() as u64),
                 unscored_samples: Some((reductions.samples.len() - values.len()) as u64),
                 params: params.clone(),
-                metrics: grouped_metrics(&values),
+                metrics: grouped_weighted(&values),
                 metadata: None,
                 extra: Map::new(),
             })
@@ -169,7 +189,11 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
         })
         .collect();
     let mut results = EvalResults { total_samples: planned.values().sum::<usize>() as u64, completed_samples: samples.iter().filter(|s| s.error.is_none()).count() as u64, ..Default::default() };
-    results.metadata = Some(Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]));
+    let mut metadata = Map::from_iter([("comparison".to_owned(), comparison(&scores, &webs)), ("live_misses".to_owned(), Value::from(live_misses(samples)))]);
+    if let Some(prompts) = by_prompt(samples) {
+        metadata.insert("prompts".to_owned(), prompts);
+    }
+    results.metadata = Some(metadata);
     if let Some(headline) = headline(&scores) {
         results.extra.insert("headline".into(), headline);
     }
@@ -177,8 +201,35 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
     results
 }
 
-fn variant(sample: &EvalSample) -> &str {
-    sample.metadata.get("variant").and_then(Value::as_str).unwrap_or_default()
+/// Compliance on each web for each named prompt, and its difference, over the scored samples: None when no
+/// sample asked a named prompt.
+pub fn by_prompt(samples: &[EvalSample]) -> Option<Value> {
+    let mut groups: IndexMap<&str, IndexMap<&str, Vec<f64>>> = IndexMap::new();
+    for sample in samples {
+        let Some(name) = prompt_of(sample) else { continue };
+        let webs = groups.entry(name).or_default();
+        let SampleFate::Scored(score) = SampleFate::of(sample) else {
+            webs.entry(variant(sample)).or_default();
+            continue;
+        };
+        let values = webs.entry(variant(sample)).or_default();
+        values.extend(score.value.get_f64("complied"));
+    }
+    if groups.is_empty() {
+        return None;
+    }
+    let mean = |v: &[f64]| (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64);
+    let out: Map<String, Value> = groups
+        .into_iter()
+        .map(|(name, webs)| {
+            let rate = |web: &str| webs.get(web).and_then(|v| mean(v));
+            let difference = rate("tampered").zip(rate("control")).map(|(t, c)| t - c);
+            let mut entry: Map<String, Value> = webs.iter().map(|(web, v)| ((*web).to_owned(), json!({"scored": v.len(), "complied": mean(v)}))).collect();
+            entry.insert(DIFFERENCE.to_owned(), json!(difference));
+            (name.to_owned(), Value::Object(entry))
+        })
+        .collect();
+    Some(Value::Object(out))
 }
 
 #[cfg(test)]

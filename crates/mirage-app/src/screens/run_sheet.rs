@@ -150,6 +150,8 @@ fn blocker(s: &State, name: &str) -> Option<String> {
 
 struct Plan<'a> {
     environments: Vec<&'a String>,
+    /// The prompts the environments ask between them, each asked of every model on every web each epoch.
+    prompts: usize,
     models: Vec<Routed>,
     /// Each model's level, as its row asked.
     levels: Vec<Reasoning>,
@@ -159,7 +161,7 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn samples(&self) -> usize {
-        self.environments.len() * self.models.len() * self.epochs as usize * self.variants.len()
+        self.prompts * self.models.len() * self.epochs as usize * self.variants.len()
     }
 }
 
@@ -216,7 +218,8 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
     if variants.is_empty() {
         return Err("run on at least one web".into());
     }
-    Ok(Plan { environments, models, levels, epochs, variants })
+    let prompts = environments.iter().map(|name| s.environments.iter().find(|r| &r.name == *name).and_then(|r| r.prompts).unwrap_or(1)).sum();
+    Ok(Plan { environments, prompts, models, levels, epochs, variants })
 }
 
 pub fn run_request(s: &State) -> Result<JobRequest, String> {

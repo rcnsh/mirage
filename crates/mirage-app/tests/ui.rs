@@ -2180,6 +2180,19 @@ fn the_run_sheet_says_what_start_will_run_beside_it() {
 }
 
 #[test]
+fn the_run_sheet_counts_each_prompt_an_environment_names() {
+    let mut rt = scene_with("run-sheet", (1280.0, 1100.0), |s| {
+        let picked: Vec<String> = s.run_sheet.picked.iter().filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect();
+        for row in s.environments.iter_mut().filter(|r| picked.contains(&r.name)) {
+            row.prompts = Some(3);
+        }
+    });
+    settle(&mut rt);
+    let summary = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).and_then(|e| e.text);
+    assert_eq!(summary.as_deref(), Some("12 samples · tampered + control · live web"), "3 prompts × 2 models × 1 epoch × 2 webs");
+}
+
+#[test]
 fn settings_say_what_concurrency_and_the_live_web_switch_cover() {
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let rt = scene("settings-models", false);

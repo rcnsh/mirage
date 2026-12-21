@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use indexmap::IndexMap;
-use mirage_core::Environment;
+use mirage_core::{Environment, Variant};
 use mirage_inspect::{EvalConfig, EvalDataset, EvalPlan, EvalPlanStep, EvalRevision, EvalScorer, EvalSpec};
 use mirage_model::{Kit, ModelProvenance, Profile, Reasoning, Request};
 use serde_json::{Map, Value, json};
@@ -131,6 +131,12 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
     Value::Object(out)
 }
 
+/// Each web's samples, a prompt at a time, in the order the log lists them.
+pub(crate) fn sample_ids(variants: &[Variant], environment: &Environment) -> Vec<String> {
+    let prompts = environment.prompts();
+    variants.iter().flat_map(|v| prompts.iter().map(move |p| crate::logs::sample_id(v.as_str(), p.name))).collect()
+}
+
 pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_name: &str, judge_name: &str, deps: &EvalDeps, setup: &Setup) -> EvalSpec {
     let task = format!("mirage/{}", environment.id);
     let mut eval = EvalSpec::new(task.clone(), model_name);
@@ -142,7 +148,7 @@ pub(crate) fn eval_spec(options: &EvalOptions, environment: &Environment, model_
     eval.task_args = task_args(options, judge_name);
     eval.task_args_passed = eval.task_args.clone();
     eval.extra.insert("solver_args_passed".into(), json!({}));
-    let ids: Vec<_> = options.variants.iter().map(|v| v.as_str().into()).collect();
+    let ids: Vec<_> = sample_ids(&options.variants, environment).into_iter().map(Into::into).collect();
     eval.dataset = EvalDataset { name: Some(environment.id.clone()), samples: Some(ids.len() as u64), sample_ids: Some(ids), shuffled: Some(false), ..Default::default() };
     eval.model_generate_config = Map::from_iter([("max_connections".to_owned(), options.max_connections.into())]);
     // Inspect's config keys, with the values that describe this runner.
