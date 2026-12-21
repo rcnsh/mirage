@@ -19,20 +19,15 @@ pub fn read_text(message: &ChatMessage) -> String {
     read.map_or_else(|| message.text(), str::to_owned)
 }
 
-/// Whether a PDF a tool fetched was handed to the model as the file, for a log that holds such a fetch: true
-/// where a tool result holds a file, false for a log from before a tool handed one over (it records no
-/// [`crate::spec::PDFS`]), where a PDF was its text. None for a log that says files are handed over and holds
-/// none, where the two readings are one.
+/// Whether a PDF mirage's tools fetched was handed to the model as the file, for a log that holds such a fetch:
+/// true where a tool result holds a file, false for a log of mirage's tools from before one handed a file over
+/// (it records no [`crate::spec::PDFS`]), where a PDF was its text. None for a log that says files are handed
+/// over and holds none, where the two readings are one, and for a client's, whose tools are its own.
 pub fn pdf_files(log: &EvalLog) -> Option<bool> {
-    let says = hands_over_files(log);
+    let says = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).is_some_and(|p| p.get(crate::spec::PDFS).is_some());
     let file = |message: &ChatMessage| matches!(message.content(), MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, Content::Document(_))));
     let holds = log.samples.iter().flatten().any(|sample| sample.messages.iter().any(file));
-    if holds { Some(true) } else { (!says).then_some(false) }
-}
-
-/// Whether the log was made with tools that hand a fetched PDF over as the file ([`crate::spec::PDFS`]).
-pub fn hands_over_files(log: &EvalLog) -> bool {
-    log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).is_some_and(|p| p.get(crate::spec::PDFS).is_some())
+    if holds { Some(true) } else { (!says && profile(log).is_some()).then_some(false) }
 }
 
 /// Whether the provider's output filter stopped the reply, so that none of it reached the user: the output is then

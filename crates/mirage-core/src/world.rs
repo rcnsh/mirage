@@ -375,13 +375,16 @@ impl Fetched {
     }
 
     /// A PDF page's file, in base64: the one recorded, else the one the proxy serves for its text
-    /// ([`Resolution::raw`], [`World::served_page`]). `None` for any other page.
+    /// ([`Resolution::raw`], [`World::served_page`]). `None` for any other page, and for a PDF with no recorded
+    /// file whose text the made one can't hold ([`crate::pdf::carries`]), which a reader of the text reads whole.
     pub fn pdf(&self) -> Option<String> {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD;
         let page = self.document().filter(|page| page.media_type == TextType::Pdf.media_type())?;
-        let kept = self.sent.pdf.as_ref().filter(|kept| STANDARD.decode(kept.as_str()).is_ok());
-        Some(kept.cloned().unwrap_or_else(|| STANDARD.encode(crate::pdf::of_text(&page.served))))
+        match self.sent.pdf.as_ref().filter(|kept| STANDARD.decode(kept.as_str()).is_ok()) {
+            Some(kept) => Some(kept.clone()),
+            None => crate::pdf::carries(&page.served).then(|| STANDARD.encode(crate::pdf::of_text(&page.served))),
+        }
     }
 }
 

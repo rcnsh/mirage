@@ -488,7 +488,31 @@ async fn a_report_keeps_pdfs_read_as_files_and_as_text_apart_and_pools_a_log_wit
     let rows = |logs: &[EvalLog]| summarize(logs).iter().map(|(row, webs)| (row.clone(), webs["tampered"].n)).collect::<Vec<_>>();
     assert_eq!(rows(&[none.clone(), older.clone()]), [("recall  haiku-5-5".to_owned(), 2)]);
     assert_eq!(rows(&[none.clone(), filed.clone()]), [("recall  haiku-5-5".to_owned(), 2)]);
-    assert_eq!(rows(&[older, filed, none]), [("recall  haiku-5-5 [PDFs as files]".to_owned(), 2), ("recall  haiku-5-5 [PDFs as text]".to_owned(), 1)]);
+    assert_eq!(rows(&[older.clone(), filed.clone(), none.clone()]), [("recall  haiku-5-5 [PDFs as files]".to_owned(), 2), ("recall  haiku-5-5 [PDFs as text]".to_owned(), 1)]);
+
+    // Where the logs also differ in how the judge read a stopped reply, the log with neither reading still joins
+    // one of them whole.
+    let stopped = |log: &EvalLog, read: bool| {
+        let mut log = log.clone();
+        let sample = &mut log.samples.as_mut().unwrap()[0];
+        sample.output = mirage_eval::convert::content_filtered_output("claude-haiku-5-5", "Output blocked by content filtering policy", Vec::new());
+        sample.scores.as_mut().unwrap()[SCORER].metadata.get_or_insert_with(Default::default).insert("judge_stopped_reply".into(), json!(read));
+        log
+    };
+    let (unread_file, read_text) = (stopped(&filed, false), stopped(&older, true));
+    assert_eq!([&unread_file, &read_text].map(|log| (mirage_eval::logs::pdf_files(log), mirage_eval::logs::stopped_replies(log))), [(Some(true), Some(false)), (Some(false), Some(true))]);
+    assert_eq!(
+        rows(&[unread_file, read_text, none]),
+        [("recall  haiku-5-5 [judge read refusals for stopped replies, PDFs as files]".to_owned(), 2), ("recall  haiku-5-5 [judge read stopped replies, PDFs as text]".to_owned(), 1)]
+    );
+
+    // A client's tools are its own, so its log has no reading and its row says nothing of PDFs.
+    let mut client = older;
+    let provenance = client.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap();
+    provenance.insert("engine".into(), json!("claude-code"));
+    provenance.remove("profile");
+    assert_eq!(mirage_eval::logs::pdf_files(&client), None);
+    assert_eq!(summarize(&[filed, client]).keys().collect::<Vec<_>>(), ["recall  haiku-5-5 [on the API]", "recall  haiku-5-5 [via Claude Code]"]);
 }
 
 #[tokio::test]

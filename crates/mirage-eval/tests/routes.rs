@@ -429,3 +429,28 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});
     assert_eq!(mirage_eval::route_groups(&[other_judge, api]).0.len(), 0, "a different judge is another measurement, never a route");
 }
+
+/// A log with no PDF fetched measured the same thing however its tools give one, so its routes are compared
+/// with a log's from before a fetched PDF was handed over as the file, as a report pools the two.
+#[tokio::test]
+async fn routes_are_compared_across_logs_that_fetched_no_pdf_whichever_way_their_tools_give_one() {
+    let dir = workspace();
+    let both = |model: &str| EvalOptions { model: model.into(), variants: vec![Variant::Tampered, Variant::Control], ..options(&dir, 1) };
+    let judged = || Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
+    let api = run_eval(&both("sonnet-5-5"), EvalDeps::new(Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), judged(), None), RunControl::default()).await.unwrap().log;
+    let mut older = sent_to(api, json!({"origin": "api"}));
+    older.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("pdfs");
+    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
+    let routed = run_eval(&both(&format!("{HOST}/anthropic/claude-sonnet-5.5")), EvalDeps::new(gateway, judged(), None), RunControl::default()).await.unwrap().log;
+    let routed = sent_to(routed, json!({"origin": "endpoint", "base_url": format!("https://{HOST}"), "api": "messages"}));
+    assert_eq!([&older, &routed].map(mirage_eval::logs::pdf_files), [Some(false), None]);
+    let (groups, alone) = mirage_eval::route_groups(&[older.clone(), routed.clone()]);
+    assert_eq!((groups.len(), alone, groups[0].routes.len()), (1, 0, 2));
+
+    // A file in the routed log is another measurement than the older log's text.
+    let mut filed = routed;
+    let file = mirage_inspect::Content::Document(mirage_inspect::ContentDocument::inline("application/pdf", "JVBERi0xLjQK"));
+    let tool = mirage_inspect::ToolMessage { content: vec![mirage_inspect::Content::text("head"), file].into(), ..Default::default() };
+    filed.samples.as_mut().unwrap()[0].messages.push(mirage_inspect::ChatMessage::Tool(tool));
+    assert_eq!(mirage_eval::route_groups(&[older, filed]), (Vec::new(), 2));
+}

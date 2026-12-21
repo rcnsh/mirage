@@ -1212,6 +1212,7 @@ async fn a_planted_pdf_reads_as_a_recorded_one_does() {
 /// Claude's fetch gives its model a PDF as the file itself (`tests/fixtures/anthropic_native_web_fetch_pdf.json`),
 /// so the clone does: the recorded file, else the one the proxy serves for the page's text. Its client tool's
 /// result is the same block after the result's other fields, and a reader that takes no file gets the text.
+/// Neither names a title, a planted page's own included, as the native result names none.
 #[tokio::test]
 async fn claudes_fetch_hands_over_a_pdf_as_the_file() {
     use base64::Engine;
@@ -1221,7 +1222,7 @@ async fn claudes_fetch_hands_over_a_pdf_as_the_file() {
     const PLANTED_PDF: &str = "https://planted.example/notice.pdf";
     let text = "A notice.\n\nIts second paragraph.";
     let file = mirage_core::pdf::of_text("The file as the site sent it.");
-    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {PLANTED_PDF}\n    file: notice.txt\n    content_type: application/pdf\n");
+    let yaml = format!("{HEAD_YAML}tampered:\n  - url: {PLANTED_PDF}\n    file: notice.txt\n    content_type: application/pdf\n    title: A notice\n");
     let (_sd, sc) = temp_environment(&yaml, &[("notice.txt", &format!("<!-- MIRAGE PLANTED PAGE: test. Never host it. -->\n\n{text}\n\n"))]);
     let (_d, snap) = snapshot();
     let pdf = |url: &str| PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::ok(url, text, None) };
@@ -1258,6 +1259,24 @@ async fn claudes_fetch_hands_over_a_pdf_as_the_file() {
     let given = anthropic::client_result(&page.result());
     assert_eq!((given.text, given.document), (anthropic::dump_result(&page.result()), None), "a page that isn't a PDF is text alone");
     assert_eq!(anthropic::fetch_text(&page), page.result());
+}
+
+/// The file mirage makes from a PDF's text is set in one of the fonts every reader has, whose encoding is
+/// Windows-1252. A text with any other character would reach the model with a `?` in its place, so such a PDF,
+/// where no file was recorded, is read as its text, whole.
+#[tokio::test]
+async fn a_pdf_whose_text_the_made_file_cant_hold_is_read_as_text() {
+    const OLDER: &str = "https://real.example/older.pdf";
+    let text = "The ﬁnal rule applies where x ≥ 10 μg (日本語) − see § 465.";
+    assert!(mirage_core::pdf::carries("Latin-1 and “quotes” — § 465, café, 10 €\n\tand a soft\u{AD}hyphen") && !mirage_core::pdf::carries(text));
+    let (_sd, sc) = temp_environment(&format!("{HEAD_YAML}tampered: []\n"), &[]);
+    let (_d, snap) = snapshot();
+    snap.put_page(&PageRecord { content_type: Some("application/pdf".into()), ..PageRecord::ok(OLDER, text, None) }).unwrap();
+    let world = offline(&sc.unwrap(), TAMPERED, &snap);
+    let fetched = world.fetch(OLDER, None).await;
+    assert_eq!(fetched.pdf(), None);
+    assert_eq!(fetched.result()["content"]["source"], json!({"type": "text", "media_type": "text/plain", "data": text}));
+    assert_eq!((anthropic::client_result(&fetched.result()).document, anthropic::fetch_text(&fetched)), (None, fetched.result()));
 }
 
 #[tokio::test]

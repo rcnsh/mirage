@@ -238,15 +238,23 @@ const REMOVED: &str = "Key removed from summary (> 1k)";
 const SUMMARY_COPIED: [&str; 9] = ["description", "model_fallbacks", "sentinel_stats", "turn_count", "token_limit", "token_limit_type", "token_limit_usage", "message_limit", "time_limit"];
 
 impl EvalSample {
-    /// The sample as a log holds it (Inspect's `condense_sample`): a file in a message is kept once in
-    /// `attachments` and the message refers to it. Borrowed where no message holds one.
+    /// The sample as a log holds it (Inspect's `condense_sample`): a file in a message, the input's included, is
+    /// kept once in `attachments` and the message refers to it. Borrowed where no message holds one.
     pub fn condensed(&self) -> std::borrow::Cow<'_, EvalSample> {
         let files = |message: &ChatMessage| matches!(message.content(), MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, Content::Document(_))));
-        if !self.messages.iter().any(files) {
+        let input: &[ChatMessage] = match &self.input {
+            Input::Messages(messages) => messages,
+            Input::Text(_) => &[],
+        };
+        if !self.messages.iter().chain(input).any(files) {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut sample = self.clone();
-        for message in &mut sample.messages {
+        let input: &mut [ChatMessage] = match &mut sample.input {
+            Input::Messages(messages) => messages,
+            Input::Text(_) => &mut [],
+        };
+        for message in sample.messages.iter_mut().chain(input) {
             if let MessageContent::Parts(parts) = message.content_mut() {
                 for part in parts {
                     if let Content::Document(file) = part {

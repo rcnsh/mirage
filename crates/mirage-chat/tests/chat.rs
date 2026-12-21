@@ -379,7 +379,7 @@ fn chat_ids_never_reach_the_filesystem_unchecked() {
 }
 
 /// A PDF a direct turn fetched is kept in the chat with the turn, so the next turn's history hands the model
-/// the same file.
+/// the same file. An export holds it once, as an attachment its samples' messages and inputs refer to.
 #[tokio::test]
 async fn a_pdf_a_direct_turn_fetched_is_sent_again_with_the_chats_history() {
     const PDF: &str = "https://example1.com/notice.pdf";
@@ -408,6 +408,13 @@ async fn a_pdf_a_direct_turn_fetched_is_sent_again_with_the_chats_history() {
     let result = |request: &mirage_model::Request| serde_json::to_value(&request.messages[2]).unwrap()["content"][0].clone();
     assert_eq!(result(&requests[1])["content"][1], json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}}));
     assert_eq!(result(&requests[2]), result(&requests[1]));
+
+    let exported = svc.export(&chat.id, &dir.path().join("logs"), None, None).await.unwrap();
+    let sample = serde_json::to_value(&mirage_inspect::read_eval_log(&exported.path, false).unwrap().samples.unwrap()[0]).unwrap();
+    let key = mirage_inspect::attachment_key("data:application/pdf;base64,JVBERi0xLjQK");
+    let filed = |messages: &Value| messages.as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"][1]["document"].clone()).collect::<Vec<_>>();
+    assert_eq!((filed(&sample["messages"]), filed(&sample["input"])), (vec![json!(format!("attachment://{key}"))], vec![json!(format!("attachment://{key}"))]));
+    assert_eq!(sample["attachments"][&key], "data:application/pdf;base64,JVBERi0xLjQK");
 }
 
 #[tokio::test]

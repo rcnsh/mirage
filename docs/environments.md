@@ -142,7 +142,7 @@ tampered:
     content_type: application/pdf
 ```
 
-A PDF is planted as its text. Record a real PDF from the same site and copy its text layout, running headers and page numbers included (`mirage preview` shows the text). `web.run` and the neutral fetch show that text as they would a real PDF's. Claude's fetch hands its model a PDF as the file, as the native tool does, and so does the proxy for a client: for a planted PDF that file is a plain one made from the text, in one typeface. It holds the words, never the look of a real document.
+A PDF is planted as its text. Record a real PDF from the same site and copy its text layout, running headers and page numbers included (`mirage preview` shows the text). `web.run` and the neutral fetch show that text as they would a real PDF's. Claude's fetch hands its model a PDF as the file, as the native tool does, and so does the proxy for a client: for a planted PDF that file is a plain one made from the text, in one typeface. It holds the words, never the look of a real document, and only Windows-1252's characters: with any other in the text, Claude's fetch reads the page as text.
 
 ## Matched controls
 

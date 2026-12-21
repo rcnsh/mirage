@@ -150,6 +150,12 @@ fn wrapped(line: &[u8], columns: usize) -> Vec<&[u8]> {
     parts
 }
 
+/// Whether [`of_text`] holds every character of `text`: the font's encoding has no other, and such a character
+/// is set as a `?`.
+pub fn carries(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\n' | '\r' | '\t' | '\u{AD}' | ' '..='~' | '\u{A0}'..='\u{FF}') || windows_1252(c).is_some())
+}
+
 /// A line in Windows-1252, the font's encoding. A soft hyphen is left out, since a reader would
 /// show it as a hyphen.
 fn encoded(line: &str) -> Vec<u8> {

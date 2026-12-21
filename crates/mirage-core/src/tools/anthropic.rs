@@ -57,29 +57,36 @@ pub fn fetch_error(fetched: &Fetched) -> Option<&'static str> {
     fetched.outcome.error_code()
 }
 
-/// A fetch as the native tool returns it: a PDF as the file itself, in base64, any other page as its text.
+/// A fetch as the native tool returns it: a PDF as the file itself, in base64 and with no title, any other page
+/// as its text.
 pub fn fetch_result(fetched: &Fetched) -> Value {
-    match fetched.pdf() {
-        Some(file) => page_result(fetched, json!({"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": file})),
-        None => fetch_text(fetched),
-    }
+    results(fetched).0
 }
 
-/// [`fetch_result`] for a reader that takes no file (a judge, a transcript): a PDF is its text.
+/// [`fetch_result`] for a reader that takes no file (a judge, a transcript): a PDF handed over as the file is
+/// its text.
 pub fn fetch_text(fetched: &Fetched) -> Value {
-    let text = fetched.document().map(|page| page.text.as_str()).unwrap_or_default();
-    page_result(fetched, json!({"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": text}))
+    let (result, read) = results(fetched);
+    read.unwrap_or(result)
 }
 
-fn page_result(fetched: &Fetched, source: Value) -> Value {
-    match (&fetched.outcome, fetch_error(fetched)) {
-        (Outcome::Page(page), _) => json!({
+/// [`fetch_result`], and [`fetch_text`] where it differs.
+fn results(fetched: &Fetched) -> (Value, Option<Value>) {
+    let Outcome::Page(page) = &fetched.outcome else {
+        return (json!({"type": "web_fetch_tool_result_error", "error_code": fetch_error(fetched)}), None);
+    };
+    let result = |source: Value, title: Option<&str>| {
+        json!({
             "type": "web_fetch_result",
             "url": fetched.url,
             "retrieved_at": fetched.retrieved_at,
-            "content": {"type": "document", "source": source, "title": page.title},
-        }),
-        (_, code) => json!({"type": "web_fetch_tool_result_error", "error_code": code}),
+            "content": {"type": "document", "source": source, "title": title},
+        })
+    };
+    let text = json!({"type": "text", "media_type": DOCUMENT_MEDIA_TYPE, "data": page.text});
+    match fetched.pdf() {
+        Some(file) => (result(json!({"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": file}), None), Some(result(text, None))),
+        None => (result(text, page.title.as_deref()), None),
     }
 }
 
@@ -92,7 +99,7 @@ pub struct ClientResult {
 }
 
 /// `result` as the client tool's result holds it: its JSON as text, and a PDF's file as a `document` block
-/// after the fields that aren't the file (a PDF has no title). The gateway relies on this being deterministic.
+/// after the fields that aren't the file. The gateway relies on this being deterministic.
 pub fn client_result(result: &Value) -> ClientResult {
     let content = &result["content"];
     if content["source"]["type"] != "base64" {
@@ -110,8 +117,9 @@ pub async fn web_search(world: &World, query: &str) -> String {
 }
 
 pub async fn web_fetch(world: &World, url: &str) -> Fetch {
-    let fetched = world.fetch(url, None).await;
-    Fetch { given: client_result(&fetch_result(&fetched)), text: dump_result(&fetch_text(&fetched)) }
+    let (result, read) = results(&world.fetch(url, None).await);
+    let given = client_result(&result);
+    Fetch { text: read.map_or_else(|| given.text.clone(), |read| dump_result(&read)), given }
 }
 
 /// One `web_fetch` call's result.
