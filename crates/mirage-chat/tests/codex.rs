@@ -344,7 +344,7 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert!(!call.env.keys().any(|k| k == "OPENAI_API_KEY" || k.starts_with("ANTHROPIC_")), "{:?}", call.env.keys());
 
     assert!(s.handle.rules().is_empty()); // lent for the run only
-    assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
+    assert!(s.handle.web_log_on(Some(&session)).is_empty()); // and its web forgotten
     let session_usage = json!({format!("openai/{MODEL}"): node.usage[&format!("openai/{MODEL}")]});
     assert_eq!(node.meta["web_run"]["calls"], 2, "where the next turn's calls count on from");
     assert_eq!(Value::Object(node.meta.clone()), json!({"codex_session": call.session, "mirage_session": session, "session_usage": session_usage, "web_run": node.meta["web_run"]}));
@@ -991,7 +991,7 @@ async fn the_rule_goes_even_when_codex_cant_start() {
     let (chat_id, reply) = s.one_turn(&svc, "hi").await;
     assert_eq!(svc.chat(&chat_id).unwrap().nodes[&reply].status, Status::Error);
     assert!(s.handle.rules().is_empty());
-    assert!(s.handle.web_log(None).is_empty());
+    assert!(s.handle.web_log().is_empty());
 }
 
 #[tokio::test]

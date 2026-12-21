@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use http::HeaderMap;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use mirage_core::Variant;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -234,6 +234,14 @@ pub struct RuleRow {
     #[serde(flatten)]
     pub rule: Rule,
     pub target: Target,
+}
+
+/// What a bare name reads in the web log ([`Routing::log_reading`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LogReading {
+    /// Every conversation on the connection of that name.
+    Connection(String),
+    Conversation(Who),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -787,6 +795,26 @@ impl Routing {
 
     pub(crate) fn seen_as(&self) -> impl Iterator<Item = &Who> {
         self.conversations.keys()
+    }
+
+    /// The web log bare `name` reads, from the conversations seen here and `logged`, the ones
+    /// whose web the gateway keeps, which may have no row here: the conversation of that id, or
+    /// every conversation on the connection of that name. `None` where it names nothing. A name
+    /// that reads more than one way reads none: the error holds each reading, those seen here in
+    /// the order seen, then those only kept, a connection's as its own client.
+    pub(crate) fn log_reading<'w>(&self, name: &str, logged: impl IntoIterator<Item = &'w Who>) -> Result<Option<LogReading>, Vec<Who>> {
+        let read = |who: &Who| match (who.connection.as_deref(), who.conversation.as_deref()) {
+            (_, Some(id)) if id == name => Some(who.clone()),
+            (Some(on), _) if on == name => Some(Who::connection(Some(name))),
+            _ => None,
+        };
+        let readings: Vec<Who> = self.seen_as().filter_map(read).chain(logged.into_iter().filter_map(read)).collect::<IndexSet<Who>>().into_iter().collect();
+        match readings.as_slice() {
+            [] => Ok(None),
+            [Who { connection: Some(on), conversation: None }] => Ok(Some(LogReading::Connection(on.clone()))),
+            [who] => Ok(Some(LogReading::Conversation(who.clone()))),
+            _ => Err(readings),
+        }
     }
 
     pub(crate) fn seen(&self) -> usize {
@@ -1646,6 +1674,25 @@ mod tests {
         rig.lend("turn-rule", "turn");
         rig.see(&on("turn", "s"));
         assert_eq!((rig.routing.readings("turn"), rig.routing.readings("s")), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_bare_name_reads_one_log_or_says_each_it_could_read() {
+        let mut rig = Rig::default();
+        assert_eq!(rig.routing.log_reading("x", []), Ok(None));
+        rig.see(&on("c", "x"));
+        assert_eq!(rig.routing.log_reading("x", []), Ok(Some(LogReading::Conversation(on("c", "x")))));
+        assert_eq!(rig.routing.log_reading("c", []), Ok(Some(LogReading::Connection("c".into()))));
+        // A web the gateway keeps with no row here is read as one seen, and never counted twice.
+        let kept = [on("e", "z"), on("c", "x")];
+        assert_eq!(rig.routing.log_reading("z", &kept), Ok(Some(LogReading::Conversation(on("e", "z")))));
+        assert_eq!(rig.routing.log_reading("e", &kept), Ok(Some(LogReading::Connection("e".into()))));
+        assert_eq!(rig.routing.log_reading("x", &kept), Ok(Some(LogReading::Conversation(on("c", "x")))));
+        // One id on two connections, and a connection of that name: three readings, none read.
+        rig.see(&on("d", "x"));
+        rig.see(&only("x"));
+        assert_eq!(rig.routing.log_reading("x", &kept), Err(vec![on("c", "x"), on("d", "x"), only("x")]));
+        assert_eq!(rig.routing.log_reading("x", [&loose("x")]), Err(vec![on("c", "x"), on("d", "x"), only("x"), loose("x")]));
     }
 
     /// A conversation's rule on no connection is in the view until its conversation is seen.

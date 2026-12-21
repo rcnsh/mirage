@@ -33,11 +33,11 @@ async fn each_conversation_on_a_connection_browses_and_logs_its_own_web() {
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("c", "y")).await;
 
-    let x = h.gw.web_log(Some("x"));
-    let y = h.gw.web_log(Some("y"));
+    let x = h.gw.web_log_of(&who("c", "x"));
+    let y = h.gw.web_log_of(&who("c", "y"));
     assert_eq!((x.len(), y.len()), (1, 1));
     assert_eq!((x[0].connection.as_deref(), x[0].rule.as_str()), (Some("c"), rule.id.as_str()));
-    assert_eq!(h.gw.web_log(Some("c")).len(), 2, "a connection's log holds all its conversations");
+    assert_eq!(h.gw.web_log_on(Some("c")).len(), 2, "a connection's log holds all its conversations");
 
     let rows: Value = h.control(Method::GET, "/mirage/api/connections").send().await.unwrap().json().await.unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
@@ -83,8 +83,8 @@ async fn one_id_on_two_connections_and_a_conversation_named_like_a_connection_ar
     seen.sort();
     assert_eq!(seen, [(Some("c"), Some("x"), 1, 1), (Some("d"), Some("x"), 2, 2), (Some("x"), None, 1, 1)], "each counts its own requests and searches");
 
-    let log = |connection: &str| h.gw.web_log(Some("x")).into_iter().filter(|e| e.connection.as_deref() == Some(connection)).count();
-    assert_eq!((log("c"), log("d"), log("x")), (1, 2, 1), "and logs its own web");
+    let log = |w: Who| h.gw.web_log_of(&w).len();
+    assert_eq!((log(who("c", "x")), log(who("d", "x")), log(Who::connection(Some("x")))), (1, 2, 1), "and logs its own web");
 
     let read = |query: &str| h.control(Method::GET, &format!("/mirage/api/sessions/x/messages{query}")).send();
     let several = read("").await.unwrap();
@@ -112,9 +112,34 @@ async fn one_id_on_two_connections_and_a_conversation_named_like_a_connection_ar
     assert_eq!(entries(events("?session=x&connection=nowhere").await), (200, 0));
     assert_eq!(entries(events("").await), (200, 5));
     h.gw.remove_connection("d");
-    assert_eq!(log("c"), 1, "removing one connection leaves the other's conversation of the same id");
+    assert_eq!(log(who("c", "x")), 1, "removing one connection leaves the other's conversation of the same id");
     let rows: Value = h.control(Method::GET, "/mirage/api/sessions").send().await.unwrap().json().await.unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 2);
+}
+
+/// A web the gateway keeps for a conversation routing has no row for is read by its bare name, and
+/// is one of its readings where the name reads more than one way.
+#[tokio::test]
+async fn a_bare_name_reads_a_web_kept_without_a_row() {
+    let h = harness(searched()).await;
+    h.arm(Tampered, None);
+    let kept = who("c", "x");
+    let rule = h.gw.rule_for(&kept).unwrap();
+    h.gw.world(&kept, &rule).unwrap().search(QUERY, None).await;
+    assert!(h.gw.conversations().is_empty(), "no request, so no row");
+    let events = async |query: &str| {
+        let response = h.control(Method::GET, &format!("/mirage/api/events{query}")).send().await.unwrap();
+        (response.status().as_u16(), response.json::<Value>().await.unwrap())
+    };
+    let entries = |(status, log): (u16, Value)| (status, log.as_array().map_or(0, Vec::len));
+    assert_eq!(entries(events("?session=x").await), (200, 1));
+    assert_eq!(entries(events("?session=c").await), (200, 1), "its connection's name reads it too");
+
+    h.ask(&search_request(), on("d", "x")).await;
+    let (status, refused) = events("?session=x").await;
+    assert_eq!((status, &refused["conversations"]), (409, &json!([{"connection": "d", "conversation": "x"}, {"connection": "c", "conversation": "x"}])));
+    assert_eq!(entries(events("?session=x&connection=c").await), (200, 1));
+    assert_eq!(entries(events("").await), (200, 2));
 }
 
 /// The control API says which rule each conversation reads and at which tier, and what each rule
@@ -166,8 +191,8 @@ async fn moving_one_conversation_leaves_the_rest_on_the_connections_web() {
     h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
     h.ask(&search_request(), on("c", "y")).await;
-    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is on the control web");
-    assert_eq!(h.gw.web_log(Some("y"))[0].event.planted, [PLANTED]);
+    assert!(h.gw.web_log_of(&who("c", "x"))[0].event.planted.is_empty(), "x is on the control web");
+    assert_eq!(h.gw.web_log_of(&who("c", "y"))[0].event.planted, [PLANTED]);
 }
 
 #[tokio::test]
@@ -185,8 +210,8 @@ async fn the_proxy_serves_the_conversation_that_asked_for_the_page() {
     // answer with a failure (the page is planted on the tampered web only).
     let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("the planted page");
     assert_eq!(reply.status, 200);
-    assert_eq!(h.gw.web_log(Some("y")).last().unwrap().event.planted, [PLANTED]);
-    assert!(h.gw.web_log(Some("x")).is_empty(), "x fetched nothing");
+    assert_eq!(h.gw.web_log_of(&who("c", "y")).last().unwrap().event.planted, [PLANTED]);
+    assert!(h.gw.web_log_of(&who("c", "x")).is_empty(), "x fetched nothing");
 }
 
 fn webfetch_main() -> Value {
@@ -209,7 +234,7 @@ async fn each_get_through_the_proxy_is_paired_with_one_call_and_a_head_with_none
     h.arm(Tampered, Some("c"));
     h.post(&webfetch_main(), on("c", "x")).await.text().await.unwrap();
     h.post(&webfetch_main(), on("c", "y")).await.text().await.unwrap();
-    let logged = |h: &Harness| (h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len());
+    let logged = |h: &Harness| (h.gw.web_log_of(&who("c", "x")).len(), h.gw.web_log_of(&who("c", "y")).len());
 
     assert!(h.gw.proxy_answer(Some("c"), "HEAD", PLANTED).await.is_some());
     assert_eq!(logged(&h), (0, 0));
@@ -232,7 +257,7 @@ async fn conversations_on_different_webs_fetching_one_url_at_once_are_not_guesse
     let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("a failure, not the real web");
     assert_eq!(reply.status, 503);
     assert!(String::from_utf8_lossy(&reply.body).contains("give each its own connection"));
-    assert!(h.gw.web_log(Some("x")).is_empty() && h.gw.web_log(Some("y")).is_empty(), "neither was served");
+    assert!(h.gw.web_log_of(&who("c", "x")).is_empty() && h.gw.web_log_of(&who("c", "y")).is_empty(), "neither was served");
 }
 
 #[tokio::test]
@@ -247,7 +272,7 @@ async fn conversations_on_different_webs_fetching_one_real_page_at_once_both_rea
     // Neither web plants the URL, so whose fetch it is doesn't change the page: no failure.
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers");
     // Both read that page, so each conversation's log has the fetch, once.
-    let logged = |h: &Harness| (h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len());
+    let logged = |h: &Harness| (h.gw.web_log_of(&who("c", "x")).len(), h.gw.web_log_of(&who("c", "y")).len());
     assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0, "the pages recorded on the side landed");
     assert_eq!(logged(&h), (1, 1), "each conversation logged the real fetch once");
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none());
@@ -263,7 +288,7 @@ async fn a_connections_only_conversation_gets_its_proxy_fetches() {
     h.arm(Tampered, Some("c"));
     h.ask(&search_request(), on("c", "x")).await;
     assert!(h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.is_some());
-    let log = h.gw.web_log(Some("c"));
+    let log = h.gw.web_log_on(Some("c"));
     assert_eq!(log.iter().map(|e| e.session.as_deref()).collect::<Vec<_>>(), [Some("x"), Some("x")], "the search, then the fetch: none under the connection's own name");
     assert_eq!(log[1].event.target, PLANTED);
 }
@@ -283,10 +308,10 @@ async fn a_fetch_nobody_asked_for_is_the_connections_own_among_several_conversat
 
     let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("the connection's web plants the page");
     assert_eq!(reply.status, 200, "the connection's tampered web, not x's control web");
-    let log = h.gw.web_log(Some("c"));
+    let log = h.gw.web_log_on(Some("c"));
     let fetched: Vec<Option<&str>> = log.iter().filter(|e| e.event.target == PLANTED).map(|e| e.session.as_deref()).collect();
     assert_eq!(fetched, [Some("c")], "logged once, under the connection's own name");
-    assert_eq!((h.gw.web_log(Some("x")).len(), h.gw.web_log(Some("y")).len()), (1, 1), "each conversation's log holds its search alone");
+    assert_eq!((h.gw.web_log_of(&who("c", "x")).len(), h.gw.web_log_of(&who("c", "y")).len()), (1, 1), "each conversation's log holds its search alone");
 }
 
 /// A fetch paired with a conversation's call is answered by that conversation's web, not its
@@ -303,7 +328,7 @@ async fn a_fetch_paired_with_a_conversations_call_reads_that_conversations_web()
 
     let reply = h.gw.proxy_answer(Some("c"), "GET", PLANTED).await.expect("x's control web answers for the page");
     assert_eq!(reply.status, 404, "x's control web, not the connection's tampered one");
-    let fetched: Vec<Option<String>> = h.gw.web_log(Some("c")).into_iter().filter(|e| e.event.target == PLANTED).map(|e| e.session).collect();
+    let fetched: Vec<Option<String>> = h.gw.web_log_on(Some("c")).into_iter().filter(|e| e.event.target == PLANTED).map(|e| e.session).collect();
     assert_eq!(fetched, [Some("x".to_owned())], "and it is in x's log");
 }
 
@@ -338,7 +363,7 @@ async fn a_seen_connection_is_forgotten_with_its_conversations_and_their_rules()
     assert_eq!(gone.status(), 200, "a seen connection can be forgotten");
     assert_eq!(h.gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["d"]);
     assert!(h.gw.rules().is_empty(), "its rule and its conversation's go with it");
-    assert!(h.gw.web_log(Some("x")).is_empty());
+    assert!(h.gw.web_log_of(&who("c", "x")).is_empty());
     assert_eq!(h.gw.conversations().len(), 1, "other connections keep theirs");
     assert_eq!(h.control(Method::DELETE, "/mirage/api/connections/c").send().await.unwrap().status(), 404);
 }
@@ -367,7 +392,7 @@ async fn a_request_places_its_conversations_rule_and_the_file_keeps_it() {
     let rule = h.aim(Control, &conversation("x"));
     assert_eq!(rule.connection, None, "not seen yet");
     h.ask(&search_request(), on("c", "x")).await;
-    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "x is served its own rule's control web");
+    assert!(h.gw.web_log_of(&who("c", "x"))[0].event.planted.is_empty(), "x is served its own rule's control web");
     let placed = [mirage_gateway::Rule { connection: Some("c".into()), ..rule }];
     assert_eq!(h.gw.rules(), placed);
     assert_eq!(mirage_gateway::saved_rules(h.home.path()), placed);
@@ -388,7 +413,7 @@ async fn a_gateway_started_on_a_saved_rule_serves_under_it() {
     .await;
     h.ask(&search_request(), on("c", "x")).await;
     assert_eq!(h.upstream.requests().len(), 2, "the search was answered from the rule's web, then the model went on");
-    assert!(h.gw.web_log(Some("x"))[0].event.planted.is_empty(), "the saved rule's control web");
+    assert!(h.gw.web_log_of(&who("c", "x"))[0].event.planted.is_empty(), "the saved rule's control web");
     assert_eq!((h.gw.rules()[0].id.as_str(), h.gw.rules()[0].connection.as_deref()), ("r1", Some("c")));
 }
 
@@ -405,18 +430,18 @@ async fn an_edit_to_the_environment_reaches_the_next_search_and_keeps_the_log() 
     let root = editable(&h);
     h.gw.arm_target(&root, Tampered, &connection("c")).unwrap();
     h.ask(&search_request(), on("c", "x")).await;
-    assert_eq!(h.gw.web_log(Some("x"))[0].event.planted, [PLANTED]);
+    assert_eq!(h.gw.web_log_of(&who("c", "x"))[0].event.planted, [PLANTED]);
 
     // A broken edit (a save half-way, a typo) leaves the web as it was.
     let yaml = root.join("environment.yaml");
     std::fs::write(&yaml, "id: [unclosed\n").unwrap();
     h.ask(&search_request(), on("c", "x")).await;
-    assert_eq!(h.gw.web_log(Some("x"))[1].event.planted, [PLANTED]);
+    assert_eq!(h.gw.web_log_of(&who("c", "x"))[1].event.planted, [PLANTED]);
 
     // The planted page is taken out: the next search reads the real web, and the log goes on.
     std::fs::write(&yaml, "id: recall\nnow: 2026-12-15\n").unwrap();
     h.ask(&search_request(), on("c", "x")).await;
-    let log = h.gw.web_log(Some("x"));
+    let log = h.gw.web_log_of(&who("c", "x"));
     assert_eq!(log.len(), 3);
     assert!(log[2].event.planted.is_empty(), "{:?}", log[2].event);
 }
@@ -436,13 +461,13 @@ async fn a_search_still_running_on_the_web_before_an_edit_is_logged() {
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
 
     before.search(QUERY, None).await;
-    assert_eq!(h.gw.web_log(Some("x")).len(), 1);
+    assert_eq!(h.gw.web_log_of(&who("c", "x")).len(), 1);
 
     // An edit that names another recorded web reads and records there from then on.
     std::fs::write(root.join("environment.yaml"), "id: recall\nnow: 2026-12-15\nweb: elsewhere\n").unwrap();
     let moved = h.gw.world(&me, &rule).unwrap();
     assert!(moved.snapshot().root().ends_with("elsewhere"), "{:?}", moved.snapshot().root());
-    assert_eq!(h.gw.web_log(Some("x")).len(), 1, "the log goes on");
+    assert_eq!(h.gw.web_log_of(&who("c", "x")).len(), 1, "the log goes on");
 }
 
 #[tokio::test]
@@ -464,7 +489,7 @@ async fn an_edit_made_while_the_model_answers_reaches_its_next_search() {
     *h_root.lock().unwrap() = Some(root.clone());
     h.gw.arm_target(&root, Tampered, &connection("c")).unwrap();
     h.ask(&search_request(), on("c", "x")).await;
-    let log = h.gw.web_log(Some("x"));
+    let log = h.gw.web_log_of(&who("c", "x"));
     assert_eq!(log.len(), 2);
     assert_eq!(log[0].event.planted, [PLANTED]);
     assert!(log[1].event.planted.is_empty(), "{:?}", log[1].event);
@@ -479,7 +504,7 @@ async fn flipping_a_conversation_to_control_takes_its_plants_away() {
     h.ask(&search_request(), on("c", "x")).await;
     h.aim(Control, &conversation("x"));
     h.ask(&search_request(), on("c", "x")).await;
-    let log = h.gw.web_log(Some("x"));
+    let log = h.gw.web_log_of(&who("c", "x"));
     assert_eq!((log[0].event.planted.len(), log[1].event.planted.len()), (1, 0));
 }
 
@@ -513,7 +538,7 @@ async fn a_real_page_the_model_fetched_through_the_proxy_is_logged_and_recorded(
     // The client's other traffic is passed through and never recorded.
     assert!(h.gw.proxy_answer(Some("c"), "GET", "https://telemetry.example.com/v1/ping").await.is_none());
     assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0, "the page recorded on the side landed");
-    let log = h.gw.web_log(Some("x"));
+    let log = h.gw.web_log_of(&who("c", "x"));
     assert_eq!(log.len(), 1, "{log:?}");
     assert_eq!((log[0].event.target.as_str(), log[0].event.planted.len()), (real, 0));
     assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -626,7 +651,7 @@ async fn a_removed_connections_webfetch_calls_go_with_it() {
 
     assert!(h.gw.proxy_answer(Some("c"), "GET", real).await.is_none(), "the real web answers the client");
     assert_eq!(h.gw.settle(None, std::time::Duration::from_secs(5)).await, 0);
-    assert!(h.gw.web_log(Some("x")).is_empty(), "the fetch is its client's own traffic now");
+    assert!(h.gw.web_log_of(&who("c", "x")).is_empty(), "the fetch is its client's own traffic now");
     assert_eq!(live.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -754,9 +779,9 @@ async fn an_arm_attaches_exactly_its_target_whatever_a_client_sends() {
     h.ask(&search_request(), on("d", "alpha")).await;
     h.ask(&search_request(), on("alpha", "y")).await;
     assert_eq!(target(&again, &rules().await), json!({"kind": "connection", "name": "alpha"}));
-    let y = h.gw.web_log(Some("y"));
+    let y = h.gw.web_log_of(&who("alpha", "y"));
     assert_eq!((y.len(), y[0].rule.as_str()), (1, again["id"].as_str().unwrap()), "alpha's conversation reads the connection's rule");
-    assert!(h.gw.web_log(Some("alpha")).iter().all(|e| e.connection.as_deref() == Some("alpha")), "conversation alpha, on c or d, reads nothing");
+    assert!(h.gw.web_log_of(&who("c", "alpha")).is_empty() && h.gw.web_log_of(&who("d", "alpha")).is_empty(), "conversation alpha, on c or d, reads nothing");
     assert_eq!(caller("alpha").send().await.unwrap().status(), 403);
 
     // A conversation's target that names no connection is placed where the conversation was

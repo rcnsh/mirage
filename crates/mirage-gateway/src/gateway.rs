@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use futures::future::BoxFuture;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use mirage_core::tools::anthropic;
 use mirage_core::tools::openai::{Answer, Browser, TextResult, WEB_RUN, web_run_shown};
 use mirage_core::world::{Allow, WebEvent};
@@ -41,9 +41,9 @@ pub use lifecycle::GatewayHandle;
 pub(crate) use persist::PendingSave;
 pub use persist::{GatewayProblem, saved_rules};
 use persist::{Written, load_saved};
-use routing::Routing;
 pub(crate) use routing::codex_side_call;
 pub use routing::{Api, Connection, ConnectionRow, Conversation, ConversationRow, Route, RoutingView, Rule, RuleRow, SESSION_HEADER, Target, TargetKind, Tier, UnseenConversation, Who, who};
+use routing::{LogReading, Routing};
 use transcript::{first_prompt, side_call, turn};
 
 pub const TOKEN_HEADER: &str = "x-mirage-token";
@@ -772,10 +772,9 @@ impl Gateway {
         Ok(Lease { gateway: self.clone(), rule })
     }
 
-    /// `session` is the id a conversation is listed under, for every conversation listed under it,
-    /// or a connection for all of its conversations.
-    pub fn web_log(&self, session: Option<&str>) -> Vec<WebLogEntry> {
-        self.logged(|who| session.is_none() || who.id() == session || who.connection.as_deref() == session)
+    /// Every conversation's web log.
+    pub fn web_log(&self) -> Vec<WebLogEntry> {
+        self.logged(|_| true)
     }
 
     /// One conversation's web log.
@@ -788,26 +787,18 @@ impl Gateway {
         self.logged(|logged| logged.named() && logged.connection.as_deref() == connection)
     }
 
-    /// The web log a bare name reads: the one conversation of that id, or every conversation on
-    /// the connection of that name. A name that reads more than one way reads none: the error
-    /// holds each reading, a connection's as its own client.
+    /// The web log a bare name reads ([`Routing::log_reading`]); the error holds each reading of
+    /// a name that reads more than one way.
     pub fn web_log_as(&self, name: &str) -> Result<Vec<WebLogEntry>, Vec<Who>> {
-        let readings: Vec<Who> = {
+        let reading = {
             let s = self.state();
-            let seen = s.routing.seen_as().chain(s.worlds.keys().map(|(who, _)| who));
-            let read = seen.filter_map(|who| match (who.connection.as_deref(), who.conversation.as_deref()) {
-                (_, Some(id)) if id == name => Some(who.clone()),
-                (Some(on), _) if on == name => Some(Who::connection(Some(name))),
-                _ => None,
-            });
-            read.collect::<IndexSet<Who>>().into_iter().collect()
+            s.routing.log_reading(name, s.worlds.keys().map(|(who, _)| who))?
         };
-        match readings.as_slice() {
-            [] => Ok(Vec::new()),
-            [Who { conversation: None, .. }] => Ok(self.web_log_on(Some(name))),
-            [who] => Ok(self.web_log_of(who)),
-            _ => Err(readings),
-        }
+        Ok(match reading {
+            None => Vec::new(),
+            Some(LogReading::Connection(on)) => self.web_log_on(Some(&on)),
+            Some(LogReading::Conversation(who)) => self.web_log_of(&who),
+        })
     }
 
     fn logged(&self, wanted: impl Fn(&Who) -> bool) -> Vec<WebLogEntry> {

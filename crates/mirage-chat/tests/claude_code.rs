@@ -193,7 +193,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     assert!(Path::new(&call.env["NODE_EXTRA_CA_CERTS"]).exists());
     assert!(Path::new(&call.env["SSL_CERT_FILE"]).exists());
     assert!(s.handle.rules().is_empty()); // armed for the run only
-    assert!(s.handle.web_log(Some(&session)).is_empty()); // and its web forgotten
+    assert!(s.handle.web_log_on(Some(&session)).is_empty()); // and its web forgotten
     assert_eq!(serde_json::Value::Object(node.meta), json!({"claude_session": "S-NEW", "mirage_session": session}));
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
@@ -422,7 +422,7 @@ async fn the_rule_goes_even_when_claude_cant_start() {
     svc.wait(&chat.id).await.unwrap();
     assert_eq!(svc.chat(&chat.id).unwrap().nodes[&reply.id].status, Status::Error);
     assert!(s.handle.rules().is_empty());
-    assert!(s.handle.web_log(None).is_empty());
+    assert!(s.handle.web_log().is_empty());
 }
 
 #[tokio::test]

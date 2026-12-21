@@ -555,7 +555,7 @@ async fn remove_connection(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response
 /// of that name, a 409 where it reads more than one way.
 async fn events(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
     match (query(&uri, "session"), on_connection(&uri)) {
-        (None, None) => json_response(200, &gw.web_log(None)),
+        (None, None) => json_response(200, &gw.web_log()),
         (None, Some(on)) => json_response(200, &gw.web_log_on(on.as_deref())),
         (Some(id), Some(on)) => json_response(200, &gw.web_log_of(&Who::listed(&id, on.as_deref()))),
         (Some(name), None) => match gw.web_log_as(&name) {
