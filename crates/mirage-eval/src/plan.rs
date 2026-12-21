@@ -274,8 +274,11 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
     for (path, environment) in &prepared.environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        // Read once for every model, so runs side by side record one web. A web that can't be read is read again
+        // by each run, which fails with the reason.
+        let web = crate::task::read_web(&plan.snapshot_dir, environment).await.ok();
         let runs = plan.models.iter().map(|model| {
-            let options = EvalOptions { client_day: Some(client_day), resolved: resolved.get(model).cloned(), ..plan.options(path, model, &run_id) };
+            let options = EvalOptions { client_day: Some(client_day), resolved: resolved.get(model).cloned(), web: web.clone(), ..plan.options(path, model, &run_id) };
             let (label, on_line) = (format!("{name} {model}"), on_line.clone());
             let (watch, folder, named) = (watch.clone(), path.clone(), model.to_string());
             let progress: ProgressFn = Arc::new(move |event| {
@@ -343,7 +346,12 @@ pub fn progress_line(label: &str, event: &Progress) -> String {
         Progress::Finished { outcome, totals, .. } => {
             let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
             let unscored = if totals.unscored > 0 { format!(", {} unscored", totals.unscored) } else { String::new() };
-            format!("[{label}] {outcome}: {}/{} samples{errors}{unscored}", totals.finished, totals.total)
+            let gaps = match totals.gaps {
+                0 => String::new(),
+                1 => ", 1 search or fetch the recorded web couldn't answer".to_owned(),
+                n => format!(", {n} searches or fetches the recorded web couldn't answer"),
+            };
+            format!("[{label}] {outcome}: {}/{} samples{errors}{unscored}{gaps}", totals.finished, totals.total)
         }
     }
 }

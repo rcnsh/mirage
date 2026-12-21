@@ -46,7 +46,8 @@ pub fn workspace() -> Workspace {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path().join("snapshots/recall"));
     let hits = (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect();
-    snap.put_search(&SearchRecord::new(QUERY, hits)).unwrap();
+    // Dated, so every workspace's recorded web is one web, as two copies of a recording are.
+    snap.put_search(&SearchRecord { recorded_at: "2026-12-01T00:00:00+00:00".into(), ..SearchRecord::new(QUERY, hits) }).unwrap();
     Workspace { dir, environment: recall() }
 }
 

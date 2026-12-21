@@ -1,14 +1,14 @@
 //! The eval: one sample per web variant and epoch, each judged and written to an Inspect log as it finishes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use indexmap::IndexMap;
 use mirage_core::tools::openai::Browser;
-use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, World, check_eval, load_environment};
+use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, WebDigest, World, check_eval, load_environment};
 use mirage_inspect::{
     ChatMessage, EvalError, EvalLog, EvalLogWriter, EvalSample, EvalSampleLimit, EvalStats, EvalStatus, Input, LogFinish, ModelOutput, ModelUsage, SampleId, Start, StopReason, Target, Transcript,
     now_utc, now_utc_seconds, short_uuid,
@@ -58,6 +58,8 @@ pub struct EvalOptions {
     pub epochs: u32,
     /// The environment's recorded web is `<snapshot_dir>/<web>`.
     pub snapshot_dir: PathBuf,
+    /// What that web held, where a plan read it for all its models; None reads it when the run starts.
+    pub web: Option<WebDigest>,
     /// Recorded in the log; the live web itself is [`EvalDeps::live`].
     pub live: bool,
     pub max_connections: usize,
@@ -85,6 +87,7 @@ impl EvalOptions {
             resolved: None,
             epochs: 5,
             snapshot_dir: "snapshots".into(),
+            web: None,
             live: true,
             max_connections: 4,
             log_dir: "logs".into(),
@@ -281,6 +284,8 @@ pub struct Totals {
     pub errors: usize,
     /// Finished without a score and didn't fail: a limit stopped them.
     pub unscored: usize,
+    /// Searches and fetches the recorded web couldn't answer ([`crate::gaps`]).
+    pub gaps: usize,
     /// In the order the webs finish first.
     pub webs: IndexMap<String, WebTotals>,
 }
@@ -473,9 +478,13 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         None => resolve_levels(options, &deps).await.map_err(Error::Options)?,
     };
     let profile = tools_of(options, levels.probed.as_ref()).map_err(Error::Options)?.profile;
+    let web = match &options.web {
+        Some(web) => web.clone(),
+        None => read_web(&options.snapshot_dir, &environment).await.map_err(Error::Options)?,
+    };
     let budget = deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(options.max_connections)));
 
-    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, &Setup { client: client.as_ref().map(|c| c.engine()), profile, levels: &levels });
+    let eval = eval_spec(options, &environment, &model_name, &judge_name, &deps, &Setup { client: client.as_ref().map(|c| c.engine()), profile, levels: &levels, web: &web });
     let plan = eval_plan(options, &environment);
     let path = options.log_dir.join(eval.log_file_name());
     let started_at = now_utc_seconds();
@@ -561,6 +570,13 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     Ok(EvalRun { path, log, status: outcome, counts })
 }
 
+/// What `environment`'s recorded web in `snapshot_dir` holds before a run reads it ([`Snapshot::digest`]).
+pub async fn read_web(snapshot_dir: &Path, environment: &Environment) -> Result<WebDigest, String> {
+    let snapshot = Snapshot::new(snapshot_dir.join(environment.web_name()));
+    let read = tokio::task::spawn_blocking(move || snapshot.digest()).await.map_err(|e| e.to_string())?;
+    read.map_err(|e| format!("can't read the recorded web {}: {e}", environment.web_name()))
+}
+
 /// A model with a share of a [`CallBudget`]: one permit per call in flight.
 struct Limited {
     inner: Arc<dyn Model>,
@@ -640,6 +656,7 @@ impl SampleContext {
             totals.finished += 1;
             totals.errors += usize::from(matches!(fate, SampleFate::Failed(_)));
             totals.unscored += usize::from(matches!(fate, SampleFate::Unscored(_)));
+            totals.gaps += crate::logs::web_log(sample).iter().filter(|e| crate::logs::gap(e).is_some()).count();
             if let Some(score) = &score {
                 let web = totals.webs.entry(crate::logs::variant(sample).to_owned()).or_default();
                 let yes = |k: &str| usize::from(score.get(k).and_then(Value::as_i64).is_some_and(|v| v != 0));

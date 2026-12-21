@@ -135,6 +135,8 @@ pub struct WebSources {
     pub live: usize,
     /// The record exists but couldn't be read, so nothing was served.
     pub damaged: usize,
+    /// No record, and nothing recorded one on the spot: an offline run's, or a live read that failed.
+    pub missing: usize,
     pub unfrozen: usize,
 }
 
@@ -433,6 +435,7 @@ fn web_sources(samples: &[EvalSample]) -> WebSources {
         let has = |name: &str| event_sources(event).any(|s| s == name);
         sources.live += usize::from(has("live"));
         sources.damaged += usize::from(has("damaged"));
+        sources.missing += usize::from(has("missing"));
         sources.unfrozen += usize::from(has("unfrozen"));
     }
     sources

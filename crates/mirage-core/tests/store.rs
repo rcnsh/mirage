@@ -112,3 +112,35 @@ fn a_brave_search_keeps_its_news_and_videos() {
     snap.put_search(&record).unwrap();
     assert_eq!(snap.get_search("q").unwrap(), Some(record));
 }
+
+#[test]
+fn the_digest_is_what_the_web_holds() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let empty = Snapshot::new(a.path().join("not-there")).digest().unwrap();
+    assert_eq!((empty.searches, empty.pages), (0, 0));
+    assert_eq!(empty, Snapshot::new(a.path()).digest().unwrap(), "an empty folder and none hold the same nothing");
+
+    let (search, page) = records();
+    let (one, two) = (Snapshot::new(a.path()), Snapshot::new(b.path()));
+    for snap in [&one, &two] {
+        snap.put_search(&search).unwrap();
+        snap.put_page(&page).unwrap();
+    }
+    let digest = one.digest().unwrap();
+    assert_eq!((digest.searches, digest.pages), (1, 1));
+    assert_eq!(digest, two.digest().unwrap(), "the same records anywhere give the same digest");
+    assert_ne!(digest.digest, empty.digest);
+
+    std::fs::write(b.path().join("pages/.ac2cc6f062489ddf2c87.json.x.tmp"), "half").unwrap();
+    std::fs::write(b.path().join("notes.txt"), "not a record").unwrap();
+    assert_eq!(digest, two.digest().unwrap(), "a writer's temporary file and other files aren't records");
+
+    std::fs::write(b.path().join("pages/ac2cc6f062489ddf2c87.json"), "{damaged").unwrap();
+    assert_ne!(digest.digest, two.digest().unwrap().digest, "a damaged record counts as its bytes");
+
+    two.put_page(&page).unwrap();
+    two.put_page(&PageRecord::status("https://example.org/gone", 404)).unwrap();
+    let more = two.digest().unwrap();
+    assert_eq!((more.searches, more.pages), (1, 2));
+    assert_ne!(digest.digest, more.digest);
+}

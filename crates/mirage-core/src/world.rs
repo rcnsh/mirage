@@ -123,6 +123,8 @@ pub enum EventSource {
     Missing,
     Damaged,
     Unfrozen,
+    /// A URL that doesn't parse: no recording could hold it.
+    Invalid,
 }
 
 impl EventSource {
@@ -135,6 +137,7 @@ impl EventSource {
             EventSource::Missing => "missing",
             EventSource::Damaged => "damaged",
             EventSource::Unfrozen => "unfrozen",
+            EventSource::Invalid => "invalid",
         }
     }
 }
@@ -624,7 +627,10 @@ impl<'w> Resolution<'w> {
     /// reading others ([`Met::read`] makes the entry).
     pub async fn meet(mut self, allow: Option<Allow<'_>>) -> Met<'w> {
         if self.real.is_none() && matches!(self.answer, Answer::Real(_)) {
-            let (record, source) = self.world.real(&self.url).await;
+            let (record, mut source) = self.world.real(&self.url).await;
+            if source == EventSource::Missing && crate::urls::urlsplit(&self.url, "").ok().and_then(|parts| parts.hostname()).is_none_or(|host| host.is_empty()) {
+                source = EventSource::Invalid;
+            }
             self.answer = Answer::Real(record);
             self.real = Some(RealPage { url: self.url.clone(), source });
         }
@@ -1173,7 +1179,7 @@ impl World {
         let (page, key) = match self.planted_page(url).and_then(|p| Ok((p.cloned(), normalize_url(url)?))) {
             Ok(found) => found,
             // A fetch error, not a crashed sample.
-            Err(_) => return resolved(None, Answer::Real(None), Some(RealPage { url: url.to_owned(), source: EventSource::Missing }), Sent::default()),
+            Err(_) => return resolved(None, Answer::Real(None), Some(RealPage { url: url.to_owned(), source: EventSource::Invalid }), Sent::default()),
         };
         let Some(page) = page else {
             let answer = if self.planted_elsewhere(url, &key) { Answer::Failure(404) } else { Answer::Real(None) };

@@ -2277,7 +2277,7 @@ fn the_runs_list_never_shows_a_provisional_or_cancelled_run_as_a_plain_delta() {
     }
 }
 
-/// A run that read pages a replay won't is flagged "web gaps" whatever its Δ says: on a partial
+/// A run that read pages a replay won't, or its recorded web lacked, is flagged "web gaps" whatever its Δ says: on a partial
 /// run (whose Scored column marks it short already), beside a word in place of a difference
 /// (cancelled, one web only), and on its detail.
 #[test]
@@ -2310,6 +2310,11 @@ fn a_run_with_web_gaps_is_flagged_whatever_its_comparison() {
     let summary = summary.expect("the one-web scene opens a run");
     assert_eq!(mirage_app::screens::runs::delta_view(&summary).caveat, Some("web gaps"), "the row's flag");
     assert!(texts_in(&rt, "run-delta").join(" ").contains("web gaps"), "{:?}", texts_in(&rt, "run-delta"));
+
+    let missing = mirage_app::model::RunSummary { web: mirage_app::model::WebSources { missing: 2, ..Default::default() }, ..summary };
+    assert_eq!(mirage_app::screens::runs::delta_view(&missing).caveat, Some("web gaps"), "a read the recorded web lacked");
+    let notes = mirage_app::screens::runs::notes(&missing);
+    assert!(notes.iter().any(|(_, note)| note == "2 searches or fetches found nothing recorded, so nothing was served: record the web again to fill it."), "{notes:?}");
 }
 
 #[test]
