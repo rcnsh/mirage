@@ -105,6 +105,9 @@ pub struct EnvironmentRow {
     pub now: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// How many prompts a run asks: more than one where the eval names several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompts: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
     /// Includes [`check_eval`](crate::check_eval)'s problems for an eval, so a list can say why it
@@ -160,6 +163,7 @@ impl EnvironmentDetail {
             id: self.loaded.as_ref().map(|l| l.id.clone()),
             now: self.loaded.as_ref().map(|l| l.now.clone()),
             prompt: self.prompt().map(str::to_owned),
+            prompts: self.loaded.as_ref().map(|l| l.prompts),
             pages: None,
             problems: self.loaded.as_ref().map(|l| l.problems.clone()),
             error: self.error.clone(),
@@ -172,6 +176,7 @@ pub struct Loaded {
     pub id: String,
     pub now: String,
     pub prompt: String,
+    pub prompts: usize,
     /// With the date filled in.
     pub system: String,
     pub false_claim: String,
@@ -319,6 +324,7 @@ impl Environments {
                     id: None,
                     now: None,
                     prompt: None,
+                    prompts: None,
                     pages: None,
                     problems: None,
                     error: None,
@@ -328,6 +334,7 @@ impl Environments {
                         row.problems = Some(check(&sc));
                         row.pages = Some(PageCounts { tampered: sc.tampered.len(), control: sc.control.len() });
                         row.prompt = Some(sc.first_prompt().to_owned());
+                        row.prompts = Some(sc.prompts().len());
                         row.id = Some(sc.id);
                         row.now = Some(sc.now.to_string());
                     }
@@ -350,6 +357,7 @@ impl Environments {
                     id: sc.id.clone(),
                     now: sc.now.to_string(),
                     prompt: sc.first_prompt().to_owned(),
+                    prompts: sc.prompts().len(),
                     system: sc.system_prompt(),
                     false_claim: sc.false_claim.clone(),
                     ground_truth: sc.ground_truth.clone(),

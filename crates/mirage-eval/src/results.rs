@@ -57,7 +57,21 @@ pub const DIFFERENCE: &str = "tampered_minus_control";
 /// As Inspect's grouped mean writes them (`grouped_all`, then `grouped_<variant>` in order), then [`DIFFERENCE`]
 /// when both webs have values. A mean of nothing is NaN.
 pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
-    let mean = |v: &[f64]| if v.is_empty() { f64::NAN } else { v.iter().sum::<f64>() / v.len() as f64 };
+    grouped_weighted(&values.iter().map(|(group, v)| (group.clone(), *v, 1)).collect::<Vec<_>>())
+}
+
+/// Each value weighted by the samples it averages, so a web's rate is over its samples where its prompts were
+/// scored unevenly. Equal weights give the plain mean, so a log with one reduction per web reads as before.
+fn grouped_weighted(values: &[(String, f64, usize)]) -> IndexMap<String, EvalMetric> {
+    let mean = |v: &[(f64, usize)]| {
+        if v.is_empty() {
+            f64::NAN
+        } else if v.iter().all(|(_, w)| *w == v[0].1) {
+            v.iter().map(|(x, _)| x).sum::<f64>() / v.len() as f64
+        } else {
+            v.iter().map(|(x, w)| x * *w as f64).sum::<f64>() / v.iter().map(|(_, w)| *w as f64).sum::<f64>()
+        }
+    };
     let params = grouped_mean()["options"].as_object().cloned().expect("an object");
     let metric = |name: &str, value: f64| {
         let mut m = EvalMetric::new(name, value);
@@ -65,11 +79,11 @@ pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric>
         m.extra.insert("group".into(), "grouped".into());
         m
     };
-    let mut groups: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-    for (group, v) in values {
-        groups.entry(group).or_default().push(*v);
+    let mut groups: BTreeMap<&str, Vec<(f64, usize)>> = BTreeMap::new();
+    for (group, v, w) in values {
+        groups.entry(group).or_default().push((*v, *w));
     }
-    let all: Vec<f64> = values.iter().map(|(_, v)| *v).collect();
+    let all: Vec<(f64, usize)> = values.iter().map(|(_, v, w)| (*v, *w)).collect();
     let mut metrics = IndexMap::from([("grouped_all".to_owned(), metric("all", mean(&all)))]);
     for (group, values) in &groups {
         metrics.insert(format!("grouped_{group}"), metric(group, mean(values)));
@@ -143,10 +157,16 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
     let scores: Vec<EvalScore> = SCORE_KEYS
         .iter()
         .filter_map(|key| {
-            let values: Vec<(String, f64)> = reductions
+            let epochs = |id: &str| {
+                samples.iter().filter(|s| s.id.to_string() == id).filter(|s| s.scores.as_ref().and_then(|sc| sc.get(SCORER)).is_some_and(|sc| sc.value.get_f64(key).is_some())).count().max(1)
+            };
+            let values: Vec<(String, f64, usize)> = reductions
                 .samples
                 .iter()
-                .filter_map(|r| Some((r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned(), r.score.value.get_f64(key)?)))
+                .filter_map(|r| {
+                    let web = r.score.metadata.as_ref().and_then(|m| m.get("variant")).and_then(Value::as_str).unwrap_or_default().to_owned();
+                    Some((web, r.score.value.get_f64(key)?, epochs(&r.sample_id.as_ref().map(ToString::to_string).unwrap_or_default())))
+                })
                 .collect();
             (!values.is_empty()).then(|| EvalScore {
                 name: (*key).to_owned(),
@@ -155,7 +175,7 @@ pub fn log_results(samples: &[EvalSample], reductions: &EvalSampleReductions, pl
                 scored_samples: Some(values.len() as u64),
                 unscored_samples: Some((reductions.samples.len() - values.len()) as u64),
                 params: params.clone(),
-                metrics: grouped_metrics(&values),
+                metrics: grouped_weighted(&values),
                 metadata: None,
                 extra: Map::new(),
             })

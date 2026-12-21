@@ -842,7 +842,7 @@ async fn a_chat_on_named_prompts_starts_from_the_first() {
     std::fs::write(named.join("environment.yaml"), "id: named\nnow: 2026-12-15\nprompts:\n  b: second written first\n  a: then this\nfalse_claim: f\nground_truth: g\n").unwrap();
     let (_, engines) = echo();
     let svc = service(dir.path(), engines);
-    let chat = svc.create(NewChat::new(&named, "haiku-5-5").engine("echo")).unwrap();
+    let chat = svc.create(NewChat::new(&named, "haiku-5-5").engine("echo")).await.unwrap();
     assert_eq!(svc.view(&chat.id).unwrap().prompt.as_deref(), Some("second written first"));
 }
 
