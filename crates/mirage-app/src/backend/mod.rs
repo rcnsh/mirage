@@ -48,7 +48,6 @@ pub use chats::{CHAT_CHANGED, SignInAnswer};
 use command::mirage_program;
 pub use connections::{ClientSetup, CodexSetup};
 pub use engines::{NoList, ProviderModels};
-pub use judging::Judged;
 pub use mirage_chat::{Client, SignIn};
 pub use outside::{ApiClient, Listen, LoginItem, MemoryLoginItem, ModelCalls, Outside};
 
@@ -2533,6 +2532,35 @@ mod tests {
         b.chat_export(&chat).unwrap();
         assert!(messages.calls.load(Ordering::SeqCst) > 0, "the first API the endpoint still serves, not a failure");
         assert_eq!(responses.calls.load(Ordering::SeqCst), before);
+        b.shutdown();
+    }
+
+    /// The Run sheet's API for an endpoint judge is asked for, so one the endpoint doesn't serve refuses the run
+    /// before any call, where a saved one would fall back to the endpoint's first.
+    #[test]
+    fn a_run_refuses_a_judge_api_its_endpoint_doesnt_serve() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let gateway = Answering::new("https://ai-gateway.vercel.sh");
+        let endpoints: super::outside::EndpointModels = Arc::new({
+            let gateway = gateway.clone();
+            move |endpoint: &mirage_core::keys::Endpoint, _: Option<&mirage_core::keys::Saved>, api: Option<mirage_model::Api>| match api {
+                Some(api) if !endpoint.apis.iter().any(|a| a.as_str() == api.as_str()) => Err(format!("{} doesn't serve {}", endpoint.host, api.as_str())),
+                _ => Ok(ModelCalls::to(gateway.clone())),
+            }
+        });
+        let b = with_recall(home.path(), repo.path(), &recall, Outside { endpoints, ..offline() });
+        let host = b.save_endpoint("https://ai-gateway.vercel.sh", Some("Vercel"), &[mirage_core::keys::Api::Messages]).unwrap();
+        b.save_endpoint_key(&host, "pass", "vck-pass").unwrap();
+        let model = format!("{host}/zai/glm-5.3");
+        let mut request = recall_request(&model, api_judge(&model));
+        if let JobRequest::Run { offline, judge_api, .. } = &mut request {
+            *offline = true;
+            *judge_api = Some(mirage_model::Api::Responses);
+        }
+        let Err(error) = b.start_job(request) else { panic!("refused before any call") };
+        assert_eq!(error, format!("the judge {host} doesn't serve responses"));
+        assert_eq!(gateway.calls.load(Ordering::SeqCst), 0);
         b.shutdown();
     }
 

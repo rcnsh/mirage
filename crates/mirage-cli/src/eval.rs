@@ -150,8 +150,7 @@ pub async fn run(args: RunArgs) -> CliResult {
     }
     let clients = crate::models::clients(&keys);
     let here = Here::new(&clients);
-    let choice = crate::models::judge_choice(judge_named.as_ref()).map_err(|e| CliError::invalid_value("--judge", e))?;
-    let judge_api = judge_named.as_ref().and_then(|j| j.api);
+    let (choice, judge_api) = crate::models::judge_choice(judge_named.as_ref()).map_err(|e| CliError::invalid_value("--judge", e))?;
     let ready = start::ready(plan, &choice, judge_api, web.as_ref().map(|web| web.search), &here).await.map_err(|refusal| fail(here.refusal(&refusal, judge_named.is_some())))?;
     ready.notes().into_iter().for_each(|line| eprintln!("{line}"));
     let mut gateway = None;

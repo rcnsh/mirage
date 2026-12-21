@@ -5,24 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mirage_chat::choice::Machine;
-use mirage_chat::judge::choose;
+use mirage_chat::judge::{Chosen, JudgeApi};
 use mirage_chat::{Client, SignIn};
 use mirage_eval::credentials::Calls;
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
-use mirage_model::names::endpoint;
+use mirage_eval::judges::JudgeChoice;
 use mirage_model::{Api, Model, ModelList};
 
 use super::Backend;
-
-/// `note`: a line to show when a client judges with another model than the one named.
-#[derive(Clone)]
-pub struct Judged {
-    pub judging: Judging,
-    /// The API spoken to the judge's endpoint, where it was named one.
-    pub api: Option<Api>,
-    pub model: Arc<dyn Model>,
-    pub note: Option<String>,
-}
 
 #[async_trait]
 impl Machine for Backend {
@@ -46,27 +35,12 @@ impl Machine for Backend {
 }
 
 impl Backend {
-    /// The saved API for an endpoint judge, while its endpoint still serves it; else `None`, its first.
-    pub(super) fn saved_judge_api(&self, choice: &JudgeChoice, api: Option<Api>) -> Option<Api> {
-        let api = api.filter(|_| choice.with.engine() == Some(JudgeEngine::Api))?;
-        endpoint(&choice.api)?;
-        self.0.model.speaks(&choice.api, Some(api)).is_ok().then_some(api)
-    }
-
-    /// `api` is spoken to the judge's endpoint, where it is one and serves it ([`Backend::saved_judge_api`]).
-    pub(super) async fn judge(&self, choice: &JudgeChoice, api: Option<Api>) -> Result<Judged, String> {
-        let (judging, note) = choose(choice, self).await?;
-        Ok(self.judged(judging, api, note))
-    }
-
-    /// What judges for `judging`: its client on its sign-in, or the API spoken in `api`.
-    pub(super) fn judged(&self, judging: Judging, api: Option<Api>, note: Option<String>) -> Judged {
-        let api = api.filter(|_| judging.engine == JudgeEngine::Api && endpoint(&judging.model).is_some());
-        let model = match Client::of(judging.engine) {
-            Some(client) => self.client_judge(client),
-            None => self.0.model.model(api),
-        };
-        Judged { judging, api, model, note }
+    /// The judge `choice` comes to, spoken to in `api` where it is an endpoint's model on the API, and what judges
+    /// for it.
+    pub(super) async fn judge(&self, choice: &JudgeChoice, api: Option<JudgeApi>) -> Result<(Chosen, Arc<dyn Model>), String> {
+        let chosen = Chosen::of(choice, api, self).await?;
+        let model = chosen.model(&*self.0.model, |client| self.client_judge(client));
+        Ok((chosen, model))
     }
 
     /// `client` judging on its sign-in.

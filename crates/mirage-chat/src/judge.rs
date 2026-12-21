@@ -24,9 +24,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mirage_eval::judges::{JudgeChoice, Judging, Offered, offered};
-use mirage_model::names::resolve;
-use mirage_model::{Error, Levels, Model, ModelList, ModelProvenance, Request, Response, Role};
+use mirage_eval::Routed;
+use mirage_eval::credentials::Calls;
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging, Offered, offered};
+use mirage_model::names::{endpoint, resolve};
+use mirage_model::{Api, Error, Levels, Model, ModelList, ModelProvenance, Request, Response, Role};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -147,6 +149,56 @@ pub(crate) fn count(value: &Value) -> u64 {
 pub(crate) fn reply(model: &str, text: &str, usage: Value) -> Result<Response, Unread> {
     let reply = json!({"model": model, "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": usage});
     serde_json::from_value(reply).map_err(|e| Unread::Said(Error::Json(e)))
+}
+
+/// The API named for an endpoint's judge, and who named it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JudgeApi {
+    /// For this run or export (`--judge HOST/MODEL@responses`, the Run sheet): an endpoint that doesn't serve it
+    /// refuses the judge.
+    Requested(Api),
+    /// Kept in Settings, where the keys file may have changed since: spoken while the endpoint serves it, else
+    /// the endpoint's first.
+    Saved(Api),
+}
+
+/// The judge a run or an export settled on, as `mirage run`, `mirage chat export` and the app all settle it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub judging: Judging,
+    /// The API spoken to the judge's endpoint; None for its first, and for any judge that isn't an endpoint's
+    /// model on the API.
+    pub api: Option<Api>,
+    /// Said when a client judges with another model than the one named.
+    pub note: Option<String>,
+}
+
+impl Chosen {
+    /// The judge `choice` comes to on `machine` ([`choose`]), spoken to in `api` where it is an endpoint's model
+    /// on the API.
+    pub async fn of(choice: &JudgeChoice, api: Option<JudgeApi>, machine: &dyn Machine) -> Result<Chosen, String> {
+        let (judging, note) = choose(choice, machine).await?;
+        let api = api.filter(|_| judging.engine == JudgeEngine::Api && endpoint(&judging.model).is_some());
+        let api = match api {
+            None => None,
+            Some(JudgeApi::Requested(api)) => Some(machine.speaks(&judging.model, api).map(|()| api).map_err(|why| format!("the judge {why}"))?),
+            Some(JudgeApi::Saved(api)) => machine.speaks(&judging.model, api).is_ok().then_some(api),
+        };
+        Ok(Chosen { judging, api, note })
+    }
+
+    /// What judges: its client on its sign-in, made by `client_judge`, or `calls` in the judge's API.
+    pub fn model(&self, calls: &dyn Calls, client_judge: impl FnOnce(Client) -> Arc<dyn Model>) -> Arc<dyn Model> {
+        match Client::of(self.judging.engine) {
+            Some(client) => client_judge(client),
+            None => calls.model(self.api),
+        }
+    }
+
+    /// Named with its route, as a log and a Copy command name it.
+    pub fn routed(&self) -> Routed {
+        Routed { model: self.judging.model.clone(), engine: self.judging.engine, api: self.api }
+    }
 }
 
 /// The judge `choice` comes to on `machine`, and a line to show when a client judges with another model than
