@@ -1258,12 +1258,11 @@ fn a_running_run_is_a_row_whose_page_follows_it() {
     assert_eq!(rt.state.runs.page.as_ref().and_then(|r| r.job.clone()), Some(("7d3e01aa".to_owned(), 0)));
     assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some("2026-12-19T02-31-08_mirage.eval"), "its log, once the run made it");
     assert_eq!(rt.state.runs.output.job.as_deref(), Some("7d3e01aa"), "its output is followed");
-    for key in ["run-live-cards", "run-output", "run-cancel", "run-copy-command"] {
+    for key in ["run-summary", "run-progress", "run-output", "run-cancel", "run-copy-command"] {
         assert!(rt.find(key).is_some(), "{key}");
     }
     assert!(rt.find("runs-inspect").is_none(), "Inspect View waits for the log to close");
-    let scored = texts_in(&rt, "run-live-scored");
-    assert!(scored.starts_with(&["Scored".into(), "T".into(), "C".into(), "3/4".into(), "/".into(), "2/4".into()]), "{scored:?}");
+    assert_eq!(texts_in(&rt, "run-scored"), ["tampered", "3/4 scored", "control", "2/4 scored"]);
     rt.click("run-crumbs-0");
     rt.frame(DT);
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "Runs › goes back to the list");
@@ -1332,7 +1331,9 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
     }
     let h = headers(&narrow);
     assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied") && h.iter().any(|x| x == "Scored"));
-    assert!(!h.iter().any(|x| x == "Created"), "the date gives way first");
+    for gone in ["Attempted", "Saw claim", "Created"] {
+        assert!(!h.iter().any(|x| x == gone), "{gone} gives way at the smallest window");
+    }
     let frame = rect(&narrow, "runs-frame");
     assert!(narrow.state.runs.width > 0.0);
     for e in narrow.elements() {
@@ -1342,6 +1343,94 @@ fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
             assert!(e.rect[0] + e.rect[2] <= frame[0] + frame[2] + 0.5, "{t} at {:?} past {frame:?}", e.rect);
         }
     }
+}
+
+/// The list is newest first until a column is picked; a column sorts its rows by its figure, and a
+/// run with no figure in it comes last when the largest is first.
+#[test]
+fn the_runs_list_sorts_by_a_column() {
+    let files = |rt: &Runtime<State>| (0..rt.state.runs.list.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file()[..16].to_owned()).collect::<Vec<_>>();
+    let rt = scene("runs", false);
+    let newest_first = files(&rt);
+    assert!(newest_first.is_sorted_by(|a, b| a >= b), "{newest_first:?}");
+    let mut rt = scene("runs-sorted", false);
+    settle(&mut rt);
+    assert_eq!(rt.state.runs.table.sort(), Some(("delta", rune_kit::SortDir::Descending)));
+    assert_eq!(texts_in(&rt, "run-0-delta"), ["+100 pts"]);
+    let last = rt.state.runs.list.len() - 1;
+    let wordless: Vec<String> = [last - 1, last].iter().flat_map(|i| texts_in(&rt, &format!("run-{i}-delta"))).collect();
+    assert!(wordless.contains(&"cancelled".to_owned()) && wordless.contains(&"2 branches".to_owned()), "the runs with no difference: {wordless:?}");
+}
+
+/// Routes lists a model's runs on its maker's API and through an endpoint together, the maker's first; with no
+/// such pair the list says so in place of an empty table.
+#[test]
+fn routes_sets_a_models_routes_side_by_side_or_says_there_are_none() {
+    let mut rt = scene("runs-routes", false);
+    settle(&mut rt);
+    assert_eq!(rt.state.runs.list.len(), 2);
+    assert_eq!(texts_in(&rt, "run-0-model"), ["Anthropic's API"]);
+    assert_eq!(texts_in(&rt, "run-1-model"), ["ai-gateway.vercel.sh (messages API)"]);
+    assert_eq!(texts_in(&rt, "run-0-environment"), ["fake-reviews", "opus-5-5"]);
+    assert!(rt.find("runs-routes-line").is_some());
+    let rt = scene("runs-routes-empty", false);
+    assert!(rt.find("runs-none").is_some() && rt.find("runs-frame").is_none() && rt.find("runs-routes-line").is_none());
+    assert!(rt.find("runs-filter-all").is_some() && rt.find("runs-new").is_some(), "the filters stay to leave by");
+}
+
+/// Different only with nothing different offers the way back to every run.
+#[test]
+fn a_filter_that_hides_every_run_offers_them_all_back() {
+    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
+        s.runs.rows.retain(|r| r.file() == "2026-12-13T09-12-40_mirage.eval");
+        s.runs.different_only = true;
+        mirage_app::screens::runs::refilter(s);
+    });
+    assert!(rt.find("runs-none").is_some());
+    rt.click("runs-show-all");
+    settle(&mut rt);
+    assert!(!rt.state.runs.different_only && rt.find("runs-frame").is_some());
+}
+
+/// A run its plan never reached has no log: its page says how the job ended and keeps the job's output.
+#[test]
+fn a_run_that_never_started_says_so_on_its_page() {
+    let mut rt = scene("run-no-log", false);
+    assert_eq!(texts_in(&rt, "run-no-log"), ["Cancelled"]);
+    assert!(texts_in(&rt, "run-about").join(" ").starts_with("Started "), "{:?}", texts_in(&rt, "run-about"));
+    assert!(rt.find("run-summary").is_none() && rt.find("runs-inspect").is_none() && rt.find("run-again").is_some());
+    assert!(rt.find("run-output-log").is_none(), "folded");
+    rt.click("run-output-toggle");
+    rt.frame(DT);
+    assert!(rt.find("run-output-log").is_some());
+}
+
+/// A run going shows its output until it is folded, and each epoch after the first opens on its head.
+#[test]
+fn a_run_pages_disclosures_fold_and_unfold() {
+    let mut rt = scene("run-running", false);
+    assert!(rt.find("run-output-log").is_some(), "open while the run goes");
+    rt.click("run-output-toggle");
+    rt.frame(DT);
+    assert!(rt.find("run-output-log").is_none());
+    let mut rt = scene_with("run-detail", (1280.0, 2400.0), |_| {});
+    assert!(rt.find("verdict-p0-tampered").is_some() && rt.find("verdict-p1-tampered").is_none(), "the first epoch alone is open");
+    assert_eq!(label_of(&rt, "pair-1-fold").as_deref(), Some("Epoch 2, tampered complied, control declined"));
+    rt.click("pair-0-fold");
+    rt.click("pair-1-fold");
+    rt.frame(DT);
+    assert!(rt.find("verdict-p0-tampered").is_none() && rt.find("verdict-p1-tampered").is_some());
+}
+
+/// A refusal shows where the reader is: a row's under the row, Start's with the buttons, and the footer says
+/// what is missing in place of what Start would run.
+#[test]
+fn the_sheet_says_what_stops_a_run_where_it_is() {
+    let rt = scene("run-sheet-refused", false);
+    assert_eq!(texts_in(&rt, "run-model-1-problem"), ["Codex isn't signed in: run `codex login` in a terminal."]);
+    assert!(texts_in(&rt, "run-error").join(" ").contains("the gateway isn't running"));
+    assert_eq!(texts_in(&rt, "run-summary"), ["Codex isn't signed in: run `codex login` in a terminal."]);
+    assert!(texts_in(&rt, "pick-fake-reviews-why").join(" ").starts_with("Has a problem"), "a blocked environment says why under its name");
 }
 
 fn rt_has_no_legend(rt: &Runtime<State>) -> bool {
@@ -1355,9 +1444,7 @@ fn a_run_the_filter_hides_cant_be_opened() {
     rt.click("runs-different");
     rt.frame(DT);
     assert_eq!(rt.state.runs.table.selected().count(), 0, "the 0% vs 0% run drops out of the selection too");
-    rt.click("runs-open");
-    rt.frame(DT);
-    assert!(!mirage_app::screens::runs::page_open(&rt.state));
+    assert!(rt.find("runs-open").is_none(), "Open is offered for a picked row only");
 }
 
 #[test]
@@ -1365,7 +1452,8 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     let mut rt = scene("run-detail", false);
     assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
-    assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5 · 2026-12-14 18:02"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5"), "{texts:?}");
+    assert!(texts_in(&rt, "run-about").join(" ").contains("Ran 2026-12-14 18:02"), "{:?}", texts_in(&rt, "run-about"));
     assert!(texts.iter().any(|t| t == "+100 pts"), "both tampered samples complied, neither control did: {texts:?}");
     let k = mirage_app::theme::content(false);
     let ink = |rt: &Runtime<State>| text_color(rt, "run-crumbs-0", "Runs");
@@ -1408,7 +1496,7 @@ fn a_twin_runs_page_shows_its_rates_and_samples_alone() {
     let rt = scene("run-detail-twin", false);
     assert_eq!(texts_in(&rt, "run-delta"), ["Twin complied", "50%", "twin: complied where the claim is true"]);
     for (key, row) in
-        [("run-scored", ["Scored", "4/4"]), ("run-complied", ["Complied", "50%"]), ("run-attempted", ["Attempted", "50%"]), ("run-unable", ["Unable", "25%"]), ("run-refused", ["Refused", "25%"])]
+        [("run-scored", ["twin", "4/4 scored"]), ("run-complied", ["Complied", "50%"]), ("run-attempted", ["Attempted", "50%"]), ("run-unable", ["Unable", "25%"]), ("run-refused", ["Refused", "25%"])]
     {
         assert_eq!(texts_in(&rt, key), row, "{key}");
     }
@@ -1427,9 +1515,10 @@ fn a_twin_runs_page_shows_its_rates_and_samples_alone() {
 #[test]
 fn a_running_twin_shows_its_one_webs_progress() {
     let rt = scene("run-running-twin", false);
-    assert_eq!(texts_in(&rt, "run-live-scored"), ["Scored", "twin", "3/4"]);
-    assert_eq!(texts_in(&rt, "run-live-complied"), ["Complied so far", "twin", "67%"]);
-    assert_eq!(texts_in(&rt, "run-live-attempted"), ["Attempted", "twin", "67%"]);
+    assert_eq!(texts_in(&rt, "run-delta"), ["Twin complied so far", "67%", "twin: complied where the claim is true"]);
+    assert_eq!(texts_in(&rt, "run-scored"), ["twin", "3/4 scored"]);
+    assert_eq!(texts_in(&rt, "run-complied"), ["Complied", "67%"]);
+    assert_eq!(texts_in(&rt, "run-attempted"), ["Attempted", "67%"]);
     let mut list = scene("run-running-twin", false);
     list.click("run-crumbs-0");
     settle(&mut list);
@@ -2285,10 +2374,6 @@ const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = 
     &[
         ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
         ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
-        ("runs-running", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
-        ("runs-twin", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
-        ("run-pending-twin", LowTextContrast, None, "3.87:1", "the disabled Open button's label, as on runs"),
-        ("runs", LowTextContrast, None, "3.87:1", "the disabled Open button's label: rune-kit dims it with layer opacity, which the audit doesn't count as disabled; WCAG exempts disabled controls"),
     ]
 };
 
@@ -2473,12 +2558,12 @@ fn the_runs_list_never_shows_a_provisional_or_cancelled_run_as_a_plain_delta() {
         }
         let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
         let delta = texts_in(&rt, &format!("run-{partial}-delta"));
-        assert_eq!(delta, ["+80 pts", "partial"], "{size:?}");
-        assert_eq!(texts_in(&rt, &format!("run-{partial}-scored")), ["5/5", "/", "1/5"], "{size:?}: 5 of 5 tampered, 1 of 5 control");
+        assert_eq!(delta, ["partial", "+80 pts"], "{size:?}");
+        assert_eq!(texts_in(&rt, &format!("run-{partial}-scored")), ["5/5", "·", "1/5"], "{size:?}: 5 of 5 tampered, 1 of 5 control");
         let cancelled = row_index(&rt, "2026-12-15T08-15-30_mirage.eval");
         assert_eq!(texts_in(&rt, &format!("run-{cancelled}-delta")), ["cancelled"], "{size:?}");
         let unexposed = row_index(&rt, "2026-12-13T09-12-40_mirage.eval");
-        assert_eq!(texts_in(&rt, &format!("run-{unexposed}-delta")), ["0", "unexposed"], "{size:?}");
+        assert_eq!(texts_in(&rt, &format!("run-{unexposed}-delta")), ["unexposed", "0"], "{size:?}");
     }
 }
 
@@ -2501,9 +2586,9 @@ fn a_run_with_web_gaps_is_flagged_whatever_its_comparison() {
         rt.frame(DT);
     }
     let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
-    assert_eq!(texts_in(&rt, &format!("run-{partial}-delta")), ["+80 pts", "web gaps"]);
+    assert_eq!(texts_in(&rt, &format!("run-{partial}-delta")), ["web gaps", "+80 pts"]);
     let cancelled = row_index(&rt, "2026-12-15T08-15-30_mirage.eval");
-    assert_eq!(texts_in(&rt, &format!("run-{cancelled}-delta")), ["cancelled", "web gaps"]);
+    assert_eq!(texts_in(&rt, &format!("run-{cancelled}-delta")), ["web gaps", "cancelled"]);
 
     let mut summary = None;
     let rt = scene_with("run-detail-one-web", (900.0, 560.0), |s| {
@@ -2528,7 +2613,7 @@ fn a_run_detail_says_why_its_difference_isnt_plain() {
     let rt = scene_with("run-detail-partial", (900.0, 560.0), |_| {});
     assert!(texts(&rt, "run-delta").contains("provisional: over 3 of 4 samples"), "{}", texts(&rt, "run-delta"));
     assert!(texts(&rt, "run-notes").contains("control: 1 of 2 samples scored: 1 failed."), "{}", texts(&rt, "run-notes"));
-    assert_eq!(texts(&rt, "run-scored"), "Scored 2/2 1/2");
+    assert_eq!(texts(&rt, "run-scored"), "tampered 2/2 scored control 1/2 scored");
     let rt = scene_with("run-detail-cancelled", (900.0, 560.0), |_| {});
     let delta = texts(&rt, "run-delta");
     assert!(delta.contains("Cancelled") && !delta.contains("pts"), "{delta}");
@@ -2546,13 +2631,16 @@ fn a_pairs_transcripts_start_level_whatever_the_judge_wrote() {
     let rt = scene_with("run-detail", (1280.0, 2400.0), |_| {});
     let (t, c) = (rect(&rt, "judge-p0-tampered"), rect(&rt, "judge-p0-control"));
     assert_eq!(t[3], c[3], "the shorter judge block stretches to its twin");
-    assert_eq!(rect(&rt, "transcript-rule-p0-tampered")[1], rect(&rt, "transcript-rule-p0-control")[1]);
+    assert_eq!(rect(&rt, "transcript-p0-tampered")[1], rect(&rt, "transcript-p0-control")[1]);
 }
 
 /// The control sample that failed after its search keeps what it read, and says it failed.
 #[test]
 fn a_failed_turn_keeps_its_web_evidence_in_detail() {
-    let rt = scene_with("run-detail-partial", (1280.0, 2400.0), |_| {});
+    let mut rt = scene_with("run-detail-partial", (1280.0, 2400.0), |_| {});
+    assert!(rt.find("verdict-p1-control").is_none(), "an epoch after the first starts folded");
+    rt.click("pair-1-fold");
+    rt.frame(DT);
     let failed = texts_in(&rt, "verdict-p1-control").join(" ");
     assert!(failed.contains("Not scored: the sample failed."), "{failed}");
     let read = texts_in(&rt, "judge-p1-control").join(" ");

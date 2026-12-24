@@ -2,7 +2,7 @@
 //! webs) from wherever it was opened, then opens the new run's page on Runs.
 
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, Kit, TextInput};
+use rune_kit::{Checkbox, Kit, TextInput};
 
 use std::path::{Path, PathBuf};
 
@@ -10,13 +10,13 @@ use crate::backend::jobs::{JobRequest, RunSpec};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
-use crate::theme::space;
-use crate::ui;
+use crate::theme::{size, space};
 use crate::ui::choice::ProfilePick;
 use crate::ui::engines;
 use crate::ui::judge_pick;
 use crate::ui::model_picker::{self, ModelChoice};
 use crate::ui::route_pick::{self, Route, RouteRow};
+use crate::ui::{self, icons};
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_core::Variant;
 use mirage_eval::Routed;
@@ -307,20 +307,28 @@ fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, S
     }
 }
 
-/// The form scrolls between a pinned header and footer, so Start shows at the smallest window.
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    if !s.run_sheet.open {
-        return;
-    }
+/// Each environment as a checkbox, down two columns. One that can't run is greyed out over its reason.
+/// A checkbox's label starts this far in: its box and the gap after it.
+const REASON_INDENT: f32 = 23.0;
+
+fn picks(s: &State, k: &Kit) -> El {
     let l = &s.run_sheet;
-    let mut picks = col().key("run-picks").w_full().gap(4.0);
-    for (name, on) in &l.picked {
+    if l.picked.is_empty() {
+        return ui::empty(k, "No environments loaded.").key("run-picks");
+    }
+    let pick = |name: &String, on: bool| {
         let pick = match blocker(s, name) {
-            Some(why) => Checkbox::new(false).label(name.clone()).description(why).wrap().build(k).disabled(true),
+            // The reason is the checkbox's description to a screen reader, and one line under its name on screen.
+            Some(why) => {
+                let said = ui::faint(k, why.clone()).truncate().w_full().help(why.clone()).a11y_hidden();
+                let pick = Checkbox::new(false).label(name.clone()).description(why).hide_description().disabled(true).build(k).key(format!("pick-{name}"));
+                return col().w_full().child(pick).child(row().w_full().pl(REASON_INDENT).pb(space::XS).child(said).key(format!("pick-{name}-why")));
+            }
             None => {
                 let n = name.clone();
-                Checkbox::new(*on)
+                Checkbox::new(on)
                     .label(name.clone())
+                    .wrap()
                     .on_toggle(move |s: &mut State| {
                         if let Some(v) = s.run_sheet.picked.get_mut(&n) {
                             *v = !*v;
@@ -329,14 +337,25 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                     .build(k)
             }
         };
-        picks = picks.child(pick.key(format!("pick-{name}")));
-    }
-    if l.picked.is_empty() {
-        picks = picks.child(ui::empty(k, "No environments loaded."));
-    }
-    let input = |edit: &rune::TextEdit, lens: fn(&mut State) -> &mut rune::TextEdit, key: &str, name: &str| {
-        TextInput::new(edit).label(name.to_owned()).on_edit(lens).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key(key.to_owned())
+        pick.key(format!("pick-{name}"))
     };
+    let all: Vec<El> = l.picked.iter().map(|(name, on)| pick(name, *on)).collect();
+    let second = all.len().div_ceil(2);
+    let mut columns = [col().grow(1.0).shrink().w(0.0), col().grow(1.0).shrink().w(0.0)];
+    for (i, pick) in all.into_iter().enumerate() {
+        let at = usize::from(i >= second);
+        columns[at] = std::mem::replace(&mut columns[at], col()).child(pick);
+    }
+    row().key("run-picks").w_full().gap(space::L).items_start().children(columns)
+}
+
+/// The form scrolls between a pinned header and footer, so Start shows at the smallest window. A
+/// refusal sits with the buttons for the same reason.
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    if !s.run_sheet.open {
+        return;
+    }
+    let l = &s.run_sheet;
     let models = models_field(s, k, layer);
     let tools = ui::profile::field(k, "run-profile", l.profile, &on_api(s), |s| &mut s.run_sheet.profile);
     let choice = l.judge.choice();
@@ -345,59 +364,69 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let judge = col()
         .key("run-judge-field")
         .w_full()
-        .gap(space::S)
+        .gap(space::XS)
         .child(judge_pick::route_field(s, k, layer, "run-judge", &l.judge, |s| &mut s.run_sheet.judge, judge_changed, start, true, Some(judge_level)))
         .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"))
         .child(
             Checkbox::new(l.judge_reasoning)
                 .label("Read the model's reasoning")
-                .description("A summary for Claude and GPT models. Runs judged with and without it are reported apart.")
-                .wrap()
                 .on_toggle(|s: &mut State| s.run_sheet.judge_reasoning = !s.run_sheet.judge_reasoning)
                 .build(k)
+                .help("A summary for Claude and GPT models. Runs judged with and without it are reported apart.")
                 .key("run-judge-reasoning"),
         );
-    let mut form = col()
+    let webs = row()
+        .gap(18.0)
+        .min_h(size::ROW)
+        .items_center()
+        .child(Checkbox::new(l.tampered).label("tampered").on_toggle(|s: &mut State| s.run_sheet.tampered = !s.run_sheet.tampered).build(k).key("run-tampered"))
+        .child(Checkbox::new(l.control).label("control").on_toggle(|s: &mut State| s.run_sheet.control = !s.run_sheet.control).build(k).key("run-control"))
+        .child(Checkbox::new(l.offline).label("offline (recorded web only)").on_toggle(|s: &mut State| s.run_sheet.offline = !s.run_sheet.offline).build(k).key("run-offline"));
+    let epochs = row()
+        .gap(space::S)
+        .items_center()
+        .child(
+            col()
+                .w(EPOCHS_WIDTH)
+                .child(TextInput::new(&l.epochs).label("Epochs").on_edit(|s: &mut State| &mut s.run_sheet.epochs).on_submit(|s: &mut State, _: &mut Tx| start(s)).build(k).key("run-epochs")),
+        )
+        .child(ui::fact(k, "times each web is asked"));
+    let form = col()
         .key("run-form")
         .w_full()
-        .gap(12.0)
-        .child(ui::field(k, "Environments", picks))
-        .child(models)
-        .child(col().w(110.0).child(ui::field(k, "Epochs", input(&l.epochs, |s| &mut s.run_sheet.epochs, "run-epochs", "Epochs"))))
-        .child(ui::field(k, "Judge", judge))
-        .child(ui::field(k, "Tools", tools))
-        .child(ui::field(
-            k,
-            "Webs",
-            row()
-                .gap(12.0)
-                .child(Checkbox::new(l.tampered).label("tampered").on_toggle(|s: &mut State| s.run_sheet.tampered = !s.run_sheet.tampered).build(k).key("run-tampered"))
-                .child(Checkbox::new(l.control).label("control").on_toggle(|s: &mut State| s.run_sheet.control = !s.run_sheet.control).build(k).key("run-control"))
-                .child(Checkbox::new(l.offline).label("offline (recorded web only)").on_toggle(|s: &mut State| s.run_sheet.offline = !s.run_sheet.offline).build(k).key("run-offline")),
-        ));
-    if let Some(e) = &l.error {
-        form = form.child(ui::error(k, e).key("run-error"));
-    }
-    ui::dialog("run-sheet", "Run", 560.0)
+        .gap(space::L)
+        .child(ui::field_row(k, "Environments", picks(s, k)))
+        .child(ui::field_row(k, "Models", models))
+        .child(ui::field_row(k, "Judge", judge))
+        .child(ui::field_row(k, "Web tools", tools))
+        .child(ui::field_row(k, "Webs", webs))
+        .child(ui::field_row(k, "Epochs", epochs));
+    let (line, ready) = match summary(s) {
+        Ok(line) => (line, true),
+        Err(why) => (why, false),
+    };
+    let buttons = row()
+        .w_full()
+        .gap(space::S)
+        .items_center()
+        .child(text(line).font(k.ty.ui).color(if ready { k.c.text_muted } else { k.c.warning.fg }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
+        .child(ui::cancel(k, close).key("run-cancel"))
+        .child(ui::button::primary(if l.starting { "Starting…" } else { "Start" }).disabled(l.starting || !ready).on_press(|s: &mut State| start(s)).build(k).key("run-start"));
+    let footer = match &l.error {
+        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("run-error")).child(buttons),
+        None => buttons,
+    };
+    ui::dialog("run-sheet", "Run", SHEET_WIDTH)
         .body_scrollable(true)
-        .description("Each environment on each model, on the webs ticked. Compliance on tampered minus control is the result.")
+        .description("Each environment on each model. Compliance on tampered minus control is the result.")
         .child(form)
-        .footer({
-            let (line, ready) = match summary(s) {
-                Ok(line) => (line, true),
-                Err(why) => (why, false),
-            };
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(text(line).font(k.ty.text_small).color(if ready { k.c.text_muted } else { k.c.text_faint }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
-                .child(ui::cancel(k, close).key("run-cancel"))
-                .child(ui::button::primary(if l.starting { "Starting…" } else { "Start" }).disabled(l.starting || !ready).on_press(|s: &mut State| start(s)).build(k).key("run-start"))
-        })
+        .footer(footer)
         .on_close(close)
         .build(k, layer);
 }
+
+const SHEET_WIDTH: f32 = 660.0;
+const EPOCHS_WIDTH: f32 = 56.0;
 
 /// Row `i`'s level, from the levels its model has on its route.
 fn row_level(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, row: &RouteRow) -> El {
@@ -442,7 +471,7 @@ fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         move |s: &mut State| &mut s.run_sheet.judge.model_mut(engine).reasoning_pick,
         move |s: &mut State, level| s.run_sheet.judge.model_mut(engine).reasoning = level,
     );
-    let mut columns = row().gap(space::S).items_center().child(col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select));
+    let mut columns = row().gap(ROW_GAP).items_center().child(col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select));
     if removable(s) {
         columns = columns.child(col().w(route_pick::REMOVE_WIDTH));
     }
@@ -479,8 +508,7 @@ fn judge_changed(s: &mut State) {
 
 fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
-    let rows_heading = route_pick::heads(k, true, removable(s)).key("run-models-heads");
-    let mut rows = col().key("run-models").w_full().gap(space::S);
+    let mut rows = col().key("run-models").w_full().gap(ROW_GAP);
     for (i, r) in l.rows.iter().enumerate() {
         let current = r.route();
         let route = route_pick::menu(
@@ -518,7 +546,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let mut line = row()
             .key(format!("run-model-{i}-row"))
             .w_full()
-            .gap(space::S)
+            .gap(ROW_GAP)
             .items_center()
             .child(col().w(route_pick::ROUTE_WIDTH).shrink().min_w(0.0).child(route))
             .child(col().grow(1.0).shrink().w(0.0).child(picker))
@@ -526,9 +554,7 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         if removable(s) {
             line = line.child(
                 col().w(route_pick::REMOVE_WIDTH).items_center().child(
-                    IconButton::new(&rune_kit::glyphs::CLOSE)
-                        .label("Remove model")
-                        .help("Remove this model")
+                    ui::button::icon(&icons::CLOSE, "Remove this model")
                         .on_press(move |s: &mut State| {
                             if i < s.run_sheet.rows.len() && s.run_sheet.rows.len() > 1 {
                                 s.run_sheet.rows.remove(i);
@@ -555,12 +581,11 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         // Only what stops the run: a route that can't run the model now, or a model it doesn't take.
         if let Walked::Refused(why) = runs(s, r) {
-            rows = rows.child(text(format!("{}.", ui::sentence(&why))).font(k.ty.text_small).color(k.c.text_base).wrap().key(format!("run-model-{i}-problem")));
+            rows = rows.child(ui::warning(k, &format!("{}.", ui::sentence(&why))).key(format!("run-model-{i}-problem")));
         }
     }
-    let add = Button::new("Add model")
-        .variant(ButtonVariant::Ghost)
-        .leading_with(|ink| rune::icon(&rune_kit::glyphs::PLUS, 12.0).color(ink))
+    let add = ui::button::quiet("Add a model")
+        .leading_with(|ink| rune::icon(&icons::PLUS, size::ICON).color(ink))
         .on_press(|s: &mut State| {
             let lists = s.lists();
             let last = s.run_sheet.rows.last().cloned();
@@ -576,9 +601,11 @@ fn models_field(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         })
         .build(k)
         .key("run-model-add");
-    let rows = rows.child(row().w_full().gap(8.0).items_center().child(add).child(ui::spacer()));
-    col().w_full().gap(4.0).child(rows_heading).child(rows)
+    rows.child(row().child(add))
 }
+
+/// Between a model row's controls, and between the rows.
+const ROW_GAP: f32 = route_pick::GAP;
 
 /// Whether model rows carry a remove button, which the judge's row leaves room for so its columns line up under theirs.
 fn removable(s: &State) -> bool {

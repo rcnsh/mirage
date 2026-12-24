@@ -424,7 +424,11 @@ impl State {
                 list: Vec::new(),
                 different_only: false,
                 filter: Default::default(),
-                table: TableState::new(),
+                table: {
+                    let mut table = TableState::new();
+                    table.set_sort("created", rune_kit::SortDir::Descending);
+                    table
+                },
                 error: None,
                 loading: false,
                 page: None,

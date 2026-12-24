@@ -23,7 +23,7 @@ use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Loader, Progress, Segm
 
 use crate::theme::{self, size, space};
 
-pub use layout::{empty_state, field_row, form_row, hover_row, page, quote, rail, rails, reveal, split, tools};
+pub use layout::{empty_state, field_row, fold, form_row, hover_row, page, quote, rail, rails, reveal, split, tools};
 
 /// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
@@ -40,6 +40,11 @@ pub fn muted(k: &Kit, s: impl Into<String>) -> El {
 
 pub fn faint(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.text_xsmall).color(k.c.text_faint)
+}
+
+/// A fact in a head line or a tools row: the interface size, faint.
+pub fn fact(k: &Kit, s: impl Into<String>) -> El {
+    text(s.into()).font(k.ty.ui).color(k.c.text_faint)
 }
 
 pub fn body(k: &Kit, s: impl Into<String>) -> El {
@@ -203,6 +208,13 @@ pub fn progress(value: Option<f32>) -> Progress {
     Progress::new(value)
 }
 
+/// A rate as a thin bar, filled to `fraction` of its width in `tone`. The number beside it says the
+/// same, so a screen reader skips it.
+pub fn meter(k: &Kit, fraction: Option<f64>, tone: Color, height: f32) -> El {
+    let filled = fraction.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    row().h(height).radius(height / 2.0).fill(k.c.border_weak).child(el().h_full().w_frac(filled).radius(height / 2.0).fill(tone)).a11y_hidden()
+}
+
 pub fn empty(k: &Kit, s: impl Into<String>) -> El {
     faint(k, s).wrap()
 }
@@ -220,20 +232,33 @@ pub fn tabs(labels: &[&str], selected: usize) -> SegmentedControl {
     SegmentedControl::new(labels, Some(selected))
 }
 
-/// A table on the content surface: 28 pt rows, a faint 12 pt head over one hairline, no stripes.
+/// Half the room between two columns of a table: a cell's padding on each side.
+pub const CELL_PAD: f32 = 7.0;
+
+/// A table on the content surface: 28 pt rows, a faint 12 pt head, no stripes. The kit rules off
+/// every column of the head in the colour of the line under it, so the colour is cleared here and
+/// [`table_frame`] draws the one line.
 pub fn table_style(k: &Kit) -> TableStyle {
     TableStyle {
         row_height: k.text_size(size::ROW),
         header_height: k.text_size(size::ROW),
-        cell_pad: space::S,
+        cell_pad: CELL_PAD,
         font: k.ty.ui,
+        mono: k.ty.mono,
         header_font: theme::head(k),
         header_text: k.c.text_faint,
-        rule: k.c.border_weak,
+        rule: Color::TRANSPARENT,
         selected: k.c.layer_02,
         stripe: Color::TRANSPARENT,
         ..TableStyle::from_kit(k)
     }
+}
+
+/// A kit table in [`table_style`], filling what holds it, with the hairline under its head. The
+/// line stops with the columns' text; a row's fill runs [`CELL_PAD`] past it.
+pub fn table_frame(k: &Kit, style: &TableStyle, table: El) -> El {
+    let line = el().pin(Some(style.cell_pad), Some(style.header_height - 1.0), Some(style.cell_pad), None).h(1.0).fill(k.c.border_weak).a11y_hidden();
+    col().w_full().grow(1.0).min_h(0.0).child(table.grow(1.0).min_h(0.0)).child(line)
 }
 
 /// Escape and its Cancel close it, so it carries no close button.

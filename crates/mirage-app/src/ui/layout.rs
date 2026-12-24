@@ -1,7 +1,7 @@
 //! The layouts a screen is built from. Nothing here draws a box: structure is a label column, a
 //! hairline, a row that answers the pointer.
 
-use rune::{El, ScrollSpec, TextStyle, col, row, text};
+use rune::{El, ScrollSpec, TextStyle, col, icon, row, text};
 use rune_kit::Kit;
 
 use crate::theme::{size, space};
@@ -47,6 +47,31 @@ pub fn hover_row(k: &Kit, key: impl Into<String>) -> El {
 /// A row's actions, shown while the pointer is on the row keyed `row` or the keyboard is inside it.
 pub fn reveal(row: &str, actions: El) -> El {
     actions.group_opacity(0.0, 1.0).group_focus_within(row.to_owned())
+}
+
+/// A disclosure's head: a 36 pt line whose chevron turns as what is under it folds open. `head`
+/// is the line after the chevron, and names it unless the caller labels it. It takes the room its
+/// row leaves, so an action beside it stays out of the press.
+pub fn fold<M>(k: &Kit, key: impl Into<String>, open: bool, head: El, toggle: impl rune::IntoPressHandler<M>) -> El {
+    let turned = if open { std::f32::consts::FRAC_PI_2 } else { 0.0 };
+    row()
+        .key(key.into())
+        .h(size::FOLD)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(space::S)
+        .items_center()
+        .radius(k.radius.md)
+        .role("button")
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .focus_ring_radius(k.radius.md)
+        .on_press(toggle)
+        .child(icon(&super::icons::RIGHT, 12.0).color(k.c.text_faint).icon_rotation(turned).a11y_hidden())
+        .child(head)
 }
 
 /// The row under the title band: a count or what the screen shows at the start, filters and

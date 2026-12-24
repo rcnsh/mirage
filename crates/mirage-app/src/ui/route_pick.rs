@@ -201,15 +201,17 @@ impl Choice for Api {
     }
 }
 
-/// The widths of a route row's columns: the route menu, a reasoning level and a remove button. The model takes the rest.
+/// The widths of a route row's columns: the route menu, a reasoning level and a remove button. The
+/// model takes the rest, with `GAP` between them.
 pub const ROUTE_WIDTH: f32 = 150.0;
-pub const LEVEL_WIDTH: f32 = 120.0;
-pub const REMOVE_WIDTH: f32 = 28.0;
+pub const LEVEL_WIDTH: f32 = 110.0;
+pub const REMOVE_WIDTH: f32 = 26.0;
+pub const GAP: f32 = 6.0;
 
 /// What each column of the route rows below says, as the heading of the field they make.
 pub fn heads(k: &Kit, level: bool, remove: bool) -> El {
     let head = |name: &str| ui::label(k, name.to_owned());
-    let mut line = row().w_full().gap(space::S).child(col().w(ROUTE_WIDTH).shrink().min_w(0.0).child(head("Route"))).child(col().grow(1.0).shrink().w(0.0).child(head("Model")));
+    let mut line = row().w_full().gap(GAP).child(col().w(ROUTE_WIDTH).shrink().min_w(0.0).child(head("Route"))).child(col().grow(1.0).shrink().w(0.0).child(head("Model")));
     if level {
         line = line.child(col().w(LEVEL_WIDTH).shrink().min_w(0.0).child(head("Reasoning level")));
     }

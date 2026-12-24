@@ -6,7 +6,7 @@ use mirage_chat::choice::{Choosing, Walked};
 use mirage_eval::Routed;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
 use mirage_model::{Api, Reasoning};
-use rune::{El, col, row, text};
+use rune::{El, col, row};
 use rune_kit::Kit;
 
 use crate::backend::Client;
@@ -155,9 +155,10 @@ pub fn line(s: &State, choice: &JudgeChoice, verdicts: Option<usize>) -> (String
     }
 }
 
+/// What the judge comes to, in faint words under its row; a judge nothing can reach is a warning line.
 pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>, key: &str) -> El {
     let (line, problem) = line(s, choice, verdicts);
-    if problem { text(line).font(k.ty.text_small).color(k.c.text_base).wrap() } else { ui::faint(k, line).wrap() }.key(key.to_owned())
+    if problem { ui::warning(k, &line) } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
 /// The judge's route, then its model from that route's list, then `trailing` (the Run sheet's reasoning level);
@@ -190,7 +191,7 @@ where
     );
     let on_model = lens.clone();
     let picker = model_picker::picker(s, k, layer, key, "Judge model", pick.model(engine), &route.offer(), move |s| Some(on_model(s).model_mut(engine)), changed, submit);
-    let mut line = row().w_full().gap(space::S).items_center().child(col().w(route_pick::ROUTE_WIDTH).shrink().min_w(0.0).child(menu)).child(col().grow(1.0).shrink().w(0.0).child(picker));
+    let mut line = row().w_full().gap(route_pick::GAP).items_center().child(col().w(route_pick::ROUTE_WIDTH).shrink().min_w(0.0).child(menu)).child(col().grow(1.0).shrink().w(0.0).child(picker));
     if let Some(trailing) = trailing {
         line = line.child(trailing);
     }

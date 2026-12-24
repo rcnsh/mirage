@@ -34,6 +34,9 @@ pub const SCENES: &[Scene] = &[
     ("connections-conversation", connections_conversation),
     ("runs", runs),
     ("runs-empty", runs_empty),
+    ("runs-sorted", runs_sorted),
+    ("runs-routes", runs_routes),
+    ("runs-routes-empty", runs_routes_empty),
     ("run-detail", run_detail),
     ("run-detail-blocked", run_detail_blocked),
     ("run-detail-partial", run_detail_partial),
@@ -48,8 +51,10 @@ pub const SCENES: &[Scene] = &[
     ("runs-running", runs_running),
     ("run-running", run_running),
     ("run-output", run_output),
+    ("run-no-log", run_no_log),
     ("run-sheet", run_sheet),
     ("run-sheet-routes", run_sheet_routes),
+    ("run-sheet-refused", run_sheet_refused),
     ("settings", settings),
     ("settings-gateway", settings_gateway),
     ("settings-brave", settings_brave),
@@ -807,6 +812,40 @@ fn runs_empty(s: &mut State) {
     base(s, Screen::Runs);
 }
 
+/// The list by its largest difference first, where a run with none sorts last.
+fn runs_sorted(s: &mut State) {
+    runs(s);
+    s.runs.table.set_sort("delta", rune_kit::SortDir::Descending);
+    screens::runs::refilter(s);
+}
+
+/// The Routes view: one run on its maker's API beside the same run through an endpoint. A scene's
+/// log records no route, so each row's is set here.
+fn runs_routes(s: &mut State) {
+    const ON_API: &str = "2026-12-14T18-02-11_mirage.eval";
+    let on = |file: &'static str, created: &'static str, route: &str, makers_api: bool| {
+        let mut row = MadeRun::new(file, "fake-reviews", "anthropic/claude-opus-5-5", created, opus_samples()).row();
+        if let RunRow::Run(r) = &mut row {
+            r.route = Some(mirage_eval::RouteOf { group: "fake-reviews on opus-5-5".into(), model: "anthropic/claude-opus-5-5".into(), route: route.into(), makers_api, pdfs: None });
+        }
+        row
+    };
+    base(s, Screen::Runs);
+    s.runs.rows = run_rows();
+    s.runs.rows.retain(|r| r.file() != ON_API);
+    s.runs.rows.push(on(ON_API, "2026-12-14T18:02:11+00:00", "Anthropic's API", true));
+    s.runs.rows.push(on("2026-12-16T11-20-05_mirage.eval", "2026-12-16T11:20:05+00:00", "ai-gateway.vercel.sh (messages API)", false));
+    s.runs.filter = screens::runs::Filter::Routes;
+    screens::runs::refilter(s);
+}
+
+/// The Routes view with no model on two routes: what a filter says when it leaves nothing.
+fn runs_routes_empty(s: &mut State) {
+    runs(s);
+    s.runs.filter = screens::runs::Filter::Routes;
+    screens::runs::refilter(s);
+}
+
 fn open_made(s: &mut State, run: MadeRun) {
     runs(s);
     let detail = run.detail();
@@ -995,11 +1034,15 @@ fn run_spec(models: &[&str], epochs: u32) -> RunSpec {
     }
 }
 
+/// When every scene's job started, so its page reads the same each time it is drawn.
+const MADE_AT: f64 = 1_797_647_468.0;
+
 fn made_job(id: &str, spec: JobSpec, status: JobStatus, summary: Option<&str>) -> JobInfo {
     let mut job = JobInfo::new(id, spec.clone(), spec.command("mirage", Shell::native(), Some(mirage_core::SearchProvider::Keyless), &[]));
     job.status = status;
     job.exit_code = status.exit_code();
     job.summary = summary.map(str::to_owned);
+    job.created = MADE_AT;
     job
 }
 
@@ -1095,6 +1138,18 @@ fn run_output(s: &mut State) {
     s.runs.output_open = true;
 }
 
+/// A plan cancelled before its second model started: that run's page has no log to read.
+fn run_no_log(s: &mut State) {
+    runs(s);
+    let job = made_job("b81f03c2", JobSpec::Run(run_spec(&["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"], 4)), JobStatus::Cancelled, Some("cancelled"));
+    s.jobs.jobs = vec![job.clone()];
+    screens::runs::refilter(s);
+    screens::runs::open_job(s, &job.id, 1);
+    for line in ["mirage run: fake-reviews on anthropic/claude-haiku-5-5, openai/gpt-6-luna, 4 epoch(s), tampered + control", "judge: sonnet-5-5 on the Anthropic API", "cancelled"] {
+        s.runs.output.log.push(&format!("{line}\n"));
+    }
+}
+
 fn environment_work(s: &mut State) {
     environments(s);
     s.library.save_message = None;
@@ -1139,6 +1194,13 @@ fn run_sheet_routes(s: &mut State) {
     s.settings.keys.endpoints = vec![vercel("ai-gateway.vercel.sh", "Vercel", vec!["messages", "responses"]), vercel("localhost:8080", "Local", vec!["responses"])];
     s.clients.answer(Client::Codex, Answer::SignIn(crate::backend::SignInAnswer::as_said(Ok(crate::backend::SignIn::Out))));
     s.run_sheet.rows[1].menu.open();
+}
+
+/// A row whose client isn't signed in, and Start refused: the row says why, and the footer what is missing.
+fn run_sheet_refused(s: &mut State) {
+    run_sheet(s);
+    s.clients.answer(Client::Codex, Answer::SignIn(crate::backend::SignInAnswer::as_said(Ok(crate::backend::SignIn::Out))));
+    s.run_sheet.error = Some("gpt-6-luna runs through Codex, whose turns go through the gateway, and the gateway isn't running: resume it from the sidebar, or fix its ports in Settings".into());
 }
 
 fn settings(s: &mut State) {

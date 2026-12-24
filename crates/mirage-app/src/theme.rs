@@ -383,8 +383,9 @@ pub mod size {
     pub const ICON: f32 = 16.0;
     /// The title band, and the sidebar's above its lockup.
     pub const BAND: f32 = 48.0;
-    /// A tools row under the band.
+    /// A tools row under the band, and a disclosure's head.
     pub const TOOLS: f32 = 36.0;
+    pub const FOLD: f32 = 36.0;
     /// Content's inset from the main column's sides.
     pub const INSET: f32 = 32.0;
     /// A rail section's label column, and the gap to its content.

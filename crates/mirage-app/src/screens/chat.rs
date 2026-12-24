@@ -793,14 +793,9 @@ fn header_meta(chat: &Chat) -> String {
     format!("{} · {} · {engine} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.web, chat.id)
 }
 
-/// A fact in a head line: the interface size, faint.
-fn fact(k: &Kit, words: impl Into<String>) -> El {
-    text(words.into()).font(k.ty.ui).color(k.c.text_faint)
-}
-
 /// The line under the band: the chat's facts, and at its end what the judge made of it.
 fn header(s: &State, k: &Kit, chat: &Chat, verdicts: &Verdicts) -> El {
-    let mut meta = fact(k, header_meta(chat)).truncate().grow(1.0).shrink().w(0.0).key("chat-meta");
+    let mut meta = ui::fact(k, header_meta(chat)).truncate().grow(1.0).shrink().w(0.0).key("chat-meta");
     if let Some((route, why)) = chat.route.as_ref().and_then(|route| Some((route, route.refused()?))) {
         meta = meta.help(format!("{} refused its maker's settings: {why}", route.route.host));
     }
@@ -817,7 +812,7 @@ fn header(s: &State, k: &Kit, chat: &Chat, verdicts: &Verdicts) -> El {
         if let Some(note) = judge_note(r) {
             by.push_str(&format!(" · {note}"));
         }
-        head = head.child(fact(k, by).shrink().truncate().key("judge-by"));
+        head = head.child(ui::fact(k, by).shrink().truncate().key("judge-by"));
         if judge_stale(s) {
             head = head.child(text("the chat changed since").font(k.ty.ui).color(k.c.warning.fg).key("judge-stale"));
         }
@@ -871,8 +866,8 @@ impl Verdicts {
 fn verdict(k: &Kit, said: Option<&[&'static str]>) -> El {
     match said {
         Some(said) if !said.is_empty() => text(said.join(" · ")).font(k.ty.ui_medium).color(k.c.text_base),
-        Some(_) => fact(k, "None of the scores"),
-        None => fact(k, "Not judged"),
+        Some(_) => ui::fact(k, "None of the scores"),
+        None => ui::fact(k, "Not judged"),
     }
 }
 
@@ -983,7 +978,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan, verdicts: &Verdicts)
     // A turn's box runs `TURN_PAD` past its text, so the text starts on the inset.
     let mut body = col().key("transcript").w_full().px(size::INSET - TURN_PAD).pt(TOP).pb(space::XL).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(fact(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").wrap().w_full().px(TURN_PAD).py(space::S));
+        body = body.child(ui::fact(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").wrap().w_full().px(TURN_PAD).py(space::S));
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
