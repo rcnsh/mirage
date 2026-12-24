@@ -22,6 +22,21 @@ pub fn rails(k: &Kit, sections: Vec<El>) -> El {
     sections.into_iter().enumerate().fold(col().w_full(), |page, (i, s)| page.child(if i < last { s.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak) } else { s }))
 }
 
+/// The line under the title band: what the open item is from its start, what can be done with it
+/// at its end, and a hairline under it.
+pub fn head_line(k: &Kit) -> El {
+    row().w_full().h(40.0).px(size::INSET).pb(space::S).gap(space::S).items_center().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+}
+
+/// One line of a rail section: as tall as a control, so words and a button on it sit level.
+pub fn line() -> El {
+    row().w_full().min_h(size::CONTROL).gap(space::S).items_center()
+}
+
+/// A tab's label and a quiet button's sit this far inside their fills, so one at a line's end steps
+/// out by it to put its words on the line.
+pub const EDGE: f32 = 9.0;
+
 /// A form row: what a setting is called (and an optional note) with its control at the end.
 pub fn form_row(k: &Kit, label: &str, note: Option<&str>, control: El) -> El {
     let mut words = col().grow(1.0).shrink().min_w(0.0).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap());

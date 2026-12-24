@@ -23,7 +23,7 @@ use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Loader, Progress, Segm
 
 use crate::theme::{self, size, space};
 
-pub use layout::{empty_state, field_row, fold, form_row, hover_row, page, quote, rail, rails, reveal, split, tools};
+pub use layout::{EDGE, empty_state, field_row, fold, form_row, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
 
 /// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
@@ -53,20 +53,6 @@ pub fn body(k: &Kit, s: impl Into<String>) -> El {
 
 pub fn mono(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.mono).color(k.c.text_base)
-}
-
-/// A column with no box, as a rail's content is. A screen laid out on rails and pages stops
-/// calling these three; delete each with its last caller.
-pub fn well(_: &Kit) -> El {
-    col().w_full()
-}
-
-pub fn frame_row(_: &Kit) -> El {
-    row().w_full()
-}
-
-pub fn panel(_: &Kit) -> El {
-    col().w_full().gap(space::S)
 }
 
 pub fn rule(k: &Kit) -> El {
@@ -202,7 +188,16 @@ pub fn dot_hollow(color: Color) -> El {
 
 /// A dot and a word, so the state reads without its colour. Every dot-and-word mark is this one.
 pub fn status_mark(k: &Kit, color: Color, word: impl Into<String>) -> El {
-    row().gap(6.0).items_center().child(dot(color).a11y_hidden()).child(text(word.into()).font(k.ty.text_xsmall).color(k.c.text_muted))
+    marked(k, dot(color), word.into())
+}
+
+/// The mark with its dot hollow: waiting, nothing yet.
+pub fn status_waiting(k: &Kit, word: impl Into<String>) -> El {
+    marked(k, dot_hollow(k.c.icon_faint), word.into())
+}
+
+fn marked(k: &Kit, dot: El, word: String) -> El {
+    row().gap(6.0).items_center().shrink().min_w(0.0).child(dot.a11y_hidden()).child(text(word).font(k.ty.text_xsmall).color(k.c.text_muted).shrink().truncate())
 }
 
 pub fn status_note(k: &Kit, color: Color, sentence: impl Into<String>) -> El {
@@ -232,10 +227,6 @@ pub fn meter(k: &Kit, fraction: Option<f64>, tone: Color, height: f32) -> El {
 
 pub fn empty(k: &Kit, s: impl Into<String>) -> El {
     faint(k, s).wrap()
-}
-
-pub fn field(k: &Kit, name: &str, control: El) -> El {
-    col().w_full().gap(space::XS).child(label(k, name)).child(control)
 }
 
 pub fn spacer() -> El {
@@ -293,7 +284,7 @@ pub fn stop<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPress
 
 /// Secondary wherever it is: a copy is often what the user came to that line for.
 pub fn copy_button<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPressHandler<M>) -> El {
-    button::secondary(label).on_press(on_press).build(k)
+    button::secondary(label).leading_with(|ink| icon(&icons::COPY, size::ICON).color(ink)).on_press(on_press).build(k)
 }
 
 pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {

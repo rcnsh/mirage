@@ -13,12 +13,12 @@ use crate::theme::{size, space};
 use crate::ui::context::{self, Target};
 
 /// How a row is drawn: nested in the sidebar, a line of the list view's table, or a row of a list
-/// inside a screen, its second line under its first.
+/// inside a screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
     Nested,
     Line,
-    Stacked,
+    Inside,
 }
 
 /// A column of a list view: what its head says, and how wide it is.
@@ -71,7 +71,6 @@ pub struct Item {
     primary: String,
     primary_el: Option<El>,
     cells: Vec<El>,
-    secondary: Option<El>,
     trailing: Option<El>,
     mark: Option<(El, String)>,
     on_select: Option<TxHandler>,
@@ -82,7 +81,7 @@ pub struct Item {
 impl Item {
     /// `id` is what [`ListDetail::selected`] is compared with.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
-        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, cells: Vec::new(), secondary: None, trailing: None, mark: None, on_select: None, menu: None, label: None }
+        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, cells: Vec::new(), trailing: None, mark: None, on_select: None, menu: None, label: None }
     }
 
     /// It names the row unless [`label`](Self::label) does.
@@ -94,15 +93,6 @@ impl Item {
     /// What the list view shows in each column after the first ([`ListDetail::columns`]), in order.
     pub fn cells(mut self, cells: impl IntoIterator<Item = El>) -> Self {
         self.cells = cells.into_iter().collect();
-        self
-    }
-
-    pub fn secondary(self, k: &Kit, s: impl Into<String>) -> Self {
-        self.secondary_el(text(s.into()).font(k.ty.ui).color(k.c.text_muted).truncate())
-    }
-
-    pub fn secondary_el(mut self, el: El) -> Self {
-        self.secondary = Some(el);
         self
     }
 
@@ -154,9 +144,8 @@ impl Item {
         // The ring is drawn inside the row, so a scroll clip never cuts it.
         let ring = 2.0;
         let base = match form {
-            Form::Stacked if self.secondary.is_some() => col().py(6.0).gap(space::HAIR),
-            Form::Stacked => col().h(size::ROW).justify_center(),
-            Form::Line | Form::Nested => row().h(size::ROW).gap(if form == Form::Line { COLUMN_GAP } else { space::S }).items_center(),
+            Form::Line => row().h(size::ROW).gap(COLUMN_GAP).items_center(),
+            Form::Nested | Form::Inside => row().h(size::ROW).gap(space::S).items_center(),
         };
         let mut el = base
             .key(if form == Form::Line { format!("list-{}", self.key) } else { self.key })
@@ -174,26 +163,16 @@ impl Item {
             .fill(if selected { k.c.layer_02 } else { k.c.bg_base });
         el = match form {
             Form::Nested => el.child(primary.grow(1.0)).children(self.mark.map(|(m, _)| row().w(size::ICON).center().child(m).a11y_hidden())),
-            Form::Line if columns.is_some() => {
+            Form::Line => {
                 let mut cells = std::iter::once(primary).chain(self.cells);
                 let row = columns.into_iter().flatten().fold(el, |row, column| row.child(column.cell(cells.next().unwrap_or_else(rune::el))));
                 // The row is named by its cells, so the mark says its own words after them.
                 row.child(rune::row().w(MARK).center().children(self.mark.map(|(m, says)| rune::row().role("img").label(says).child(m.a11y_hidden()))))
             }
-            Form::Line => {
-                let second = self.secondary.unwrap_or_else(rune::el);
-                // The trailing words sit inside the second column, so a row with them keeps its
-                // columns under the heads.
-                let second = row().grow(2.0).shrink().w(0.0).gap(space::S).items_center().child(row().grow(1.0).shrink().min_w(0.0).child(second)).children(self.trailing);
-                el.child(row().grow(3.0).shrink().w(0.0).child(primary)).child(second)
-            }
-            Form::Stacked => {
-                let mut first = row().w_full().gap(space::S).items_center().child(primary);
-                if let Some(t) = self.trailing {
-                    first = first.child(rune::row().grow(1.0)).child(t);
-                }
-                el.child(first).children(self.secondary)
-            }
+            Form::Inside => match self.trailing {
+                Some(t) => el.child(primary).child(rune::row().grow(1.0)).child(t),
+                None => el.child(primary),
+            },
         };
         if let Some(l) = label {
             el = el.label(l);
@@ -225,7 +204,7 @@ pub struct Rows {
 
 impl Rows {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, form: Form::Stacked, columns: None }
+        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, form: Form::Inside, columns: None }
     }
 
     pub fn item(mut self, item: Item) -> Self {
@@ -252,12 +231,7 @@ impl Rows {
         // Manual activation: arrowing only moves focus, since opening a row replaces what the main
         // column shows (and may load it), and Return opens it. The ends stop rather than wrap, as a
         // list does.
-        let two_lines = self.items.iter().any(|i| i.secondary.is_some());
-        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(match self.form {
-            Form::Nested => 1.0,
-            Form::Stacked if two_lines => space::HAIR,
-            Form::Line | Form::Stacked => 0.0,
-        });
+        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(if self.form == Form::Nested { 1.0 } else { 0.0 });
         for item in self.items {
             let selected = self.selected.as_deref() == Some(item.id.as_str());
             list = list.child(item.build(k, selected, self.form, self.columns.as_deref()));
@@ -271,8 +245,7 @@ pub struct ListDetail {
     key: String,
     list_key: String,
     title: String,
-    heads: Option<[String; 2]>,
-    columns: Option<Vec<Column>>,
+    columns: Vec<Column>,
     new: Option<(String, TxHandler)>,
     new_label: String,
     notices: Vec<El>,
@@ -289,8 +262,7 @@ impl ListDetail {
             key: key.into(),
             list_key: list_key.into(),
             title: title.into(),
-            heads: None,
-            columns: None,
+            columns: Vec::new(),
             new: None,
             new_label: "New".into(),
             notices: Vec::new(),
@@ -301,16 +273,10 @@ impl ListDetail {
         }
     }
 
-    /// What the list view's two columns hold: an item's name and its second line.
-    pub fn heads(mut self, primary: &str, secondary: &str) -> Self {
-        self.heads = Some([primary.to_owned(), secondary.to_owned()]);
-        self
-    }
-
-    /// The list view as a table: an item's name under the first column, its [cells](Item::cells)
-    /// under the rest. It takes the place of [`heads`](Self::heads).
+    /// The list view's table: an item's name under the first column, its [cells](Item::cells)
+    /// under the rest.
     pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
-        self.columns = Some(columns.into_iter().collect());
+        self.columns = columns.into_iter().collect();
         self
     }
 
@@ -395,20 +361,10 @@ impl ListDetail {
             tools = tools.children(new);
             let mut table = col().w_full();
             let name = |s: String| text(s).font(crate::theme::head(k)).color(k.c.text_faint).truncate();
-            let heads = match (&self.columns, self.heads) {
-                (Some(columns), _) => Some(columns.iter().fold(row(), |heads, column| heads.child(column.cell(name(column.head.clone())))).child(row().w(MARK))),
-                (None, Some([primary, secondary])) => {
-                    let head = |s: String, share: f32| row().grow(share).shrink().w(0.0).child(name(s));
-                    Some(row().child(head(primary, 3.0)).child(head(secondary, 2.0)))
-                }
-                (None, None) => None,
-            };
-            if let Some(heads) = heads {
-                // The rows' fills run 8 past the text on each side; the hairline stops with the text.
-                let heads = heads.w_full().h(size::ROW).gap(COLUMN_GAP).items_center();
-                table = table.child(col().key(format!("{}-heads", self.list_key)).w_full().px(space::S).fill(k.c.bg_base).sticky_top(0.0).child(heads).child(super::rule(k)));
-            }
-            let rows = Rows { key: format!("{}-table", self.list_key), label: self.title, items: self.items, selected: None, form: Form::Line, columns: self.columns };
+            // The rows' fills run 8 past the text on each side; the hairline stops with the text.
+            let heads = self.columns.iter().fold(row(), |heads, column| heads.child(column.cell(name(column.head.clone())))).child(row().w(MARK)).w_full().h(size::ROW).gap(COLUMN_GAP).items_center();
+            table = table.child(col().key(format!("{}-heads", self.list_key)).w_full().px(space::S).fill(k.c.bg_base).sticky_top(0.0).child(heads).child(super::rule(k)));
+            let rows = Rows { key: format!("{}-table", self.list_key), label: self.title, items: self.items, selected: None, form: Form::Line, columns: Some(self.columns) };
             table.child(col().w_full().pt(space::XS).child(rows.build(k)))
         };
         // Rows inset their text 8, so a row's name starts on the content's inset.

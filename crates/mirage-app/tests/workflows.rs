@@ -536,7 +536,7 @@ fn connection(name: &str) -> mirage_gateway::Target {
     mirage_gateway::Target::Connection { name: name.into() }
 }
 
-/// Each row's Attach says what that row is: Default everyone, a connection that connection, and
+/// Each level's Attach says what that level is: Default everyone, a connection that connection, and
 /// a conversation that conversation on its connection, though a connection is named like it.
 /// The conversation row is put on screen as the gateway would list it once a client on `a` names
 /// its conversation `alpha` (this gateway runs in process, so no client can reach it).
@@ -558,17 +558,19 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
     app.act(|s| connections::select(s, "alpha"));
     app.run_all();
     app.act(seen_on_a);
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("recall".into()));
     app.click("attach");
     app.run_all();
     assert_eq!(targets(&app), [connection("alpha")]);
+    assert!(app.rt.find("attach-picker").is_none(), "attached, so its dialog is put away");
 
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     app.act(seen_on_a);
+    app.act(|s| connections::select_conversation(s, "alpha"));
+    app.click("own-change");
     app.act(|s| {
-        connections::select_conversation(s, "alpha");
-        s.connections.own_editing = true;
         s.connections.own_environment = Some("recall".into());
         s.connections.own_web = mirage_core::Variant::Control;
     });
@@ -581,6 +583,7 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
 
     app.act(|s| connections::select(s, mirage_app::state::EVERY_CLIENT));
     app.run_all();
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("recall".into()));
     app.click("attach");
     app.run_all();
@@ -846,6 +849,7 @@ fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();
     app.act(|s| connections::select(s, "a"));
     app.run_all();
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("no-such-environment".into()));
     app.click("attach");
     let attaching = app.held.len() - 1;
@@ -853,9 +857,30 @@ fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     app.run(attaching);
     app.run_all();
     assert_eq!(app.rt.state.connections.message, None, "A's failure isn't B's");
+    assert!(app.rt.find("attach-picker").is_none(), "nor is A's dialog");
     assert!(!app.rt.state.connections.busy);
     let notice = app.rt.state.notice.clone().unwrap_or_default();
     assert!(notice.starts_with("Couldn't change what a reads"), "{notice}");
+}
+
+/// An attach the gateway refuses says so in the dialog, which stays open on what was picked, and
+/// Cancel takes the refusal away with it.
+#[test]
+fn an_attach_that_failed_says_so_in_its_dialog() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.click("attach-change");
+    app.act(|s| s.connections.attach_environment = Some("no-such-environment".into()));
+    app.click("attach");
+    app.run_all();
+    assert!(matches!(app.rt.state.connections.message, Some(Err(_))), "{:?}", app.rt.state.connections.message);
+    assert!(app.rt.find("attach-error").is_some() && app.rt.find("attach-picker").is_some(), "in the dialog, still open");
+    assert!(app.rt.find("connection-message").is_none(), "not also behind it");
+    assert_eq!(app.rt.state.connections.attach_environment.as_deref(), Some("no-such-environment"), "what was picked stays");
+    app.click("attach-cancel");
+    assert!(app.rt.find("attach-picker").is_none());
+    assert_eq!(app.rt.state.connections.message, None, "the refusal was the dialog's");
 }
 
 #[test]

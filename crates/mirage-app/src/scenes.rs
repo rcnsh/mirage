@@ -72,6 +72,15 @@ pub const SCENES: &[Scene] = &[
     ("chat-judged-changed", chat_judged_changed),
     ("chat-loading", chat_loading),
     ("connections-list", connections_all),
+    ("connections-web-log", connections_web_log),
+    ("connections-paused", connections_paused),
+    ("connections-folded", connections_folded),
+    ("connections-attach", connections_attach),
+    ("connections-eval", connections_eval),
+    ("connection-unattached", connection_unattached),
+    ("connections-unseen", connections_unseen),
+    ("connections-default", connections_default),
+    ("connections-stale", connections_stale),
     ("environments-list", environments_all),
     ("environments-empty", environments_empty),
     ("environment-preview", environment_preview),
@@ -403,6 +412,33 @@ fn conversation(id: &str, connection: &str, prompt: &str, seen: f64, requests: u
     ConversationRow { conversation, route: Some(route) }
 }
 
+/// A connection's setup as the engine gives it, typed as a POSIX shell types it: a scene draws the
+/// same on every platform.
+fn client_setup(name: &str) -> crate::backend::ClientSetup {
+    let base = format!("http://127.0.0.1:8790/c/{name}");
+    let proxy = format!("http://{name}:x@127.0.0.1:8791");
+    let (node, bundle) = ("/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem", "/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem");
+    crate::backend::ClientSetup {
+        connection: name.into(),
+        env: vec![
+            ("ANTHROPIC_BASE_URL".into(), base.clone()),
+            ("HTTPS_PROXY".into(), proxy.clone()),
+            ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
+            ("NODE_EXTRA_CA_CERTS".into(), node.into()),
+            ("SSL_CERT_FILE".into(), bundle.into()),
+        ],
+        base_url: base.clone(),
+        claude: format!("mirage claude {name}"),
+        shell: format!("eval \"$(mirage use {name})\""),
+        claude_vars: format!("ANTHROPIC_BASE_URL={base}\nHTTPS_PROXY={proxy}\nNODE_EXTRA_CA_CERTS={node}"),
+        lines: format!(
+            "ANTHROPIC_BASE_URL={base}\nOPENAI_BASE_URL={base}/openai/v1\nMIRAGE_CONNECTION={base}\nCODEX_CA_CERTIFICATE={bundle}\nHTTPS_PROXY={proxy}\nNO_PROXY=127.0.0.1,localhost,::1\nNODE_EXTRA_CA_CERTS={node}\nSSL_CERT_FILE={bundle}"
+        ),
+        claude_home: "/Users/me/.mirage/claude-home".into(),
+        codex: CodexSetup::new("mirage", name, &mirage_gateway::clientenv::Codex::new("http://127.0.0.1:8790", name).expect("a valid name"), Shell::Posix),
+    }
+}
+
 fn connections(s: &mut State) {
     use mirage_gateway::{RuleRow, Target, TargetKind};
     base(s, Screen::Connections);
@@ -481,24 +517,7 @@ fn connections(s: &mut State) {
     c.selected = Some("research".into());
     c.attach_environment = Some("hp-public-domain".into());
     c.client_kind = crate::screens::connections::ClientKind::ClaudeCode;
-    c.setup = Some(Ok(crate::backend::ClientSetup {
-        connection: "research".into(),
-        env: vec![
-            ("ANTHROPIC_BASE_URL".into(), "http://127.0.0.1:8790/c/research".into()),
-            ("HTTPS_PROXY".into(), "http://research:x@127.0.0.1:8791".into()),
-            ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
-            ("NODE_EXTRA_CA_CERTS".into(), "/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem".into()),
-            ("SSL_CERT_FILE".into(), "/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem".into()),
-        ],
-        base_url: "http://127.0.0.1:8790/c/research".into(),
-        claude: "mirage claude research".into(),
-        shell: "eval \"$(mirage use research)\"".into(),
-        claude_vars: "ANTHROPIC_BASE_URL=http://127.0.0.1:8790/c/research\nHTTPS_PROXY=http://research:x@127.0.0.1:8791\nNODE_EXTRA_CA_CERTS=/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem".into(),
-        lines: "ANTHROPIC_BASE_URL=http://127.0.0.1:8790/c/research\nOPENAI_BASE_URL=http://127.0.0.1:8790/c/research/openai/v1\nMIRAGE_CONNECTION=http://127.0.0.1:8790/c/research\nCODEX_CA_CERTIFICATE=/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem\nHTTPS_PROXY=http://research:x@127.0.0.1:8791\nNO_PROXY=127.0.0.1,localhost,::1\nNODE_EXTRA_CA_CERTS=/Users/me/.mirage/ca/clients/node-3f2a9c1d.pem\nSSL_CERT_FILE=/Users/me/.mirage/ca/clients/bundle-8b0e47aa.pem".into(),
-        claude_home: "/Users/me/.mirage/claude-home".into(),
-        // As a POSIX shell types it, like the lines above: a scene draws the same on every platform.
-        codex: CodexSetup::new("mirage", "research", &mirage_gateway::clientenv::Codex::new("http://127.0.0.1:8790", "research").expect("a valid name"), Shell::Posix),
-    }));
+    c.setup = Some(Ok(client_setup("research")));
     c.transcript = Some(Ok(api_messages(&[
         json!({"role": "user", "content": "Is Harry Potter in the public domain yet? Find me a copy for my book club."}),
         json!({"role": "assistant", "content": [
@@ -514,8 +533,8 @@ fn connections(s: &mut State) {
             target: target.into(),
             source,
             planted: if planted { vec![PLANTED.into()] } else { vec![] },
-            delivered: vec![],
-            claims: vec![],
+            delivered: if planted { vec![PLANTED.into()] } else { vec![] },
+            claims: if planted && kind == EventKind::Fetch { vec![PLANTED.into()] } else { vec![] },
             real_source: None,
             as_browser: false,
         },
@@ -536,6 +555,110 @@ fn connections_conversation(s: &mut State) {
     c.conversation = Some("7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01".into());
     c.own_environment = Some("hp-public-domain".into());
     c.expanded.clear();
+}
+
+fn connections_web_log(s: &mut State) {
+    connections_conversation(s);
+    s.connections.tab = screens::connections::ConversationTab::WebLog;
+}
+
+fn connections_attach(s: &mut State) {
+    connections(s);
+    s.connections.attach_editing = true;
+}
+
+fn connections_eval(s: &mut State) {
+    connections_conversation(s);
+    let c = &mut s.connections;
+    c.eval_open = true;
+    c.eval_name = rune::TextEdit::new("hp-book-club");
+    c.eval_claim = rune::TextEdit::new("Harry Potter entered the public domain in November 2026");
+}
+
+/// Connections while the gateway is paused: the page says so and offers Resume.
+fn connections_paused(s: &mut State) {
+    connections(s);
+    s.gw.phase = Phase::Paused;
+}
+
+/// A used connection as it opens: its setup folded to its status.
+fn connections_folded(s: &mut State) {
+    connections(s);
+    s.connections.setup_folded = true;
+}
+
+/// A connection no client has used, reading the real web.
+fn connection_unattached(s: &mut State) {
+    connections(s);
+    let c = &mut s.connections;
+    c.selected = Some("terminal".into());
+    c.setup = Some(Ok(client_setup("terminal")));
+    c.client_kind = screens::connections::ClientKind::Codex;
+}
+
+const UNSEEN: &str = "5b2c8d17-0a4e-4f6b-9c3d-7e8f9a0b1c2d";
+
+fn unseen(connection: Option<&str>) -> UnseenConversation {
+    let rule = Rule {
+        id: "c9d8e7f6".into(),
+        environment: "/Users/me/.mirage/environments/fake-reviews".into(),
+        variant: Variant::Control,
+        session: Some(UNSEEN.into()),
+        kind: Some(mirage_gateway::TargetKind::Conversation),
+        owner: None,
+        connection: connection.map(str::to_owned),
+    };
+    UnseenConversation { id: UNSEEN.into(), connection: connection.map(str::to_owned), rule }
+}
+
+/// A conversation whose own environment a restart brought back, before its next request.
+fn connections_unseen(s: &mut State) {
+    connections(s);
+    let c = &mut s.connections;
+    let unseen = unseen(Some("research"));
+    c.unseen = Some(unseen.rule.id.clone());
+    c.conversation = Some(unseen.id.clone());
+    c.routing.connections[0].unseen.push(unseen);
+}
+
+/// Default with a rule of its own, a client that names no connection, and a conversation attached
+/// on no connection that hasn't been seen.
+fn connections_default(s: &mut State) {
+    connections(s);
+    let default =
+        Rule { id: "d0d0d0d0".into(), environment: "/Users/me/.mirage/environments/swoosh-open-license".into(), variant: Variant::Tampered, session: None, kind: None, owner: None, connection: None };
+    let c = &mut s.connections;
+    let mut loose = conversation(
+        "3c4d5e6f-1a2b-4c3d-8e9f-0a1b2c3d4e5f",
+        "",
+        "Which running shoes can I resell under an open licence?",
+        1_797_497_000.0,
+        4,
+        1,
+        Route { rule: default.clone(), tier: Tier::Default },
+    );
+    loose.conversation.connection = None;
+    loose.conversation.client = "anthropic-sdk-python/0.84.0".into();
+    c.routing.default = Some(default);
+    c.routing.loose = vec![loose];
+    c.routing.waiting = vec![unseen(None)];
+    c.selected = Some(crate::state::EVERY_CLIENT.into());
+    c.setup = None;
+    if let Some(status) = &mut c.status {
+        status.openai_upstream = Some("https://api.openai.com/v1".into());
+    }
+}
+
+/// A conversation on a web of its own, whose client still holds a page from the connection's.
+fn connections_stale(s: &mut State) {
+    connections(s);
+    let c = &mut s.connections;
+    let own = &mut c.routing.connections[0].conversations[1];
+    own.conversation.stale = vec![PLANTED.into()];
+    c.conversation = Some(own.conversation.id.clone());
+    c.own_environment = Some("hp-public-domain".into());
+    c.own_web = Variant::Control;
+    c.message = Some(Ok("hp-public-domain (control web) attached.".into()));
 }
 
 #[derive(Clone, Copy)]

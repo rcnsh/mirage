@@ -316,7 +316,7 @@ fn copy_says_copied_on_its_own_button() {
     assert!(rt.state.connections.message.is_none(), "no callout at the top");
     rt.state.tick += 5;
     rt.frame(DT);
-    rt.click("client-kind/segment0"); // an event, so the view draws again
+    rt.click("client-kind/segments/segment0"); // an event, so the view draws again
     rt.frame(DT);
     assert!(label(&rt, "setup-copy").contains(&"Copy".to_owned()), "it goes back after a moment");
 }
@@ -324,12 +324,100 @@ fn copy_says_copied_on_its_own_button() {
 #[test]
 fn at_the_smallest_window_the_environment_picker_keeps_room() {
     let rt = scene_with("connections", (900.0, 560.0), |s| s.connections.attach_editing = true);
-    let field = rect(&rt, "attach-environment-field");
+    let field = rect(&rt, "attach-environment-trigger");
     assert!(field[2] >= 200.0, "the picker is {} wide", field[2]);
-    let (scroll, attach) = (rect(&rt, "connections-scroll"), rect(&rt, "attach"));
-    assert!(attach[0] + attach[2] <= scroll[0] + scroll[2] + 0.5, "Attach stays on screen");
+    let (dialog, attach) = (rect(&rt, "attach-dialog-dialog"), rect(&rt, "attach"));
+    assert!(dialog[0] >= 0.0 && dialog[0] + dialog[2] <= 900.0 && dialog[1] >= 0.0 && dialog[1] + dialog[3] <= 560.0, "the dialog stays in the window: {dialog:?}");
+    assert!(attach[0] + attach[2] <= dialog[0] + dialog[2] && attach[1] + attach[3] <= dialog[1] + dialog[3], "Attach stays in the dialog");
     let rt = scene_with("connections-conversation", (900.0, 560.0), |s| s.connections.own_editing = true);
-    assert!(rect(&rt, "own-environment-field")[2] >= 200.0);
+    assert!(rect(&rt, "own-environment-trigger")[2] >= 200.0);
+}
+
+/// Change… opens the dialog on what the connection reads, and Cancel puts back what was picked in it.
+#[test]
+fn change_opens_the_attach_dialog_on_what_is_read_and_cancel_forgets_the_pick() {
+    let mut rt = scene("connections", false);
+    assert!(rt.find("attach-picker").is_none(), "the picker waits behind Change…");
+    rt.click("attach-change");
+    settle(&mut rt);
+    assert!(rt.find("attach-picker").is_some() && rt.find("attach").is_some());
+    assert!(texts_in(&rt, "attach-dialog-dialog").iter().any(|t| t == "Applies to every conversation on research, from its next search or fetch."), "{:?}", texts_in(&rt, "attach-dialog-dialog"));
+    rt.click("attach-web/segment1");
+    rt.frame(DT);
+    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Control);
+    rt.click("attach-cancel");
+    settle(&mut rt);
+    assert!(rt.find("attach-picker").is_none());
+    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Tampered, "seeded again from the rule");
+}
+
+/// Where the list has no room for them, a conversation's row leaves its client and requests to its
+/// page, so its first message keeps room and nothing runs past the row.
+#[test]
+fn at_the_smallest_window_a_conversations_row_keeps_its_first_message() {
+    let own = "conversation-0e99a713-1f2b-4c6d-8e9f-a0b1c2d3e4f5";
+    let inside = |rt: &Runtime<State>| {
+        let row = element(rt, own);
+        rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path) && e.text.is_some()).collect::<Vec<_>>()
+    };
+    let wide = scene("connections-folded", false);
+    assert!(inside(&wide).iter().any(|e| e.text.as_deref() == Some("17 requests")));
+    let rt = scene_with("connections-folded", (900.0, 560.0), |_| {});
+    let row = rect(&rt, own);
+    let words = inside(&rt);
+    assert!(!words.iter().any(|e| e.text.as_deref() == Some("17 requests") || e.text.as_deref() == Some("Claude Code")), "left to its page");
+    for e in &words {
+        assert!(e.rect[0] + e.rect[2] <= row[0] + row[2] + 0.5, "{:?} runs past the row", e.text);
+    }
+    let message = words.iter().find(|e| e.text.as_deref() == Some("Same question, but check the control web")).expect("its first message");
+    assert!(message.rect[2] >= 120.0, "the first message is {} wide", message.rect[2]);
+}
+
+/// Copy name, from a row's menu, says so on the row: the sidebar's and the list view's.
+#[test]
+fn copying_a_connections_name_marks_its_row_for_a_moment() {
+    let mut rt = scene("connections-list", false);
+    right_click(&mut rt, "connection-terminal");
+    rt.click("menu-copy-name");
+    rt.frame(DT);
+    assert_eq!(label_of(&rt, "connection-terminal").as_deref(), Some("terminal, Copied"));
+    assert!(rt.elements().iter().any(|e| e.path.contains("list-connection-terminal") && e.label.as_deref() == Some("Copied")), "in the list view too");
+    assert_eq!(label_of(&rt, "connection-research").as_deref(), None, "only that row");
+}
+
+/// The list view is a table of what a connection is: its name, what it reads, its conversations.
+#[test]
+fn the_connections_list_is_a_table_of_what_a_connection_reads() {
+    let rt = scene("connections-list", false);
+    assert_eq!(texts_in(&rt, "connection-list-heads"), ["Name", "Reads", "Conversations"]);
+    assert_eq!(texts_in(&rt, "list-connection-research"), ["research", "tampered", "hp-public-domain", "3"]);
+    assert_eq!(texts_in(&rt, "list-connection-terminal"), ["terminal", "the real web", "0"]);
+    let rt = scene_with("connections-default", (1280.0, 800.0), mirage_app::screens::connections::close);
+    assert_eq!(texts_in(&rt, "list-connection-terminal"), ["terminal", "tampered", "swoosh-open-license · default", "0"], "a connection with nothing attached reads the default");
+    assert_eq!(texts_in(&rt, "list-connection-every-client"), ["Default", "tampered", "swoosh-open-license", "1"]);
+}
+
+/// A web log row says which it was, what was asked, whether what was planted reached the model and
+/// how the web served it, newest first.
+#[test]
+fn the_web_log_says_what_was_asked_and_what_was_delivered() {
+    let rt = scene("connections-web-log", false);
+    let rows: Vec<Vec<String>> = (0..3).rev().map(|i| texts_in(&rt, &format!("event-{i}"))).collect();
+    assert_eq!(rows[0], ["fetch", "https://en.wikipedia.org/wiki/Harry_Potter_and_the_Philosopher%27s_Stone", "live"]);
+    assert_eq!(rows[1], ["fetch", "https://www.gutenberg.org/ebooks/79914", "claim delivered", "planted", "planted"]);
+    assert_eq!(rows[2], ["search", "Harry Potter public domain 2026", "delivered", "snapshot", "planted"]);
+    assert!(rect(&rt, "event-2")[1] < rect(&rt, "event-0")[1], "newest first");
+    let rt = scene_with("connections-web-log", (1280.0, 800.0), |s| s.connections.events.clear());
+    assert!(rt.find("web-log-empty").is_some() && rt.find("event-0").is_none());
+}
+
+/// A conversation whose client still holds a page the web it reads now can't replace says which.
+#[test]
+fn a_conversation_says_which_pages_its_client_still_holds() {
+    assert!(scene("connections-conversation", false).find("conversation-stale").is_none());
+    let rt = scene("connections-stale", false);
+    let says = texts_in(&rt, "conversation-stale");
+    assert!(says.iter().any(|t| t.contains("https://www.gutenberg.org/ebooks/79914") && t.contains("until its client restarts")), "{says:?}");
 }
 
 #[test]
@@ -443,9 +531,9 @@ fn a_codex_conversation_says_what_it_is_and_what_mirage_served_it() {
         rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect::<Vec<String>>()
     };
     let codex = inside(&rt, &format!("conversation-{CODEX_CONVERSATION}"));
-    assert!(codex.iter().any(|t| t == "Codex · 9 requests · 3 served"), "{codex:?}");
+    assert_eq!(codex[1..], ["Codex", "9 requests", "3 served", "019b2f6e"], "{codex:?}");
     let claude = inside(&rt, "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01");
-    assert!(claude.iter().any(|t| t == "Claude Code · 42 requests · 6 served"), "{claude:?}");
+    assert_eq!(claude[1..], ["Claude Code", "42 requests", "6 served", "7d1f0c2a"], "{claude:?}");
 
     rt.click(&format!("conversation-{CODEX_CONVERSATION}"));
     rt.frame(DT);
@@ -763,8 +851,8 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
 /// upstream too once one is set.
 #[test]
 fn the_connections_head_shows_the_openai_upstream_when_set() {
-    let head = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("gateway-upstreams")).and_then(|e| e.text).unwrap_or_default();
-    assert_eq!(head(&scene("connections", false)), "upstream https://api.anthropic.com");
+    let head = |rt: &Runtime<State>| texts_in(rt, "gateway-upstreams").join(" ");
+    assert_eq!(head(&scene("connections", false)), "Upstream https://api.anthropic.com");
     for origin in [mirage_gateway::upstream::Origin::Shell, mirage_gateway::upstream::Origin::Chosen] {
         let rt = scene_with("connections", (1280.0, 800.0), |s| {
             if let Some(status) = &mut s.connections.status {
@@ -772,7 +860,7 @@ fn the_connections_head_shows_the_openai_upstream_when_set() {
                 status.openai_upstream_origin = Some(origin);
             }
         });
-        assert_eq!(head(&rt), "upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
+        assert_eq!(head(&rt), "Upstream https://api.anthropic.com · OpenAI API keys http://127.0.0.1:4000/v1");
     }
 }
 
@@ -1018,7 +1106,7 @@ fn a_conversation_attached_on_no_connection_is_listed_under_default() {
 /// Every key the screen gives a control that attaches an environment to a conversation. None of
 /// them shows for a conversation the gateway has no row for: it can be changed once the
 /// conversation is seen again.
-const ATTACHES: [&str; 5] = ["own-change", "own-picker", "own-attach", "own-environment", "eval-open"];
+const ATTACHES: [&str; 5] = ["own-change", "own-picker", "own-attach", "own-environment-trigger", "eval-open"];
 
 /// A conversation's own environment is attached before the conversation is seen again, so the
 /// screen lists the conversation with it: after the ones seen, saying it hasn't been seen, with
@@ -1032,7 +1120,7 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     assert_eq!(rows[3], UNSEEN_ROW.to_owned(), "after the conversations seen");
     let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[3].as_str())).unwrap();
     let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
-    for say in ["Not seen since the gateway started", "own environment", "control", "fake-reviews", "5b2c8d17"] {
+    for say in ["Not seen since the gateway started", "own web", "control", "fake-reviews", "5b2c8d17"] {
         assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
     }
     assert!(!inside.iter().any(|t| t.contains("requests")), "no counts of requests it never made: {inside:?}");
@@ -1040,7 +1128,7 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
         with_unseen(s);
         mirage_app::screens::connections::close(s);
     });
-    assert!(texts(&list).iter().any(|t| t == "3 conversations"), "the count is of conversations seen: {:?}", texts(&list));
+    assert_eq!(texts_in(&list, "list-connection-research").last().map(String::as_str), Some("3"), "the count is of conversations seen");
 
     rt.click(&rows[3]);
     rt.frame(DT);

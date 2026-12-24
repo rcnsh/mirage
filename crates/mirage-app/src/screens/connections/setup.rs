@@ -1,8 +1,8 @@
 //! A connection's setup: how each kind of client connects to it, copying that, and whether a
 //! client has used it yet.
 
-use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune::{El, Tx, col, row};
+use rune_kit::Kit;
 
 use crate::backend::ClientSetup;
 use crate::model::ConversationRow;
@@ -10,6 +10,8 @@ use crate::state::{EVERY_CLIENT, State};
 use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
+
+use super::conversation::client_of;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientKind {
@@ -164,75 +166,79 @@ pub(super) fn copy_setup(s: &mut State, name: String, pick: Pick) {
     );
 }
 
-pub(super) fn setup_panel(s: &State, k: &Kit, conversations: &[ConversationRow], folds: bool) -> El {
+/// A connection's Connect a client section. Once a client has used the connection (`folds`) it can
+/// fold to its status alone.
+pub(super) fn setup(s: &State, k: &Kit, conversations: &[ConversationRow], folds: bool) -> El {
     let c = &s.connections;
     let selected = c.selected.clone().unwrap_or_default();
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Connect a client")).child(ui::spacer());
+    let folded = c.setup_folded && folds;
+    // Folded, its status takes the tabs' place.
+    let mut head = if folded {
+        ui::line().child(connection_status(k, &selected, conversations).grow(1.0).shrink().w(0.0))
+    } else {
+        let clients =
+            choice::segmented(c.client_kind).label("Client").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = ClientKind::at(i)).build(k).key("client-kind");
+        ui::line().child(row().shrink().min_w(0.0).ml(-ui::EDGE).child(clients)).child(ui::spacer())
+    };
     if folds {
         // One key for Show and Hide, so focus stays on the button that changed its word.
         let label = if c.setup_folded { "Show setup" } else { "Hide setup" };
-        head = head.child(
-            Button::new(label).variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).expanded(!c.setup_folded).key("setup-toggle"),
-        );
+        head = head
+            .child(ui::button::quiet(label).on_press(|s: &mut State| s.connections.setup_folded = !s.connections.setup_folded).build(k).expanded(!c.setup_folded).mr(-ui::EDGE).key("setup-toggle"));
     }
-    let mut p = ui::panel(k).key("setup-panel").child(head);
-    if c.setup_folded && folds {
-        return p.child(connection_status(k, &selected, conversations));
+    let section = col().w_full().child(head);
+    if folded {
+        return section;
     }
-    p = p.child(choice::segmented(c.client_kind).label("Client").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.client_kind = ClientKind::at(i)).build(k).key("client-kind"));
     let setup = match &c.setup {
         Some(Ok(x)) if x.connection == selected => x.clone(),
-        Some(Err(e)) => return p.child(ui::error(k, e)),
-        _ => return p.child(ui::faint(k, "Loading…").key("setup-loading")),
+        Some(Err(e)) => return section.child(ui::error(k, e).pt(space::M)),
+        _ => return section.child(ui::line().key("setup-loading").mt(space::S).child(ui::spinner(k)).child(ui::muted(k, "Loading…"))),
     };
     let Recipe { lead, text: body, note, more } = c.client_kind.recipe(&setup);
-    let code = |key: &'static str, text: String| {
-        col()
-            .key(key)
-            .w_full()
-            .padding(space::M)
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .max_h(220.0)
-            .scroll(ScrollSpec::default())
-            .child(rune::text(text).font(k.ty.mono).color(k.c.text_base).wrap().selectable(true))
-    };
     // Each Copy button says "Copied" itself, keyed by what it copies (the client too, so
     // switching clients doesn't carry the word over).
-    let copy_button = |label: &str, key: &'static str, text: String| {
-        let what = format!("{key}:{}:{}", c.client_kind.index(), setup.connection);
+    let copyable = |key: &'static str, text: String, label: &str, copy_key: &'static str| {
+        let what = format!("{copy_key}:{}:{}", c.client_kind.index(), setup.connection);
         let label = if just_copied(s, &what) { "Copied".to_owned() } else { label.to_owned() };
-        ui::copy_button(k, label, move |s: &mut State| copy(s, text.clone(), what.clone())).key(key)
+        let code = rune::text(text.clone()).font(k.ty.mono).color(k.c.text_base).wrap_anywhere().selectable(true);
+        row()
+            .w_full()
+            .gap(space::M)
+            .items_start()
+            .pt(6.0)
+            .pb(10.0)
+            .child(col().key(key).grow(1.0).shrink().w(0.0).py(space::XS).child(ui::quote(k, code)))
+            .child(ui::copy_button(k, label, move |s: &mut State| copy(s, text.clone(), what.clone())).key(copy_key))
     };
-    let mut first = col()
-        .w_full()
-        .gap(space::S)
-        .child(row().w_full().gap(space::S).items_center().child(ui::body(k, lead).shrink().grow(1.0)).child(copy_button("Copy", "setup-copy", body.clone())))
-        .child(code("setup-text", body))
-        .child(ui::faint(k, note).wrap());
+    let words = |el: El| row().w_full().max_w(WORDS).child(el.grow(1.0).shrink().w(0.0));
+    let mut recipe = col().w_full().pt(space::M).child(step(k, "1", lead)).child(copyable("setup-text", body, "Copy", "setup-copy")).child(words(ui::fact(k, note).wrap()));
     for (More { say, copy, text }, (key, copy_key)) in more.into_iter().zip(MORE_KEYS) {
-        first = first.child(row().w_full().gap(8.0).items_center().child(ui::faint(k, say).wrap().shrink().grow(1.0)).child(copy_button(copy, copy_key, text.clone())));
-        first = first.child(code(key, text));
+        recipe = recipe.child(words(ui::body(k, say)).pt(14.0)).child(copyable(key, text, copy, copy_key));
     }
-    p = p.child(step(k, "1", first)).child(step(k, "2", ui::body(k, "Send it any message. Its conversations show up under Conversations.")));
-    p.child(connection_status(k, &setup.connection, conversations))
+    recipe =
+        recipe.child(step(k, "2", "Send it any message. Its conversations show up under Conversations.").pt(14.0)).child(connection_status(k, &setup.connection, conversations).w_full().pt(space::S));
+    section.child(recipe)
 }
 
-fn step(k: &Kit, n: &str, content: El) -> El {
-    let badge = col().w(20.0).h(20.0).radius(10.0).border(1.0, k.c.border_weak).items_center().justify_center().child(ui::faint(k, n));
-    row().w_full().gap(space::M).items_start().child(badge).child(col().grow(1.0).shrink().w(0.0).child(content))
+/// A paragraph of the recipe is no wider.
+const WORDS: f32 = 640.0;
+
+/// What a step of the recipe asks for, after its number.
+fn step(k: &Kit, n: &str, say: &str) -> El {
+    row().w_full().gap(space::S).items_start().child(ui::fact(k, n)).child(rune::text(say.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).wrap().grow(1.0).shrink().w(0.0))
 }
 
+/// Whether a client has used the connection yet, as one status mark.
 fn connection_status(k: &Kit, name: &str, conversations: &[ConversationRow]) -> El {
     let latest = conversations.iter().max_by(|a, b| a.conversation.last_seen.total_cmp(&b.conversation.last_seen));
-    let (color, say) = match latest {
-        None => (k.c.warning.icon, format!("Waiting for the first request on {name}…")),
+    let mark = match latest {
+        None => ui::status_waiting(k, format!("Waiting for the first request on {name}…")),
         Some(x) => {
             let n = conversations.len();
             let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
-            let client = if x.conversation.client.is_empty() { String::new() } else { format!(" · latest from {}", x.conversation.client) };
-            (k.c.success.icon, format!("Connected: {count}{client}"))
+            ui::status_mark(k, k.c.success.icon, format!("Connected: {count}, latest from {}", client_of(&x.conversation)))
         }
     };
-    row().key("connection-status").w_full().child(ui::status_note(k, color, say))
+    row().key("connection-status").child(mark)
 }
