@@ -64,8 +64,9 @@ fn head(k: &Kit, name: &str) -> El {
 
 fn nav_row(s: &State, k: &Kit, screen: Screen) -> El {
     let current = s.screen == screen;
-    // With an item open the item's row carries the fill, and the screen's keeps only its weight.
-    let filled = current && !has_open(s, screen);
+    // With an item open the item's nested row carries the fill, and the screen's keeps only its
+    // weight; a run has no nested row.
+    let filled = current && !(has_open(s, screen) && nests(screen));
     let (ink, font) = if current { (k.c.text_base, k.ty.ui_medium) } else { (k.c.text_muted, k.ty.ui) };
     let mut r = ring(k, row())
         .key(screen.key())
@@ -88,6 +89,10 @@ fn nav_row(s: &State, k: &Kit, screen: Screen) -> El {
         r = r.current(Current::Page);
     }
     if filled { r } else { k.interactive_with(r, k.c.layer_01, k.c.layer_02) }
+}
+
+fn nests(screen: Screen) -> bool {
+    matches!(screen, Screen::Chat | Screen::Connections | Screen::Environments)
 }
 
 fn nested(s: &State, k: &Kit, screen: Screen) -> Option<El> {

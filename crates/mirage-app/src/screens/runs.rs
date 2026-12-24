@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use rune::{Align, Color, El, GridTrack, ScrollSpec, Span, TextStyle, Tx, col, rich, row, text};
+use rune::{Align, Color, El, GridTrack, ScrollSpec, Span, SpanStyle, TextStyle, Tx, col, rich, row, text};
 use rune_kit::{Cell, Checkbox, Kit, Menu, SortDir, Table, TableColumn};
 
 use serde_json::Value;
@@ -1363,10 +1363,10 @@ fn hero(k: &Kit, f: Figures, notes: Vec<(Level, String)>) -> El {
             let said = if unit.is_empty() {
                 text(figure.clone())
             } else {
-                rich(
-                    format!("{figure} {unit}"),
-                    vec![Span::new(figure.len(), figure.len() + 1).size(UNIT_GAP), Span::new(figure.len() + 1, figure.len() + 1 + unit.len()).size(display_size::DELTA_UNIT)],
-                )
+                let said = figure.len() + 1..figure.len() + 1 + unit.len();
+                rich(format!("{figure} {unit}"), vec![Span::new(figure.len(), said.start).size(UNIT_GAP), Span::new(said.start, said.end).size(display_size::DELTA_UNIT)])
+                    // The element's tracking is the figure's, in points: on letters this much smaller it closes them up.
+                    .span_style(SpanStyle::new(said.start, said.end).letter_spacing(theme::delta(k, display_size::DELTA_UNIT).tracking))
             };
             said.font(font).color(ink)
         }
