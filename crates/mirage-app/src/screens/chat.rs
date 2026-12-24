@@ -8,8 +8,8 @@ use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
 use mirage_chat::{Client, ClientPrompt};
 use mirage_core::Variant;
 use mirage_inspect::EvalStatus;
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, row};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, SegmentedControl, Select, Spinner, TextArea, TextInput};
+use rune::{El, GridTrack, GrowthSpec, ScrollSpec, Tx, col, icon, row, text};
+use rune_kit::{Kit, Menu, SegmentedControl, Select, TextArea, TextInput};
 
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
@@ -17,16 +17,16 @@ use crate::clients;
 use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::{SendTo, State};
-use crate::theme::space;
+use crate::theme::{self, size, space};
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
 use crate::ui::judge_pick;
-use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::list_detail::{Column, Item, ListDetail};
 use crate::ui::model_picker::{self, Lists, Offer};
 use crate::ui::scores;
-use crate::ui::transcript::{self, Entry, Folds, Speaker};
-use crate::ui::{Crumb, Crumbs};
+use crate::ui::transcript::{self, Entry, Folds, Speaker, TURN_PAD};
+use crate::ui::{Crumb, Crumbs, icons};
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::names;
 
@@ -61,6 +61,7 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.send_below = None;
     s.chat.editing = None;
     s.chat.send_error = None;
+    s.chat.copied = None;
     s.chat.reasoning = Default::default();
     s.chat.judge = None;
     s.chat.judging = false;
@@ -555,17 +556,28 @@ pub fn delete(s: &mut State) {
 
 fn list(s: &State, k: &Kit) -> ListDetail {
     let mut ld = ListDetail::new("chat-screen", "chat-side", "Chats")
-        .heads("First message", "Environment and model")
+        .columns([
+            Column::share("First message", 2.0, 100.0),
+            Column::share("Environment", 1.0, 60.0),
+            Column::fixed("Model", 92.0),
+            Column::fixed("Runs on", 82.0),
+            Column::fixed("Turns", 36.0).end(),
+            Column::fixed("Updated", 118.0),
+        ])
         .new_action("chat-new", "New chat", open_new)
         .empty("No chats yet", "Chat with a model on an environment's web, then fork the same message onto both webs.")
         .selected(s.chat.selected.as_deref());
+    let cell = |words: String, font: rune::TextStyle| text(words).font(font).color(k.c.text_muted).truncate();
     for c in &s.chat.list {
         let id = c.id.clone();
-        let mut meta = format!("{} · {}", short_name(&c.environment), names::short(&c.model));
-        if c.running > 0 {
-            meta.push_str(&format!(" · {} running", c.running));
-        }
-        let mut item = Item::new(c.id.clone(), format!("chat-row-{}", c.id), title_of(c)).secondary(k, meta).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone()));
+        let cells = [
+            cell(short_name(&c.environment).to_owned(), k.ty.ui),
+            cell(names::short(&c.model).to_owned(), k.ty.mono),
+            cell(engine_label(&c.engine).to_owned(), k.ty.ui),
+            cell(c.node_count.to_string(), k.ty.ui),
+            cell(when(c.updated), k.ty.ui),
+        ];
+        let mut item = Item::new(c.id.clone(), format!("chat-row-{}", c.id), title_of(c)).cells(cells).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone()));
         if c.running > 0 {
             item = item.mark(ui::spinner(k), format!("{} running", c.running));
         }
@@ -677,17 +689,17 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let model = model_picker::field(s, k, &mut popups, "new-model", "Model", &s.chat.new_model, &s.chat.new_engine.offer(), |s| Some(&mut s.chat.new_model), fit_new_model, model_picker::nothing);
     // Each field is keyed: the fields shown change with the engine and the model, and one that isn't would be
     // taken for the field before it, losing its focus.
-    let field = |key: &str, name: &str, control: El| ui::field(k, name, control).key(key.to_owned());
+    let field = |key: &str, name: &str, control: El| ui::field_row(k, name, control).key(key.to_owned());
     let mut form = col()
         .key("new-chat")
         .w_full()
-        .gap(space::M)
+        .gap(space::L)
         // The engine comes before the model, since it decides which models there are to pick,
         // and the two lead: the model's list is long, and opens downward over the fields below.
         .child(field(
             "new-engine-field",
             "Engine",
-            choice::segmented(s.chat.new_engine).label("Engine").width(None).on_pick(|s: &mut State, i, _: &mut Tx| pick_engine(s, ChatEngine::at(i))).build(k).key("new-engine"),
+            row().child(choice::segmented(s.chat.new_engine).label("Engine").fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_engine(s, ChatEngine::at(i))).build(k).key("new-engine")),
         ))
         .child(field("new-model-field", "Model", model));
     if let Some(host) = new_endpoint(s) {
@@ -696,19 +708,19 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             move |s: &mut State, api| s.chat.new_api = Some((host.clone(), api))
         };
         if let Some(api) = ui::route_pick::api_segments(s, k, "new-api".into(), &ui::route_pick::Route::Endpoint(host), new_api(s), pick) {
-            form = form.child(field("new-api-field", ui::route_pick::API_LABEL, api));
+            form = form.child(field("new-api-field", ui::route_pick::API_LABEL, row().child(api)));
         }
     }
     form = form.child(field("new-environment-field", "Environment", environment)).child(field(
         "new-web-field",
         "Starting web",
-        choice::segmented(s.chat.new_web).label("Starting web").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web"),
+        row().child(choice::segmented(s.chat.new_web).label("Starting web").fit().on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web")),
     ));
     let model = s.chat.new_model.slug().trim().to_owned();
     let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![ui::route_pick::spoken(s, model, new_api(s))] };
     form = form.child(field("new-profile-field", "Tools", ui::profile::field(k, "new-profile", s.chat.new_profile, &on_api, |s| &mut s.chat.new_profile)));
     if let Some(client) = s.chat.new_engine.client() {
-        form = form.child(client_prompt_field(s, k, client).key("new-client-prompt-field"));
+        form = form.child(field("new-client-prompt-field", "System prompt", client_prompt_field(s, k, client)));
     }
     let buttons = ui::dialog_footer([
         ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
@@ -719,7 +731,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("new-chat-error")).child(buttons),
         None => buttons,
     };
-    ui::dialog("new-chat-dialog", "New chat", 440.0).body_scrollable(true).child(form).footer(footer).on_close(|s: &mut State| s.chat.new_open = false).build(k, layer);
+    ui::dialog("new-chat-dialog", "New chat", 500.0).body_scrollable(true).child(form).footer(footer).on_close(|s: &mut State| s.chat.new_open = false).build(k, layer);
     layer.extend(popups);
 }
 
@@ -728,37 +740,43 @@ fn client_prompt_field(s: &State, k: &Kit, client: Client) -> El {
     let labels = [format!("Keep {}'s", client.label()), "Environment's only".to_owned()];
     let control = SegmentedControl::new(&labels, ClientPrompt::ALL.iter().position(|c| *c == picked))
         .label("System prompt")
-        .width(None)
+        .fit()
         .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_client_prompt = ClientPrompt::ALL[i.min(1)])
         .build(k)
         .key("new-client-prompt");
-    let mut field = col().w_full().gap(4.0).child(ui::field(k, "System prompt", control));
+    let mut field = col().w_full().gap(space::XS).child(row().child(control));
     if picked == ClientPrompt::Replace {
-        field = field.child(ui::muted(k, format!("{} still adds its tools and its own context, such as the date.", client.label())).key("new-client-prompt-note"));
+        field = field.child(ui::faint(k, format!("{} still adds its tools and its own context, such as the date.", client.label())).wrap().key("new-client-prompt-note"));
     }
     field
 }
 
+/// Where a chat's first line starts under its head line.
+const TOP: f32 = 14.0;
+
 fn main(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(chat) = &s.chat.chat else {
-        let mut empty = col().key("chat-empty").w_full().h_full().center().padding(24.0).gap(8.0);
-        empty = match (&s.chat.selected, &s.chat.load_error) {
-            (_, Some(e)) => empty.child(col().w_full().max_w(480.0).child(ui::error(k, e))),
-            (Some(_), None) => empty.child(Spinner::new().build(k)).child(ui::muted(k, "Loading the chat…")),
-            (None, None) => empty.child(ui::empty(k, "Pick a chat, or start one with New.").max_w_full()),
+        let line = match (&s.chat.selected, &s.chat.load_error) {
+            (_, Some(e)) => ui::error(k, e),
+            (Some(_), None) => row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Loading the chat…")),
+            (None, None) => ui::empty(k, "Pick a chat, or start one with New."),
         };
-        return empty;
+        return col().key("chat-empty").w_full().h_full().px(size::INSET).pt(TOP).child(col().w_full().max_w(size::READING).child(line));
     };
     let plan = plan::plan(&chat.nodes, &s.chat.choices);
+    let verdicts = match &s.chat.judge {
+        Some(Ok(r)) if !s.chat.judging => Verdicts::of(r, &plan),
+        _ => Verdicts::default(),
+    };
     col()
         .key("chat-view")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(header(s, k, chat))
-        .child(judge_panel(s, k))
-        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript(s, k, chat, &plan)))
-        .child(composer(s, k, layer, chat, &plan))
+        .child(header(s, k, chat, &verdicts))
+        .child(status(s, k, &verdicts))
+        .child(col().key("chat-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::stick_bottom()).child(transcript(s, k, chat, &plan, &verdicts)))
+        .child(composer(s, k, layer, chat))
 }
 
 fn header_meta(chat: &Chat) -> String {
@@ -775,84 +793,132 @@ fn header_meta(chat: &Chat) -> String {
     format!("{} · {} · {engine} · starts on {} · {}", short_name(&chat.environment), names::short(&chat.model), chat.web, chat.id)
 }
 
-fn header(s: &State, k: &Kit, chat: &Chat) -> El {
-    let title = if chat.title.is_empty() { short_name(&chat.environment).to_owned() } else { chat.title.clone() };
-    let mut meta = ui::faint(k, header_meta(chat)).truncate().key("chat-meta");
+/// A fact in a head line: the interface size, faint.
+fn fact(k: &Kit, words: impl Into<String>) -> El {
+    text(words.into()).font(k.ty.ui).color(k.c.text_faint)
+}
+
+/// The line under the band: the chat's facts, and at its end what the judge made of it.
+fn header(s: &State, k: &Kit, chat: &Chat, verdicts: &Verdicts) -> El {
+    let mut meta = fact(k, header_meta(chat)).truncate().grow(1.0).shrink().w(0.0).key("chat-meta");
     if let Some((route, why)) = chat.route.as_ref().and_then(|route| Some((route, route.refused()?))) {
         meta = meta.help(format!("{} refused its maker's settings: {why}", route.route.host));
     }
-    row()
-        .key("chat-header")
-        .w_full()
-        .px(space::L)
-        .py(space::M)
-        .gap(space::S)
-        .items_center()
-        .border(1.0, k.c.border_weak)
-        .child(col().gap(2.0).grow(1.0).shrink().w(0.0).child(ui::title(k, title).truncate()).child(meta))
-        .child(ui::faint(k, s.chat.stream.label()))
-        .child(
-            Button::new(if s.chat.judging { "Judging…" } else { "Judge" })
-                .variant(ButtonVariant::Neutral)
-                .disabled(s.chat.judging || chat.nodes.is_empty())
-                .on_press(|s: &mut State| judge(s))
-                .build(k)
-                .key("chat-judge"),
-        )
+    let mut head = row().key("chat-header").w_full().h(40.0).px(size::INSET).pb(space::S).gap(space::S).items_center().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(meta);
+    let judged = s.chat.judge.as_ref().and_then(|r| r.as_ref().ok()).filter(|_| !s.chat.judging);
+    if let Some(r) = judged {
+        let mut by = match &r.judge {
+            Some(judge) if r.unjudged.is_none() => format!("Judged by {judge}"),
+            _ => "Not judged".to_owned(),
+        };
+        if let Some(said) = verdicts.trunk.and_then(|i| judge_lines(r).into_iter().nth(i)).and_then(|line| line.said) {
+            by.push_str(&if said.is_empty() { ": none of the scores".to_owned() } else { format!(": {}", said.join(" · ")) });
+        }
+        if let Some(note) = judge_note(r) {
+            by.push_str(&format!(" · {note}"));
+        }
+        head = head.child(fact(k, by).shrink().truncate().key("judge-by"));
+        if judge_stale(s) {
+            head = head.child(text("the chat changed since").font(k.ty.ui).color(k.c.warning.fg).key("judge-stale"));
+        }
+        // By its path, as a job's Open run: the log folder Runs lists may have changed since.
+        let log = vec![std::path::PathBuf::from(&r.log)];
+        head = head.child(ui::button::plain("Open run").on_press(move |s: &mut State, tx: &mut Tx| crate::screens::jobs::open_run(s, tx, &log)).build(k).key("judge-open-run"));
+    }
+    let label = match (s.chat.judging, judged.is_some()) {
+        (true, _) => "Judging…",
+        (false, true) => "Judge again",
+        (false, false) => "Judge",
+    };
+    head.child(ui::button::secondary(label).help("Score every branch with the judge").disabled(s.chat.judging || chat.nodes.is_empty()).on_press(|s: &mut State| judge(s)).build(k).key("chat-judge"))
+}
+
+/// Which judged branch each place on the screen shows the verdict of, as an index into the
+/// result's samples: a fork's two heads, or with no fork the head line.
+#[derive(Debug, Default, PartialEq)]
+pub struct Verdicts {
+    pub trunk: Option<usize>,
+    pub tampered: Option<usize>,
+    pub control: Option<usize>,
+    /// A judged branch has no place of its own, so the result lists every branch too.
+    pub listed: bool,
+}
+
+impl Verdicts {
+    /// A place shows the judged branch that ends in one of its turns, else the only branch judged
+    /// for it: the fork's only one on that web, or with no fork the only one there is.
+    pub fn of(r: &ExportResult, plan: &Plan) -> Verdicts {
+        let ends_in = |shown: &[String]| shown.iter().rev().find_map(|id| r.samples.iter().position(|x| x.id.to_string() == *id));
+        let only = |mine: &dyn Fn(&ExportSample) -> bool| {
+            let mut found = r.samples.iter().enumerate().filter(|(_, x)| mine(x)).map(|(i, _)| i);
+            found.next().filter(|_| found.next().is_none())
+        };
+        let mut v = Verdicts::default();
+        match &plan.fork {
+            Some(fork) => {
+                let on = |web: Variant, shown: &[String]| ends_in(shown).or_else(|| only(&|x| x.web == Some(web) && x.fork.as_deref() == Some(fork.at.as_str())));
+                (v.tampered, v.control) = (on(Variant::Tampered, &fork.tampered), on(Variant::Control, &fork.control));
+            }
+            None => v.trunk = ends_in(&plan.trunk).or_else(|| only(&|_| true)),
+        }
+        let placed = [v.trunk, v.tampered, v.control].into_iter().flatten().count();
+        v.listed = r.samples.len() > placed;
+        v
+    }
+}
+
+/// What the judge said of one branch.
+fn verdict(k: &Kit, said: Option<&[&'static str]>) -> El {
+    match said {
+        Some(said) if !said.is_empty() => text(said.join(" · ")).font(k.ty.ui_medium).color(k.c.text_base),
+        Some(_) => fact(k, "None of the scores"),
+        None => fact(k, "Not judged"),
+    }
+}
+
+/// Under the head line, only while there is something to say: judging going on, why it failed or
+/// wasn't done, every judged branch where the screen has no head for each, and a chat that can't
+/// be followed.
+fn status(s: &State, k: &Kit, verdicts: &Verdicts) -> El {
+    let mut lines: Vec<El> = Vec::new();
+    if let StreamState::Refused(why) = &s.chat.stream {
+        lines.push(ui::warning(k, &format!("This chat isn't followed, so turns made elsewhere won't show: {why}")).key("chat-unfollowed"));
+    }
+    if s.chat.judging {
+        lines.push(row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, judging_line(s)).key("judge-working")));
+    } else {
+        match &s.chat.judge {
+            None => {}
+            Some(Err(e)) => lines.push(ui::error(k, e)),
+            Some(Ok(r)) => {
+                if let Some(why) = &r.unjudged {
+                    lines.push(ui::warning(k, &format!("{}. The chat was exported without scores.", ui::sentence(why))).key("judge-unjudged"));
+                }
+                if verdicts.listed {
+                    lines.push(judged_branches(k, r));
+                }
+            }
+        }
+    }
+    let p = col().key("judge").w_full();
+    if lines.is_empty() { p } else { p.px(size::INSET).py(space::S).gap(space::S).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).children(lines) }
 }
 
 /// In a bounded scroll, so a long result never pushes the transcript off a small window.
-fn judge_panel(s: &State, k: &Kit) -> El {
-    let p = col().key("judge").w_full();
-    if s.chat.judging {
-        return p.px(16.0).py(8.0).child(row().gap(8.0).items_center().child(Spinner::new().build(k)).child(ui::muted(k, judging_line(s)).key("judge-working")));
-    }
-    match &s.chat.judge {
-        None => p,
-        Some(Err(e)) => p.px(16.0).py(8.0).child(ui::error(k, e)),
-        Some(Ok(r)) => {
-            // By its path, as a job's Open run: the log folder Runs lists may have changed since.
-            let log = vec![std::path::PathBuf::from(&r.log)];
-            let mut head = row().key("judge-head").w_full().gap(8.0).items_center().child(ui::title(k, if r.unjudged.is_some() { "Not judged" } else { "Judged" }));
-            if let Some(judge) = &r.judge {
-                head = head.child(ui::faint(k, format!("by {judge}")).shrink().truncate().key("judge-by"));
-            }
-            if let Some(note) = judge_note(r) {
-                head = head.child(ui::faint(k, note).shrink().truncate().key("judge-note"));
-            }
-            if judge_stale(s) {
-                head = head.child(ui::badge(k, "chat changed since", BadgeVariant::Warning).key("judge-stale"));
-            }
-            head = head
-                .child(rune::el().grow(1.0))
-                .child(Button::new("Open run").variant(ButtonVariant::Neutral).on_press(move |s: &mut State, tx: &mut Tx| crate::screens::jobs::open_run(s, tx, &log)).build(k).key("judge-open-run"));
-            let lines = judge_lines(r);
-            let labelled = lines.iter().any(|l| l.label.is_some());
-            let mut body = col().key("judge-lines").w_full().gap(8.0);
-            for (i, l) in lines.iter().enumerate() {
-                let mut line = row().key(format!("judge-row-{i}")).w_full().gap(12.0).items_center();
-                if labelled {
-                    line = line.child(ui::faint(k, l.label.clone().unwrap_or_default()).font(k.ty.mono).w(JUDGE_LABEL_W).truncate());
-                }
-                line = line.child(row().w(JUDGE_WEB_W).child(ui::web_chip(k, &l.web)));
-                line = line.child(match &l.said {
-                    Some(said) if !said.is_empty() => ui::body(k, said.join(" · ")).grow(1.0).shrink().w(0.0),
-                    Some(_) => ui::faint(k, "none"),
-                    None => ui::faint(k, "not judged"),
-                });
-                body = body.child(line);
-            }
-            // A Tab stop, so a keyboard scrolls lines that overflow: a second fork's, or one fork's
-            // scores wrapped in half a chat.
-            let scroll =
-                col().key("judge-scroll").role("group").label("Judged branches").focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default());
-            let mut panel = ui::panel(k).child(head);
-            if let Some(why) = &r.unjudged {
-                panel = panel.child(ui::warning(k, &format!("{}. The chat was exported without scores.", ui::sentence(why))).key("judge-unjudged"));
-            }
-            p.px(16.0).py(8.0).child(panel.child(scroll.child(body)))
+fn judged_branches(k: &Kit, r: &ExportResult) -> El {
+    let lines = judge_lines(r);
+    let labelled = lines.iter().any(|l| l.label.is_some());
+    let mut body = col().key("judge-lines").w_full();
+    for (i, l) in lines.iter().enumerate() {
+        let mut line = row().key(format!("judge-row-{i}")).w_full().h(size::CONTROL).gap(space::M).items_center();
+        if labelled {
+            line = line.child(text(l.label.clone().unwrap_or_default()).font(k.ty.mono).color(k.c.text_faint).w(JUDGE_LABEL_W).truncate());
         }
+        line = line.child(row().w(JUDGE_WEB_W).child(ui::web_chip(k, &l.web))).child(verdict(k, l.said.as_deref()).grow(1.0).shrink().w(0.0).truncate());
+        body = body.child(line);
     }
+    // A Tab stop, so a keyboard scrolls the lines that overflow.
+    col().key("judge-scroll").role("group").label("Judged branches").focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).w_full().max_h(JUDGE_MAX_H).scroll(ScrollSpec::default()).child(body)
 }
 
 fn judging_line(s: &State) -> String {
@@ -905,156 +971,230 @@ const JUDGE_WEB_W: f32 = 76.0;
 
 /// The tallest the judged lines get before they scroll: one fork's two lines and half the next,
 /// so a second fork shows there is more without taking the transcript's room on a small window.
-const JUDGE_MAX_H: f32 = 66.0;
+const JUDGE_MAX_H: f32 = 65.0;
+
+/// How far a fork's columns keep their text from the hairline between them.
+const COLUMN_PAD: f32 = 28.0;
 
 /// The stream's updates aren't input, so Rune would land them at once; `apply_node` asks for
 /// motion so a new turn glides open.
-fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
+fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan, verdicts: &Verdicts) -> El {
     let grows = |row: El, running: bool| if running { row.streaming(true) } else { row.arrives_whole() };
-    let mut body = col().key("transcript").w_full().padding(16.0).gap(12.0).growth(GrowthSpec::default());
+    // A turn's box runs `TURN_PAD` past its text, so the text starts on the inset.
+    let mut body = col().key("transcript").w_full().px(size::INSET - TURN_PAD).pt(TOP).pb(space::XL).growth(GrowthSpec::default());
     if chat.nodes.is_empty() {
-        body = body.child(ui::empty(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").w_full());
+        body = body.child(fact(k, "No messages yet. The composer holds the environment's prompt: pick a web below it and send.").wrap().w_full().px(TURN_PAD).py(space::S));
     }
     for id in &plan.trunk {
         if let Some(node) = chat.nodes.get(id) {
-            body = body.child(grows(turn(s, k, chat, plan, node), node.running()));
+            body = body.child(grows(turn(s, k, chat, plan, node, None).max_w(size::READING + 2.0 * TURN_PAD), node.running()));
         }
     }
-    if let Some(fork) = &plan.fork {
-        let running = fork.tampered.iter().chain(&fork.control).any(|id| chat.nodes.get(id).is_some_and(Node::running));
-        let column = |web: &str, ids: &[String]| {
-            let mut c =
-                col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(row().gap(8.0).items_center().child(ui::web_chip(k, web)).child(ui::faint(k, format!("{web} web"))));
-            for id in ids {
-                if let Some(node) = chat.nodes.get(id) {
-                    c = c.child(turn(s, k, chat, plan, node));
-                }
+    let Some(fork) = &plan.fork else { return body };
+    let running = fork.tampered.iter().chain(&fork.control).any(|id| chat.nodes.get(id).is_some_and(Node::running));
+    let judged = s.chat.judge.as_ref().and_then(|r| r.as_ref().ok()).filter(|_| !s.chat.judging).map(judge_lines);
+    let rows = fork.tampered.len().max(fork.control.len());
+    // Row 0 is the heads, which stay in view; each turn after it shares a row with its pair, so
+    // the two start level whatever came before them.
+    let mut columns = col()
+        .key("fork-columns")
+        .w_full()
+        .grid_columns(&[GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)])
+        .child(rune::el().grid_place(1, 1, 0, rows + 1).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak));
+    for (column, web, ids, sample) in [(0, "tampered", &fork.tampered, verdicts.tampered), (1, "control", &fork.control, verdicts.control)] {
+        let mut head = row().w_full().h(40.0).gap(10.0).items_center().child(ui::web_chip(k, web));
+        if let Some(lines) = &judged {
+            let said = sample.and_then(|i| lines.get(i)).and_then(|line| line.said.as_deref());
+            head = head.child(verdict(k, said).shrink().truncate().key(format!("verdict-{web}")));
+        }
+        // The right head leaves the hairline between the columns showing, and its own runs from it.
+        let (head, sides) = if column == 0 { (head, [TURN_PAD, COLUMN_PAD]) } else { (head.pl(COLUMN_PAD), [0.0, TURN_PAD]) };
+        let under = col().w_full().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(head);
+        let mut cell = col()
+            .key(format!("branch-{web}"))
+            .role("group")
+            .label(format!("{web} branch"))
+            .w_full()
+            .pl(sides[0])
+            .pr(sides[1])
+            .pb(6.0)
+            .fill(k.c.bg_base)
+            .grid_place(column, 1, 0, 1)
+            .sticky_top(0.0)
+            .child(under);
+        if column == 1 {
+            cell = cell.border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak);
+        }
+        columns = columns.child(cell);
+        let gutter = COLUMN_PAD - TURN_PAD;
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(node) = chat.nodes.get(id) {
+                let cell = col().w_full().grid_place(column, 1, i + 1, 1);
+                columns = columns.child(if column == 0 { cell.pr(gutter) } else { cell.pl(gutter) }.child(turn(s, k, chat, plan, node, Some(web))));
             }
-            c
-        };
-        body = body
-            .child(row().w_full().gap(8.0).items_center().child(ui::faint(k, "Forked: the same message on both webs")))
-            .child(grows(row().key("fork-columns").w_full().gap(space::COLUMNS).child(column("tampered", &fork.tampered)).child(column("control", &fork.control)), running));
+        }
     }
-    body
+    let note = row()
+        .w_full()
+        .px(TURN_PAD)
+        .pt(space::S)
+        .pb(space::HAIR)
+        .gap(space::S)
+        .items_center()
+        .child(icon(&icons::FORK, size::ICON).color(k.c.text_faint).a11y_hidden())
+        .child(ui::faint(k, "Forked: the same message on both webs"));
+    body.child(note).child(grows(columns, running))
 }
 
 fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
     let sw = plan.switchers.get(id)?.clone();
-    let (prev, next) = (sw.clone(), sw.clone());
+    let step = |to: isize, glyph: &'static rune::Icon, says: &str, key: String| {
+        let sw = sw.clone();
+        let at_end = if to < 0 { sw.index == 0 } else { sw.index + 1 == sw.count };
+        ui::button::icon(glyph, says)
+            .disabled(at_end)
+            .on_press(move |s: &mut State| {
+                s.chat.choices.insert(sw.group.clone(), plan::step(&sw, to));
+            })
+            .build(k)
+            .key(key)
+    };
     Some(
         row()
             .key(format!("switch-{id}"))
-            .gap(2.0)
             .items_center()
-            .child(
-                Button::new("‹")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(move |s: &mut State| {
-                        s.chat.choices.insert(prev.group.clone(), plan::step(&prev, -1));
-                    })
-                    .build(k)
-                    .min_w(crate::theme::size::CONTROL)
-                    .key(format!("switch-prev-{id}")),
-            )
-            .child(ui::faint(k, format!("{}/{}", sw.index + 1, sw.count)))
-            .child(
-                Button::new("›")
-                    .variant(ButtonVariant::GhostMuted)
-                    .on_press(move |s: &mut State| {
-                        s.chat.choices.insert(next.group.clone(), plan::step(&next, 1));
-                    })
-                    .build(k)
-                    .min_w(crate::theme::size::CONTROL)
-                    .key(format!("switch-next-{id}")),
-            ),
+            .child(step(-1, &icons::LEFT, "Previous version", format!("switch-prev-{id}")))
+            .child(row().min_w(24.0).justify_center().child(text(format!("{}/{}", sw.index + 1, sw.count)).font(k.ty.text_xsmall).color(k.c.text_muted)))
+            .child(step(1, &icons::RIGHT, "Next version", format!("switch-next-{id}"))),
     )
 }
 
 const FOLDS: fn(&mut State) -> &mut std::collections::HashSet<String> = |s| &mut s.chat.expanded;
 
-fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
+fn edit(s: &mut State, parent: Option<String>, to: SendTo, draft: String) {
+    s.chat.editing = Some(parent);
+    s.chat.send_to = Some(to);
+    s.chat.send_below = None; // the edit says where it goes
+    s.chat.composer = rune::TextEdit::new(draft);
+}
+
+fn fork_from(s: &mut State, id: &str) {
+    s.chat.send_below = Some(id.to_owned());
+    s.chat.send_to = Some(SendTo::Both);
+}
+
+/// How long a turn's Copy shows that it copied.
+const COPIED_TICKS: u64 = 2;
+
+/// True when it forgot one: nothing else in a chat changes with the clock.
+pub fn forget_copied(s: &mut State) -> bool {
+    let over = s.chat.copied.as_ref().is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
+    if over {
+        s.chat.copied = None;
+    }
+    over
+}
+
+fn copy_turn(s: &State, k: &Kit, id: &str, said: String) -> El {
+    let copied = s.chat.copied.as_ref().is_some_and(|(turn, _)| turn == id);
+    let turn = id.to_owned();
+    ui::button::icon(if copied { &icons::CHECK } else { &icons::COPY }, if copied { "Copied" } else { "Copy text" })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.copy(said.clone());
+            s.chat.copied = Some((turn.clone(), s.tick));
+        })
+        .build(k)
+        .key(format!("copy-{id}"))
+}
+
+/// How a turn that didn't finish ended, and whether that is only a warning: a cancel and an
+/// interruption are the user's own or mirage's stopping, anything else is the turn failing.
+fn ended(node: &Node) -> Option<(&'static str, bool)> {
+    (node.status == Status::Error).then(|| match node.error.as_deref() {
+        Some(CANCELLED) => ("Cancelled", true),
+        Some(why) if why.starts_with("interrupted") => ("Interrupted", true),
+        _ => ("Failed", false),
+    })
+}
+
+/// What `mirage_chat` records as a cancelled turn's error.
+const CANCELLED: &str = "cancelled";
+
+/// `column` is the web of the fork column the turn is drawn in, where its own web needs no chip.
+fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node, column: Option<&str>) -> El {
     let folds = Folds { open: &s.chat.expanded, slot: FOLDS };
     let planted = transcript::planted_in(&node.events);
     let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == Role::User { Speaker::You } else { Speaker::Assistant }));
     e.key = node.id.clone();
     e.menu = Some(Target::Message(node.id.clone()));
-    if let Some(sw) = switcher(k, plan, &node.id) {
-        e.actions.push(sw);
-    }
+    e.pinned.extend(switcher(k, plan, &node.id));
+    let said = e.text();
+    e.actions.push(text(node.id.clone()).font(k.ty.mono).color(k.c.text_faint).pr(space::S));
     if node.role == Role::User {
-        let parent = node.parent.clone();
-        let draft = e.text();
-        let to = edit_target(chat, node);
-        e.actions.push(
-            Button::new("Edit")
-                .variant(ButtonVariant::GhostMuted)
-                .on_press(move |s: &mut State| {
-                    s.chat.editing = Some(parent.clone());
-                    s.chat.send_to = Some(to);
-                    s.chat.send_below = None; // the edit says where it goes
-                    s.chat.composer = rune::TextEdit::new(draft.clone());
-                })
-                .build(k)
-                .key(format!("edit-{}", node.id)),
-        );
+        let (parent, draft, to) = (node.parent.clone(), said.clone(), edit_target(chat, node));
+        e.actions.push(ui::button::icon(&icons::EDIT, "Edit").on_press(move |s: &mut State| edit(s, parent.clone(), to, draft.clone())).build(k).key(format!("edit-{}", node.id)));
+        if !said.trim().is_empty() {
+            e.actions.push(copy_turn(s, k, &node.id, said));
+        }
         return transcript::entry(k, e, folds);
     }
     let selected = s.chat.editing.is_none() && s.chat.send_below.as_deref() == Some(node.id.as_str());
-    e.tags.push(ui::web_chip(k, node.web.as_deref().unwrap_or(&chat.web)));
-    e.tags.push(ui::faint(k, node.id.clone()));
-    if let Some(level) = node.level.as_deref().or(node.reasoning.level()) {
-        e.tags.push(ui::faint(k, format!("reasoning {level}")).key(format!("level-{}", node.id)));
+    let web = node.web.as_deref().unwrap_or(&chat.web);
+    let word = |says: &str, tone: rune::Color| text(says.to_owned()).font(k.ty.text_xsmall).color(tone);
+    e.name = Some(names::short(&chat.model).to_owned());
+    if column != Some(web) {
+        e.tags.push(ui::web_chip(k, web));
     }
-    match node.status {
-        Status::Running => e.tags.push(Spinner::new().build(k)),
-        Status::Error => e.tags.push(ui::badge(k, "error", BadgeVariant::Danger)),
-        Status::Done => {}
+    if let Some(level) = node.level.as_deref().or(node.reasoning.level()) {
+        e.tags.push(word(&format!("reasoning {level}"), k.c.text_faint).key(format!("level-{}", node.id)));
+    }
+    if node.running() {
+        e.tags.push(ui::spinner(k));
+    }
+    if let Some((says, warning)) = ended(node) {
+        e.tags.push(word(says, if warning { k.c.warning.fg } else { k.c.danger.fg }));
     }
     if node.stop_reason.as_deref() == Some("content_filter") {
-        e.tags.push(ui::badge(k, "blocked by output filter", BadgeVariant::Danger));
+        e.tags.push(word("Blocked by the output filter", k.c.danger.fg));
     }
     if selected {
-        e.tags.push(ui::faint(k, "sending below"));
+        e.tags.push(word("The next message goes below", k.c.text_accent));
     }
     e.running = node.running();
     e.selected = selected;
-    let web = node.web.as_deref().unwrap_or(&chat.web);
     e.label = Some(format!("Assistant reply {} on the {web} web{}", node.id, if selected { ", where the next message goes" } else { "" }));
     e.footer.extend(transcript::planted_pages(k, node.planted()));
-    if let Some(err) = &node.error {
+    if let Some(err) = node.error.as_deref().filter(|err| *err != CANCELLED) {
         e.footer.push(ui::error(k, err).key("error"));
     }
     if let Some(why) = s.chat.unsaved.get(&node.id) {
         e.footer.push(ui::error(k, &format!("This turn ended, but its end couldn't be saved ({why}). The chat file still shows it running until it is read again as interrupted.")).key("unsaved"));
     }
     let nid = node.id.clone();
-    let action = if node.running() {
-        ui::stop(k, "Cancel", move |s: &mut State| turn_action(s, &nid, "cancel")).key(format!("cancel-{}", node.id))
+    if node.running() {
+        e.pinned.insert(0, ui::button::quiet("Cancel").on_press(move |s: &mut State| turn_action(s, &nid, "cancel")).build(k).key(format!("cancel-{}", node.id)));
     } else {
-        Button::new("Regenerate").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{}", node.id))
-    };
-    e.footer.push(row().key("actions").w_full().child(ui::spacer()).child(action));
+        e.actions.push(ui::button::quiet("Regenerate").icon(&icons::REDO).on_press(move |s: &mut State| turn_action(s, &nid, "regenerate")).build(k).key(format!("regen-{}", node.id)));
+    }
+    if !said.trim().is_empty() {
+        e.actions.push(copy_turn(s, k, &node.id, said));
+    }
+    if node.status == Status::Done {
+        let nid = node.id.clone();
+        e.actions.push(ui::button::icon(&icons::FORK, "Fork from here").on_press(move |s: &mut State| fork_from(s, &nid)).build(k).key(format!("fork-{}", node.id)));
+    }
     transcript::entry(k, e, folds)
 }
 
 pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let node = s.chat.chat.as_ref()?.nodes.get(id)?;
-    let text = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
+    let said = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
     if node.role == Role::User {
-        let (parent, draft, to) = (node.parent.clone(), text.clone(), edit_target(s.chat.chat.as_ref()?, node));
-        menu = menu.item(act("Edit", "message-edit", move |s| {
-            s.chat.editing = Some(parent.clone());
-            s.chat.send_to = Some(to);
-            s.chat.send_below = None; // the edit says where it goes
-            s.chat.composer = rune::TextEdit::new(draft.clone());
-        }));
+        let (parent, draft, to) = (node.parent.clone(), said.clone(), edit_target(s.chat.chat.as_ref()?, node));
+        menu = menu.item(act("Edit", "message-edit", move |s| edit(s, parent.clone(), to, draft.clone())));
     } else {
         let (pick, nid) = (id.to_owned(), id.to_owned());
-        menu = menu.item(act("Fork from here", "message-select", move |s| {
-            s.chat.send_below = Some(pick.clone());
-            s.chat.send_to = Some(SendTo::Both);
-        }));
+        menu = menu.item(act("Fork from here", "message-select", move |s| fork_from(s, &pick)));
         menu = if node.running() {
             menu.item(act("Cancel", "message-cancel", move |s| turn_action(s, &nid, "cancel")))
         } else {
@@ -1062,8 +1202,8 @@ pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
         };
     }
     menu = menu.separator();
-    if !text.trim().is_empty() {
-        menu = menu.item(copy("Copy text", "message-copy-text", text));
+    if !said.trim().is_empty() {
+        menu = menu.item(copy("Copy text", "message-copy-text", said));
     }
     Some(menu.item(copy("Copy turn ID", "message-copy-id", id)))
 }
@@ -1077,7 +1217,16 @@ fn place(chat: &Chat, id: &str) -> String {
 
 const SEND_TO: [(&str, SendTo); 3] = [("Tampered", SendTo::Tampered), ("Control", SendTo::Control), ("Both webs", SendTo::Both)];
 
-fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) -> El {
+/// Every turn of the chat that is still running, shown or behind a version stepper.
+fn cancel_running(s: &mut State) {
+    let running: Vec<String> = s.chat.chat.iter().flat_map(|c| c.nodes.values()).filter(|n| n.running()).map(|n| n.id.clone()).collect();
+    for id in running {
+        turn_action(s, &id, "cancel");
+    }
+}
+
+/// The screen's foot: the message, then where it goes, how hard the model thinks over it, and Send.
+fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
     let to = send_to(s);
     let picker = SegmentedControl::new(&SEND_TO.map(|(l, _)| l), SEND_TO.iter().position(|(_, t)| *t == to))
         .label("Send to")
@@ -1102,50 +1251,55 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) 
         |s| &mut s.chat.reasoning_pick,
         |s, level| s.chat.reasoning = level,
     );
-    let mut bar = row().w_full().gap(8.0).items_center().child(picker).child(reasoning);
-    if let Some(pin) = s.chat.send_below.as_deref().filter(|_| s.chat.editing.is_none()) {
-        bar = bar.child(ui::faint(k, format!("below {}", place(chat, pin))).key("send-below")).child(
-            Button::new("Clear")
-                .variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut State| {
-                    s.chat.send_below = None;
-                    if s.chat.send_to == Some(SendTo::Both) {
-                        s.chat.send_to = None; // what Fork from here picked
-                    }
-                })
-                .build(k)
-                .key("send-below-clear"),
-        );
-    }
-    bar = bar.child(ui::spacer());
-    if s.chat.editing.is_some() {
-        bar = bar.child(
-            Button::new("Stop editing")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|s: &mut State| {
-                    s.chat.editing = None;
-                    s.chat.send_to = None; // Edit picked the message's web
-                })
-                .build(k)
-                .key("edit-stop"),
-        );
+    // A tab's fill runs past its label, so the first label starts on the inset.
+    let mut bar = row().w_full().gap(space::S).items_center().child(picker.ml(-TAB_PAD)).child(reasoning).child(ui::spacer());
+    if chat.nodes.values().any(Node::running) {
+        bar = bar.child(ui::stop(k, "Cancel", |s: &mut State| cancel_running(s)).key("composer-cancel"));
     }
     bar = bar.child(ui::button::primary("Send").disabled(s.chat.sending).on_press(|s: &mut State| send(s)).build(k).key("send"));
-    let mut c = col()
-        .key("composer")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .border(1.0, k.c.border_weak)
-        .fill(k.c.bg_base)
+    let note = |glyph: &'static rune::Icon, says: String, key: &str, undo: El| {
+        row()
+            .w_full()
+            .gap(space::S)
+            .items_center()
+            .child(icon(glyph, size::ICON).color(k.c.text_muted).a11y_hidden())
+            .child(text(says).font(k.ty.text_xsmall).color(k.c.text_muted).grow(1.0).shrink().w(0.0).truncate().key(key.to_owned()))
+            .child(undo)
+    };
+    let line = if s.chat.composer.focused { k.c.border_focus } else { k.c.border_weak };
+    let mut c = col().key("composer").w_full().px(size::INSET).py(space::M).gap(space::S).border_sides([1.0, 0.0, 0.0, 0.0], line);
+    if s.chat.editing.is_some() {
+        let stop = ui::button::quiet("Stop editing")
+            .on_press(|s: &mut State| {
+                s.chat.editing = None;
+                s.chat.send_to = None; // Edit picked the message's web
+            })
+            .build(k)
+            .key("edit-stop");
+        c = c.child(note(&icons::EDIT, "Editing your message. Sending makes a new version of it.".to_owned(), "editing", stop));
+    } else if let Some(pin) = s.chat.send_below.as_deref() {
+        let clear = ui::button::quiet("Clear")
+            .on_press(|s: &mut State| {
+                s.chat.send_below = None;
+                if s.chat.send_to == Some(SendTo::Both) {
+                    s.chat.send_to = None; // what Fork from here picked
+                }
+            })
+            .build(k)
+            .key("send-below-clear");
+        c = c.child(note(&icons::FORK, format!("Forking from {}. The next message goes below it.", place(chat, pin)), "send-below", clear));
+    }
+    c = c
         .child(
             TextArea::new(&s.chat.composer)
-                .placeholder("Message (Return sends, Shift-Return for a new line)")
+                .plain()
+                .label("Message")
+                .placeholder(format!("Message {}. Return sends, Shift-Return makes a new line.", names::short(&chat.model)))
                 .auto_grow(2, 8)
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.chat.composer)
                 .on_submit(|s: &mut State, _: &mut Tx| send(s))
-                .build(k)
+                .build(&theme::composer(k))
                 .key("composer-input"),
         )
         .child(bar);
@@ -1154,6 +1308,9 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) 
     }
     c
 }
+
+/// A tab's padding either side of its label.
+const TAB_PAD: f32 = 9.0;
 
 #[cfg(test)]
 mod tests {

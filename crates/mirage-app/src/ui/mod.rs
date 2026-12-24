@@ -19,11 +19,11 @@ pub mod scores;
 pub mod transcript;
 
 use rune::{Color, El, TxHandler, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Progress, SegmentedControl, Spinner, TableStyle};
+use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Loader, Progress, SegmentedControl, TableStyle};
 
 use crate::theme::{self, size, space};
 
-pub use layout::{empty_state, form_row, hover_row, page, quote, rail, rails, reveal, split, tools};
+pub use layout::{empty_state, field_row, form_row, hover_row, page, quote, rail, rails, reveal, split, tools};
 
 /// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
@@ -193,9 +193,9 @@ pub fn running(k: &Kit) -> Color {
     k.c.text_accent
 }
 
-/// The small spinner beside something still going.
+/// The small turning ring beside something still going.
 pub fn spinner(k: &Kit) -> El {
-    Spinner::new().size(12.0).color(running(k)).build(k)
+    Loader::new().size(12.0).color(running(k)).build(k)
 }
 
 /// A thin bar. `None` sweeps: the work hasn't said how far it has got.
@@ -236,8 +236,9 @@ pub fn table_style(k: &Kit) -> TableStyle {
     }
 }
 
+/// Escape and its Cancel close it, so it carries no close button.
 pub fn dialog(key: &str, title: impl Into<String>, width: f32) -> Dialog {
-    Dialog::new(key, title).open(true).body_padded(true).width(width).fit()
+    Dialog::new(key, title).open(true).body_padded(true).close_button(false).width(width).fit()
 }
 
 /// Quiet, since it only puts the form away; stopping work is [`stop`].

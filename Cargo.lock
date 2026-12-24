@@ -1864,6 +1864,7 @@ name = "mirage-app"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "include_dir",
  "indexmap",
  "mirage-app",

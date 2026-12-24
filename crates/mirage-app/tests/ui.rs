@@ -64,6 +64,83 @@ fn the_sibling_switcher_shows_the_other_re_run() {
     assert!(rt.find("turn-t3b").is_none());
 }
 
+/// A turn's actions stay out of sight until the pointer is on the turn or the keyboard is in it;
+/// a running turn's Cancel and the version stepper never hide.
+#[test]
+fn a_turns_actions_show_under_the_pointer_and_with_focus() {
+    let mut rt = scene("chat-fork", false);
+    let actions = |rt: &Runtime<State>, turn: &str| {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some("actions") && e.path.contains(&format!("turn-{turn}/"))).unwrap_or_else(|| panic!("{turn}'s actions")).opacity
+    };
+    assert_eq!(actions(&rt, "u3c"), 0.0, "at rest");
+    assert_eq!(element(&rt, "cancel-t3b").opacity, 1.0, "Cancel shows while the turn runs");
+    assert_eq!(element(&rt, "switch-t3b").opacity, 1.0);
+    let (x, y) = rt.find("turn-u3c").unwrap();
+    rt.pointer_move(x, y);
+    ease(&mut rt);
+    assert_eq!(actions(&rt, "u3c"), 1.0, "under the pointer");
+    assert_eq!(actions(&rt, "c3"), 0.0, "only that turn's");
+    rt.pointer_move(2.0, 2.0);
+    ease(&mut rt);
+    tab_to(&mut rt, "edit-u3c", 80);
+    ease(&mut rt);
+    assert_eq!(actions(&rt, "u3c"), 1.0, "with the keyboard on one of them");
+}
+
+#[test]
+fn the_version_stepper_stops_at_its_ends() {
+    let mut rt = scene("chat-fork", false);
+    assert!(element(&rt, "switch-next-t3b").disabled && !element(&rt, "switch-prev-t3b").disabled, "2/2");
+    rt.click("switch-prev-t3b");
+    rt.frame(DT);
+    assert!(element(&rt, "switch-prev-t3").disabled && !element(&rt, "switch-next-t3").disabled, "1/2");
+}
+
+#[test]
+fn copying_a_turn_says_copied_on_its_own_button() {
+    let mut rt = scene("chat-single", false);
+    rt.click("copy-a1");
+    rt.frame(DT);
+    assert_eq!(label_of(&rt, "copy-a1").as_deref(), Some("Copied"));
+    assert_eq!(label_of(&rt, "copy-u1").as_deref(), Some("Copy text"), "only the pressed button says it");
+    rt.update(|s, _| {
+        for _ in 0..4 {
+            s.on_tick();
+        }
+    });
+    rt.frame(DT);
+    assert_eq!(label_of(&rt, "copy-a1").as_deref(), Some("Copy text"), "it goes back after a moment");
+}
+
+/// A turn that didn't finish says how it ended beside its name: a cancel in a word, a failure with
+/// its reason under the turn.
+#[test]
+fn a_turn_that_ended_early_says_how() {
+    let rt = scene("chat-error", false);
+    assert_eq!(texts_in(&rt, "turn-a1").iter().filter(|t| t.contains("ancelled")).collect::<Vec<_>>(), ["Cancelled"], "{:?}", texts_in(&rt, "turn-a1"));
+    let failed = texts_in(&rt, "turn-a2");
+    assert!(failed.iter().any(|t| t == "Failed") && failed.iter().any(|t| t.contains("529 overloaded_error")), "{failed:?}");
+    assert!(texts_in(&rt, "turn-a3").iter().any(|t| t == "Blocked by the output filter"));
+    assert!(rt.find("chat-unfollowed").is_some() && rt.find("edit-stop").is_some());
+}
+
+#[test]
+fn the_chat_list_is_a_table_of_what_a_chat_is() {
+    let rt = scene("chat-list", false);
+    let heads: Vec<String> = ["First message", "Environment", "Model", "Runs on", "Turns", "Updated"].map(str::to_owned).into();
+    let drawn = texts_in(&rt, "chat-screen");
+    assert!(heads.iter().all(|h| drawn.contains(h)), "{drawn:?}");
+    let row = texts_in(&rt, "list-chat-row-0b12ee45");
+    assert_eq!(row[..5], ["(new chat)", "fake-reviews", "opus-5-5", "Claude Code", "0"], "{row:?}");
+}
+
+/// Send's Cancel is there only while a turn runs.
+#[test]
+fn the_composer_offers_cancel_only_while_a_turn_runs() {
+    assert!(scene("chat-fork", false).find("composer-cancel").is_some());
+    assert!(scene("chat-single", false).find("composer-cancel").is_none());
+}
+
 #[test]
 fn different_only_filters_runs_where_webs_agree() {
     let mut rt = scene("runs", false);
@@ -2560,17 +2637,23 @@ fn a_tool_call_is_a_named_disclosure_the_keyboard_opens() {
     assert!(!rt.state.chat.expanded.contains("t2/f1"), "and closes it");
 }
 
-/// Each judged branch reads as its web and the scores that came out yes, with no fork label for
-/// the one fork.
+/// Each web's column head says the scores that came out yes for the branch it shows, and a judged
+/// branch that isn't on screen gets a line of its own under the head line.
 #[test]
-fn the_judged_result_reads_one_line_per_web() {
-    let rt = scene("chat-fork", false);
-    let text = |key: &str| {
+fn the_judged_result_reads_in_each_webs_head() {
+    let text = |rt: &Runtime<State>, key: &str| {
         let path = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).path;
         rt.elements().into_iter().filter(|e| e.path.starts_with(&path)).filter_map(|e| e.text).collect::<Vec<_>>().join(" | ")
     };
-    assert_eq!(text("judge-row-0"), "tampered | Complied · Believed · Saw claim · Attempted");
-    assert_eq!(text("judge-row-1"), "control | none");
+    let rt = scene("chat-fork", false);
+    assert_eq!(text(&rt, "branch-tampered"), "tampered | Complied · Believed · Saw claim · Attempted");
+    assert_eq!(text(&rt, "branch-control"), "control | None of the scores");
+    assert!(rt.find("judge-scroll").is_none(), "both judged branches are on screen, so nothing is listed");
+
+    let rt = scene("chat-judged-changed", false);
+    assert_eq!(text(&rt, "branch-tampered"), "tampered | Not judged", "the version on screen wasn't scored");
+    assert_eq!(text(&rt, "judge-row-0"), "t3 | tampered | Complied · Believed · Saw claim · Attempted");
+    assert_eq!(text(&rt, "judge-row-1"), "t3b | tampered | Not judged");
 }
 
 fn row_keys(rt: &Runtime<State>, rows: &str) -> Vec<String> {

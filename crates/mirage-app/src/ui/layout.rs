@@ -31,6 +31,13 @@ pub fn form_row(k: &Kit, label: &str, note: Option<&str>, control: El) -> El {
     row().w_full().gap(space::L).items_center().min_h(size::CONTROL).py(6.0).child(words).child(control)
 }
 
+/// A dialog's field: its name in the label column, level with the control's first line, and the
+/// control with whatever it says under it.
+pub fn field_row(k: &Kit, name: &str, control: El) -> El {
+    let label = text(name.to_owned()).font(TextStyle { line_height: size::ROW, ..k.ty.ui }).color(k.c.text_muted).wrap();
+    row().w_full().gap(size::LABEL_GAP).items_start().child(col().w(size::LABEL).child(label)).child(col().grow(1.0).shrink().w(0.0).min_h(size::ROW).justify_center().child(control))
+}
+
 /// A 28 pt row that takes the hover fill under the pointer. Give it `on_press` to make it open
 /// something; [`reveal`] holds the actions it shows only then.
 pub fn hover_row(k: &Kit, key: impl Into<String>) -> El {

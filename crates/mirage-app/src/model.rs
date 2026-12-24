@@ -371,6 +371,11 @@ pub fn short_time(created: &str) -> String {
     created.get(..16).unwrap_or(created).replace('T', " ")
 }
 
+/// A time kept as seconds since 1970, as [`short_time`] gives a log's: the local day and minute.
+pub fn when(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
 pub fn mark(v: Option<&Value>) -> String {
     match v {
         Some(Value::Number(n)) => match n.as_f64() {

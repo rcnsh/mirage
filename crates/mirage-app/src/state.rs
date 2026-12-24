@@ -122,6 +122,8 @@ pub struct ChatScreen {
     pub reasoning_pick: SelectState,
     pub send_error: Option<String>,
     pub sending: bool,
+    /// The turn whose text was copied last and on which tick, so its Copy says so for a moment.
+    pub copied: Option<(String, u64)>,
     pub stream: StreamState,
     pub stream_gen: Arc<AtomicU64>,
     /// Moves on with each chat shown, so a send or judge answered after leaving it (even for
@@ -353,6 +355,7 @@ impl State {
                 reasoning_pick: SelectState::default(),
                 send_error: None,
                 sending: false,
+                copied: None,
                 stream: StreamState::Idle,
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 shown: Generation::default(),
@@ -649,6 +652,7 @@ impl State {
         let mut changed = self.refresh_gateway_info();
         changed |= crate::ui::context::forget_gone(self);
         changed |= crate::screens::settings::forget_copied(self);
+        changed |= crate::screens::chat::forget_copied(self);
         // What is running, for the top bar's count and each run's row: read where it shows, and
         // wherever the screen is while something runs, so the count goes when it ends.
         if self.tick.is_multiple_of(2) && (matches!(self.screen, Screen::Runs | Screen::Environments) || self.jobs.jobs.iter().any(JobInfo::running)) {

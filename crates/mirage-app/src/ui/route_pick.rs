@@ -269,5 +269,5 @@ pub fn api_segments(s: &State, k: &Kit, key: String, route: &Route, picked: Opti
         return None;
     }
     let speaking = picked.filter(|api| served.contains(api)).unwrap_or(served[0]);
-    Some(choice::segmented(speaking).label(API_LABEL).width(None).on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key))
+    Some(choice::segmented(speaking).label(API_LABEL).fit().on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key))
 }

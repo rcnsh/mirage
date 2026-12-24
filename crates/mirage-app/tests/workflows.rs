@@ -978,8 +978,7 @@ fn a_long_judge_result_scrolls_and_never_crowds_out_the_transcript() {
     assert!(rt.find("judge-open-run").is_some() && rt.find("judge-row-19").is_some(), "every branch has its line");
     let scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-scroll")).unwrap();
     assert!(scroll.focusable, "the lines are a Tab stop, so a keyboard reaches any that overflow");
-    let one = height(&scene("chat-fork", (900.0, 560.0), |_| {}), "judge");
-    assert!(height(&rt, "judge") <= one + 20.0, "20 judged branches take {} of 560, one fork {one}", height(&rt, "judge"));
+    assert!(height(&rt, "judge") <= 100.0, "20 judged branches take {} of 560", height(&rt, "judge"));
     assert!(height(&rt, "chat-scroll") >= 140.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
 }
 

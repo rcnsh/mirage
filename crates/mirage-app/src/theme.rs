@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use rune::{Color, El, Family, OwnedIcon, Shadow, TextStyle, icon, row, text};
 use rune_kit::{
     BadgeMetrics, ButtonMetrics, BySize, CalloutMetrics, CheckboxColors, CheckboxMetrics, DialogMetrics, FieldMetrics, FocusRingMetrics, IconButtonMetrics, KeybindMetrics, Kit, MenuMetrics,
-    PaletteSeed, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedLook, SegmentedMetrics, StateColors, SwitchLook, SwitchMetrics, TextAreaMetrics,
+    PaletteSeed, PopoverMetrics, PopupBackdrop, PopupRowMetrics, ProgressMetrics, RadioLook, SegmentedLook, SegmentedMetrics, SelectMetrics, StateColors, SwitchLook, SwitchMetrics, TextAreaMetrics,
     TooltipAppearance, TooltipStyle,
 };
 
@@ -331,6 +331,7 @@ fn kit(dark: bool, surface: u32, hover: u32, selected: u32) -> Kit {
     m.popup_row = Some(PopupRowMetrics { height: size::ROW, radius: 5.0, selected_fill: Some(c(t.selected)) });
     m.menu = Some(MenuMetrics { padding: 5.0, standard_padding: 5.0, separator_above: 5.0, separator_below: 5.0, fill: Some(c(t.float)), selected_fill: Some(c(t.selected)), ..menu });
     m.popover = Some(PopoverMetrics { border_width: 0.0, ..popover });
+    m.select = Some(SelectMetrics { chevron: 12.0, chevron_box: 16.0 });
     m.popup_backdrop = Some(PopupBackdrop::tinted(0.0, c(t.float)));
     m.divider_thickness = Some(1.0);
     k
@@ -393,6 +394,11 @@ pub mod size {
     pub const RAIL_PAD: f32 = 18.0;
     /// A page of rail sections is no wider.
     pub const PAGE: f32 = 1120.0;
+    /// A column of text to read, a chat before its fork, is no wider.
+    pub const READING: f32 = 720.0;
+    /// A dialog field's label column, and the gap to its control.
+    pub const LABEL: f32 = 96.0;
+    pub const LABEL_GAP: f32 = 12.0;
     pub const SIDEBAR: f32 = 224.0;
 }
 
@@ -453,6 +459,22 @@ pub fn delta(k: &Kit, size: f32) -> TextStyle {
 
 pub fn wordmark(k: &Kit, size: f32) -> TextStyle {
     TextStyle { family: DISPLAY, size, weight: 300.0, line_height: 0.0, tracking: -0.01 * size, ..k.ty.ui }
+}
+
+/// A composer's text: the transcript's 14/22 in a borderless text area, where the kit's own is a
+/// field's 13/20 with its padding.
+pub fn composer(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.metrics.text_area = Some(TextAreaMetrics { style: k.ty.body, padding: 0.0 });
+    k
+}
+
+/// The kit for a select that reads as plain words beside other controls: the kit sets an inline
+/// select's value in medium, as a button's label.
+pub fn plain_select(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.ty.ui_medium = k.ty.ui;
+    k
 }
 
 /// A float's fill: a menu, a dialog, a popover, a tooltip.
