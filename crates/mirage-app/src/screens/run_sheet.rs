@@ -271,7 +271,17 @@ pub fn summary(s: &State) -> Result<String, String> {
     Ok(format!("{n} sample{} · {webs} · {web}", if n == 1 { "" } else { "s" }))
 }
 
-fn start(s: &mut State) {
+pub(crate) fn start_blocked(s: &State) -> Option<String> {
+    if !s.run_sheet.open {
+        Some("The Run sheet isn't open".into())
+    } else if s.run_sheet.starting {
+        Some("The run is starting".into())
+    } else {
+        summary(s).err()
+    }
+}
+
+pub(crate) fn start(s: &mut State) {
     if s.run_sheet.starting {
         return; // a double click starts one run
     }
@@ -411,7 +421,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .items_center()
         .child(text(line).font(k.ty.ui).color(if ready { k.c.text_muted } else { k.c.warning.fg }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
         .child(ui::cancel(k, close).key("run-cancel"))
-        .child(ui::button::primary(if l.starting { "Starting…" } else { "Start" }).disabled(l.starting || !ready).on_press(|s: &mut State| start(s)).build(k).key("run-start"));
+        .child(ui::button::command(ui::button::Look::Primary, if l.starting { "Starting…" } else { "Start" }, s, k, &crate::commands::Command::StartRun).build(k).key("run-start"));
     let footer = match &l.error {
         Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("run-error")).child(buttons),
         None => buttons,

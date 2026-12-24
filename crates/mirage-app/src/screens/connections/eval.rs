@@ -111,7 +111,7 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
         ));
     let buttons = ui::dialog_footer([
         ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
-        ui::button::primary(if c.busy { "Making…" } else { "Make eval" }).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone())).build(k).key("eval-make"),
+        ui::button::confirm(k, ui::button::primary(if c.busy { "Making…" } else { "Make eval" }).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone()))).key("eval-make"),
     ]);
     let footer = match &c.eval_error {
         Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("eval-error")).child(buttons),

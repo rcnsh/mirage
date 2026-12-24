@@ -14,11 +14,13 @@ use rune_kit::{Kit, Menu, SegmentedControl, Select, TextArea, TextInput};
 use crate::backend::CHAT_CHANGED;
 use crate::bridge::StreamState;
 use crate::clients;
+use crate::commands::Command;
 use crate::model::*;
 use crate::plan::{self, Plan};
 use crate::state::{SendTo, State};
 use crate::theme::{self, size, space};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, copy};
 use crate::ui::judge_pick;
@@ -564,7 +566,7 @@ fn list(s: &State, k: &Kit) -> ListDetail {
             Column::fixed("Turns", 36.0).end(),
             Column::fixed("Updated", 118.0),
         ])
-        .new_action("chat-new", "New chat", open_new)
+        .new_action(button::command(Look::Primary, "New chat", s, k, &Command::NewChat).build(k).key("chat-new"))
         .empty("No chats yet", "Chat with a model on an environment's web, then fork the same message onto both webs.")
         .selected(s.chat.selected.as_deref());
     let cell = |words: String, font: rune::TextStyle| text(words).font(font).color(k.c.text_muted).truncate();
@@ -599,8 +601,7 @@ pub fn crumbs(s: &State) -> Crumbs {
     let Some(id) = s.chat.selected.as_deref() else { return Crumbs::screen("Chat") };
     let title = s.chat.list.iter().find(|c| c.id == id).map_or_else(|| "(new chat)".to_owned(), title_of);
     let ids: Vec<String> = s.chat.list.iter().map(|c| c.id.clone()).collect();
-    let [previous, next] = crate::shell::steps(&ids, id, select);
-    Crumbs::open("chat-crumbs", vec![Crumb::link("chat-crumbs-0", "Chat", |s: &mut State| close(s)), Crumb::here(ui::clip(&title, 80))]).step(previous, next)
+    Crumbs::open("chat-crumbs", vec![Crumb::link("chat-crumbs-0", "Chat", |s: &mut State| close(s)), Crumb::here(ui::clip(&title, 80))]).step(ids, id, select)
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -652,7 +653,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(TextInput::new(&s.chat.rename).placeholder("Title").on_edit(|s: &mut State| &mut s.chat.rename).on_submit(|s: &mut State, _: &mut Tx| rename(s)).build(k).key("rename-input"))
             .footer(ui::dialog_footer([
                 ui::cancel(k, |s: &mut State| s.chat.renaming = None).key("rename-cancel"),
-                ui::button::primary("Rename").on_press(|s: &mut State| rename(s)).build(k).key("rename-save"),
+                button::confirm(k, button::primary("Rename").on_press(|s: &mut State| rename(s))).key("rename-save"),
             ]))
             .on_close(|s: &mut State| s.chat.renaming = None)
             .build(k, layer);
@@ -724,7 +725,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
     let buttons = ui::dialog_footer([
         ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
-        ui::button::primary(if s.chat.creating { "Creating…" } else { "Start chat" }).disabled(s.chat.creating).on_press(|s: &mut State| create(s)).build(k).key("new-chat-start"),
+        button::confirm(k, button::primary(if s.chat.creating { "Creating…" } else { "Start chat" }).disabled(s.chat.creating).on_press(|s: &mut State| create(s))).key("new-chat-start"),
     ]);
     // With the buttons, outside the form: the form scrolls where the window is short, and a refusal must show.
     let footer = match &s.chat.new_error {
@@ -799,7 +800,7 @@ fn header(s: &State, k: &Kit, chat: &Chat, verdicts: &Verdicts) -> El {
     if let Some((route, why)) = chat.route.as_ref().and_then(|route| Some((route, route.refused()?))) {
         meta = meta.help(format!("{} refused its maker's settings: {why}", route.route.host));
     }
-    let mut head = row().key("chat-header").w_full().h(40.0).px(size::INSET).pb(space::S).gap(space::S).items_center().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(meta);
+    let mut head = ui::head_line(k).key("chat-header").child(meta);
     let judged = s.chat.judge.as_ref().and_then(|r| r.as_ref().ok()).filter(|_| !s.chat.judging);
     if let Some(r) = judged {
         let mut by = match &r.judge {
@@ -825,7 +826,7 @@ fn header(s: &State, k: &Kit, chat: &Chat, verdicts: &Verdicts) -> El {
         (false, true) => "Judge again",
         (false, false) => "Judge",
     };
-    head.child(ui::button::secondary(label).help("Score every branch with the judge").disabled(s.chat.judging || chat.nodes.is_empty()).on_press(|s: &mut State| judge(s)).build(k).key("chat-judge"))
+    head.child(button::command(Look::Secondary, label, s, k, &Command::Judge).with(|b| b.help("Score every branch with the judge")).build(k).key("chat-judge"))
 }
 
 /// Which judged branch each place on the screen shows the verdict of, as an index into the
@@ -1212,8 +1213,43 @@ fn place(chat: &Chat, id: &str) -> String {
 
 const SEND_TO: [(&str, SendTo); 3] = [("Tampered", SendTo::Tampered), ("Control", SendTo::Control), ("Both webs", SendTo::Both)];
 
+pub(crate) fn any_running(s: &State) -> bool {
+    s.chat.chat.as_ref().is_some_and(|c| c.nodes.values().any(Node::running))
+}
+
+pub(crate) fn judge_blocked(s: &State) -> Option<String> {
+    let Some(chat) = &s.chat.chat else { return Some("No chat is open".into()) };
+    if s.chat.judging {
+        Some("The judge is reading it".into())
+    } else if chat.nodes.is_empty() {
+        Some("The chat has no turns yet".into())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn send_blocked(s: &State) -> Option<String> {
+    if s.chat.chat.is_none() {
+        Some("No chat is open".into())
+    } else if s.chat.sending {
+        Some("The last message is still being sent".into())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn stop_editing(s: &mut State) {
+    s.chat.editing = None;
+    s.chat.send_to = None; // Edit picked the message's web
+}
+
+/// Each chat as the palette names it: its id, its title, and the environment and model it runs on.
+pub(crate) fn named(s: &State) -> Vec<(String, String, String)> {
+    s.chat.list.iter().map(|c| (c.id.clone(), title_of(c), format!("{} · {}", short_name(&c.environment), names::short(&c.model)))).collect()
+}
+
 /// Every turn of the chat that is still running, shown or behind a version stepper.
-fn cancel_running(s: &mut State) {
+pub(crate) fn cancel_running(s: &mut State) {
     let running: Vec<String> = s.chat.chat.iter().flat_map(|c| c.nodes.values()).filter(|n| n.running()).map(|n| n.id.clone()).collect();
     for id in running {
         turn_action(s, &id, "cancel");
@@ -1247,11 +1283,12 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
         |s, level| s.chat.reasoning = level,
     );
     // A tab's fill runs past its label, so the first label starts on the inset.
-    let mut bar = row().w_full().gap(space::S).items_center().child(picker.ml(-TAB_PAD)).child(reasoning).child(ui::spacer());
+    let mut bar = row().w_full().gap(space::S).items_center().child(picker.ml(-ui::EDGE)).child(reasoning).child(ui::spacer());
     if chat.nodes.values().any(Node::running) {
-        bar = bar.child(ui::stop(k, "Cancel", |s: &mut State| cancel_running(s)).key("composer-cancel"));
+        // Secondary, as every button that stops work: what the turns made so far is kept.
+        bar = bar.child(button::command(Look::Secondary, "Cancel", s, k, &Command::CancelTurns).build(k).key("composer-cancel"));
     }
-    bar = bar.child(ui::button::primary("Send").disabled(s.chat.sending).on_press(|s: &mut State| send(s)).build(k).key("send"));
+    bar = bar.child(button::command(Look::Primary, "Send", s, k, &Command::Send).build(k).key("send"));
     let note = |glyph: &'static rune::Icon, says: String, key: &str, undo: El| {
         row()
             .w_full()
@@ -1264,13 +1301,7 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
     let line = if s.chat.composer.focused { k.c.border_focus } else { k.c.border_weak };
     let mut c = col().key("composer").w_full().px(size::INSET).py(space::M).gap(space::S).border_sides([1.0, 0.0, 0.0, 0.0], line);
     if s.chat.editing.is_some() {
-        let stop = ui::button::quiet("Stop editing")
-            .on_press(|s: &mut State| {
-                s.chat.editing = None;
-                s.chat.send_to = None; // Edit picked the message's web
-            })
-            .build(k)
-            .key("edit-stop");
+        let stop = button::command(Look::Quiet, "Stop editing", s, k, &Command::StopEditing).build(k).key("edit-stop");
         c = c.child(note(&icons::EDIT, "Editing your message. Sending makes a new version of it.".to_owned(), "editing", stop));
     } else if let Some(pin) = s.chat.send_below.as_deref() {
         let clear = ui::button::quiet("Clear")
@@ -1303,9 +1334,6 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
     }
     c
 }
-
-/// A tab's padding either side of its label.
-const TAB_PAD: f32 = 9.0;
 
 #[cfg(test)]
 mod tests {

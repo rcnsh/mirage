@@ -61,7 +61,7 @@ fn open(s: &mut State, id: &str, unseen: Option<&str>) {
     refresh(s);
 }
 
-pub(super) fn leave_conversation(s: &mut State) {
+pub(crate) fn leave_conversation(s: &mut State) {
     s.connections.message = None;
     s.connections.made_eval = None;
     leave_conversation_state(s);

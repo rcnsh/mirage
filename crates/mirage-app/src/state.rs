@@ -74,6 +74,9 @@ pub struct State {
     pub gw_help_hover: bool,
     pub gw_dismissed: HashSet<String>,
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
+    pub palette: Option<crate::ui::palette::Palette>,
+    /// A key sequence's first stroke and when it was pressed, on the window's clock.
+    pub chord: Option<(f64, rune::Chord)>,
     pub notice: Option<String>,
     pub tick: u64,
     pub environments: Vec<EnvironmentRow>,
@@ -176,6 +179,8 @@ pub struct ConnectionsScreen {
     pub expanded: HashSet<String>,
     /// Seeded from the selected connection's rule each time one is selected.
     pub attach_editing: bool,
+    /// Moves on with each opening of an Attach dialog, so a change asked before it leaves it alone.
+    pub attach_opening: Generation,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
     pub attach_web: Variant,
@@ -343,6 +348,8 @@ impl State {
             gw_help_hover: false,
             gw_dismissed: HashSet::new(),
             menu: None,
+            palette: None,
+            chord: None,
             notice: None,
             tick: 0,
             environments: Vec::new(),
@@ -403,6 +410,7 @@ impl State {
                 new_error: None,
                 expanded: HashSet::new(),
                 attach_editing: false,
+                attach_opening: Generation::default(),
                 attach_environment: None,
                 attach_pick: SelectState::default(),
                 attach_web: Variant::Tampered,

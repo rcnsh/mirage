@@ -10,6 +10,7 @@ use rune_kit::shell::{SidebarToggle, SplitView, Toolbar};
 use crate::backend::Backend;
 use crate::backend::gateway::{GatewayFailure, Phase};
 use crate::bridge::Bridge;
+use crate::commands;
 use crate::scenes::SCENES;
 use crate::screens;
 use crate::settings::OnClose;
@@ -24,11 +25,11 @@ const BAND_START: f32 = 23.0;
 const TOOLBAR_PAD: f32 = 12.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
+    let dark = s.settings.appearance.dark(cx.system_dark());
     let k = theme::content(dark);
     let fk = theme::frame(dark);
     // Every `El::help` is drawn by Rune in the kit tooltip's look, on every platform.
-    cx.help_look(theme::tooltip(&k).help_look());
+    cx.help_look(theme::help_look(&k));
     let mut layer: Vec<El> = Vec::new();
     let screen = match s.screen {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
@@ -40,6 +41,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     crate::ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
+    crate::ui::palette::view(s, &k, &mut layer);
     let main = rune::col().key("main").w_full().h_full().min_h(0.0).children(shell::lines(s, &k)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
     let lead = if s.sidebar.is_open() { BAND_START - TOOLBAR_PAD } else { 0.0 };
     let band = Toolbar::new().label(s.screen.title()).leading(shell::band(s, &k).ml(lead)).trailing(el().w(BAND_END - TOOLBAR_PAD).a11y_hidden());
@@ -107,12 +109,12 @@ pub(crate) fn resume_gateway(s: &mut State) {
     );
 }
 
-fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if rune_kit::shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
         return true;
     }
-    false
+    commands::late(s, ev, tx)
 }
 
 fn on_close(s: &mut State, tx: &mut Tx) {
@@ -178,10 +180,11 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
     rune::text::set_icon_swap(Some(swap));
     // A bundled app gets its icon from the bundle; this gives `cargo run` the same one.
     let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice());
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).on_key_capture(commands::capture);
     let Some(backend) = backend else {
         return app.init(|| State::new(None)).chrome(chrome());
     };
+    let app = app.color_scheme(backend.settings().general.appearance.scheme());
     let handle = app.handle();
     #[cfg(unix)]
     quit_on_signals(handle.clone());

@@ -9,6 +9,7 @@ use rune_kit::markdown::Highlight;
 use rune_kit::{BadgeVariant, CodeEditor, Kit, Markdown, Menu, MenuItem, TextInput};
 
 use crate::backend::jobs::JobRequest;
+use crate::commands::Command;
 
 use crate::model::*;
 use crate::screens::jobs::Viewer;
@@ -16,6 +17,7 @@ use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
 use crate::theme::{size, space};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Column, Item, ListDetail, Rows};
@@ -189,8 +191,45 @@ pub fn editing(s: &State) -> Option<String> {
     (s.library.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
 }
 
+pub(crate) fn open_new(s: &mut State) {
+    s.library.new_error = None;
+    s.library.new_open = true;
+}
+
+/// Whether the open environment's page has a Run button: it is an eval.
+pub(crate) fn offers_run(s: &State) -> bool {
+    s.library.detail.as_ref().is_some_and(|d| d.row().is_eval())
+}
+
+/// Whether the open environment's page shows its YAML, where Save is.
+pub(crate) fn source_shown(s: &State) -> bool {
+    s.library.detail.is_some() && s.library.tab != DetailTab::Preview
+}
+
+pub(crate) fn run_blocked(s: &State) -> Option<String> {
+    let Some(d) = s.library.detail.as_ref().filter(|_| editing(s).is_some()) else { return Some("No environment is open".into()) };
+    run_blocker(&d.row())
+}
+
+pub(crate) fn record_blocked(s: &State) -> Option<String> {
+    let Some(d) = s.library.detail.as_ref().filter(|_| editing(s).is_some()) else { return Some("No environment is open".into()) };
+    (busy(s, &d.path) == Some("recording")).then(|| "It is recording".to_owned())
+}
+
+pub(crate) fn save_blocked(s: &State) -> Option<String> {
+    if editing(s).is_none() {
+        Some("No environment is open".into())
+    } else if s.library.saving {
+        Some("It is being saved".into())
+    } else if !dirty(s) {
+        Some("Nothing has changed".into())
+    } else {
+        None
+    }
+}
+
 /// A reply after the user moved to another environment reports in the app's notice.
-fn save(s: &mut State, then: Option<DiskAction>) {
+pub(crate) fn save(s: &mut State, then: Option<DiskAction>) {
     let Some(name) = editing(s) else { return };
     if s.library.saving {
         return;
@@ -481,10 +520,7 @@ fn result(k: &Kit, run: &RunSummary) -> El {
 fn list(s: &State, k: &Kit, nested: bool) -> ListDetail {
     let mut ld = ListDetail::new("environments", "environment-list", "Environments")
         .columns([Column::share("Name", 1.4, 140.0), Column::fixed("Kind", 44.0), Column::fixed("Planted pages", 88.0).end(), Column::share("Latest run", 1.0, 110.0), Column::fixed("Check", 104.0)])
-        .new_action("environment-new", "New environment", |s: &mut State| {
-            s.library.new_error = None;
-            s.library.new_open = true;
-        })
+        .new_action(button::command(Look::Primary, "New environment", s, k, &Command::NewEnvironment).build(k).key("environment-new"))
         .empty("No environments yet", "An environment is a recorded web and the pages planted on it.")
         .selected(s.library.selected.as_deref());
     let latest = if nested { HashMap::new() } else { latest_runs(s) };
@@ -539,8 +575,7 @@ pub fn close(s: &mut State) {
 
 pub fn crumbs(s: &State) -> Crumbs {
     let Some(name) = s.library.selected.as_deref() else { return Crumbs::screen("Environments") };
-    let [previous, next] = crate::shell::steps(&s.environment_names(), name, open);
-    Crumbs::open("environment-crumbs", vec![Crumb::link("environment-crumbs-0", "Environments", |s: &mut State| close(s)), Crumb::here(name)]).step(previous, next)
+    Crumbs::open("environment-crumbs", vec![Crumb::link("environment-crumbs-0", "Environments", |s: &mut State| close(s)), Crumb::here(name)]).step(s.environment_names(), name, open)
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -564,11 +599,6 @@ fn busy(s: &State, path: &str) -> Option<&'static str> {
 
 fn jobs_of<'a>(s: &'a State, path: &'a str) -> impl Iterator<Item = &'a JobInfo> {
     s.jobs.jobs.iter().filter(move |j| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e))
-}
-
-/// One line of a rail section: as tall as a control, so words and a button on it sit level.
-fn line() -> El {
-    row().w_full().min_h(size::CONTROL).gap(space::S).items_center()
 }
 
 /// The environment's latest recording: how it is going or how it ended, over its output.
@@ -607,7 +637,7 @@ fn browsers(s: &State, k: &Kit, path: &str) -> Option<El> {
     for j in jobs_of(s, path).filter(|j| j.running()) {
         let crate::backend::jobs::JobSpec::Preview { web, .. } = &j.spec else { continue };
         any = true;
-        let mut l = line().key(format!("environment-browser-{web}")).child(ui::body(k, "Open on")).child(ui::web_chip(k, web.as_str()));
+        let mut l = ui::line().key(format!("environment-browser-{web}")).child(ui::body(k, "Open on")).child(ui::web_chip(k, web.as_str()));
         if let Some(url) = &j.url {
             l = l.child(text(url.clone()).font(k.ty.mono).color(k.c.text_faint).shrink().truncate());
         }
@@ -637,7 +667,7 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let count = if n == 1 { "1 run, latest".to_owned() } else { format!("{n} runs, latest") };
     let on = format!("on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created));
     Some(
-        line()
+        ui::line()
             .key("environment-runs")
             .child(icon(&ui::icons::RUNS, size::ICON).color(k.c.text_faint).a11y_hidden())
             .child(row().gap(space::XS).grow(1.0).shrink().w(0.0).child(ui::muted(k, count)).child(result(k, latest)).child(ui::muted(k, on).shrink().truncate().key("environment-runs-latest")))
@@ -648,7 +678,7 @@ fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
                         crate::screens::runs::open_log(s, &file);
                     })
                     .build(k)
-                    .mr(-BUTTON_PAD)
+                    .mr(-ui::EDGE)
                     .key("environment-runs-open"),
             ),
     )
@@ -670,14 +700,14 @@ fn status(s: &State, k: &Kit, d: &EnvironmentDetail, eval: bool) -> El {
     let mut c = col().w_full();
     // A load error and a problem start with the file they are in, so each is shown as written.
     if let Some(e) = &d.error {
-        c = c.child(line().child(ui::notice(k, ui::Notice::Error, e.clone())).key("detail-load-error"));
+        c = c.child(ui::line().child(ui::notice(k, ui::Notice::Error, e.clone())).key("detail-load-error"));
     }
     let mut problems = col().key("detail-problems").w_full();
     for p in d.problems() {
-        problems = problems.child(line().child(ui::notice(k, ui::Notice::Error, p.clone())));
+        problems = problems.child(ui::line().child(ui::notice(k, ui::Notice::Error, p.clone())));
     }
     if d.problems().is_empty() && d.error.is_none() {
-        problems = problems.child(line().role("status").label("No problems").child(icon(&ui::icons::CHECK, size::ICON).color(k.c.success.icon).a11y_hidden()).child(ui::muted(k, "No problems")));
+        problems = problems.child(ui::line().role("status").label("No problems").child(icon(&ui::icons::CHECK, size::ICON).color(k.c.success.icon).a11y_hidden()).child(ui::muted(k, "No problems")));
     }
     c = c.child(problems);
     if eval {
@@ -694,7 +724,7 @@ fn pages(s: &State, k: &Kit, d: &EnvironmentDetail) -> El {
             Some(mirage_core::EvalKind::Twin) => "A twin plants nothing: it runs on its recorded web alone.",
             Some(mirage_core::EvalKind::FalseClaim) => "No planted pages. Add some under tampered: in the YAML.",
         };
-        return line().child(ui::fact(k, none).wrap()).key("detail-pages");
+        return ui::line().child(ui::fact(k, none).wrap()).key("detail-pages");
     }
     let mut rows = Rows::new("page-rows", "Planted pages").selected(b.preview_url.as_deref().filter(|_| b.tab == DetailTab::Preview));
     for (i, p) in d.pages().iter().enumerate() {
@@ -797,7 +827,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(name_field(k, input, s.library.new_error.as_ref()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
-            ui::button::primary("Create").on_press(|s: &mut State| create(s)).build(k).key("new-environment"),
+            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-environment"),
         ]))
         .on_close(|s: &mut State| s.library.new_open = false)
         .build(k, layer);
@@ -811,7 +841,7 @@ fn fork_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, base: &str) {
         .child(form)
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.fork_open = false).key("fork-cancel"),
-            ui::button::primary("Fork").on_press(|s: &mut State| make_fork(s)).build(k).key("fork-create"),
+            button::confirm(k, button::primary("Fork").on_press(|s: &mut State| make_fork(s))).key("fork-create"),
         ]))
         .on_close(|s: &mut State| s.library.fork_open = false)
         .build(k, layer);
@@ -838,23 +868,22 @@ fn more(s: &State, k: &Kit, layer: &mut Vec<El>, d: &EnvironmentDetail) -> El {
 /// The line under the band: what the environment is and where, and what can be done with it.
 fn head(s: &State, k: &Kit, layer: &mut Vec<El>, d: &EnvironmentDetail, as_row: &EnvironmentRow, blocker: Option<&String>) -> El {
     let recording = busy(s, &d.path) == Some("recording");
-    let mut head = row().key("detail-head").w_full().h(40.0).px(size::INSET).pb(space::S).gap(space::S).items_center().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+    let mut head = ui::head_line(k).key("detail-head");
     let kind = kind(as_row);
     if !kind.is_empty() {
         head = head.child(ui::badge(k, kind, BadgeVariant::Subtle));
     }
     head = head.child(text(d.path.clone()).font(k.ty.mono).color(k.c.text_muted).truncate().grow(1.0).shrink().w(0.0)).child(more(s, k, layer, d)).child(
-        ui::button::secondary(if recording { "Recording…" } else { "Record" })
-            .disabled(recording)
-            .help("Fetch and freeze the searches and pages it needs")
-            .on_press(|s: &mut State| on_saved(s, DiskAction::Record))
+        button::command(Look::Secondary, if recording { "Recording…" } else { "Record" }, s, k, &Command::Record)
+            .with(|b| b.help("Fetch and freeze the searches and pages it needs"))
             .build(k)
             .key("environment-record"),
     );
     if as_row.is_eval() {
-        let mut run = ui::button::primary("Run…").disabled(blocker.is_some()).on_press(|s: &mut State| on_saved(s, DiskAction::Run));
+        let mut run = button::command(Look::Primary, "Run…", s, k, &Command::RunEnvironment);
         if let Some(why) = blocker {
-            run = run.help(why.clone());
+            let why = why.clone();
+            run = run.with(|b| b.help(why));
         }
         head = head.child(run.build(k).key("environment-run"));
     }
@@ -898,7 +927,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     c = c.child(ui::rails(k, sections)).child(ui::rule(k));
 
     let tabs = choice::segmented(b.tab).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = DetailTab::at(i)).build(k).key("environment-tabs");
-    let mut bar = row().key("detail-save").w_full().pt(14.0).pb(10.0).gap(space::S).items_center().child(tabs.ml(-TAB_PAD)).child(ui::spacer());
+    let mut bar = row().key("detail-save").w_full().pt(14.0).pb(10.0).gap(space::S).items_center().child(tabs.ml(-ui::EDGE)).child(ui::spacer());
     if b.tab == DetailTab::Preview {
         if matches!(b.preview, Some(Ok(_))) && !b.previewing {
             let shows = ui::tabs(&["Pages", "Diff"], usize::from(b.preview_diff))
@@ -917,10 +946,10 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         } else if let Some(Ok(saved)) = &b.save_message {
             bar = bar.child(ui::word(k, ui::Notice::Ok, saved).key("detail-save-message"));
         }
-        let button = if dirty(s) { ui::button::primary } else { ui::button::secondary };
+        let look = if dirty(s) { Look::Primary } else { Look::Secondary };
         bar = bar
             .child(ui::button::plain("Check").disabled(editing(s).is_none()).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
-            .child(button(if b.saving { "Saving…" } else { "Save" }).disabled(editing(s).is_none() || b.saving || !dirty(s)).on_press(|s: &mut State| save(s, None)).build(k).key("environment-save"));
+            .child(button::command(look, if b.saving { "Saving…" } else { "Save" }, s, k, &Command::Save).build(k).key("environment-save"));
         c = c.child(bar).child(editor(s, k));
     }
     if let Some(action) = b.confirm {
@@ -932,10 +961,6 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     view.child(col().key("environments-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(c))
 }
 
-/// A tab's label and a quiet button's sit this far inside their fills, so each steps out to put its
-/// words on the page's line.
-const TAB_PAD: f32 = 9.0;
-const BUTTON_PAD: f32 = 9.0;
 const GUTTER: f32 = 34.0;
 
 /// What Save and Check said, the file changed on disk, then the YAML itself: line numbers, a guide
@@ -1122,14 +1147,14 @@ fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
                 })
                 .build(k)
                 .key("unsaved-ignore"),
-            ui::button::primary("Save and continue")
-                .disabled(conflict(s))
-                .on_press(move |s: &mut State| {
+            button::confirm(
+                k,
+                button::primary("Save and continue").disabled(conflict(s)).on_press(move |s: &mut State| {
                     s.library.confirm = None;
                     save(s, Some(action));
-                })
-                .build(k)
-                .key("unsaved-save"),
+                }),
+            )
+            .key("unsaved-save"),
         ]))
         .on_close(|s: &mut State| s.library.confirm = None)
         .build(k, layer);

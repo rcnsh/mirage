@@ -11,15 +11,17 @@ pub mod layout;
 pub mod list_detail;
 pub mod model_picker;
 pub mod output;
+pub mod palette;
 pub mod profile;
 pub mod reasoning;
 pub mod route_pick;
 pub mod scores;
 pub mod transcript;
 
-use rune::{Color, El, TxHandler, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Loader, Progress, SegmentedControl, TableStyle};
+use rune::{Color, El, TextStyle, TxHandler, col, el, icon, row, text};
+use rune_kit::{Badge, BadgeVariant, Dialog, Kit, Loader, Progress, SegmentedControl, TableStyle};
 
+use crate::state::State;
 use crate::theme::{self, size, space};
 
 pub use layout::{EDGE, NAME_PAD, empty_state, field_row, fold, form, form_line, form_row, form_words, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
@@ -166,9 +168,39 @@ pub fn badge(k: &Kit, s: impl Into<String>, variant: BadgeVariant) -> El {
     Badge::new(s.into()).variant(variant).font(theme::chip(k)).build(k)
 }
 
-/// A shortcut's keys, each in its own cap.
-pub fn keycap(k: &Kit, keys: &[&str]) -> El {
-    Keybind::new(keys).keep_case().build(k)
+/// A shortcut's keys, each in its own ringed cap; nothing for no keys. Drawn for the eye alone:
+/// what it sits in says its keys to assistive technology.
+pub fn keycap(k: &Kit, keys: &[String]) -> Option<El> {
+    (!keys.is_empty()).then(|| caps(keycap_font(k), keys, k.c.border_base, Color::TRANSPARENT, k.c.text_muted))
+}
+
+/// The caps on a filled button: no ring, a wash of the button's own ink.
+pub fn keycap_on(font: TextStyle, keys: &[String], ink: Color) -> El {
+    caps(font, keys, Color::TRANSPARENT, ink.alpha(0.2), ink)
+}
+
+pub fn keycap_font(k: &Kit) -> TextStyle {
+    TextStyle { size: 11.0, line_height: 17.0, ..theme::chip(k) }
+}
+
+fn caps(font: TextStyle, keys: &[String], ring: Color, fill: Color, ink: Color) -> El {
+    // The modifiers and arrows are drawn, so a cap never depends on the font holding the glyph.
+    let drawn = |key: &str| {
+        rune::HelpKey::modifier_icon(key).or(match key {
+            "↵" => Some(&icons::RETURN),
+            "↑" => Some(&icons::ARROW_UP),
+            "↓" => Some(&icons::ARROW_DOWN),
+            _ => None,
+        })
+    };
+    let cap = |key: &String| {
+        let face = match drawn(key) {
+            Some(glyph) => icon(glyph, 11.0).color(ink),
+            None => text(key.clone()).font(font).color(ink),
+        };
+        row().h(17.0).min_w(17.0).px(4.0).center().radius(theme::radius::CHIP).fill(fill).border(1.0, ring).child(face)
+    };
+    row().gap(3.0).items_center().children(keys.iter().map(cap)).a11y_hidden()
 }
 
 /// A 7 pt status dot.
@@ -306,12 +338,28 @@ impl Crumb {
     }
 }
 
-/// What a screen gives the title band: its trail, keyed `key`, and where the step buttons beside an
-/// open item's crumb go (the item before and after it, each `None` at its end of the list).
+/// The list an open item is stepped through: its ids in the order shown, the one open, and what
+/// opens another.
+pub struct Step {
+    pub ids: Vec<String>,
+    pub current: String,
+    pub open: fn(&mut State, &str),
+}
+
+impl Step {
+    /// The id `by` places from the open one, `None` past either end of the list.
+    pub fn to(&self, by: isize) -> Option<&str> {
+        let at = self.ids.iter().position(|id| *id == self.current)?;
+        self.ids.get(at.checked_add_signed(by)?).map(String::as_str)
+    }
+}
+
+/// What a screen gives the title band: its trail, keyed `key`, and the list the step buttons
+/// beside an open item's crumb move through.
 pub struct Crumbs {
     pub key: &'static str,
     pub trail: Vec<Crumb>,
-    pub step: Option<[Option<TxHandler>; 2]>,
+    pub step: Option<Step>,
 }
 
 impl Crumbs {
@@ -324,8 +372,8 @@ impl Crumbs {
         Crumbs { key, trail, step: None }
     }
 
-    pub fn step(mut self, previous: Option<TxHandler>, next: Option<TxHandler>) -> Crumbs {
-        self.step = Some([previous, next]);
+    pub fn step(mut self, ids: Vec<String>, current: &str, open: fn(&mut State, &str)) -> Crumbs {
+        self.step = Some(Step { ids, current: current.to_owned(), open });
         self
     }
 }

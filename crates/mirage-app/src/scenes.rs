@@ -103,6 +103,10 @@ pub const SCENES: &[Scene] = &[
     ("environment-recorded", environment_recorded),
     ("environment-fork", environment_fork),
     ("environment-new", environment_new),
+    ("palette", palette),
+    ("palette-query", palette_query),
+    ("palette-none", palette_none),
+    ("palette-blocked", palette_blocked),
 ];
 
 const ENVIRONMENT: &str = "/Users/me/.mirage/environments/hp-public-domain";
@@ -126,6 +130,32 @@ fn base(s: &mut State, screen: Screen) {
     for r in &s.environments {
         s.run_sheet.picked.insert(r.name.clone(), false);
     }
+}
+
+/// The palette as its keys open it over a chat: what can be done here, then where a jump starts.
+fn palette(s: &mut State) {
+    chat_fork(s);
+    s.runs.rows = run_rows();
+    screens::runs::refilter(s);
+    crate::ui::palette::open(s);
+}
+
+/// A word typed: every chat, environment, run and command that holds it.
+fn palette_query(s: &mut State) {
+    palette(s);
+    crate::ui::palette::open_on(s, "swoosh");
+}
+
+fn palette_none(s: &mut State) {
+    palette(s);
+    crate::ui::palette::open_on(s, "zebra");
+}
+
+/// A command that can't run now stays listed, dimmed, with why.
+fn palette_blocked(s: &mut State) {
+    palette(s);
+    s.gw.phase = Phase::Paused;
+    crate::ui::palette::open_on(s, "new");
 }
 
 fn msg_user(text: &str) -> Value {

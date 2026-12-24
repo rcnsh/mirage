@@ -845,6 +845,24 @@ fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_s
 }
 
 #[test]
+fn an_attach_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = connections_app_on(on_library(&library(dir.path(), "lib")), &["a"]);
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.click("attach-change");
+    app.act(|s| s.connections.attach_environment = Some("recall".into()));
+    app.click("attach");
+    let first = app.held.len() - 1;
+    app.click("attach-cancel");
+    app.click("attach-change");
+    app.run(first);
+    app.run_all();
+    assert_eq!(app.backend.gateway_status().unwrap().rules.len(), 1, "the first attach happened");
+    assert!(app.rt.find("attach-picker").is_some(), "the newer dialog stays");
+}
+
+#[test]
 fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();
     app.act(|s| connections::select(s, "a"));
@@ -1718,4 +1736,19 @@ fn credentials_the_shell_brings_after_the_first_model_list_make_the_provider_cal
         s.on_tick();
     });
     assert!(app.held.is_empty(), "the list was asked for again though it is current");
+}
+
+/// The theme is a setting as any switch is: picked, it is saved at once, and a start reads it back.
+#[test]
+fn the_theme_picked_is_saved() {
+    use mirage_app::settings::Appearance;
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Settings);
+    assert_eq!(app.rt.state.settings.appearance, Appearance::System);
+    app.click("settings-appearance/segment2");
+    app.run_all();
+    assert_eq!(app.backend.settings().general.appearance, Appearance::Dark);
+    assert_eq!(app.rt.state.settings.saved.general.appearance, Appearance::Dark);
+    assert_eq!(app.rt.state.settings.appearance, Appearance::Dark, "the form keeps the pick once the save lands");
+    let file = std::fs::read_to_string(app.home().join("settings.toml")).unwrap();
+    assert!(file.contains("appearance = \"dark\""), "{file}");
 }

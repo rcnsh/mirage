@@ -10,12 +10,14 @@ use rune_kit::{Cell, Checkbox, Kit, Menu, SortDir, Table, TableColumn};
 use serde_json::Value;
 
 use crate::backend::jobs::{JobSpec, RunSpec, RunTask};
+use crate::commands::Command;
 use crate::model::*;
 use crate::screens::jobs::{self, Viewer};
 use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
 use crate::theme::{self, display_size, figure, size, space};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::output::Output;
@@ -209,7 +211,7 @@ fn sort_key(r: &RunSummary, column: &str, by_route: bool) -> SortKey {
     }
 }
 
-fn open_id(s: &mut State, id: &str) {
+pub(crate) fn open_id(s: &mut State, id: &str) {
     if let Some(r) = s.runs.list.iter().find(|r| r.id == id).cloned() {
         open(s, r);
     }
@@ -516,7 +518,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return detail(s, k);
     }
     if s.runs.rows.is_empty() && s.runs.list.is_empty() && !s.runs.loading && s.runs.error.is_none() {
-        return empty(k);
+        return empty(s, k);
     }
     let mut c = col().key("runs").w_full().h_full().min_h(0.0).child(tools(s, k));
     if let Some(e) = &s.runs.error {
@@ -578,7 +580,7 @@ fn tools(s: &State, k: &Kit) -> El {
         top = top.child(ui::button::quiet("Open").on_press(move |s: &mut State| open_id(s, &id)).build(k).key("runs-open"));
     }
     top.child(ui::button::quiet("Refresh").on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"))
-        .child(ui::button::primary("New run…").on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-new"))
+        .child(button::command(Look::Primary, "New run…", s, k, &Command::NewRun).build(k).key("runs-new"))
 }
 
 /// What the list says when its filters leave nothing to show.
@@ -848,8 +850,8 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn empty(k: &Kit) -> El {
-    let start = ui::button::primary("Run an environment…").on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
+fn empty(s: &State, k: &Kit) -> El {
+    let start = button::command(Look::Primary, "Run an environment…", s, k, &Command::NewRun).build(k).key("runs-empty-run");
     col().w_full().px(crate::theme::size::INSET).child(ui::empty_state(
         k,
         "runs-empty",
@@ -933,8 +935,7 @@ fn page_title(s: &State) -> String {
 pub fn crumbs(s: &State) -> Crumbs {
     let Some(page) = s.runs.page.as_ref() else { return Crumbs::screen("Runs") };
     let ids: Vec<String> = s.runs.list.iter().map(|r| r.id.clone()).collect();
-    let [previous, next] = crate::shell::steps(&ids, &page.id, open_id);
-    Crumbs::open("run-crumbs", vec![Crumb::link("run-crumbs-0", "Runs", |s: &mut State| close(s)), Crumb::here(page_title(s))]).step(previous, next)
+    Crumbs::open("run-crumbs", vec![Crumb::link("run-crumbs-0", "Runs", |s: &mut State| close(s)), Crumb::here(page_title(s))]).step(ids, &page.id, open_id)
 }
 
 fn counted(n: usize, one: &str, many: &str) -> String {
@@ -1026,6 +1027,36 @@ fn run_again(s: &mut State, again: &Again) {
     }
 }
 
+/// Whether the open run's page offers Run again…: it has ended, and its plan or its environment is
+/// still there to run.
+pub(crate) fn offers_again(s: &State) -> bool {
+    s.runs.page.as_ref().is_some_and(|page| !(going(s, page) && task_of(s, page).is_some()) && again(s, page).is_some())
+}
+
+pub(crate) fn run_again_open(s: &mut State) {
+    if let Some(from) = s.runs.page.as_ref().and_then(|page| again(s, page)) {
+        run_again(s, &from);
+    }
+}
+
+/// The command line of the open run's job, where it has one.
+pub(crate) fn command(s: &State) -> Option<String> {
+    let (j, _, _) = task_of(s, s.runs.page.as_ref()?)?;
+    (!j.command.is_empty()).then(|| j.command.clone())
+}
+
+/// Each listed run as the palette names it: its id, what ran, and when or that it is running.
+pub(crate) fn named(s: &State) -> Vec<(String, String, String)> {
+    let name = |r: &Run| {
+        if let Some((_, _, t)) = task_of(s, r).filter(|_| going(s, r)) {
+            return Some((format!("{} · {}", t.environment_name(), names::short(&t.model)), "running".to_owned()));
+        }
+        let row = row_of(s, r).and_then(RunRow::summary)?;
+        Some((format!("{} · {}", row.environment, names::short(&row.model)), short_time(&row.created)))
+    };
+    s.runs.list.iter().filter_map(|r| name(r).map(|(title, when)| (r.id.clone(), title, when))).collect()
+}
+
 fn open_chat(s: &mut State, id: &str) {
     s.enter(Screen::Chat);
     chat::select(s, id);
@@ -1043,16 +1074,7 @@ fn head(s: &State, k: &Kit) -> El {
         (None, Some((j, _, t))) => job_facts(j, t),
         (None, None) => String::new(),
     };
-    let mut head = row()
-        .key("run-head")
-        .w_full()
-        .h(40.0)
-        .px(size::INSET)
-        .pb(space::S)
-        .gap(space::S)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(ui::fact(k, facts).truncate().grow(1.0).shrink().w(0.0).key("run-about"));
+    let mut head = ui::head_line(k).key("run-head").child(ui::fact(k, facts).truncate().grow(1.0).shrink().w(0.0).key("run-about"));
     match (going, live, read) {
         (true, Some((_, _, t)), _) => head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status")),
         (false, _, Some(d)) => {
@@ -1069,12 +1091,10 @@ fn head(s: &State, k: &Kit) -> El {
         let id = id.to_owned();
         head = head.child(ui::button::plain("Open its chat").on_press(move |s: &mut State| open_chat(s, &id)).build(k).key("run-open-chat"));
     }
-    if let Some((j, _, _)) = live.filter(|(j, _, _)| !j.command.is_empty()) {
-        let command = j.command.clone();
+    if command(s).is_some() {
         head = head.child(
-            ui::button::plain("Copy command")
-                .leading_with(|ink| rune::icon(&ui::icons::COPY, size::ICON).color(ink))
-                .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(command.clone()))
+            button::command(Look::Plain, "Copy command", s, k, &Command::CopyCommand)
+                .with(|b| b.leading_with(|ink| rune::icon(&ui::icons::COPY, size::ICON).color(ink)))
                 .build(k)
                 .key("run-copy-command"),
         );
@@ -1083,8 +1103,8 @@ fn head(s: &State, k: &Kit) -> El {
         let id = j.id.clone();
         return head.child(ui::stop(k, jobs::cancel_label(j), move |s: &mut State| jobs::cancel(s, id.clone())).key("run-cancel"));
     }
-    if let Some(from) = again(s, page) {
-        head = head.child(ui::button::plain("Run again…").on_press(move |s: &mut State| run_again(s, &from)).build(k).key("run-again"));
+    if offers_again(s) {
+        head = head.child(button::command(Look::Plain, "Run again…", s, k, &Command::RunAgain).build(k).key("run-again"));
     }
     if page.log.is_some() {
         head = head.child(
@@ -1589,7 +1609,7 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
             })
             .build(k)
             .key(format!("scores-toggle-{key}"));
-        verdict = verdict.child(row().child(toggle.ml(-BUTTON_PAD)));
+        verdict = verdict.child(row().child(toggle.ml(-ui::EDGE)));
     } else {
         verdict = verdict.child(ui::warning(k, if x.error.is_some() { "Not scored: the sample failed." } else { "Not scored." }));
     }
@@ -1620,9 +1640,6 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     body = body.child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }));
     [chip, verdict, judge, body]
 }
-
-/// A button's label sits this far inside it: a quiet one steps back by it to start on the text's line.
-const BUTTON_PAD: f32 = 9.0;
 
 #[cfg(test)]
 mod tests {

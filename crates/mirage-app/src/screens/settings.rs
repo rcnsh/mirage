@@ -14,7 +14,7 @@ use mirage_core::keys::Source;
 
 use mirage_model::{Provider, Reasoning};
 
-use crate::settings::{Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
+use crate::settings::{Appearance, Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
 use crate::theme::{size, space};
 use crate::ui;
@@ -30,6 +30,18 @@ impl Choice for OnClose {
         match self {
             OnClose::KeepRunning => "Keep running",
             OnClose::Quit => "Quit",
+        }
+    }
+}
+
+impl Choice for Appearance {
+    const ALL: &'static [Appearance] = &[Appearance::System, Appearance::Light, Appearance::Dark];
+
+    fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
         }
     }
 }
@@ -194,6 +206,8 @@ pub struct SettingsScreen {
     pub saved: Settings,
     /// Every switch as clicked, the text as last settled.
     pub want: Settings,
+    /// The theme the window is drawn in: the view reads it here, so a pick shows at once.
+    pub appearance: Appearance,
     pub on_close: OnClose,
     pub dock_while_closed: bool,
     pub open_at_login: bool,
@@ -259,6 +273,7 @@ impl SettingsScreen {
             tab: Tab::General,
             saved: s.clone(),
             want: s.clone(),
+            appearance: Appearance::System,
             on_close: OnClose::KeepRunning,
             dock_while_closed: false,
             open_at_login: false,
@@ -313,6 +328,7 @@ impl SettingsScreen {
     pub fn fill(&mut self, s: &Settings) {
         self.saved = s.clone();
         self.want = s.clone();
+        self.appearance = s.general.appearance;
         self.on_close = s.general.on_close;
         self.dock_while_closed = s.general.dock_while_closed;
         self.open_at_login = s.general.open_at_login;
@@ -351,6 +367,7 @@ impl SettingsScreen {
     /// What the switches, segments and pickers set: these apply at once ([`toggled`]), where text waits for
     /// its quiet ticks. A setting a switch changes is listed here, and only here.
     fn switches(&self, s: &mut Settings) {
+        s.general.appearance = self.appearance;
         s.general.on_close = self.on_close;
         s.general.dock_while_closed = self.dock_while_closed;
         s.general.open_at_login = self.open_at_login;
@@ -597,6 +614,13 @@ fn toggled(s: &mut State) {
     s.settings.switches(&mut want);
     s.settings.want = want;
     push(s);
+}
+
+/// The theme the window takes from now on, saved as a switch is. The native chrome follows it too.
+pub fn set_appearance(s: &mut State, tx: &mut Tx, appearance: Appearance) {
+    s.settings.appearance = appearance;
+    tx.set_color_scheme(appearance.scheme());
+    toggled(s);
 }
 
 /// A route or model picked applies at once, as a switch does: a new route can move the model with it.
@@ -1001,7 +1025,9 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         })
         .build(k)
         .key("settings-on-close");
+    let appearance = choice::segmented(f.appearance).label("Appearance").fit().on_pick(|s: &mut State, i, tx: &mut Tx| set_appearance(s, tx, Appearance::at(i))).build(k).key("settings-appearance");
     let mut window = vec![
+        ui::form_row(k, "Appearance", None, appearance),
         ui::form_row(k, "When the window closes", None, on_close),
         ui::form_row(
             k,
@@ -1013,7 +1039,7 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     // Only macOS has a Dock to leave the app in; elsewhere the window's taskbar entry comes and goes with it.
     if cfg!(target_os = "macos") {
         window.insert(
-            1,
+            2,
             ui::form_row(
                 k,
                 "Show in the Dock while the window is closed",

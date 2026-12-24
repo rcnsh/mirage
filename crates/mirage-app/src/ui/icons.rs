@@ -28,6 +28,8 @@ icons! {
     DOWN "down" "M3.5 6 8 10.5 12.5 6"
     LEFT "left" "M10 3.5 5.5 8l4.5 4.5"
     UP "up" "M3.5 10 8 5.5 12.5 10"
+    ARROW_UP "arrow-up" "M8 13V3.5M4 7.2 8 3.2l4 4"
+    ARROW_DOWN "arrow-down" "M8 3v9.5M4 8.8l4 4 4-4"
     PLUS "plus" "M8 3v10M3 8h10"
     CLOSE "close" "M4 4l8 8M12 4l-8 8"
     COPY "copy" "M6 5.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM3 10.5v-7a1 1 0 0 1 1-1h6.5"

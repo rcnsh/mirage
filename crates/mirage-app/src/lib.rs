@@ -6,6 +6,7 @@ pub mod backend;
 pub mod bridge;
 pub mod cli_link;
 pub mod clients;
+pub mod commands;
 pub mod model;
 pub mod plan;
 pub mod scenes;

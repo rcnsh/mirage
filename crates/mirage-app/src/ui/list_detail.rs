@@ -246,8 +246,7 @@ pub struct ListDetail {
     list_key: String,
     title: String,
     columns: Vec<Column>,
-    new: Option<(String, TxHandler)>,
-    new_label: String,
+    new: Option<El>,
     notices: Vec<El>,
     empty: Option<[String; 2]>,
     items: Vec<Item>,
@@ -264,7 +263,6 @@ impl ListDetail {
             title: title.into(),
             columns: Vec::new(),
             new: None,
-            new_label: "New".into(),
             notices: Vec::new(),
             empty: None,
             items: Vec::new(),
@@ -280,10 +278,9 @@ impl ListDetail {
         self
     }
 
-    /// The list view's primary action, keyed `key`.
-    pub fn new_action<M>(mut self, key: impl Into<String>, label: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Self {
-        self.new = Some((key.into(), handler.into_tx_handler()));
-        self.new_label = label.into();
+    /// The list view's primary action: the button that runs the screen's New command.
+    pub fn new_action(mut self, button: El) -> Self {
+        self.new = Some(button);
         self
     }
 
@@ -353,7 +350,7 @@ impl ListDetail {
         let noun = self.title.to_lowercase();
         let count = if n == 1 { format!("1 {}", noun.strip_suffix('s').unwrap_or(&noun)) } else { format!("{n} {noun}") };
         let mut tools = super::tools(k).child(super::faint(k, count).key(format!("{}-count", self.list_key)).grow(1.0).shrink().truncate());
-        let new = self.new.map(|(key, h)| super::button::primary(self.new_label.clone()).on_press(h).build(k).key(key));
+        let new = self.new;
         let body = if n == 0 {
             let [title, about] = self.empty.unwrap_or_else(|| [format!("No {noun} yet"), String::new()]);
             col().w_full().px(space::S).child(super::empty_state(k, &format!("{}-empty", self.list_key), &title, &about, new))

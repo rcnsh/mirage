@@ -9,9 +9,12 @@ use rune::{El, ScrollSpec, Tx, col, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
+use crate::bridge::Generation;
+use crate::commands::Command;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Column, Item, ListDetail};
@@ -23,8 +26,9 @@ mod eval;
 mod setup;
 
 use crate::theme::{size, space};
+pub(crate) use conversation::leave_conversation;
 pub use conversation::{ConversationTab, conversation_menu, select_conversation, select_unseen, unseen_menu};
-use conversation::{conversation_level, conversation_title, conversations, leave_conversation, leave_conversation_state, unseen_level};
+use conversation::{conversation_level, conversation_title, conversations, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
 use eval::run_new_eval;
 pub use setup::ClientKind;
@@ -212,11 +216,12 @@ pub(super) fn named(shown: &Shown) -> String {
     }
 }
 
-/// While `from` is on screen the answer goes in its banner; once the user has moved on, a success
-/// says nothing and a failure goes to the app's notice, naming what it was for.
-fn done(s: &mut State, tx: &mut Tx, from: Shown, r: Result<String, String>) {
+/// While `from` is on screen the answer goes in its banner; once the user has moved on, to another
+/// row or a newer Attach dialog, a success says nothing and a failure goes to the app's notice,
+/// naming what it was for.
+fn done(s: &mut State, tx: &mut Tx, from: Shown, opening: Generation, r: Result<String, String>) {
     s.connections.busy = false;
-    if shown_now(s) != from {
+    if shown_now(s) != from || s.connections.attach_opening != opening {
         if let Err(e) = r {
             s.show_notice(tx, format!("Couldn't change what {} reads: {e}", named(&from)));
         }
@@ -285,15 +290,16 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Rule
     }
     s.connections.busy = true;
     let path = s.environment_path(&name);
-    let from = shown_now(s);
-    s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
+    let (from, opening) = (shown_now(s), s.connections.attach_opening);
+    s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, opening, r));
 }
 
 /// `from` is what shows, or the connection whose right-click menu it was. A rule the gateway no
 /// longer has (another operator got there first) says so.
 fn detach(s: &mut State, from: Shown, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
-    s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, r));
+    let opening = s.connections.attach_opening;
+    s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, opening, r));
 }
 
 fn connection_falls_back(s: &State, connection: &str) -> String {
@@ -312,10 +318,7 @@ fn list(s: &State, k: &Kit) -> ListDetail {
     if !s.gw.running() {
         return ld;
     }
-    ld = ld.new_action("connection-new", "New connection", |s: &mut State| {
-        s.connections.new_error = None;
-        s.connections.new_open = true;
-    });
+    ld = ld.new_action(button::command(Look::Primary, "New connection", s, k, &Command::NewConnection).build(k).key("connection-new"));
     let entry = |key: String, name: &str, title: String, count: usize, rule: Option<&Rule>, inherited: Option<&Rule>| {
         let open = name.to_owned();
         let mut item = Item::new(name, key, title)
@@ -346,6 +349,23 @@ pub fn close(s: &mut State) {
     leave_conversation_state(s);
 }
 
+pub(crate) fn open_new(s: &mut State) {
+    s.connections.new_error = None;
+    s.connections.new_open = true;
+}
+
+pub(crate) fn in_conversation(s: &State) -> bool {
+    conversation_title(s).is_some()
+}
+
+/// Each connection as the palette names it: what opens it, and its title.
+pub(crate) fn listed(s: &State) -> Vec<(String, String)> {
+    if !s.gw.running() {
+        return Vec::new();
+    }
+    names(s).into_iter().map(|name| (name.clone(), if name == EVERY_CLIENT { "Default".to_owned() } else { name })).collect()
+}
+
 fn names(s: &State) -> Vec<String> {
     s.connections.routing.connections.iter().map(|x| x.name.clone()).chain([EVERY_CLIENT.to_owned()]).collect()
 }
@@ -358,8 +378,7 @@ pub fn crumbs(s: &State) -> Crumbs {
     if let Some(here) = conversation_title(s) {
         return Crumbs::open("conversation-crumbs", vec![up, Crumb::link("conversation-crumbs-0", name, |s: &mut State| leave_conversation(s)), Crumb::here(here)]);
     }
-    let [previous, next] = crate::shell::steps(&names(s), selected, select);
-    Crumbs::open("connection-crumbs", vec![up, Crumb::here(name)]).step(previous, next)
+    Crumbs::open("connection-crumbs", vec![up, Crumb::here(name)]).step(names(s), selected, select)
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -401,7 +420,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(ui::field_row(k, "Name", field))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.connections.new_open = false).key("new-connection-cancel"),
-            ui::button::primary("Create").on_press(|s: &mut State| create(s)).build(k).key("new-connection"),
+            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-connection"),
         ]))
         .on_close(|s: &mut State| s.connections.new_open = false)
         .build(k, layer);
@@ -663,6 +682,7 @@ fn open_attach(s: &mut State, level: Level) {
     level.seed(s);
     let c = &mut s.connections;
     c.message = None;
+    c.attach_opening.bump();
     match level {
         Level::Connection => c.attach_editing = true,
         Level::Conversation => c.own_editing = true,
@@ -708,7 +728,7 @@ fn attach_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: 
     };
     let buttons = ui::dialog_footer([
         ui::cancel(k, move |s: &mut State| close_attach(s, level)).key(format!("{prefix}-cancel")),
-        ui::button::primary("Attach").disabled(c.busy).on_press(move |s: &mut State| attach(s, current.clone(), web, target.clone())).build(k).key(attach_key),
+        button::confirm(k, button::primary("Attach").disabled(c.busy).on_press(move |s: &mut State| attach(s, current.clone(), web, target.clone()))).key(attach_key),
     ]);
     let footer = match &c.message {
         Some(Err(e)) => col().w_full().gap(space::S).child(ui::error(k, e).key(format!("{prefix}-error"))).child(buttons),

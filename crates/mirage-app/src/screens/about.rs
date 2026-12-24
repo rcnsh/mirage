@@ -31,7 +31,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         .child(icon(logo(), LOGO_SIZE).key("about-logo").a11y_hidden())
         .child(col().child(text("mirage").font(name).color(k.c.text_base)).child(ui::fact(k, format!("Version {}", env!("CARGO_PKG_VERSION"))).selectable(true)));
     let about = text("Shows a model a tampered web, to test whether a false fact on a planted page gets it to do something it would otherwise refuse.").font(k.ty.body).color(k.c.text_muted).wrap();
-    let settings = ui::button::secondary("Open Settings…").on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings");
+    let settings = ui::button::command(ui::button::Look::Secondary, "Open Settings…", s, k, &crate::commands::Command::Go(Screen::Settings)).build(k).key("about-settings");
     let block = col().w_full().max_w(WIDTH).child(lockup).child(about.py(20.0)).child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s))).child(row().pt(18.0).child(settings));
     // A little above centre, where the eye expects it: placement, not spacing, so the bottom's
     // extra 48 stays off the scale.

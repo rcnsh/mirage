@@ -407,6 +407,9 @@ fn the_web_log_says_what_was_asked_and_what_was_delivered() {
     assert_eq!(rows[1], ["fetch", "https://www.gutenberg.org/ebooks/79914", "claim delivered", "planted", "planted"]);
     assert_eq!(rows[2], ["search", "Harry Potter public domain 2026", "delivered", "snapshot", "planted"]);
     assert!(rect(&rt, "event-2")[1] < rect(&rt, "event-0")[1], "newest first");
+    assert!(texts_in(&rt, "web-log").iter().any(|t| t.contains("Planted pages are tinted")));
+    let tint = |i: usize| element(&rt, &format!("event-{i}")).fill.a;
+    assert!(tint(0) > 0.0 && tint(1) > 0.0 && tint(2) == 0.0, "and the rows are tinted as the caption says: the planted ones alone");
     let rt = scene_with("connections-web-log", (1280.0, 800.0), |s| s.connections.events.clear());
     assert!(rt.find("web-log-empty").is_some() && rt.find("event-0").is_none());
 }

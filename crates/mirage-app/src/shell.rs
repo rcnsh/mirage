@@ -5,17 +5,19 @@
 use rune::{Current, El, Icon, IntoPressHandler, ScrollSpec, TextStyle, Tx, TxHandler, col, icon, row, text};
 use rune_kit::{Kit, Placement, Tooltip};
 
-use crate::app::{gateway_says, resume_gateway};
+use crate::app::gateway_says;
 use crate::backend::gateway::Phase;
+use crate::commands::Command;
 use crate::screens::{self, chat, connections, environments, jobs, runs};
 use crate::state::{Screen, State};
 use crate::theme::{self, size, space};
+use crate::ui::button::Look;
 use crate::ui::{self, Crumbs, button, icons};
 use mirage_gateway::GatewayProblem;
 
 const SECTIONS: [(&str, [Screen; 2]); 3] = [("Explore", [Screen::Chat, Screen::Connections]), ("Measure", [Screen::Environments, Screen::Runs]), ("Mirage", [Screen::Settings, Screen::About])];
 
-fn glyph(screen: Screen) -> &'static Icon {
+pub(crate) fn glyph(screen: Screen) -> &'static Icon {
     match screen {
         Screen::Chat => &icons::CHAT,
         Screen::Connections => &icons::CONNECTIONS,
@@ -26,7 +28,7 @@ fn glyph(screen: Screen) -> &'static Icon {
     }
 }
 
-fn has_open(s: &State, screen: Screen) -> bool {
+pub(crate) fn has_open(s: &State, screen: Screen) -> bool {
     match screen {
         Screen::Chat => s.chat.selected.is_some(),
         Screen::Connections => s.connections.selected.is_some(),
@@ -77,7 +79,9 @@ fn nav_row(s: &State, k: &Kit, screen: Screen) -> El {
         .items_center()
         .radius(k.radius.md)
         .fill(if filled { k.c.layer_02 } else { k.c.bg_base })
-        .on_press(move |s: &mut State, _: &mut Tx| go(s, screen))
+        .on_press(Command::Go(screen).press())
+        .help(Command::Go(screen).name(s))
+        .help_keys(Command::Go(screen).shown_caps(s))
         .child(icon(glyph(screen), size::ICON).color(ink).a11y_hidden())
         .child(text(screen.title()).font(font).color(ink).truncate().grow(1.0).shrink().a11y_hidden());
     if current {
@@ -110,7 +114,33 @@ pub fn sidebar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     let scroll = col().key("sidebar-scroll").w_full().grow(1.0).min_h(0.0).px(space::S).pb(space::M).scroll(ScrollSpec::default()).child(list).children(running(s, k));
-    col().key("sidebar").w_full().h_full().min_h(0.0).child(row().w_full().px(space::S).child(theme::lockup(k))).child(scroll).child(gateway(s, k, layer))
+    col().key("sidebar").w_full().h_full().min_h(0.0).child(row().w_full().px(space::S).child(theme::lockup(k))).child(find(s, k)).child(scroll).child(gateway(s, k, layer))
+}
+
+/// The row under the lockup that opens the palette, with the keys that open it from anywhere.
+fn find(s: &State, k: &Kit) -> El {
+    let open = Command::Palette;
+    let r = ring(k, row())
+        .key("palette-open")
+        .role("button")
+        .label(open.name(s))
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .h(size::ROW)
+        .px(space::S)
+        .gap(9.0)
+        .items_center()
+        .radius(k.radius.md)
+        .on_press(open.press())
+        .child(icon(&icons::SEARCH, size::ICON).color(k.c.text_muted).a11y_hidden())
+        .child(text(open.name(s)).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).shrink().a11y_hidden())
+        .children(ui::keycap(k, &open.shown_caps(s)));
+    let r = match open.spoken() {
+        Some(keys) => r.shortcut_hint(keys),
+        None => r,
+    };
+    row().w_full().px(space::S).pt(10.0).pb(6.0).child(k.interactive_with(r, k.c.layer_01, k.c.layer_02))
 }
 
 fn running(s: &State, k: &Kit) -> Option<El> {
@@ -128,11 +158,10 @@ fn gateway(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         words = words.child(text(under).font(k.ty.text_xsmall).color(k.c.text_faint).truncate().selectable(failed).key("gw-detail"));
     }
     let mut line = row().w_full().gap(9.0).items_center().child(mark.a11y_hidden()).child(words);
-    let settings = |s: &mut State| screens::settings::open(s, screens::settings::Tab::Gateway);
     let mut foot = col().key("gw-foot").w_full().pl(space::L).pr(space::S).py(9.0).gap(space::XS).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak);
     match &s.gw.phase {
-        Phase::Running => line = line.child(button::icon(&icons::PAUSE, "Pause gateway").on_press(|s: &mut State| pause_gateway(s)).build(k).key("gw-pause")),
-        Phase::Paused => line = line.child(button::secondary("Resume").on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume")),
+        Phase::Running => line = line.child(button::icon_command(&icons::PAUSE, s, k, &Command::Gateway).key("gw-pause")),
+        Phase::Paused => line = line.child(button::command(Look::Secondary, "Resume", s, k, &Command::Gateway).build(k).key("gw-resume")),
         Phase::Starting | Phase::Failed(_) => {}
     }
     if failed {
@@ -148,8 +177,8 @@ fn gateway(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let actions = row()
             .pl(7.0)
             .gap(space::XS)
-            .child(button::secondary("Retry").on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"))
-            .child(button::quiet("Settings").on_press(settings).build(k).key("gw-settings"));
+            .child(button::command(Look::Secondary, "Retry", s, k, &Command::Gateway).build(k).key("gw-resume"))
+            .child(button::command(Look::Quiet, "Settings", s, k, &Command::Settings(screens::settings::Tab::Gateway)).build(k).key("gw-settings"));
         foot = foot.child(line).child(actions);
     } else {
         foot = foot.child(line);
@@ -158,7 +187,7 @@ fn gateway(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// What the tray's Pause does.
-fn pause_gateway(s: &mut State) {
+pub(crate) fn pause_gateway(s: &mut State) {
     s.net(
         |b| {
             b.pause_gateway();
@@ -173,7 +202,7 @@ fn pause_gateway(s: &mut State) {
     );
 }
 
-fn crumbs(s: &State) -> Crumbs {
+pub(crate) fn crumbs(s: &State) -> Crumbs {
     match s.screen {
         Screen::Chat => chat::crumbs(s),
         Screen::Connections => connections::crumbs(s),
@@ -183,29 +212,20 @@ fn crumbs(s: &State) -> Crumbs {
     }
 }
 
-/// The handlers for the step buttons beside an open item's crumb: `open` on the id before and the
-/// id after `current` in `ids`, each `None` at its end.
-pub fn steps(ids: &[String], current: &str, open: fn(&mut State, &str)) -> [Option<TxHandler>; 2] {
-    let at = ids.iter().position(|id| id == current);
-    let to = |i: Option<usize>| {
-        let id = ids.get(i?)?.clone();
-        Some((move |s: &mut State| open(s, &id)).into_tx_handler())
-    };
-    [to(at.and_then(|i| i.checked_sub(1))), to(at.map(|i| i + 1))]
-}
-
 /// The title band's content: where the screen is, each place above it a link that goes up. `k` is
 /// the content's kit.
 pub fn band(s: &State, k: &Kit) -> El {
     let Crumbs { key, trail, step } = crumbs(s);
     let last = trail.len().saturating_sub(1);
+    // The link Escape goes to: the one just above where the screen is.
+    let up = last.checked_sub(1);
     let mut r = row().key(key).gap(space::HAIR).items_center().shrink().min_w(0.0);
     for (i, crumb) in trail.into_iter().enumerate() {
         let part = row().h(size::CONTROL).px(9.0).items_center().radius(k.radius.md);
         r = r.child(match crumb.link {
             // A pointer-only hover group whose text takes the ink while lit, so Rune draws the hover
             // with no state of the app's.
-            Some((key, h)) => ring(k, part)
+            Some((key, h)) => ring(k, if up == Some(i) { part.help(Command::Up.name(s)).help_keys(Command::Up.shown_caps(s)) } else { part })
                 .key(key)
                 .role("link")
                 .label(crumb.label.clone())
@@ -222,17 +242,10 @@ pub fn band(s: &State, k: &Kit) -> El {
             r = r.child(text("/").font(k.ty.ui).color(k.c.text_faint).a11y_hidden());
         }
     }
-    if let Some([previous, next]) = step {
-        let button = |glyph: &'static Icon, label: &str, key: &str, to: Option<TxHandler>| {
-            let b = button::icon(glyph, label).disabled(to.is_none());
-            match to {
-                Some(h) => b.on_press(h),
-                None => b,
-            }
-            .build(k)
-            .key(key.to_owned())
-        };
-        r = r.child(row().pl(space::XS).child(button(&icons::UP, "Previous", "crumb-previous", previous)).child(button(&icons::DOWN, "Next", "crumb-next", next)));
+    if step.is_some() {
+        let previous = button::icon_command(&icons::UP, s, k, &Command::Previous).key("crumb-previous");
+        let next = button::icon_command(&icons::DOWN, s, k, &Command::Next).key("crumb-next");
+        r = r.child(row().pl(space::XS).child(previous).child(next));
     }
     r
 }

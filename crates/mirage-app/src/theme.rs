@@ -502,6 +502,12 @@ pub fn tooltip(k: &Kit) -> TooltipStyle {
     TooltipStyle::from_kit(k, TooltipAppearance::Compact).fill(float(k)).radius(radius::CONTROL).padding(8.0, 4.0).max_width(300.0).font(k.ty.text_xsmall).ink(k.c.text_base)
 }
 
+/// How every `El::help` is drawn: the tooltip's look, with a command's keys in the app's caps.
+pub fn help_look(k: &Kit) -> rune::HelpLook {
+    let cap = TextStyle { size: 11.0, line_height: 17.0, ..chip(k) };
+    tooltip(k).help_look().keycaps(k.c.layer_02, k.c.text_muted, cap, false).keycap_shape(17.0, 4.0, radius::CHIP, 3.0, 8.0).keycap_icon(rune::HelpKey::modifier_icon)
+}
+
 /// YAML's key, string and comment colours.
 pub fn yaml(k: &Kit) -> [Color; 3] {
     let t = tones(k.dark);
