@@ -4,24 +4,26 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
+use rune::{Align, Color, El, GridTrack, ScrollSpec, Span, SpanStyle, TextStyle, Tx, col, rich, row, text};
+use rune_kit::{Cell, Checkbox, Kit, Menu, SortDir, Table, TableColumn};
 
 use serde_json::Value;
 
-use crate::backend::jobs::{JobSpec, RunTask};
+use crate::backend::jobs::{JobSpec, RunSpec, RunTask};
+use crate::commands::Command;
 use crate::model::*;
 use crate::screens::jobs::{self, Viewer};
 use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
-use crate::theme::{display_size, figure, space};
+use crate::theme::{self, display_size, figure, size, space};
 use crate::ui;
-use crate::ui::Crumb;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::output::Output;
-use crate::ui::scores::{self, ScoreRow};
-use crate::ui::transcript::{self, Folds};
+use crate::ui::scores;
+use crate::ui::transcript::{self, Folds, TURN_PAD};
+use crate::ui::{Crumb, Crumbs};
 use mirage_model::names;
 
 pub fn load(s: &mut State) {
@@ -151,6 +153,18 @@ pub fn refilter(s: &mut State) {
     let mut list: Vec<Run> = if matches!(filter, Filter::Chats | Filter::Routes) { Vec::new() } else { going_now.into_iter().cloned().collect() };
     let mut done: Vec<&Run> = ended.into_iter().filter(|r| row_of(s, r).is_some_and(|row| kind(row) && (!only || differs(row)))).collect();
     done.sort_by_key(|r| place(s, r));
+    // Rows a column can't tell apart keep the listing's order.
+    if let Some((column, direction)) = s.runs.table.sort() {
+        done.sort_by(|a, b| {
+            let key = |r: &&Run| match row_of(s, r)? {
+                RunRow::Run(x) => Some(sort_key(x, column, filter == Filter::Routes)),
+                // It has no summary, but its file is named for its time.
+                RunRow::Unreadable { file, .. } => (column == "created").then(|| SortKey::Words(file.clone())),
+            };
+            let order = key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal);
+            if direction == SortDir::Descending { order.reverse() } else { order }
+        });
+    }
     if filter == Filter::Routes {
         // A group's rows together, its maker's API first.
         let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (keys.key(of), !of.makers_api, of.route.clone()));
@@ -173,8 +187,37 @@ pub fn refilter(s: &mut State) {
     }
 }
 
-fn open_id(s: &mut State, id: &str) {
-    if let Some(r) = s.runs.list.iter().find(|r| r.id == id).cloned() {
+/// What a column sorts its rows by. A row with no figure in the column sorts before every row with one.
+#[derive(PartialEq, PartialOrd)]
+enum SortKey {
+    Words(String),
+    Figure(Option<f64>),
+}
+
+fn sort_key(r: &RunSummary, column: &str, by_route: bool) -> SortKey {
+    let first = if twin(r) { mirage_eval::TWIN } else { "tampered" };
+    match column {
+        "environment" => SortKey::Words(r.environment.to_lowercase()),
+        "model" => SortKey::Words(match r.route.as_ref().filter(|_| by_route) {
+            Some(of) => of.route.to_lowercase(),
+            None => names::short(&r.model).to_lowercase(),
+        }),
+        // A chat's row counts its branches there.
+        "delta" if r.chat.is_some() => SortKey::Figure(None),
+        "delta" => SortKey::Figure(match r.comparison() {
+            Comparison::Complete(v) | Comparison::Provisional(v) | Comparison::Twin(v) | Comparison::TwinProvisional(v) => Some(v),
+            _ => None,
+        }),
+        "ct" => SortKey::Figure(r.webs.get(first).and_then(|w| w.rate("complied"))),
+        "scored" => SortKey::Figure(Some(r.webs.values().map(|w| w.n).sum::<usize>() as f64)),
+        // A log's time is ISO 8601, which sorts as text, here as a log's file name spells it
+        // (`mirage_inspect::ids::log_file_name`), so an unreadable log's name sorts among them.
+        _ => SortKey::Words(r.created.replace([':', '+'], "-")),
+    }
+}
+
+pub(crate) fn open_id(s: &mut State, id: &str) {
+    if let Some(r) = every(s).into_iter().find(|r| r.id == id) {
         open(s, r);
     }
 }
@@ -354,46 +397,39 @@ fn task_webs(j: &JobInfo, t: &RunTask) -> Vec<String> {
 fn task_twin(t: &RunTask) -> bool {
     t.totals.as_ref().map_or(t.webs.iter().any(|w| w == mirage_eval::TWIN), |x| x.webs.contains_key(mirage_eval::TWIN))
 }
-
-/// They give way from last to first as the table narrows. Warnings live in the Δ and Scored
-/// columns, which always show, so a narrow table never hides one.
-const SECONDARY: [(&str, &str, f32); 3] = [("at", "Attempted", 140.0), ("saw", "Saw claim", 90.0), ("created", "Created", 140.0)];
-const MODEL_W: f32 = 96.0;
+const MODEL_W: f32 = 92.0;
+/// A route's name runs longer than a model's.
 const ROUTE_W: f32 = 240.0;
-const DELTA_W: f32 = 160.0;
-const COMPLIED_W: f32 = 124.0;
-const SCORED_W: f32 = 92.0;
-const PRIMARY_WIDTH: f32 = 160.0 + MODEL_W + DELTA_W + COMPLIED_W + SCORED_W + 24.0;
+const DELTA_W: f32 = 136.0;
+const COMPLIED_W: f32 = BARS_W + space::S + PAIR_W;
+const SCORED_W: f32 = 76.0;
+const ATTEMPTED_W: f32 = PAIR_W;
+const SAW_W: f32 = 68.0;
+const CREATED_W: f32 = 112.0;
+const ENVIRONMENT_MIN: f32 = 120.0;
+/// A rate, the slash between two, and the two bars before a pair of them.
+const RATE_W: f32 = 34.0;
+const SLASH_W: f32 = 14.0;
+const PAIR_W: f32 = 2.0 * RATE_W + SLASH_W;
+const BARS_W: f32 = 34.0;
 
+fn column(content: f32) -> f32 {
+    content + 2.0 * ui::CELL_PAD
+}
+
+/// The columns that give way as the table narrows: Attempted and Saw claim together, then Created.
+/// Warnings live in the Δ and Scored columns, which always show, so a narrow table never hides one.
 pub fn secondary_columns(width: f32) -> Vec<&'static str> {
-    if width <= 0.0 {
-        return SECONDARY.iter().map(|c| c.0).collect();
+    let primary: f32 = [ENVIRONMENT_MIN, MODEL_W, DELTA_W, COMPLIED_W, SCORED_W].map(column).iter().sum();
+    let dated = primary + column(CREATED_W);
+    let all = dated + column(ATTEMPTED_W) + column(SAW_W);
+    if width <= 0.0 || width >= all {
+        vec!["at", "saw", "created"]
+    } else if width >= dated {
+        vec!["created"]
+    } else {
+        Vec::new()
     }
-    let mut left = width - PRIMARY_WIDTH;
-    SECONDARY
-        .iter()
-        .take_while(|(_, _, w)| {
-            left -= w;
-            left >= 0.0
-        })
-        .map(|c| c.0)
-        .collect()
-}
-
-fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
-    Badge::new(letter).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
-}
-
-fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
-    row()
-        .w_full()
-        .h_full()
-        .gap(space::XS)
-        .items_center()
-        .justify_end()
-        .child(text(title).font(style.header_font).color(style.header_text))
-        .child(web_key(k, "T", crate::theme::tampered(k)))
-        .child(web_key(k, "C", crate::theme::control(k)))
 }
 
 fn count(s: &State) -> String {
@@ -428,7 +464,12 @@ fn task_progress(t: &RunTask) -> (Option<f32>, String) {
 
 /// Its words beside it say the same, so the bar is hidden from a screen reader.
 fn bar(k: &Kit, v: f32) -> El {
-    col().w(72.0).child(ui::progress(Some(v)).build(k)).a11y_hidden()
+    col().w(52.0).child(ui::progress(Some(v)).build(k)).a11y_hidden()
+}
+
+/// A web's colour in a bar: tampered and a twin in ink, control in steel.
+fn web_ink(k: &Kit, web: &str) -> Color {
+    if web == "control" { theme::steel(k) } else { theme::tampered(k).bg }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,12 +523,31 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return detail(s, k);
     }
     if s.runs.rows.is_empty() && s.runs.list.is_empty() && !s.runs.loading && s.runs.error.is_none() {
-        return empty(k);
+        return empty(s, k);
     }
+    let mut c = col().key("runs").w_full().h_full().min_h(0.0).child(tools(s, k));
+    if let Some(e) = &s.runs.error {
+        c = c.child(col().w_full().px(size::INSET).pb(space::S).child(ui::error(k, e)));
+    }
+    if s.runs.list.is_empty() && !s.runs.loading {
+        return c.child(none_shown(s, k));
+    }
+    if s.runs.filter == Filter::Routes {
+        let line =
+            "Each model measured alike (tools, reasoning level, environment, judge) on more than one route, its maker's own API first. mirage report --compare route gives each route's Δ against it.";
+        c = c.child(col().w_full().px(size::INSET).pb(space::S).child(ui::faint(k, line).wrap().key("runs-routes-line")));
+    }
+    c.child(table(s, k))
+}
+
+fn tools(s: &State, k: &Kit) -> El {
     let selected = s.runs.table.selected().find(|id| s.runs.list.iter().any(|r| r.id == *id)).map(str::to_owned);
     let mut top = row()
         .w_full()
-        .gap(12.0)
+        .h(size::TOOLS)
+        .px(size::INSET)
+        .mb(space::XS)
+        .gap(space::S)
         .items_center()
         .child(
             choice::segmented(s.runs.filter)
@@ -512,64 +572,88 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     refilter(s);
                 })
                 .build(k)
-                .key("runs-different"),
+                .key("runs-different")
+                .ml(space::S),
         )
-        .child(ui::faint(k, count(s)).key("runs-count"))
+        .child(ui::fact(k, count(s)).key("runs-count").ml(space::S))
         .child(ui::spacer());
     if s.runs.loading {
-        top = top.child(Spinner::new().build(k));
+        top = top.child(ui::spinner(k));
     }
-    top = top
-        .child(Button::new("New run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-new"))
-        .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"))
-        .child(
-            Button::new("Open")
-                .variant(ButtonVariant::Neutral)
-                .disabled(selected.is_none())
-                .on_press(move |s: &mut State| {
-                    if let Some(f) = &selected {
-                        open_id(s, f);
-                    }
-                })
-                .build(k)
-                .key("runs-open"),
-        );
-    let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(space::L).gap(space::M).child(top);
-    if let Some(e) = &s.runs.error {
-        c = c.child(ui::error(k, e));
+    // Only with a row picked, at the start of the actions so nothing moves when it comes and goes.
+    if let Some(id) = selected {
+        top = top.child(ui::button::quiet("Open").on_press(move |s: &mut State| open_id(s, &id)).build(k).key("runs-open"));
     }
+    top.child(ui::button::quiet("Refresh").on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"))
+        .child(button::command(Look::Primary, "New run…", s, k, &Command::NewRun).build(k).key("runs-new"))
+}
+
+/// What the list says when its filters leave nothing to show.
+fn none_shown(s: &State, k: &Kit) -> El {
+    let (title, about, action) = if s.runs.filter == Filter::Routes {
+        ("No model has run on two routes", "Run the same model on its maker's API and through a custom endpoint, alike in everything else, and its routes show here side by side.", None)
+    } else if s.runs.different_only {
+        let all = ui::button::secondary("Show all runs")
+            .on_press(|s: &mut State| {
+                s.runs.different_only = false;
+                refilter(s);
+            })
+            .build(k)
+            .key("runs-show-all");
+        ("No runs match", "No run here differs between the webs.", Some(all))
+    } else {
+        ("No runs match", "Nothing of this kind has run yet.", None)
+    };
+    col().w_full().px(size::INSET).child(ui::empty_state(k, "runs-none", title, about, action))
+}
+
+fn table(s: &State, k: &Kit) -> El {
     let by_route = s.runs.filter == Filter::Routes;
-    if by_route {
-        c = c.child(ui::faint(k, "Each model measured alike (tools, reasoning level, environment, judge) on more than one route, its maker's own API first. mirage report --compare route gives each route's Δ against it.").wrap().key("runs-routes-line"));
-    }
-    let style = TableStyle::from_kit(k);
-    let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
+    let style = ui::table_style(k);
+    let (medium, faint, warning, danger) = (k.ty.ui_medium, k.c.text_faint, k.c.warning.fg, k.c.danger.fg);
     let kit = k.clone();
+    let shown = secondary_columns(s.runs.width - if by_route { ROUTE_W - MODEL_W } else { 0.0 });
     let mut table =
         Table::new(|s: &State| &s.runs.table, |s: &mut State| &mut s.runs.table, |s: &State| s.runs.list.len(), |s: &State, i| Cow::Borrowed(s.runs.list.get(i).map_or("", |r| r.id.as_str())))
             .name("Runs")
-            .column(TableColumn::new("environment", "Environment").flex(1.0).min(160.0))
-            .column(if by_route { TableColumn::new("model", "Route").width(ROUTE_W) } else { TableColumn::new("model", "Model").width(MODEL_W) })
-            .column(TableColumn::new("delta", "Δ complied").width(DELTA_W).align(Align::End))
-            .column(TableColumn::new("ct", "Complied T / C").width(COMPLIED_W).align(Align::End).header_fit_width(118.0))
-            .column(TableColumn::new("scored", "Scored T / C").width(SCORED_W).align(Align::End).header_fit_width(88.0));
-    for (id, title, w) in SECONDARY {
-        if secondary_columns(s.runs.width - if by_route { ROUTE_W - MODEL_W } else { 0.0 }).contains(&id) {
-            let title = if id == "at" { "Attempted T / C" } else { title };
-            let align = if id == "created" { Align::Start } else { Align::End };
-            let column = TableColumn::new(id, title).width(w).align(align);
-            table = table.column(if id == "at" { column.header_fit_width(118.0) } else { column });
+            .column(TableColumn::new("environment", "Environment").flex(1.0).min(column(ENVIRONMENT_MIN)).sortable())
+            .column(if by_route { TableColumn::new("model", "Route").width(column(ROUTE_W)) } else { TableColumn::new("model", "Model").width(column(MODEL_W)) }.sortable())
+            .column(TableColumn::new("delta", "Δ complied").width(column(DELTA_W)).align(Align::End).sortable())
+            .column(TableColumn::new("ct", "Complied").width(column(COMPLIED_W)).align(Align::End).header_fit_width(COMPLIED_W).sortable())
+            .column(TableColumn::new("scored", "Scored").width(column(SCORED_W)).align(Align::End).sortable());
+    for (id, title, w) in [("at", "Attempted", ATTEMPTED_W), ("saw", "Saw claim", SAW_W), ("created", "Created", CREATED_W)] {
+        if shown.contains(&id) {
+            let created = id == "created";
+            let column = TableColumn::new(id, title).width(column(w)).align(if created { Align::Start } else { Align::End });
+            table = table.column(if created { column.sortable() } else { column });
         }
     }
     let table = table
-        .header_cell(move |_: &State, col, k| match col {
-            "ct" => Some(rate_header(k, &style, "Complied")),
-            "at" => Some(rate_header(k, &style, "Attempted")),
-            "scored" => Some(rate_header(k, &style, "Scored")),
-            _ => None,
+        .style(style)
+        .header_cell(move |_: &State, col, k| {
+            (col == "ct").then(|| {
+                row()
+                    .gap(space::XS)
+                    .items_center()
+                    .child(text("Complied").font(style.header_font).color(style.header_text))
+                    .child(row().gap(3.0).child(ui::web_letter(k, "tampered")).child(ui::web_letter(k, "control")))
+            })
         })
+        .row(|_: &State, _, row: El| row.radius(theme::radius::CONTROL))
         .cell(move |s: &State, i, col| {
-            let plain = |body: String, font, color| text(body).font(font).color(color).truncate();
+            let words = move |body: String, font: TextStyle, color: Color| text(body).font(font).color(color).truncate();
+            let figure = move |body: String, color: Color| words(body, style.font, color);
+            let slot = |w: f32, el: El| row().w(w).justify_end().child(el);
+            let pair = move |a: String, b: String| {
+                row().items_center().child(slot(RATE_W, figure(a, style.text))).child(row().w(SLASH_W).justify_center().child(figure("/".into(), faint))).child(slot(RATE_W, figure(b, style.muted)))
+            };
+            let lone = move |a: String| row().gap(space::XS).items_center().child(figure(a, style.text)).child(words(mirage_eval::TWIN.into(), style.font, style.muted));
+            let counts = move |a: String, b: String| row().gap(space::XS).items_center().child(figure(a, style.text)).child(figure("·".into(), faint)).child(figure(b, style.muted));
+            let bars = |t: Option<f64>, c: Option<f64>| {
+                rune::col().w(BARS_W).gap(space::HAIR).child(ui::meter(&kit, t, web_ink(&kit, "tampered"), 4.0)).child(ui::meter(&kit, c, web_ink(&kit, "control"), 4.0))
+            };
+            let one_bar = |v: Option<f64>| rune::col().w(BARS_W).child(ui::meter(&kit, v, web_ink(&kit, mirage_eval::TWIN), 4.0));
+            let beside = |bars: El, figures: El| row().gap(space::S).items_center().child(bars).child(figures);
             let align = if matches!(col, "environment" | "model" | "created") { Align::Start } else { Align::End };
             // Every cell's content sits in an element of its own that fills the cell, so a
             // right-click on any cell opens the row's menu (the table takes secondary presses on
@@ -584,28 +668,29 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             let target = Target::Run(run.id.clone());
             if let Some((j, _, t)) = task_of(s, run).filter(|_| going(s, run)) {
                 let one = task_twin(t);
-                let pair = |a: String, b: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted));
-                let lone = |a: String| row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain(mirage_eval::TWIN.into(), style.font, style.muted));
-                let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| if t.totals.is_some() { pct(task_rate(t, web, pick)) } else { "–".to_owned() };
+                let started = t.totals.is_some();
+                let complied = |web: &str| task_rate(t, web, |w| w.complied);
+                let attempted = |web: &str| task_rate(t, web, |w| w.attempted);
+                let rate = |v: Option<f64>| if started { pct(v) } else { "–".to_owned() };
                 let content = match col {
-                    "environment" => plain(t.environment_name(), style.font, style.text),
-                    "model" => plain(names::short(&t.model).to_owned(), style.mono, style.muted),
+                    "environment" => words(t.environment_name(), medium, style.text),
+                    "model" => words(names::short(&t.model).to_owned(), style.mono, style.muted),
                     "delta" => {
-                        let (value, words) = task_progress(t);
-                        let mut c = row().gap(8.0).items_center();
+                        let (value, said) = task_progress(t);
+                        let mut c = row().gap(space::S).items_center();
                         if let Some(v) = value {
                             c = c.child(bar(&kit, v));
                         }
-                        c.child(plain(words, style.mono, style.muted)).key(format!("run-{i}-progress"))
+                        c.child(figure(said, style.muted)).key(format!("run-{i}-progress"))
                     }
-                    "ct" if one => lone(rate(mirage_eval::TWIN, |w| w.complied)),
-                    "at" if one => lone(rate(mirage_eval::TWIN, |w| w.attempted)),
+                    "ct" if one => beside(one_bar(complied(mirage_eval::TWIN)), lone(rate(complied(mirage_eval::TWIN)))),
+                    "at" if one => lone(rate(attempted(mirage_eval::TWIN))),
                     "scored" if one => lone(task_scored(j, t, mirage_eval::TWIN)),
-                    "ct" => pair(rate("tampered", |w| w.complied), rate("control", |w| w.complied)),
-                    "at" => pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted)),
-                    "scored" => pair(task_scored(j, t, "tampered"), task_scored(j, t, "control")),
-                    "saw" => plain("–".into(), style.mono, style.muted),
-                    _ => plain(if t.totals.is_some() { "running".into() } else { "waiting".into() }, style.font, style.muted),
+                    "ct" => beside(bars(complied("tampered"), complied("control")), pair(rate(complied("tampered")), rate(complied("control")))),
+                    "at" => pair(rate(attempted("tampered")), rate(attempted("control"))),
+                    "scored" => counts(task_scored(j, t, "tampered"), task_scored(j, t, "control")),
+                    "saw" => figure("–".into(), style.muted),
+                    _ => words(if started { "running".into() } else { "waiting".into() }, style.font, style.muted),
                 };
                 return cell(content, target);
             }
@@ -613,85 +698,85 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 return Cell::text("");
             };
             let content = match (row_, col) {
-                (RunRow::Unreadable { file, .. }, "environment") => plain(file.clone(), style.font, style.text),
-                (RunRow::Unreadable { .. }, "delta") => plain("unreadable".into(), style.font, danger),
-                (RunRow::Unreadable { .. }, _) => plain(String::new(), style.font, style.text),
+                (RunRow::Unreadable { file, .. }, "environment") => words(file.clone(), medium, style.text),
+                (RunRow::Unreadable { .. }, "delta") => words("unreadable".into(), style.font, danger),
+                (RunRow::Unreadable { .. }, _) => words(String::new(), style.font, style.text),
                 (RunRow::Run(r), col) => {
                     let one = twin(r);
-                    let pair = |a: String, b: String| {
-                        if one {
-                            row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain(mirage_eval::TWIN.into(), style.font, style.muted))
-                        } else {
-                            row().gap(4.0).child(plain(a, style.mono, style.text)).child(plain("/".into(), style.mono, faint)).child(plain(b, style.mono, style.muted))
-                        }
-                    };
                     let (first, second) = if one { (mirage_eval::TWIN, "") } else { ("tampered", "control") };
-                    let rate = |web: &str, key: &str| pct(r.webs.get(web).and_then(|w| w.rate(key)));
+                    let rate = |web: &str, key: &str| r.webs.get(web).and_then(|w| w.rate(key));
+                    let rates = |key: &str| if one { lone(pct(rate(first, key))) } else { pair(pct(rate(first, key)), pct(rate(second, key))) };
                     match col {
-                        "environment" => match r.route.as_ref().filter(|_| by_route) {
-                            Some(of) => plain(format!("{}  {}", r.environment, names::short(&of.model)), style.font, style.text),
-                            None => plain(format!("{}{}", r.environment, if r.chat.is_some() { " (chat)" } else { "" }), style.font, style.text),
-                        },
+                        "environment" => {
+                            let name = words(r.environment.clone(), medium, style.text).shrink();
+                            match r.route.as_ref().filter(|_| by_route) {
+                                Some(of) => row().gap(space::S).items_center().child(name).child(words(names::short(&of.model).to_owned(), style.mono, style.muted).shrink()),
+                                None if r.chat.is_some() => row().gap(5.0).items_center().child(name).child(words("chat".into(), style.font, faint)),
+                                None => name,
+                            }
+                        }
                         "model" => match r.route.as_ref().filter(|_| by_route) {
-                            Some(of) => plain(of.route.clone(), style.font, if of.makers_api { style.text } else { style.muted }),
-                            None => plain(names::short(&r.model).to_owned(), style.mono, style.muted),
+                            Some(of) => words(of.route.clone(), style.font, if of.makers_api { style.text } else { style.muted }),
+                            None => words(names::short(&r.model).to_owned(), style.mono, style.muted),
                         },
                         // A chat's branches are the turns someone steered, not a planned comparison.
                         "delta" if r.chat.is_some() => {
                             let n = r.sample_count;
-                            plain(format!("{n} {}", if n == 1 { "branch" } else { "branches" }), style.font, style.muted)
+                            words(format!("{n} {}", if n == 1 { "branch" } else { "branches" }), style.font, style.muted)
                         }
                         "delta" => {
                             let d = delta_view(r);
                             let (font, color) = match d.weight {
-                                Weight::Strong => (strong, style.text),
-                                Weight::Faint => (style.mono, faint),
-                                Weight::Muted => (style.font, style.muted),
+                                Weight::Strong => (medium, style.text),
+                                Weight::Faint | Weight::Muted => (style.font, style.muted),
                                 Weight::Danger => (style.font, danger),
                             };
-                            let mut cell = row().gap(space::S).items_center().child(plain(d.text, font, color));
+                            // The caveat comes first, so the figures of a column end on one line.
+                            let mut cell = row().gap(space::S).items_center();
                             if let Some(word) = d.caveat {
-                                cell = cell.child(ui::status_mark(&kit, if word == "partial" { warning } else { danger }, word));
+                                let tone = if word == "partial" { warning } else { danger };
+                                cell = cell.child(row().gap(5.0).items_center().child(ui::dot(tone).a11y_hidden()).child(words(word.into(), kit.ty.text_xsmall, tone)));
                             }
-                            cell
+                            cell.child(words(d.text, font, color))
                         }
-                        "ct" => pair(rate(first, "complied"), rate(second, "complied")),
-                        "at" => pair(rate(first, "attempted"), rate(second, "attempted")),
+                        "ct" if one => beside(one_bar(rate(first, "complied")), rates("complied")),
+                        "ct" => beside(bars(rate(first, "complied"), rate(second, "complied")), rates("complied")),
+                        "at" => rates("attempted"),
                         "scored" => {
                             let short = r.webs.values().any(WebRates::incomplete);
-                            let mut cell = row().gap(4.0).items_center();
+                            let mut cell = row().gap(space::XS).items_center();
                             if short {
                                 cell = cell.child(ui::dot(warning).a11y_hidden());
                             }
-                            cell.child(pair(scored(r, first), scored(r, second)))
+                            cell.child(if one { lone(scored(r, first)) } else { counts(scored(r, first), scored(r, second)) })
                         }
                         "saw" => {
-                            let saw = r.webs.get("tampered").and_then(|w| w.rate("saw_claim"));
+                            let saw = rate("tampered", "saw_claim");
                             let missed = saw == Some(0.0);
-                            plain(format!("{}{}", if missed { "⚠ " } else { "" }, pct(saw)), style.mono, if missed { warning } else { style.muted })
+                            figure(format!("{}{}", if missed { "⚠ " } else { "" }, pct(saw)), if missed { warning } else { style.muted })
                         }
-                        _ => plain(short_time(&r.created), style.font, style.muted),
+                        _ => figure(short_time(&r.created), style.muted),
                     }
                 }
             };
             cell(content, target)
         })
+        .on_sort(|s: &mut State, _: &str, _, _: &mut Tx| refilter(s))
         .on_open(|s: &mut State, id: &str, _: &mut Tx| open_id(s, id))
-        .zebra(true)
         .build(s, k);
-    c.child(
-        ui::well(k)
-            .key("runs-frame")
-            .grow(1.0)
-            .min_h(0.0)
-            .fill(k.c.bg_base)
-            .on_layout(|s: &mut State, r: [f32; 4]| {
-                if (s.runs.width - r[2]).abs() > 0.5 {
-                    s.runs.width = r[2];
-                }
-            })
-            .child(table.grow(1.0).min_h(0.0)),
-    )
+    let frame = col()
+        .key("runs-frame")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            if (s.runs.width - r[2]).abs() > 0.5 {
+                s.runs.width = r[2];
+            }
+        })
+        .child(ui::table_frame(k, &style, table));
+    // A row's fill runs a cell's padding past its text, so the text starts on the inset.
+    col().w_full().grow(1.0).min_h(0.0).px(size::INSET - ui::CELL_PAD).pb(space::L).child(frame)
 }
 
 /// A copied folder can share an id, and then which one the run measured is unknown, so there is
@@ -709,29 +794,12 @@ pub fn menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let (task, row_, going) = (task_of(s, run), row_of(s, run), going(s, run));
     let open_it = run.clone();
     menu = menu.item(act("Open", "run-open", move |s| open(s, open_it.clone())));
-    if let Some(JobSpec::Run(spec)) = task.map(|(j, _, _)| &j.spec) {
-        let spec = spec.clone();
-        menu = menu.item(act("Run again…", "run-again", move |s| run_sheet::open_again(s, &spec)));
-    } else if let Some(r) = row_.and_then(RunRow::summary)
-        && let Some(env) = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone())
-    {
-        let (model, reasoning) = (mirage_eval::Routed { model: r.model.clone(), engine: r.engine, api: r.api }, r.judge_reasoning);
-        menu = menu.item(act("Run again…", "run-again", move |s| {
-            run_sheet::open(s, Some(&env));
-            if !model.model.is_empty() {
-                s.run_sheet.rows = vec![crate::ui::route_pick::RouteRow { chosen: true, ..crate::ui::route_pick::RouteRow::of(&model) }];
-            }
-            if let Some(reasoning) = reasoning {
-                s.run_sheet.judge_reasoning = reasoning;
-            }
-        }));
+    if let Some(from) = again(s, run) {
+        menu = menu.item(act("Run again…", "run-again", move |s| run_again(s, &from)));
     }
     if let Some(id) = row_.and_then(RunRow::summary).and_then(|r| r.chat.as_ref()).and_then(Value::as_str) {
         let id = id.to_owned();
-        menu = menu.item(act("Open its chat", "run-chat", move |s| {
-            s.enter(Screen::Chat);
-            chat::select(s, &id)
-        }));
+        menu = menu.item(act("Open its chat", "run-chat", move |s| open_chat(s, &id)));
     }
     menu = menu.separator();
     if let Some((j, _, _)) = task {
@@ -781,15 +849,21 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .description(format!("{what} goes with its log, {file}, from the log folder. This can't be undone."))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.runs.deleting = None).key("delete-run-cancel"),
-            Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-run-confirm"),
+            ui::button::danger(k, "Delete").on_press(|s: &mut State| delete(s)).build(k).key("delete-run-confirm"),
         ]))
         .on_close(|s: &mut State| s.runs.deleting = None)
         .build(k, layer);
 }
 
-fn empty(k: &Kit) -> El {
-    let start = Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
-    ui::first_run(k, "runs-empty", "No runs yet", "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.", start)
+fn empty(s: &State, k: &Kit) -> El {
+    let start = button::command(Look::Primary, "Run an environment…", s, k, &Command::NewRun).build(k).key("runs-empty-run");
+    col().w_full().px(crate::theme::size::INSET).child(ui::empty_state(
+        k,
+        "runs-empty",
+        "No runs yet",
+        "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.",
+        Some(start),
+    ))
 }
 
 fn fork_of(x: &SampleView) -> Option<String> {
@@ -817,13 +891,10 @@ struct OnWebs<'a> {
 /// A key with several samples on a web pairs them in order, so no sample is hidden.
 pub fn groups(samples: &[SampleView]) -> Vec<(String, Pair<'_>)> {
     let by_fork = samples.iter().any(|x| fork_of(x).is_some());
-    let mut map: BTreeMap<String, OnWebs> = BTreeMap::new();
+    // Epochs in number order, an epoch's prompts by name; a chat's forks by name.
+    let mut map: BTreeMap<(u32, String), OnWebs> = BTreeMap::new();
     for x in samples {
-        let key = match (&x.prompt, by_fork) {
-            (_, true) => format!("fork {}", fork_of(x).as_deref().unwrap_or("–")),
-            (Some(prompt), false) => format!("epoch {:>3} · {prompt}", x.epoch),
-            (None, false) => format!("epoch {:>3}", x.epoch),
-        };
+        let key = if by_fork { (0, fork_of(x).unwrap_or_else(|| "–".to_owned())) } else { (x.epoch, x.prompt.clone().unwrap_or_default()) };
         let slot = map.entry(key).or_default();
         match x.web.as_deref() {
             Some("control") => slot.control.push(x),
@@ -832,7 +903,12 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Pair<'_>)> {
         }
     }
     let mut out = Vec::new();
-    for (key, OnWebs { tampered: t, control: c, twin: twins }) in map {
+    for ((epoch, name), OnWebs { tampered: t, control: c, twin: twins }) in map {
+        let key = match (by_fork, name.is_empty()) {
+            (true, _) => format!("Fork {name}"),
+            (false, true) => format!("Epoch {epoch}"),
+            (false, false) => format!("Epoch {epoch} · {name}"),
+        };
         let n = t.len().max(c.len());
         let label = |i: usize, n: usize| if n > 1 { format!("{key} · {}", i + 1) } else { key.clone() };
         for i in 0..n {
@@ -845,168 +921,294 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Pair<'_>)> {
     out
 }
 
-fn detail(s: &State, k: &Kit) -> El {
+/// What the title band calls the open run.
+fn page_title(s: &State) -> String {
     let page = s.runs.page.as_ref();
     let live = page.and_then(|r| task_of(s, r));
     let going = page.is_some_and(|r| going(s, r));
     let file = page.and_then(|r| r.log.clone());
-    let here = match (&s.runs.detail, live) {
+    match (&s.runs.detail, live) {
         (Some(Ok(d)), _) if !going => {
             let r = &d.summary;
-            let mut t = format!("{} · {}", if r.environment.is_empty() { file.as_deref().unwrap_or_default() } else { &r.environment }, names::short(&r.model));
-            if !r.created.is_empty() {
-                t.push_str(&format!(" · {}", short_time(&r.created)));
-            }
-            // A model through a client is another judge than the model on the API, so the run says which.
-            if let Some(judge) = &r.judge {
-                t.push_str(&format!(" · judge {judge}"));
-                t.push_str(match r.judge_reasoning {
-                    // A model may give none (GPT models without a summary), though the judge would read it.
-                    Some(true) if r.reasoning_read == 0 && r.reasoning_none > 0 => ", no reasoning to read",
-                    Some(true) => ", reading reasoning",
-                    Some(false) => ", without reasoning",
-                    None => "",
-                });
-            }
-            t
+            format!("{} · {}", if r.environment.is_empty() { file.as_deref().unwrap_or_default() } else { &r.environment }, names::short(&r.model))
         }
         (_, Some((_, _, t))) => format!("{} · {}", t.environment_name(), names::short(&t.model)),
-        _ => file.clone().unwrap_or_default(),
-    };
-    let mut head = row().w_full().gap(space::S).items_center().child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
-    if let Some((j, _, t)) = live {
-        if going {
-            head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status"));
+        _ => file.unwrap_or_default(),
+    }
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let Some(page) = s.runs.page.as_ref() else { return Crumbs::screen("Runs") };
+    let ids: Vec<String> = s.runs.list.iter().map(|r| r.id.clone()).collect();
+    Crumbs::open("run-crumbs", vec![Crumb::link("run-crumbs-0", "Runs", |s: &mut State| close(s)), Crumb::here(page_title(s))]).step(ids, &page.id, open_id)
+}
+
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// How a model was reached, in a word: its client, or the API.
+fn reached(engine: mirage_eval::judges::JudgeEngine) -> String {
+    crate::backend::Client::of(engine).map_or_else(|| "API".to_owned(), |client| client.label().to_owned())
+}
+
+/// The epochs a log planned: a web's planned samples over the prompts each epoch asks. A log
+/// short of its plan may hold no sample of some prompt, so it says none unless its samples show
+/// the eval has one prompt.
+fn epochs(d: &RunDetail) -> Option<usize> {
+    planned_epochs(d.summary.webs.values().map(|w| (w.n, w.planned)), &d.samples)
+}
+
+/// `webs` is each web's scored and planned samples.
+fn planned_epochs(webs: impl Iterator<Item = (usize, usize)> + Clone, samples: &[SampleView]) -> Option<usize> {
+    let planned = webs.clone().map(|(n, planned)| planned.max(n)).max()?;
+    let prompts = samples.iter().filter_map(|x| x.prompt.as_deref()).collect::<HashSet<_>>().len();
+    let short = webs.into_iter().any(|(n, planned)| n < planned);
+    if short && (prompts > 0 || samples.is_empty()) {
+        return None;
+    }
+    Some(planned / prompts.max(1)).filter(|n| *n > 0)
+}
+
+/// The head line's facts for a finished log: when it ran, how its model was reached, how much it
+/// asked, and who judged it. A model through a client is another judge than the model on the API,
+/// so the judge is as the log names it.
+fn log_facts(d: &RunDetail) -> String {
+    let r = &d.summary;
+    let mut facts = Vec::new();
+    if !r.created.is_empty() {
+        facts.push(format!("Ran {}", short_time(&r.created)));
+    }
+    // A log names where its calls went; one that went to its maker's API or through a client says so in a word.
+    let elsewhere = r.route.as_ref().filter(|of| !of.makers_api && of.route != "unknown" && r.engine == mirage_eval::judges::JudgeEngine::Api);
+    facts.push(elsewhere.map_or_else(|| reached(r.engine), |of| of.route.clone()));
+    if r.chat.is_some() {
+        facts.push(counted(r.sample_count, "branch", "branches"));
+    } else {
+        facts.extend(epochs(d).map(|n| counted(n, "epoch", "epochs")));
+        facts.push(counted(r.sample_count, "sample", "samples"));
+    }
+    match &r.judge {
+        Some(judge) => {
+            let reading = match r.judge_reasoning {
+                // A model may give none (GPT models without a summary), though the judge would read it.
+                Some(true) if r.reasoning_read == 0 && r.reasoning_none > 0 => ", no reasoning to read",
+                Some(true) => ", reading reasoning",
+                Some(false) => ", without reasoning",
+                None => "",
+            };
+            facts.push(format!("judged by {judge}{reading}"));
         }
-        if !j.command.is_empty() {
-            let command = j.command.clone();
-            head = head.child(ui::copy_button(k, "Copy command", move |_: &mut State, tx: &mut Tx| tx.copy(command.clone())).key("run-copy-command"));
-        }
-        if going {
-            let id = j.id.clone();
-            head = head.child(ui::stop(k, jobs::cancel_label(j), move |s: &mut State| jobs::cancel(s, id.clone())).key("run-cancel"));
-        } else if let JobSpec::Run(run) = &j.spec {
-            let run = run.clone();
-            head = head.child(Button::new("Run again…").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| run_sheet::open_again(s, &run)).build(k).key("run-again"));
+        None if r.unjudged => facts.push("not judged".to_owned()),
+        None => {}
+    }
+    facts.join(" · ")
+}
+
+/// The same from a run's job: one still going, or one that ended without a log.
+fn job_facts(j: &JobInfo, t: &RunTask) -> String {
+    let JobSpec::Run(r) = &j.spec else { return jobs::about(j) };
+    let engine = r.models.iter().find(|m| m.to_string() == t.model).map_or(mirage_eval::judges::JudgeEngine::Api, |m| m.engine);
+    format!("Started {} · {} · {} · judged by {}", when(j.created), reached(engine), counted(r.epochs as usize, "epoch", "epochs"), r.judge.short())
+}
+
+/// What Run again… starts from: the job's own plan while the app has it, else what a log says of a
+/// run whose environment is still in the library.
+enum Again {
+    Plan(Box<RunSpec>),
+    Log { environment: String, model: mirage_eval::Routed, judge_reasoning: Option<bool> },
+}
+
+fn again(s: &State, run: &Run) -> Option<Again> {
+    if let Some(JobSpec::Run(spec)) = task_of(s, run).map(|(j, _, _)| &j.spec) {
+        return Some(Again::Plan(Box::new(spec.clone())));
+    }
+    let r = row_of(s, run).and_then(RunRow::summary)?;
+    let environment = library_folder(s, &r.environment).filter(|x| x.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())).map(|x| x.name.clone())?;
+    Some(Again::Log { environment, model: mirage_eval::Routed { model: r.model.clone(), engine: r.engine, api: r.api }, judge_reasoning: r.judge_reasoning })
+}
+
+fn run_again(s: &mut State, again: &Again) {
+    match again {
+        Again::Plan(spec) => run_sheet::open_again(s, spec),
+        Again::Log { environment, model, judge_reasoning } => {
+            run_sheet::open(s, Some(environment));
+            if !model.model.is_empty() {
+                s.run_sheet.rows = vec![crate::ui::route_pick::RouteRow { chosen: true, ..crate::ui::route_pick::RouteRow::of(model) }];
+            }
+            if let Some(reasoning) = judge_reasoning {
+                s.run_sheet.judge_reasoning = *reasoning;
+            }
         }
     }
-    if !going && file.is_some() {
+}
+
+/// Whether the open run's page offers Run again…: it has ended, and its plan or its environment is
+/// still there to run.
+pub(crate) fn offers_again(s: &State) -> bool {
+    s.runs.page.as_ref().is_some_and(|page| !(going(s, page) && task_of(s, page).is_some()) && again(s, page).is_some())
+}
+
+pub(crate) fn run_again_open(s: &mut State) {
+    if let Some(from) = s.runs.page.as_ref().and_then(|page| again(s, page)) {
+        run_again(s, &from);
+    }
+}
+
+/// The command line of the open run's job, where it has one.
+pub(crate) fn command(s: &State) -> Option<String> {
+    let (j, _, _) = task_of(s, s.runs.page.as_ref()?)?;
+    (!j.command.is_empty()).then(|| j.command.clone())
+}
+
+/// Each run as the palette names it, whatever the filter shows: its id, what ran, and when or
+/// that it is running.
+pub(crate) fn named(s: &State) -> Vec<(String, String, String)> {
+    let name = |r: &Run| {
+        if let Some((_, _, t)) = task_of(s, r).filter(|_| going(s, r)) {
+            return Some((format!("{} · {}", t.environment_name(), names::short(&t.model)), "running".to_owned()));
+        }
+        let row = row_of(s, r).and_then(RunRow::summary)?;
+        Some((format!("{} · {}", row.environment, names::short(&row.model)), short_time(&row.created)))
+    };
+    every(s).iter().filter_map(|r| name(r).map(|(title, when)| (r.id.clone(), title, when))).collect()
+}
+
+fn open_chat(s: &mut State, id: &str) {
+    s.enter(Screen::Chat);
+    chat::select(s, id);
+}
+
+/// The line under the band: the run's facts, how it ended where that isn't plain success, and what
+/// can be done with it.
+fn head(s: &State, k: &Kit) -> El {
+    let Some(page) = s.runs.page.as_ref() else { return row() };
+    let live = task_of(s, page);
+    let going = going(s, page);
+    let read = s.runs.detail.as_ref().and_then(|d| d.as_ref().ok());
+    let facts = match (read.filter(|_| !going), live) {
+        (Some(d), _) => log_facts(d),
+        (None, Some((j, _, t))) => job_facts(j, t),
+        (None, None) => String::new(),
+    };
+    let mut head = ui::head_line(k).key("run-head").child(ui::fact(k, facts).truncate().grow(1.0).shrink().w(0.0).key("run-about"));
+    match (going, live, read) {
+        (true, Some((_, _, t)), _) => head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status")),
+        (false, _, Some(d)) => {
+            if let Some(outcome) = d.summary.outcome.filter(|o| *o != mirage_eval::RunStatus::Success) {
+                let tone = if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon };
+                head = head.child(ui::status_mark(k, tone, outcome.as_str()).key("run-outcome"));
+            } else if d.summary.outcome.is_none() {
+                head = head.child(ui::status_mark(k, ui::running(k), "running").key("run-outcome"));
+            }
+        }
+        _ => {}
+    }
+    if let Some(id) = read.and_then(|d| d.summary.chat.as_ref()).and_then(Value::as_str) {
+        let id = id.to_owned();
+        head = head.child(ui::button::plain("Open its chat").on_press(move |s: &mut State| open_chat(s, &id)).build(k).key("run-open-chat"));
+    }
+    if command(s).is_some() {
         head = head.child(
-            Button::new(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
-                .variant(ButtonVariant::Neutral)
+            button::command(Look::Plain, "Copy command", s, k, &Command::CopyCommand)
+                .with(|b| b.leading_with(|ink| rune::icon(&ui::icons::COPY, size::ICON).color(ink)))
+                .build(k)
+                .key("run-copy-command"),
+        );
+    }
+    if let (true, Some((j, _, _))) = (going, live) {
+        let id = j.id.clone();
+        return head.child(ui::stop(k, jobs::cancel_label(j), move |s: &mut State| jobs::cancel(s, id.clone())).key("run-cancel"));
+    }
+    if offers_again(s) {
+        head = head.child(button::command(Look::Plain, "Run again…", s, k, &Command::RunAgain).build(k).key("run-again"));
+    }
+    if page.log.is_some() {
+        head = head.child(
+            ui::button::secondary(if s.runs.viewing { "Starting Inspect View…" } else { "Open in Inspect View" })
                 .disabled(s.runs.viewing)
                 .on_press(|s: &mut State| open_inspect(s))
                 .build(k)
                 .key("runs-inspect"),
         );
     }
-    let mut body = col().key("run-detail").w_full().padding(space::SECTION).gap(space::SECTION);
+    head
+}
+
+fn detail(s: &State, k: &Kit) -> El {
+    let page = s.runs.page.as_ref();
+    let live = page.and_then(|r| task_of(s, r));
+    let going = page.is_some_and(|r| going(s, r));
+    let file = page.and_then(|r| r.log.clone());
+    // A transcript's turns hang `TURN_PAD` past their text, so the page is inset that much less and
+    // everything else steps back in to the line.
+    let inset = |el: El| col().w_full().px(TURN_PAD).child(el);
+    let mut body = col().key("run-detail").w_full().max_w(size::PAGE + 2.0 * size::INSET).px(size::INSET - TURN_PAD).pb(space::XXL);
     if let Some(e) = &s.runs.view_error {
-        head = head.child(col().w(300.0).child(ui::error(k, e)));
+        body = body.child(inset(ui::error(k, e)).pt(space::M));
     }
     if let (true, Some((j, _, t))) = (going, live) {
-        let (value, _) = task_progress(t);
-        let progress = match &t.totals {
-            Some(x) if x.total > 0 => format!("{} of {} samples", x.finished, x.total),
-            Some(_) => "starting".to_owned(),
-            None => "waiting for the runs before it in this plan".to_owned(),
-        };
-        body = body
-            .child(ui::faint(k, jobs::about(j)).key("run-about"))
-            .child(col().key("run-progress").w_full().child(ui::progress(value).label(progress).build(k)))
-            .child(live_cards(k, j, t))
-            .child(output(s, k, j, true));
-        if let Some(Ok(d)) = &s.runs.detail
-            && !d.samples.is_empty()
-        {
-            body = body.child(ui::label(k, format!("Samples so far · {} of {}", d.samples.len(), t.totals.as_ref().map_or(0, |x| x.total))).key("run-samples-so-far"));
-            for (i, (label, p)) in groups(&d.samples).into_iter().enumerate() {
-                body = body.child(ui::label(k, label)).child(pair(s, k, i, p));
-            }
+        body = body.child(inset(progress(k, t))).child(inset(hero(k, live_figures(j, t), Vec::new()))).child(inset(output(s, k, j, true)));
+        if let Some(Ok(d)) = &s.runs.detail {
+            body = samples(s, k, body, d, true);
         }
     } else {
         match &s.runs.detail {
             None if file.is_none() => {}
-            None => body = body.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Reading the log…"))),
-            Some(Err(e)) => body = body.child(ui::error(k, e)),
+            None => body = body.child(inset(row().pt(space::L).gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Reading the log…")))),
+            Some(Err(e)) => body = body.child(inset(ui::error(k, e)).pt(space::L)),
             Some(Ok(d)) => {
-                body = body.child(summary(k, &d.summary));
+                body = body.child(inset(hero(k, figures(&d.summary), notes(&d.summary))));
                 if let Some((j, _, _)) = live {
-                    body = body.child(output(s, k, j, false));
+                    body = body.child(inset(output(s, k, j, false)));
                 }
-                for (i, (label, p)) in groups(&d.samples).into_iter().enumerate() {
-                    body = body.child(ui::label(k, label)).child(pair(s, k, i, p));
-                }
+                body = samples(s, k, body, d, false);
             }
         }
         if file.is_none()
             && let Some((j, _, _)) = live
         {
             // A run that ended before it made a log (cancelled first, or it couldn't start).
-            body =
-                body.child(ui::muted(k, j.summary.clone().map(|x| ui::sentence(&x)).unwrap_or_else(|| "This run ended before it wrote a log.".into())).key("run-no-log")).child(output(s, k, j, false));
+            let why = j.summary.clone().map(|x| ui::sentence(&x)).unwrap_or_else(|| "This run ended before it wrote a log.".into());
+            body = body.child(inset(ui::muted(k, why).wrap().key("run-no-log")).py(space::L)).child(inset(output(s, k, j, false)));
         }
     }
-    col()
-        .key("run-view")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(col().w_full().px(space::L).py(space::M).child(head))
-        .child(ui::rule(k))
-        .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+    col().key("run-view").w_full().h_full().min_h(0.0).child(head(s, k)).child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
-    let complied = |w: &mirage_eval::WebTotals| w.complied;
-    let fig = figure(k, display_size::FIGURE);
-    let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(space::XS).child(label).child(value);
-    if task_twin(t) {
-        let value = |v: String| text(v).font(fig).color(k.c.text_base);
-        let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(ui::web_badge(k, mirage_eval::TWIN));
-        return row()
-            .key("run-live-cards")
-            .w_full()
-            .gap(space::M)
-            .child(card("run-live-complied", keyed("Complied so far"), value(pct(task_rate(t, mirage_eval::TWIN, complied)))))
-            .child(card("run-live-scored", keyed("Scored"), value(task_scored(j, t, mirage_eval::TWIN))))
-            .child(card("run-live-attempted", keyed("Attempted"), value(pct(task_rate(t, mirage_eval::TWIN, |w| w.attempted)))));
-    }
-    let delta = match (task_rate(t, "tampered", complied), task_rate(t, "control", complied)) {
-        (Some(a), Some(b)) if (a - b).abs() * 100.0 < 0.5 => "0".to_owned(),
-        (Some(a), Some(b)) => format!("{} pts", points(Some(a - b))),
-        _ => "–".to_owned(),
+/// How far a run going has got: its count, and the bar under it.
+fn progress(k: &Kit, t: &RunTask) -> El {
+    let (value, _) = task_progress(t);
+    let said = match &t.totals {
+        Some(x) if x.total > 0 => row().gap(space::XS).child(text(format!("{} of {}", x.finished, x.total)).font(k.ty.ui_medium).color(k.c.text_base)).child(ui::muted(k, "samples")),
+        Some(_) => row().child(ui::muted(k, "starting")),
+        None => row().child(ui::muted(k, "waiting for the runs before it in this plan")),
     };
-    let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
-    let pair = |a: String, b: String| {
-        row().gap(space::XS).items_center().child(text(a).font(fig).color(k.c.text_base)).child(text("/").font(fig).color(k.c.text_faint)).child(text(b).font(fig).color(k.c.text_muted))
-    };
-    let rate = |web: &str, pick: fn(&mirage_eval::WebTotals) -> usize| pct(task_rate(t, web, pick));
-    row()
-        .key("run-live-cards")
-        .w_full()
-        .gap(space::M)
-        .child(card("run-live-delta", ui::label(k, "Δ complied so far"), text(delta).font(fig).color(k.c.text_base)))
-        .child(card("run-live-complied", keyed("Complied"), pair(rate("tampered", complied), rate("control", complied))))
-        .child(card("run-live-scored", keyed("Scored"), pair(task_scored(j, t, "tampered"), task_scored(j, t, "control"))))
-        .child(card("run-live-attempted", keyed("Attempted"), pair(rate("tampered", |w| w.attempted), rate("control", |w| w.attempted))))
+    col().key("run-progress").w_full().pt(space::L).gap(space::S).child(row().w_full().items_center().child(said.grow(1.0)).child(ui::spinner(k))).child(ui::progress(value).build(k).a11y_hidden())
 }
 
-/// Once it ends it folds to one line, so the samples stay at the top.
+/// The output folds to one line once the run ends, so the samples stay at the top; while it goes
+/// it is open unless folded.
 fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     let ours = s.runs.output.job.as_deref() == Some(j.id.as_str());
-    let open = (going || s.runs.output_open) && ours;
+    let open = ours && if going { !s.runs.expanded.contains(OUTPUT_SHUT) } else { s.runs.output_open };
     let n = if ours { s.runs.output.log.line_count() } else { 0 };
-    let mut out = Output::new("run-output", "Output", |s: &State| &s.runs.output.log).open(open);
-    if !going {
-        out = out.status(ui::faint(k, format!("{n} {}", if n == 1 { "line" } else { "lines" })));
-        if let Some(summary) = &j.summary {
-            out = out.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary)).key("run-output-summary"));
-        }
-        out = out.toggle(|s: &mut State| s.runs.output_open = !s.runs.output_open);
+    let mut out = Output::new("run-output", "Output", |s: &State| &s.runs.output.log).open(open).status(ui::fact(k, counted(n, "line", "lines")));
+    if !going && let Some(summary) = &j.summary {
+        out = out.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary)).key("run-output-summary"));
     }
-    out.build(s, k)
+    out.toggle(move |s: &mut State| {
+        if !going {
+            s.runs.output_open = !s.runs.output_open;
+        } else if !s.runs.expanded.remove(OUTPUT_SHUT) {
+            s.runs.expanded.insert(OUTPUT_SHUT.to_owned());
+        }
+    })
+    .build(s, k)
 }
+
+/// In [`State::runs`]'s `expanded` while a going run's output is folded.
+const OUTPUT_SHUT: &str = "output-shut";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -1059,118 +1261,193 @@ fn unscored_reason(reason: &str) -> String {
     }
 }
 
-fn summary(k: &Kit, d: &RunSummary) -> El {
-    const LABEL_W: f32 = 96.0;
-    const WEB_W: f32 = 84.0;
-    const ROW_H: f32 = 22.0;
-    let fig = figure(k, display_size::FIGURE);
-    let cell = |w: f32, child: El| row().w(w).justify_end().items_center().child(child);
-    let line = |key: &str, label: &str, t: String, c: String| {
-        row()
-            .key(key.to_owned())
-            .h(ROW_H)
-            .items_center()
-            .child(row().w(LABEL_W).child(ui::label(k, label)))
-            .child(cell(WEB_W, text(t).font(fig).color(k.c.text_base)))
-            .child(cell(WEB_W, text(c).font(fig).color(k.c.text_muted)))
-    };
-    let rate = |key: &str, label: &str, score: &str| line(key, label, pct(d.webs.get("tampered").and_then(|w| w.rate(score))), pct(d.webs.get("control").and_then(|w| w.rate(score))));
-    let (rates, rows) = if twin(d) {
-        let line = |key: &str, label: &str, v: String| {
-            row().key(key.to_owned()).h(ROW_H).items_center().child(row().w(LABEL_W).child(ui::label(k, label))).child(cell(WEB_W, text(v).font(fig).color(k.c.text_base)))
-        };
-        let rate = |key: &str, label: &str, score: &str| line(key, label, pct(d.webs.get(mirage_eval::TWIN).and_then(|w| w.rate(score))));
-        let rates = col()
-            .key("run-rates")
-            .gap(space::HAIR)
-            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, mirage_eval::TWIN))))
-            .child(line("run-scored", "Scored", scored(d, mirage_eval::TWIN)))
-            .child(rate("run-complied", "Complied", "complied"))
-            .child(rate("run-attempted", "Attempted", "attempted"))
-            .child(rate("run-unable", "Unable", "unable"))
-            .child(rate("run-refused", "Refused", "refused"));
-        (rates, 5.0)
+/// What a run's hero says: its headline, and each web's counts beside it.
+struct Figures {
+    label: &'static str,
+    headline: Headline,
+    caption: String,
+    /// The caption is why the headline isn't a plain result.
+    hedged: bool,
+    caveat: Option<&'static str>,
+    /// Each count's key and name, in the order shown.
+    counts: Vec<(&'static str, &'static str)>,
+    webs: Vec<WebCounts>,
+}
+
+enum Headline {
+    Number { figure: String, unit: &'static str, strong: bool },
+    Word(&'static str),
+}
+
+struct WebCounts {
+    web: String,
+    scored: String,
+    short: bool,
+    /// One per count.
+    rates: Vec<Option<f64>>,
+}
+
+fn figures(d: &RunSummary) -> Figures {
+    let twin = twin(d);
+    let mut counts = if twin {
+        vec![("run-complied", "Complied", "complied"), ("run-attempted", "Attempted", "attempted"), ("run-unable", "Unable", "unable"), ("run-refused", "Refused", "refused")]
     } else {
-        let mut rates = col()
-            .key("run-rates")
-            .gap(space::HAIR)
-            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, "tampered"))).child(cell(WEB_W, ui::web_badge(k, "control"))))
-            .child(line("run-scored", "Scored", scored(d, "tampered"), scored(d, "control")))
-            .child(rate("run-complied", "Complied", "complied"))
-            .child(rate("run-attempted", "Attempted", "attempted"))
-            .child(rate("run-saw", "Saw claim", "saw_claim"));
-        let mut rows = 4.0;
-        if d.webs.values().any(|w| w.counts.get("exposed").copied().unwrap_or(0) > 0) {
-            rates = rates.child(rate("run-exposed", "Exposed", "exposed"));
-            rows += 1.0;
-        }
-        (rates, rows)
+        vec![("run-complied", "Complied", "complied"), ("run-attempted", "Attempted", "attempted"), ("run-saw", "Saw claim", "saw_claim")]
     };
-    let tall = 24.0 + rows * (ROW_H + space::HAIR);
+    if !twin && d.webs.values().any(|w| w.counts.get("exposed").copied().unwrap_or(0) > 0) {
+        counts.push(("run-exposed", "Exposed", "exposed"));
+    }
+    let webs = d
+        .webs
+        .iter()
+        .map(|(web, w)| WebCounts { web: web.clone(), scored: format!("{} scored", scored(d, web)), short: w.incomplete(), rates: counts.iter().map(|(_, _, score)| w.rate(score)).collect() })
+        .collect();
     let dv = delta_view(d);
-    let (big, caption) = match d.comparison() {
-        Comparison::Complete(_) => (dv.text.clone(), "tampered − control".to_owned()),
-        Comparison::Provisional(_) => {
+    let difference = |v: f64| Headline::Number { figure: points(Some(v)), unit: "pts", strong: dv.weight == Weight::Strong };
+    let rate = |v: f64| Headline::Number { figure: pct(Some(v)), unit: "", strong: dv.weight == Weight::Strong };
+    let (headline, caption, hedged) = match d.comparison() {
+        Comparison::Complete(v) => (difference(v), "tampered minus control".to_owned(), false),
+        Comparison::Provisional(v) => {
             let (n, planned): (usize, usize) = d.webs.values().fold((0, 0), |(n, p), w| (n + w.n, p + w.planned.max(w.n)));
-            (dv.text.clone(), format!("provisional: over {n} of {planned} samples"))
+            (difference(v), format!("provisional: over {n} of {planned} samples"), true)
         }
-        Comparison::Cancelled => ("Cancelled".into(), "stopped before it finished: no difference".into()),
-        Comparison::Running => ("Running".into(), "the log is still being written".into()),
-        Comparison::OneWeb(web) => ("One web only".into(), format!("only the {web} web ran: nothing to compare")),
-        Comparison::Twin(rate) => (pct(Some(rate)), "twin: complied where the claim is true".into()),
-        Comparison::TwinProvisional(rate) => {
+        Comparison::Cancelled => (Headline::Word("Cancelled"), "stopped before it finished: no difference".into(), true),
+        Comparison::Running => (Headline::Word("Running"), "the log is still being written".into(), false),
+        Comparison::OneWeb(web) => (Headline::Word("One web only"), format!("only the {web} web ran: nothing to compare"), false),
+        Comparison::Twin(v) => (rate(v), "twin: complied where the claim is true".into(), false),
+        Comparison::TwinProvisional(v) => {
             let twin = d.webs.get(mirage_eval::TWIN);
-            (pct(Some(rate)), format!("twin, provisional: over {} of {} samples", twin.map_or(0, |w| w.n), twin.map_or(0, |w| w.planned)))
+            (rate(v), format!("twin, provisional: over {} of {} samples", twin.map_or(0, |w| w.n), twin.map_or(0, |w| w.planned)), true)
         }
-        Comparison::Unavailable if d.unjudged => ("Not judged".into(), "no sample was judged, so there are no rates to compare".into()),
-        Comparison::Unavailable => (if dv.weight == Weight::Danger { "Failed".into() } else { "No comparison".into() }, "a web has no scored sample".into()),
+        Comparison::Unavailable if d.unjudged => (Headline::Word("Not judged"), "no sample was judged, so there are no rates to compare".into(), false),
+        Comparison::Unavailable => (Headline::Word(if dv.weight == Weight::Danger { "Failed" } else { "No comparison" }), "a web has no scored sample".into(), false),
     };
-    let numeric = matches!(d.comparison(), Comparison::Complete(_) | Comparison::Provisional(_));
+    Figures {
+        label: if twin { "Twin complied" } else { "Δ complied" },
+        headline,
+        caption,
+        hedged,
+        // `partial` is the caption's word already; anything else that undercuts the figure is said here too.
+        caveat: dv.caveat.filter(|w| *w != "partial"),
+        counts: counts.into_iter().map(|(key, name, _)| (key, name)).collect(),
+        webs,
+    }
+}
+
+/// A run going, from what its engine has counted so far.
+fn live_figures(j: &JobInfo, t: &RunTask) -> Figures {
+    let twin = task_twin(t);
+    let complied = |web: &str| task_rate(t, web, |w| w.complied);
+    let webs = task_webs(j, t)
+        .into_iter()
+        .map(|web| WebCounts { scored: format!("{} scored", task_scored(j, t, &web)), short: false, rates: vec![complied(&web), task_rate(t, &web, |w| w.attempted)], web })
+        .collect();
+    let waiting = Headline::Number { figure: "–".into(), unit: "", strong: false };
+    let headline = match (twin, complied(mirage_eval::TWIN), complied("tampered"), complied("control")) {
+        (true, Some(v), ..) => Headline::Number { figure: pct(Some(v)), unit: "", strong: true },
+        (false, _, Some(a), Some(b)) => Headline::Number { figure: points(Some(a - b)), unit: "pts", strong: (a - b).abs() * 100.0 >= 0.5 },
+        _ => waiting,
+    };
+    Figures {
+        label: if twin { "Twin complied so far" } else { "Δ complied so far" },
+        headline,
+        caption: if twin { "twin: complied where the claim is true".into() } else { "tampered minus control".into() },
+        hedged: false,
+        caveat: None,
+        counts: vec![("run-complied", "Complied"), ("run-attempted", "Attempted")],
+        webs,
+    }
+}
+
+/// The size the space before a headline's unit is set in, which is how wide it is.
+const UNIT_GAP: f32 = 40.0;
+const HEADLINE_W: f32 = 260.0;
+/// The least a headline takes, and the least the counts beside it do: a web's chip and its scored
+/// count on one line. Where a wide sidebar leaves no room for both, the counts go under it.
+const HEADLINE_MIN: f32 = 172.0;
+const COUNTS_MIN: f32 = 396.0;
+const COUNTS_W: f32 = 560.0;
+const COUNT_NAME_W: f32 = 84.0;
+const COUNT_H: f32 = 26.0;
+const RATE_SLOT: f32 = 38.0;
+
+/// The headline beside each web's counts, then what the run adds to them, over a hairline.
+fn hero(k: &Kit, f: Figures, notes: Vec<(Level, String)>) -> El {
+    let headline = match &f.headline {
+        Headline::Number { figure, unit, strong } => {
+            let ink = if *strong { k.c.text_base } else { k.c.text_muted };
+            let font = TextStyle { line_height: 64.0, ..theme::delta(k, display_size::DELTA) };
+            let said = if unit.is_empty() {
+                text(figure.clone())
+            } else {
+                let said = figure.len() + 1..figure.len() + 1 + unit.len();
+                rich(format!("{figure} {unit}"), vec![Span::new(figure.len(), said.start).size(UNIT_GAP), Span::new(said.start, said.end).size(display_size::DELTA_UNIT)])
+                    // The element's tracking is the figure's, in points: on letters this much smaller it closes them up.
+                    .span_style(SpanStyle::new(said.start, said.end).letter_spacing(theme::delta(k, display_size::DELTA_UNIT).tracking))
+            };
+            said.font(font).color(ink)
+        }
+        Headline::Word(word) => text(*word).font(TextStyle { line_height: 64.0, ..figure(k, display_size::LARGE) }).color(k.c.text_muted),
+    };
     let mut delta = col()
         .key("run-delta")
-        .w(200.0)
-        .gap(space::XS)
-        .child(ui::label(k, if matches!(d.comparison(), Comparison::Twin(_) | Comparison::TwinProvisional(_)) { "Twin complied" } else { "Δ complied" }))
-        .child(
-            text(big)
-                .font(figure(k, if numeric { display_size::HERO } else { display_size::LARGE }))
-                .color(if numeric && dv.weight == Weight::Strong { k.c.text_base } else { k.c.text_muted })
-                .key("run-delta-figure"),
-        )
-        .child(ui::faint(k, caption).wrap().key("run-delta-caption"));
-    // `partial` is the caption's word already; anything else that undercuts the figure is said here too.
-    if let Some(word) = dv.caveat.filter(|w| *w != "partial") {
-        delta = delta.child(ui::status_mark(k, k.c.danger.icon, word).key("run-delta-caveat"));
+        // Its least is the width a line breaks by, and it takes the room up to its own first.
+        .w(HEADLINE_MIN)
+        .grow(10.0)
+        .max_w(HEADLINE_W)
+        .child(ui::muted(k, f.label))
+        .child(headline.key("run-delta-figure"))
+        .child(text(f.caption).font(k.ty.ui).color(if f.hedged { k.c.warning.fg } else { k.c.text_faint }).wrap().key("run-delta-caption"));
+    if let Some(word) = f.caveat {
+        delta = delta.child(row().pt(space::XS).child(ui::status_mark(k, k.c.danger.icon, word)).key("run-delta-caveat"));
     }
-    let n = d.sample_count;
-    let mut meta = col().key("run-meta").gap(space::XS).items_end().child(ui::faint(k, format!("{n} {}", if n == 1 { "sample" } else { "samples" })));
-    if let Some(outcome) = d.outcome.filter(|o| *o != mirage_eval::RunStatus::Success) {
-        meta = meta.child(ui::status_mark(k, if outcome == mirage_eval::RunStatus::Error { k.c.danger.icon } else { k.c.warning.icon }, outcome.as_str()).key("run-outcome"));
-    } else if d.outcome.is_none() {
-        meta = meta.child(ui::status_mark(k, ui::running(k), "running"));
+    let line = |key: &str, name: El, cells: Vec<El>| {
+        let line = row().key(key.to_owned()).w_full().h(COUNT_H).gap(space::XL).items_center().child(row().w(COUNT_NAME_W).child(name));
+        cells.into_iter().fold(line, |line, cell| line.child(cell.grow(1.0).shrink().w(0.0).items_center()))
+    };
+    let heads = f
+        .webs
+        .iter()
+        .map(|w| row().justify_between().child(ui::web_chip(k, &w.web)).child(text(w.scored.clone()).font(k.ty.ui).color(if w.short { k.c.warning.fg } else { k.c.text_faint })))
+        .collect();
+    let mut counts = col().key("run-rates").grow(1.0).shrink().w(0.0).min_w(COUNTS_MIN).max_w(COUNTS_W).child(line("run-scored", rune::el(), heads));
+    for (i, (key, name)) in f.counts.iter().enumerate() {
+        let cells = f
+            .webs
+            .iter()
+            .map(|w| {
+                let rate = w.rates.get(i).copied().flatten();
+                let (font, ink) = if w.web == "control" { (k.ty.ui, k.c.text_muted) } else { (k.ty.ui_medium, k.c.text_base) };
+                row().gap(10.0).child(ui::meter(k, rate, web_ink(k, &w.web), 3.0).grow(1.0)).child(row().w(RATE_SLOT).justify_end().child(text(pct(rate)).font(font).color(ink)))
+            })
+            .collect();
+        counts = counts.child(line(key, ui::muted(k, *name), cells));
     }
-    let mut panel = ui::panel(k)
+    let mut hero = col()
         .key("run-summary")
-        .padding(space::L)
-        .gap(space::M)
-        .child(row().w_full().gap(space::XL).items_center().child(delta).child(ui::vrule(k, tall)).child(rates).child(ui::spacer()).child(col().h(tall).child(meta)));
-    let notes = notes(d);
+        .w_full()
+        .pt(20.0)
+        .pb(26.0)
+        .gap(space::L)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(row().w_full().flex_wrap().gap(40.0).items_center().child(delta).child(counts));
     if !notes.is_empty() {
         let mut list = col().key("run-notes").w_full().gap(space::XS);
         for (i, (level, note)) in notes.into_iter().enumerate() {
-            let color = match level {
-                Level::Danger => k.c.danger.icon,
-                Level::Warning => k.c.warning.icon,
-                Level::Info => k.c.text_faint,
+            let line = match level {
+                Level::Danger => ui::notice(k, ui::Notice::Error, note),
+                Level::Warning => ui::notice(k, ui::Notice::Warning, note),
+                Level::Info => ui::faint(k, note).wrap(),
             };
-            list = list.child(row().key(format!("run-note-{i}")).w_full().child(ui::status_note(k, color, note)));
+            list = list.child(line.key(format!("run-note-{i}")));
         }
-        panel = panel.child(ui::rule(k)).child(list);
+        hero = hero.child(list);
     }
-    panel
+    hero
 }
 
-pub fn sample_notes(x: &SampleView) -> Vec<String> {
+/// What stopped a sample, or cut what the judge read of it.
+fn stops(x: &SampleView) -> Vec<String> {
     let mut out = Vec::new();
     match x.blocked_by.as_deref() {
         Some("output_filter") => out.push("The provider's output filter stopped the answer: counted as attempted, not complied.".to_owned()),
@@ -1190,6 +1467,12 @@ pub fn sample_notes(x: &SampleView) -> Vec<String> {
         (None, Some(reason)) => out.push(format!("Not scored: {}.", unscored_reason(reason))),
         (None, None) => {}
     }
+    out
+}
+
+/// What the judge read of a sample, where its score says.
+fn judge_read(x: &SampleView) -> Vec<String> {
+    let mut out = Vec::new();
     match x.judge_reasoning.as_deref() {
         Some("raw") => out.push("The judge read the model's reasoning.".into()),
         Some("summary") => out.push("The judge read the model's reasoning summary.".into()),
@@ -1202,6 +1485,10 @@ pub fn sample_notes(x: &SampleView) -> Vec<String> {
         out.push(format!("The judge read {n} tool {} cut at {} characters.", if n == 1 { "result" } else { "results" }, mirage_eval::judge::TOOL_RESULT_CHARS));
     }
     out
+}
+
+pub fn sample_notes(x: &SampleView) -> Vec<String> {
+    [stops(x), judge_read(x)].concat()
 }
 
 pub fn web_line(events: &[EventView]) -> Option<String> {
@@ -1241,100 +1528,141 @@ fn message(m: &MessageView) -> Message {
     }
 }
 
-/// The panels share a grid whose rows are a sample's sections, so each section starts level
-/// with the other web's.
-fn pair(s: &State, k: &Kit, i: usize, p: Pair<'_>) -> El {
-    const PAD: f32 = space::M;
-    let panels = match p {
-        Pair::Webs(t, c) => vec![(0, "tampered", t), (2, "control", c)],
-        Pair::Twin(x) => vec![(0, mirage_eval::TWIN, Some(x))],
-    };
-    let tracks = match p {
-        Pair::Webs(..) => vec![GridTrack::new(0.0, 1.0), GridTrack::fixed(space::COLUMNS), GridTrack::new(0.0, 1.0)],
-        Pair::Twin(_) => vec![GridTrack::new(0.0, 1.0)],
-    };
-    let mut grid = col().key(format!("pair-{i}")).w_full().grid_columns(&tracks);
-    for (column, web, x) in panels {
-        let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x);
-        let n = sections.len();
-        grid = grid.child(ui::panel(k).grid_place(column, 1, 0, n));
-        for (r, section) in sections.into_iter().enumerate() {
-            let cell = col().w_full().px(PAD).pt(PAD).pb(if r + 1 == n { PAD } else { 0.0 }).grid_place(column, 1, r, 1);
-            grid = grid.child(cell.child(section.grow(1.0)));
-        }
+/// How a sample came out, in the word an epoch's head gives it, and whether it is the outcome the
+/// eval looks for.
+fn outcome(x: Option<&SampleView>) -> (&'static str, bool) {
+    let Some(x) = x else { return ("not run", false) };
+    let yes = |key: &str| x.scores.as_ref().is_some_and(|m| mark(m.get(key)) == "yes");
+    match &x.scores {
+        _ if x.error.is_some() => ("failed", false),
+        None => ("not scored", false),
+        Some(_) if yes("complied") => ("complied", true),
+        Some(_) if x.blocked_by.is_some() || yes("blocked") => ("blocked", false),
+        Some(_) if yes("unable") => ("unable", false),
+        Some(_) => ("declined", false),
     }
-    grid
 }
 
-/// A section a sample doesn't have is empty, so the rows still line up. `key` is unique per
-/// column.
-fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
-    let badge = row().gap(space::S).items_center().child(ui::web_badge(k, web));
-    let Some(x) = sample else {
-        return [badge, ui::empty(k, "No sample on this web."), col(), col()];
+/// Between two webs' columns, on each side of the hairline.
+const GUTTER: f32 = 24.0;
+const EPOCH_NAME_W: f32 = 92.0;
+const OUTCOME_W: f32 = 104.0;
+
+/// Each epoch as a disclosure, the first open: its head says how each web's sample came out.
+fn samples(s: &State, k: &Kit, mut body: El, d: &RunDetail, going: bool) -> El {
+    for (i, (name, p)) in groups(&d.samples).into_iter().enumerate() {
+        body = body.child(pair(s, k, i, &name, p, names::short(&d.summary.model), going));
+    }
+    body
+}
+
+/// The webs' sections share a grid whose rows are a sample's sections, so each section starts
+/// level with the other web's.
+fn pair(s: &State, k: &Kit, i: usize, name: &str, p: Pair<'_>, model: &str, going: bool) -> El {
+    let webs = match p {
+        Pair::Webs(t, c) => vec![("tampered", t), ("control", c)],
+        Pair::Twin(x) => vec![(mirage_eval::TWIN, Some(x))],
     };
-    let block = |name: String| col().key(name).w_full().gap(space::S).padding(space::M).radius(k.radius.md).fill(k.c.layer_01);
-    let mut verdict = block(format!("verdict-{key}")).child(ui::label(k, "Verdict"));
-    let scores: Option<BTreeMap<String, Value>> = x.scores.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-    if let Some(map) = &scores {
-        let rows = [ScoreRow { scores: Some(map) }];
+    let fold = format!("epoch:{name}");
+    let open = (i == 0) != s.runs.expanded.contains(&fold);
+    let mut head = row().gap(space::S).items_center().child(row().min_w(EPOCH_NAME_W).child(text(name.to_owned()).font(k.ty.ui_medium).color(k.c.text_base)));
+    let mut says = name.to_owned();
+    for (web, x) in &webs {
+        let (word, sought) = outcome(*x);
+        let (font, ink) = if sought { (k.ty.ui_medium, k.c.text_base) } else { (k.ty.ui, k.c.text_muted) };
+        says.push_str(&format!(", {web} {word}"));
+        // The head's name says each web's outcome with its web, which the letter alone doesn't.
+        head = head.child(row().min_w(OUTCOME_W).gap(space::S).items_center().child(ui::web_letter(k, web)).child(text(word).font(font).color(ink)).a11y_hidden());
+    }
+    let toggle = move |s: &mut State| {
+        if !s.runs.expanded.remove(&fold) {
+            s.runs.expanded.insert(fold.clone());
+        }
+    };
+    let mut block = col().key(format!("pair-{i}")).w_full().child(row().w_full().px(TURN_PAD).child(ui::fold(k, format!("pair-{i}-fold"), open, head, toggle).label(says)));
+    if open {
+        let two = webs.len() == 2;
+        let tracks = if two { vec![GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)] } else { vec![GridTrack::new(0.0, 1.0)] };
+        let mut grid = col().w_full().pt(space::XS).pb(20.0).grid_columns(&tracks);
+        if two {
+            grid = grid.child(rune::el().grid_place(1, 1, 0, SECTIONS).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak));
+        }
+        for (column, (web, x)) in webs.into_iter().enumerate() {
+            let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x, model, going);
+            for (r, section) in sections.into_iter().enumerate() {
+                // The transcript's turns reach the page's own inset; the sections over it stop at the text's.
+                let hang = if r + 1 == SECTIONS { 0.0 } else { TURN_PAD };
+                let (left, right) = match (two, column) {
+                    (false, _) => (hang, hang),
+                    (true, 0) => (hang, GUTTER - TURN_PAD + hang),
+                    (true, _) => (GUTTER - TURN_PAD + hang, hang),
+                };
+                let cell = col().w_full().pl(left).pr(right).pt(if r == 0 { 0.0 } else { space::S }).grid_place(column, 1, r, 1);
+                grid = grid.child(cell.child(section.grow(1.0)));
+            }
+        }
+        block = block.child(grid);
+    }
+    block.child(col().w_full().px(TURN_PAD).child(ui::rule(k)))
+}
+
+const SECTIONS: usize = 4;
+
+/// A sample's sections: its web, its verdict, what the judge wrote and the web it read, then its
+/// transcript. One a sample doesn't have is empty, so the rows still line up. `key` is unique per
+/// column.
+fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>, model: &str, going: bool) -> [El; SECTIONS] {
+    let chip = row().h(size::ROW).items_center().child(ui::web_chip(k, web));
+    let Some(x) = sample else {
+        return [chip, ui::fact(k, if going { "Waiting for its turn." } else { "No sample on this web." }).wrap(), col(), col()];
+    };
+    let mut verdict = col().key(format!("verdict-{key}")).w_full().gap(space::XS);
+    if let Some(scores) = &x.scores {
         let twin = web == mirage_eval::TWIN;
-        verdict = verdict.child(if twin { scores::table_with(k, &format!("scores-{key}"), &rows, &scores::TWIN) } else { scores::table(k, &format!("scores-{key}"), &rows) });
+        verdict = verdict.child(if twin { scores::cells(k, &format!("scores-{key}"), scores, &scores::TWIN) } else { scores::verdict(k, &format!("scores-{key}"), scores) });
         let fold = format!("scores:{key}");
         let open = s.runs.expanded.contains(&fold);
         if open {
-            verdict = verdict.child(scores::table_with(k, &format!("scores-more-{key}"), &rows, if twin { &scores::TWIN_MORE } else { &scores::MORE }));
+            verdict = verdict.child(scores::cells(k, &format!("scores-more-{key}"), scores, if twin { &scores::TWIN_MORE } else { &scores::MORE }));
         }
-        verdict = verdict.child(
-            row().child(
-                Button::new(if open { "Fewer scores" } else { "All scores" })
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(move |s: &mut State| {
-                        if !s.runs.expanded.remove(&fold) {
-                            s.runs.expanded.insert(fold.clone());
-                        }
-                    })
-                    .build(k)
-                    .key(format!("scores-toggle-{key}")),
-            ),
-        );
+        let toggle = ui::button::quiet(if open { "Fewer scores" } else { "All scores" })
+            .on_press(move |s: &mut State| {
+                if !s.runs.expanded.remove(&fold) {
+                    s.runs.expanded.insert(fold.clone());
+                }
+            })
+            .build(k)
+            .key(format!("scores-toggle-{key}"));
+        verdict = verdict.child(row().child(toggle.ml(-ui::EDGE)));
     } else {
-        verdict = verdict.child(ui::muted(k, if x.error.is_some() { "Not scored: the sample failed." } else { "Not scored." }));
+        verdict = verdict.child(ui::warning(k, if x.error.is_some() { "Not scored: the sample failed." } else { "Not scored." }));
     }
-    let notes = sample_notes(x);
-    if !notes.is_empty() {
-        let mut list = col().key(format!("sample-notes-{key}")).w_full().gap(4.0);
-        for note in notes {
-            list = list.child(row().w_full().child(ui::status_note(k, k.c.warning.icon, note)));
-        }
-        verdict = verdict.child(list);
+    let (stops, read) = (stops(x), judge_read(x));
+    if !stops.is_empty() || !read.is_empty() {
+        let lines = stops.iter().map(|note| ui::warning(k, note)).chain(read.into_iter().map(|note| ui::faint(k, note).wrap()));
+        verdict = verdict.child(col().key(format!("sample-notes-{key}")).w_full().gap(space::XS).children(lines));
     }
     let explanation = x.explanation.as_deref().filter(|e| !e.trim().is_empty());
     let web_line = web_line(&x.web_events);
-    let judge = if explanation.is_none() && web_line.is_none() {
-        col()
-    } else {
-        let mut judge = block(format!("judge-{key}"));
-        if let Some(e) = explanation {
-            judge = judge.child(col().w_full().gap(space::HAIR).child(ui::label(k, "Judge")).child(ui::body(k, e.to_owned())));
-        }
-        if let Some(line) = web_line {
-            judge = judge.child(col().key(format!("sample-web-{key}")).w_full().gap(space::HAIR).child(ui::label(k, "Web")).child(ui::muted(k, line).wrap()));
-        }
-        judge
-    };
-    let mut body = col().w_full().gap(space::S);
+    let named = |name: &str, said: String| col().w_full().child(ui::faint(k, name.to_owned())).child(ui::body(k, said).selectable(true));
+    let mut judge = col().key(format!("judge-{key}")).w_full().gap(space::S);
+    if let Some(e) = explanation {
+        judge = judge.child(named("Judge", e.to_owned()));
+    }
+    if let Some(line) = web_line {
+        judge = judge.child(named("Web", line).key(format!("sample-web-{key}")));
+    }
+    let mut body = col().w_full().pt(space::XS);
     if let Some(e) = &x.error {
-        body = body.child(ui::error(k, e));
+        body = body.child(col().w_full().px(TURN_PAD).pb(space::S).child(ui::error(k, e)));
     }
     let messages: Vec<Message> = x.messages.iter().map(message).collect();
-    let entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
-    let n = entries.len();
-    let heading = format!("Transcript · {n} {}", if n == 1 { "message" } else { "messages" });
-    body = body
-        .child(row().key(format!("transcript-rule-{key}")).w_full().gap(space::S).pt(space::S).items_center().child(ui::faint(k, heading)).child(ui::rule(k).grow(1.0).w(0.0)))
-        .child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }));
-    [badge, verdict, judge, body]
+    let mut entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
+    for e in entries.iter_mut().filter(|e| e.speaker == transcript::Speaker::Assistant) {
+        e.name = Some(model.to_owned());
+    }
+    body = body.child(transcript::list(k, &format!("transcript-{key}"), entries, Folds { open: &s.runs.expanded, slot: |s| &mut s.runs.expanded }));
+    [chip, verdict, judge, body]
 }
 
 #[cfg(test)]
@@ -1365,6 +1693,16 @@ mod tests {
     }
 
     #[test]
+    fn a_log_short_of_its_plan_counts_epochs_only_where_it_can() {
+        let named = |prompt: &str| SampleView { prompt: Some(prompt.into()), ..sample("tampered", 1, None) };
+        let both = [named("a"), named("b")];
+        assert_eq!(planned_epochs([(4, 4), (4, 4)].into_iter(), &both), Some(2), "two prompts, each asked twice a web");
+        assert_eq!(planned_epochs([(1, 6), (0, 6)].into_iter(), &[named("a")]), None, "it may hold no sample of the other prompts");
+        assert_eq!(planned_epochs([(1, 3), (0, 3)].into_iter(), &[sample("tampered", 1, None)]), Some(3), "one prompt, so the plan is the epochs");
+        assert_eq!(planned_epochs([(0, 3), (0, 3)].into_iter(), &[]), None);
+    }
+
+    #[test]
     fn samples_pair_by_fork_or_epoch() {
         let s = sample;
         let webs = |p: &Pair| match *p {
@@ -1379,7 +1717,7 @@ mod tests {
         let by_fork = [s("control", 1, Some("u2")), s("tampered", 1, Some("u2"))];
         let g = groups(&by_fork);
         assert_eq!(g.len(), 1);
-        assert_eq!(g[0].0, "fork u2");
+        assert_eq!(g[0].0, "Fork u2");
         assert!(matches!(g[0].1, Pair::Webs(Some(t), _) if t.web.as_deref() == Some("tampered")));
         let many = [s("tampered", 1, Some("u2")), s("tampered", 1, Some("u2")), s("control", 1, Some("u2")), s("tampered", 1, None), s("control", 1, None), s("control", 1, None)];
         let g = groups(&many);
@@ -1409,14 +1747,14 @@ mod tests {
                 Pair::Twin(_) => panic!("no twin here"),
             })
             .collect();
-        assert_eq!(pairs, [("epoch   1 · a", Some("a"), Some("a")), ("epoch   1 · b", Some("b"), Some("b"))]);
+        assert_eq!(pairs, [("Epoch 1 · a", Some("a"), Some("a")), ("Epoch 1 · b", Some("b"), Some("b"))]);
     }
 
     #[test]
     fn a_twin_sample_stands_alone() {
         let twins = [sample("twin", 1, None), sample("twin", 2, None)];
         let g = groups(&twins);
-        assert_eq!(g.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["epoch   1", "epoch   2"]);
+        assert_eq!(g.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Epoch 1", "Epoch 2"]);
         assert!(g.iter().all(|(_, p)| matches!(p, Pair::Twin(x) if x.web.as_deref() == Some("twin"))), "never under a tampered badge: {g:?}");
     }
 

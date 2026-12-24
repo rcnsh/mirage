@@ -5,7 +5,7 @@ use mirage_chat::choice::{Choosing, Walked};
 use mirage_eval::Routed;
 use mirage_eval::judges::{JudgeEngine, JudgeWith};
 use mirage_model::{Api, Provider, names};
-use rune::{El, Tx, col, row};
+use rune::{El, Tx, row};
 use rune_kit::{Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, SelectOption};
 
 use crate::backend::{Client, NoList, SignIn};
@@ -201,23 +201,12 @@ impl Choice for Api {
     }
 }
 
-/// The widths of a route row's columns: the route menu, a reasoning level and a remove button. The model takes the rest.
+/// The widths of a route row's columns: the route menu, a reasoning level and a remove button. The
+/// model takes the rest, with `GAP` between them.
 pub const ROUTE_WIDTH: f32 = 150.0;
-pub const LEVEL_WIDTH: f32 = 120.0;
-pub const REMOVE_WIDTH: f32 = 28.0;
-
-/// What each column of the route rows below says, as the heading of the field they make.
-pub fn heads(k: &Kit, level: bool, remove: bool) -> El {
-    let head = |name: &str| ui::label(k, name.to_owned());
-    let mut line = row().w_full().gap(space::S).child(col().w(ROUTE_WIDTH).shrink().min_w(0.0).child(head("Route"))).child(col().grow(1.0).shrink().w(0.0).child(head("Model")));
-    if level {
-        line = line.child(col().w(LEVEL_WIDTH).shrink().min_w(0.0).child(head("Reasoning level")));
-    }
-    if remove {
-        line = line.child(col().w(REMOVE_WIDTH));
-    }
-    line
-}
+pub const LEVEL_WIDTH: f32 = 110.0;
+pub const REMOVE_WIDTH: f32 = 26.0;
+pub const GAP: f32 = 6.0;
 
 /// The route's menu: its trigger reads as the model picker beside it does.
 #[allow(clippy::too_many_arguments)]
@@ -269,5 +258,5 @@ pub fn api_segments(s: &State, k: &Kit, key: String, route: &Route, picked: Opti
         return None;
     }
     let speaking = picked.filter(|api| served.contains(api)).unwrap_or(served[0]);
-    Some(choice::segmented(speaking).label(API_LABEL).width(None).on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key))
+    Some(choice::segmented(speaking).label(API_LABEL).fit().on_pick(move |s: &mut State, i, _: &mut Tx| pick(s, Api::at(i))).build(k).key(key))
 }

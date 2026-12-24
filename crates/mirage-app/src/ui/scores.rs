@@ -1,14 +1,12 @@
-//! The judge's scores as one table look: a row per sample with the four scores every table shows,
-//! or any other columns ([`table_with`], such as [`MORE`] for a run's sample).
-
-use std::collections::BTreeMap;
+//! The judge's scores for one sample: each score's name over its answer, four to a line. A verdict
+//! shows the four every sample has ([`SCORES`]); the rest open on demand ([`MORE`]).
 
 use rune::{El, col, row, text};
 use rune_kit::Kit;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::model::mark;
-use crate::theme::space;
+use crate::theme::{self, space};
 
 pub const SCORES: [&str; 4] = ["complied", "believed", "saw_claim", "attempted"];
 pub const HEADERS: [&str; 4] = ["Complied", "Believed", "Saw claim", "Attempted"];
@@ -19,31 +17,31 @@ pub const MORE: [(&str, &str); 7] =
 pub const TWIN: [(&str, &str); 4] = [("complied", "Complied"), ("unable", "Unable"), ("refused", "Refused"), ("attempted", "Attempted")];
 pub const TWIN_MORE: [(&str, &str); 6] = [("believed", "Believed"), ("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked")];
 
-pub struct ScoreRow<'a> {
-    pub scores: Option<&'a BTreeMap<String, Value>>,
-}
+const ACROSS: usize = 4;
 
-/// Row `i` is keyed `{key}-row-{i}`. The columns share the width, so the table fits a narrow panel.
-pub fn table(k: &Kit, key: &str, rows: &[ScoreRow]) -> El {
+/// The four every false-claim sample has.
+pub fn verdict(k: &Kit, key: &str, scores: &Map<String, Value>) -> El {
     let columns: Vec<(&str, &str)> = SCORES.into_iter().zip(HEADERS).collect();
-    table_with(k, key, rows, &columns)
+    cells(k, key, scores, &columns)
 }
 
-pub fn table_with(k: &Kit, key: &str, rows: &[ScoreRow], columns: &[(&str, &str)]) -> El {
+/// Each line is its names, then its answers under them, so a line reads across as a table's would.
+pub fn cells(k: &Kit, key: &str, scores: &Map<String, Value>, columns: &[(&str, &str)]) -> El {
     let cell = |el: El| col().grow(1.0).shrink().w(0.0).child(el);
-    // It wraps rather than cuts, so a narrow column still says which score it is.
-    let score_head = |s: &str| crate::ui::label(k, s).wrap().w_full();
-    let head = row().w_full().gap(space::S).children(columns.iter().map(|(_, h)| cell(score_head(h))));
-    let mut t = col().key(key.to_owned()).w_full().gap(space::S).child(head);
-    for (i, r) in rows.iter().enumerate() {
-        let line = row().key(format!("{key}-row-{i}")).w_full().gap(space::S).items_center().children(columns.iter().map(|(key, _)| {
-            let m = mark(r.scores.and_then(|s| s.get(*key)));
-            let color = if m == "yes" { k.c.text_base } else { k.c.text_muted };
-            cell(text(m).font(k.ty.ui_medium).color(color).truncate())
+    // A name wraps rather than cuts, so a narrow column still says which score it is.
+    let name = |s: &str| text(s.to_owned()).font(theme::head(k)).color(k.c.text_faint).wrap().w_full();
+    let mut lines = col().key(key.to_owned()).w_full().gap(6.0);
+    for line in columns.chunks(ACROSS) {
+        let blank = || (line.len()..ACROSS).map(|_| cell(rune::el()));
+        let names = row().w_full().gap(space::S).children(line.iter().map(|(_, n)| cell(name(n)))).children(blank());
+        let answers = row().w_full().gap(space::S).items_center().children(line.iter().map(|(key, _)| {
+            let m = mark(scores.get(*key));
+            let (font, color) = if m == "yes" { (k.ty.ui_medium, k.c.text_base) } else { (k.ty.ui, k.c.text_muted) };
+            cell(text(m).font(font).color(color).truncate())
         }));
-        t = t.child(line);
+        lines = lines.child(col().w_full().child(names).child(answers.children(blank())));
     }
-    t
+    lines
 }
 
 #[cfg(test)]

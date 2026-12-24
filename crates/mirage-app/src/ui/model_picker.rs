@@ -488,10 +488,12 @@ pub fn note(s: &State, k: &Kit, offer: &Offer, typing: &[&str]) -> El {
         }
         // The client lists its models signed in or not, so only its own word on that says a
         // chat on it would fail.
-        if s.clients.signed_out(client) {
-            lines.push(format!("{} isn't signed in: run {} in a terminal", client.label(), client.sign_in_command()));
-        }
-        return if lines.is_empty() { rune::el() } else { col().w_full().gap(2.0).children(lines.into_iter().map(|line| ui::faint(k, line).wrap())) };
+        let signed_out = s.clients.signed_out(client).then(|| ui::warning(k, &format!("{} isn't signed in: run {} in a terminal", client.label(), client.sign_in_command())));
+        return if lines.is_empty() && signed_out.is_none() {
+            rune::el()
+        } else {
+            col().w_full().gap(space::HAIR).children(lines.into_iter().map(|line| ui::faint(k, line).wrap())).children(signed_out)
+        };
     }
     match (&s.models.list, s.models.loading) {
         (Some(Err(e)), _) if typing.is_empty() => lines.push(format!("Couldn't list models ({})", ui::clip(e, 80))),
@@ -503,7 +505,7 @@ pub fn note(s: &State, k: &Kit, offer: &Offer, typing: &[&str]) -> El {
     if lines.is_empty() {
         return rune::el();
     }
-    col().w_full().gap(2.0).children(lines.into_iter().map(|line| ui::faint(k, line).wrap()))
+    col().w_full().gap(space::HAIR).children(lines.into_iter().map(|line| ui::faint(k, line).wrap()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,7 +514,7 @@ where
     L: for<'a> Fn(&'a mut State) -> Option<&'a mut ModelChoice> + Clone + 'static,
 {
     let typing: Vec<&str> = choice.custom.iter().map(|edit| edit.text.as_str()).collect();
-    col().w_full().gap(4.0).child(picker(s, k, layer, key, label, choice, offer, lens, changed, submit)).child(note(s, k, offer, &typing))
+    col().w_full().gap(space::XS).child(picker(s, k, layer, key, label, choice, offer, lens, changed, submit)).child(note(s, k, offer, &typing))
 }
 
 pub fn nothing(_: &mut State) {}

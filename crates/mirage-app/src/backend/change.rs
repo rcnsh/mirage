@@ -260,7 +260,8 @@ mod tests {
 
     #[test]
     fn settings_the_engine_only_saves_ask_for_nothing() {
-        let saved_only: [Change; 6] = [
+        let saved_only: [Change; 7] = [
+            |s| s.general.appearance = crate::settings::Appearance::Dark,
             |s| s.general.on_close = OnClose::Quit,
             |s| s.general.dock_while_closed = true,
             |s| s.gateway.start_on_open = false,

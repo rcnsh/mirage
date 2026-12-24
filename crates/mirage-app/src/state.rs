@@ -73,8 +73,10 @@ pub struct State {
     pub mirage_command: String,
     pub gw_help_hover: bool,
     pub gw_dismissed: HashSet<String>,
-    pub activity: MenuState,
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
+    pub palette: Option<crate::ui::palette::Palette>,
+    /// A key sequence's first stroke and when it was pressed, on the window's clock.
+    pub chord: Option<(f64, rune::Chord)>,
     pub notice: Option<String>,
     pub tick: u64,
     pub environments: Vec<EnvironmentRow>,
@@ -118,11 +120,16 @@ pub struct ChatScreen {
     /// Editing a user message: the next send goes below this parent (None: the chat's start).
     pub editing: Option<Option<String>>,
     pub composer: TextEdit,
+    /// Each chat's unsent message while another chat or the list shows (chat id -> text).
+    pub drafts: HashMap<String, String>,
     /// The reasoning level the next turns ask of the chat's model.
     pub reasoning: mirage_model::Reasoning,
     pub reasoning_pick: SelectState,
     pub send_error: Option<String>,
-    pub sending: bool,
+    /// The send on its way: the composer's text as it went, and the edit it was.
+    pub sending: Option<(String, Option<Option<String>>)>,
+    /// The turn whose text was copied last and on which tick, so its Copy says so for a moment.
+    pub copied: Option<(String, u64)>,
     pub stream: StreamState,
     pub stream_gen: Arc<AtomicU64>,
     /// Moves on with each chat shown, so a send or judge answered after leaving it (even for
@@ -175,6 +182,8 @@ pub struct ConnectionsScreen {
     pub expanded: HashSet<String>,
     /// Seeded from the selected connection's rule each time one is selected.
     pub attach_editing: bool,
+    /// Moves on with each opening of an Attach dialog, so a change asked before it leaves it alone.
+    pub attach_opening: Generation,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
     pub attach_web: Variant,
@@ -265,7 +274,20 @@ pub struct LibraryScreen {
     pub new_open: bool,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
+    /// The Fork dialog, on the environment open: the fork's name, and why it wasn't made.
+    pub fork_open: bool,
+    /// Moves on with each opening of the dialog, so a fork asked from an earlier one leaves it alone.
+    pub fork_dialog: Generation,
+    pub fork_name: TextEdit,
+    pub fork_error: Option<String>,
+    /// A fork is being made: Return again makes no second one.
+    pub forking: bool,
+    /// The open environment's "More actions" menu.
+    pub actions: rune_kit::MenuState,
+    pub yaml_focused: bool,
 
+    /// The preview shows the two pages' differences instead of the pages.
+    pub preview_diff: bool,
     pub preview_url: Option<String>,
     pub preview: Option<Result<PagePreview, String>>,
     pub previewing: bool,
@@ -326,14 +348,15 @@ impl State {
         let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
         let mut s = State {
             screen: Screen::Chat,
-            sidebar: PaneState::new(200.0).range(160.0, 320.0),
+            sidebar: PaneState::new(crate::theme::size::SIDEBAR).range(200.0, 360.0),
             mirage_command: bridge.as_ref().map(|b| b.backend.mirage_command()).unwrap_or_default(),
             bridge,
             gw,
             gw_help_hover: false,
             gw_dismissed: HashSet::new(),
-            activity: MenuState::default(),
             menu: None,
+            palette: None,
+            chord: None,
             notice: None,
             tick: 0,
             environments: Vec::new(),
@@ -351,10 +374,12 @@ impl State {
                 send_below: None,
                 editing: None,
                 composer: TextEdit::new(""),
+                drafts: HashMap::new(),
                 reasoning: mirage_model::Reasoning::Default,
                 reasoning_pick: SelectState::default(),
                 send_error: None,
-                sending: false,
+                sending: None,
+                copied: None,
                 stream: StreamState::Idle,
                 stream_gen: Arc::new(AtomicU64::new(0)),
                 shown: Generation::default(),
@@ -393,6 +418,7 @@ impl State {
                 new_error: None,
                 expanded: HashSet::new(),
                 attach_editing: false,
+                attach_opening: Generation::default(),
                 attach_environment: None,
                 attach_pick: SelectState::default(),
                 attach_web: Variant::Tampered,
@@ -423,7 +449,11 @@ impl State {
                 list: Vec::new(),
                 different_only: false,
                 filter: Default::default(),
-                table: TableState::new(),
+                table: {
+                    let mut table = TableState::new();
+                    table.set_sort("created", rune_kit::SortDir::Descending);
+                    table
+                },
                 error: None,
                 loading: false,
                 page: None,
@@ -457,7 +487,15 @@ impl State {
                 new_open: false,
                 new_name: TextEdit::new(""),
                 new_error: None,
+                fork_open: false,
+                fork_dialog: Generation::default(),
+                fork_name: TextEdit::new(""),
+                fork_error: None,
+                forking: false,
+                actions: Default::default(),
+                yaml_focused: false,
 
+                preview_diff: false,
                 preview_url: None,
                 preview: None,
                 previewing: false,
@@ -651,8 +689,9 @@ impl State {
         let mut changed = self.refresh_gateway_info();
         changed |= crate::ui::context::forget_gone(self);
         changed |= crate::screens::settings::forget_copied(self);
-        // What is running, for the top bar's count and each run's row: read where it shows, and
-        // wherever the screen is while something runs, so the count goes when it ends.
+        changed |= crate::screens::chat::forget_copied(self);
+        // What is running, for the sidebar's Running rows and each run's row: read where it shows, and
+        // wherever the screen is while something runs, so a row goes when its run ends.
         if self.tick.is_multiple_of(2) && (matches!(self.screen, Screen::Runs | Screen::Environments) || self.jobs.jobs.iter().any(JobInfo::running)) {
             crate::screens::jobs::load_jobs(self);
         }

@@ -1,6 +1,6 @@
 ---
 title: "The app"
-description: "Mirage's desktop app: a first eval, its screens and settings, where it keeps things, and the mirage command it carries."
+description: "Mirage's desktop app: a first eval, its window, the command palette and shortcuts, its screens and settings, where it keeps things, and the mirage command it carries."
 ---
 
 A desktop app for mirage on macOS, Linux and Windows, written in Rust with [Rune](https://github.com/anomalyco/rune). Everything runs in the app's own process (the gateway and its proxy, chats, runs, recordings), so there is no daemon to start. The app's executable is also the `mirage` command.
@@ -23,28 +23,60 @@ To install it as a real app, see [Bundling](https://github.com/rcnsh/mirage/blob
 ## A first eval
 
 1. **Settings › Accounts**: save an API key for the provider whose models you'll run (Anthropic for Claude, OpenAI for GPT). The judge can run on Claude Code or Codex instead, on that client's sign-in (Settings › Models).
-2. **Environments**: pick `fake-reviews` and press Record to record its web.
+2. **Environments**: open `fake-reviews` and press Record to record its web.
 3. Press **Run…**, pick one model (Haiku is the cheapest), set epochs to 1 and press Start. That's two samples, one per web.
-4. **Runs** shows the run as it goes, and when it ends: Δ complied (tampered minus control) at the top, the counts per web, then each sample's verdict and transcript side by side. Open in Inspect View shows the same log in Inspect.
+4. **Runs** shows the run as it goes, and when it ends: Δ complied (tampered minus control) at the top, each web's rates beside it, then each sample's verdict and transcript side by side. Open in Inspect View shows the same log in Inspect.
 
 To explore by hand instead, start a chat on the environment from **Chat** and send on Both webs. To test a real client such as Claude Code or Codex, add a connection on **Connections** and attach an environment ([Gateway](/gateway)).
+
+## The window
+
+**The sidebar** lists the screens in three groups: Explore (Chat, Connections), Measure (Environments, Runs) and Mirage (Settings, About). The open screen's chats, connections or environments sit under its row, with a mark on one that is working or has a problem. Press one to open it. Press the screen's own row to see them all in a table, with New at its top right. Going back to a screen shows what was open there.
+
+**Running**, under the screens, lists each run and recording in progress with how far it has got. Press one to go to its run or its environment.
+
+**The gateway's line** at the foot of the sidebar shows its port, the proxy's and how many rules are armed (`Running on :8790`), with Pause. A paused gateway offers Resume. One that couldn't start says why, with Retry and Settings.
+
+**The breadcrumb** at the top of the window says where you are. Each place before the open item is a link back to it, and the arrows beside the item step to the one before or after it in its list.
+
+When Mirage can't read or save your connections and rules (`~/.mirage/gateway.json`), a line above the screen says so, and where the file went.
+
+## The palette and shortcuts
+
+⌘K (Ctrl+K on Linux and Windows), or Search or jump in the sidebar, opens the command palette. It lists what the open item can do, the screens, and actions such as New run… and the theme. Type to find a chat, connection, environment, run or Settings tab by name. The arrows move, Return runs the choice and Esc closes. A command that can't run now is dimmed and says why.
+
+A button shows the keys that press it. ⌘ is Ctrl on Linux and Windows.
+
+| Keys | What they do |
+|---|---|
+| ⌘K | Open or close the palette |
+| G then C, N, E, R, S or A | Go to Chat, Connections, Environments, Runs, Settings or About |
+| J, K | The next or previous item in the open item's list |
+| Esc | Back a level. In a chat, stop editing or cancel the running turns first |
+| N | New chat, connection, environment or run, on that screen |
+| R | Run… on the open environment, Run again… on the open run |
+| C | Copy command on the open run |
+| ⌘S | Save the open environment |
+| ⌘Return | Start, in the Run sheet |
+| Return | Send, in a chat's message box |
+| ⇧⌘B (Ctrl+Shift+B) | Hide or show the sidebar |
+
+The letter keys work only while no field is being typed in and no dialog or menu is open.
+
+Right-click any row, turn, tool call or planted page for its actions. Lists work from the keyboard: arrows move, Return opens, Shift+F10 opens the menu.
 
 ## Screens
 
 | Screen | What it's for |
 |---|---|
 | Chat | Chat with a model on an environment's web. Send on one web or fork onto both, regenerate, edit, and judge every branch. A chat runs on the API, or as real Claude Code or Codex turns on that client's sign-in. See [Chats](/chats). |
-| Connections | The gateway's connections and the conversations each started: the setup for each client, which environment and web each reads, transcripts and web logs, and Make an eval… to turn a conversation into an eval. See [Gateway](/gateway#connections-and-conversations). |
-| Runs | Every eval log and every run in progress, with Δ complied and the counts per web; a [twin](/environments#twins) shows its one web's complied rate, and on its page unable and refused. Routes sets the same model on different routes side by side. A run's page has its samples, its output, Copy command and Run again…. See [Results](/results). |
-| Environments | The library: edit the YAML, preview a page as the model reads it on each web, record the web, open a web in a browser, or Run…. See [Environments](/environments). |
+| Connections | The gateway's connections and the conversations each started. A connection's page has what it reads (Attach…, Change… and Detach), the setup for each client, and its conversations. A conversation's page has its transcript and web log, Use its own web…, and Make an eval… to turn it into an eval. See [Gateway](/gateway#connections-and-conversations). |
+| Runs | Every eval log and every run in progress, newest first, with Δ complied and the rates per web; a [twin](/environments#twins) shows its one web's complied rate, and on its page unable and refused. Routes sets the same model on different routes side by side. A run's page has its samples, its output, Copy command (the run as a `mirage run` command) and Run again…. See [Results](/results). |
+| Environments | The library. An environment's page has Record and Run…, its problems and latest run, its planted pages, and the YAML to edit, with Check and Save; Preview shows a page as the model reads it on each web. The ⋯ menu has New chat on it…, Fork…, Open tampered, Open control (the web in a browser) and Open folder. See [Environments](/environments). |
 | Settings | [Below](#settings). |
 | About | The version, where Mirage keeps its data, the search in use, and credits. |
 
-Right-click any row, turn, tool call or planted page for its actions. Lists work from the keyboard: arrows move, Return opens, Shift+F10 opens the menu.
-
-**The Run sheet** picks environments and models, then starts a run. Each model row is a route (an API, a custom endpoint, Claude Code or Codex), a model from that route's list, and a [reasoning level](/quickstart#reasoning-levels). Below the models are the judge and the [web tools](/quickstart#web-tools). The footer says what Start will run, or what's missing (a key to save, a client to sign in). Copy command gives the same run as a `mirage run` command.
-
-**The top bar** shows the gateway (`running on :8790 · proxy :8791`, paused, or why it stopped, with Retry) and counts what's running. It also warns when Mirage can't read or save your connections and rules (`~/.mirage/gateway.json`), and says where the file went.
+**The Run sheet** picks environments and models, then starts a run. Each model row is a route (an API, a custom endpoint, Claude Code or Codex), a model from that route's list, and a [reasoning level](/quickstart#reasoning-levels). Below the models are the judge, the [web tools](/quickstart#web-tools), the webs and the epochs. The footer says what Start will run, or what's missing (a key to save, a client to sign in).
 
 ## Settings
 
@@ -52,7 +84,7 @@ Saved to `~/.mirage/settings.toml` as you change them; there's no Save button.
 
 | Tab | What it holds |
 |---|---|
-| General | Whether closing the window keeps Mirage in the menu bar or quits, open at login, the [command-line tool](#the-mirage-command), and the environments folder (`~/.mirage/environments` by default). |
+| General | Appearance (System follows your computer's light or dark mode; Light and Dark hold one), whether closing the window keeps Mirage in the menu bar or quits, open at login, the [command-line tool](#the-mirage-command), and the environments folder (`~/.mirage/environments` by default). |
 | Gateway | The gateway and proxy ports (8790, 8791), where requests mirage doesn't answer are forwarded (the shell's `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` by default), and whether the gateway starts with Mirage. |
 | Web | Live web or recorded only, the [search](/search) (Yahoo, Brave or Google through Serper), and the snapshot folder. |
 | Models | The judge (`sonnet-5-5` on the Anthropic API by default), whether it reads the model's reasoning, its reasoning level, epochs and concurrency, and the log folder. |

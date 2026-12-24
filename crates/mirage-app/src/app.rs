@@ -1,30 +1,35 @@
-//! The window: sidebar navigation, the gateway bar, and the current screen. Also how the app
-//! starts (`build`), so `main` and the integration tests build the same app.
+//! The window: the shell around the current screen, built from the content's and the sidebar's kits.
+//! Also how the app starts (`build`), so `main` and the integration tests build the same app.
 
 use std::time::Duration;
 
-use rune::{AppSpec, Chrome, Cx, El, Tx, row, text};
-use rune_kit::shell::{Sidebar, SidebarRow, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, Kit, Placement, Tooltip, TooltipAppearance, TooltipStyle};
+use rune::{AppSpec, Chrome, Cx, El, Tx, el};
+use rune_kit::Kit;
+use rune_kit::shell::{SidebarToggle, SplitView, Toolbar};
 
 use crate::backend::Backend;
 use crate::backend::gateway::{GatewayFailure, Phase};
 use crate::bridge::Bridge;
+use crate::commands;
 use crate::scenes::SCENES;
 use crate::screens;
 use crate::settings::OnClose;
+use crate::shell;
 use crate::state::{Screen, State};
 use crate::theme;
-use crate::ui;
-use mirage_gateway::GatewayProblem;
 
-/// Wide enough for the longest screen name ("Environments") at the default text size.
-const TITLE_WIDTH: f32 = 160.0;
+/// Kept free at the band's end: Windows draws its caption buttons there.
+const BAND_END: f32 = 140.0;
+/// Where the band's trail starts with the sidebar open; the toolbar pads 12 of it itself.
+const BAND_START: f32 = 23.0;
+const TOOLBAR_PAD: f32 = 12.0;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
+    let dark = s.settings.appearance.dark(cx.system_dark());
     let k = theme::content(dark);
     let fk = theme::frame(dark);
+    // Every `El::help` is drawn by Rune in the kit tooltip's look, on every platform.
+    cx.help_look(theme::help_look(&k));
     let mut layer: Vec<El> = Vec::new();
     let screen = match s.screen {
         Screen::Chat => screens::chat::view(s, &k, &mut layer),
@@ -34,139 +39,60 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Settings => screens::settings::view(s, &k, &mut layer),
         Screen::About => screens::about::view(s, &k),
     };
-    ui::context::view(s, &k, &mut layer);
+    crate::ui::context::view(s, &k, &mut layer);
     screens::run_sheet::view(s, &k, &mut layer);
-    let main = rune::col().key("main").w_full().h_full().min_h(0.0).fill(k.c.page).child(gateway_bar(s, &k, &mut layer)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
-    // Each screen's name is its own layer pinned over a fixed-width box, so the old name fades out
-    // where it stood; in the toolbar's centre slot the title resized and slid on every switch.
-    let name = text(s.screen.title()).font(theme::display(fk.ty.ui_medium)).color(fk.c.text_base).truncate();
-    let layer_of_name = row().key(format!("title-{}", s.screen.key())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).min_w(0.0).center().child(name);
-    let title = row().key("title").w(fk.text_size(TITLE_WIDTH)).h_full().min_w(0.0).shrink().child(layer_of_name);
+    crate::ui::palette::view(s, &k, &mut layer);
+    let main = rune::col().key("main").w_full().h_full().min_h(0.0).children(shell::lines(s, &k)).child(rune::col().key("screen").w_full().grow(1.0).min_h(0.0).child(screen));
+    let lead = if s.sidebar.is_open() { BAND_START - TOOLBAR_PAD } else { 0.0 };
+    let band = Toolbar::new().label(s.screen.title()).leading(shell::band(s, &k).ml(lead)).trailing(el().w(BAND_END - TOOLBAR_PAD).a11y_hidden());
     let split = SplitView::new(main)
-        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, nav(s, &fk))
-        .toolbar(Toolbar::new().center(title).label(s.screen.title()))
+        .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, shell::sidebar(s, &fk, &mut layer))
+        .sidebar_padding(0.0, 0.0)
+        .sidebar_toggle(SidebarToggle::new())
+        .toolbar(band)
+        .toolbar_in_panel()
+        .flat_main(true)
         .titlebar_inset(cx.titlebar_inset())
-        .build(&fk);
+        .build(&theme::shell(dark));
     rune_kit::root(split, layer)
 }
 
-fn nav(s: &State, k: &Kit) -> El {
-    let mut sb = Sidebar::new().label("Mirage").header(theme::lockup(k));
-    for screen in Screen::ALL {
-        sb = sb.child(SidebarRow::new(screen.title()).selected(s.screen == screen).on_select(move |s: &mut State, _: &mut Tx| s.enter(screen)).build(k).key(screen.key()));
-    }
-    sb.build(k)
+/// What the gateway's line says: a dot's colour (hollow while it answers nothing), the state, what
+/// goes under it, and how to fix it where something is wrong.
+pub(crate) struct GatewaySays {
+    pub tone: rune::Color,
+    pub hollow: bool,
+    pub head: String,
+    pub under: Option<String>,
+    pub help: Option<String>,
 }
 
-fn gateway_bar(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let (color, status, help) = gateway_status(s, k);
-    let failed = matches!(s.gw.phase, Phase::Failed(_));
-    let mut line = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(ui::dot(color))
-        .child(text("Gateway").font(k.ty.ui_medium).color(k.c.text_base))
-        .child(text(status).font(k.ty.ui).color(if failed { k.c.text_base } else { k.c.text_muted }).shrink().truncate().selectable(true).key("gw-status"));
-    if let Some(help) = help {
-        // A kit tooltip rather than `El::help`: AppKit's hover delay is too long here. Keyboard users
-        // find the same fix on Connections.
-        let icon = rune::icon(&rune_kit::glyphs::INFO, 14.0)
-            .color(k.c.icon_faint)
-            .key("gw-help")
-            .label("How to fix it")
-            .description(help.clone())
-            .on_hover_change(|s: &mut State, on, _: &mut Tx| s.gw_help_hover = on);
-        let style = TooltipStyle::from_kit(k, TooltipAppearance::Large).padding(10.0, 8.0).max_width(280.0).font(k.ty.ui);
-        line = line.child(Tooltip::new("gw-tip").trigger(icon).label(help).placement(Placement::BottomStart).open(s.gw_help_hover).render(&style, layer));
-    }
-    line = line.child(ui::spacer());
-    if let Some(activity) = screens::jobs::activity(s, k, layer) {
-        line = line.child(activity);
-    }
-    if matches!(s.gw.phase, Phase::Paused | Phase::Failed(_)) {
-        line = line.child(Button::new(if failed { "Retry" } else { "Resume" }).variant(ButtonVariant::Ghost).on_press(|s: &mut State| resume_gateway(s)).build(k).key("gw-resume"));
-    }
-    if failed {
-        line = line.child(Button::new("Settings").variant(ButtonVariant::Ghost).on_press(|s: &mut State| screens::settings::open(s, screens::settings::Tab::Gateway)).build(k).key("gw-settings"));
-    }
-    let mut bar =
-        rune::col().key("gw-bar").w_full().px(theme::space::L).py(theme::space::S).gap(theme::space::S).fill(k.c.bg_base).border(1.0, k.c.border_weak).child(line).children(problem_rows(s, k));
-    if let Some(n) = &s.notice {
-        bar = bar.child(
-            row()
-                .key("notice")
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(rune::col().grow(1.0).shrink().child(ui::error(k, n)))
-                .child(Button::new("Dismiss").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.notice = None).build(k).key("notice-dismiss")),
-        );
-    }
-    bar
-}
-
-/// A file moved aside is over once it happened, so its row has Dismiss; saving off or failing
-/// lasts, so its row stays until the gateway reports it no more.
-fn problem_rows(s: &State, k: &Kit) -> Vec<El> {
-    let mut rows = Vec::new();
-    let mut moved = 0;
-    for p in &s.gw.problems {
-        let text = problem_text(p);
-        match p {
-            GatewayProblem::MovedAside { moved_to, .. } => {
-                let key = format!("gw-moved-{moved}");
-                moved += 1;
-                if s.gw_dismissed.contains(moved_to) {
-                    continue;
-                }
-                let dismissed = moved_to.clone();
-                let dismiss = Button::new("Dismiss").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| {
-                    s.gw_dismissed.insert(dismissed.clone());
-                });
-                rows.push(
-                    row().key(key.clone()).w_full().gap(8.0).items_center().child(rune::col().grow(1.0).shrink().child(ui::warning(k, &text))).child(dismiss.build(k).key(format!("{key}-dismiss"))),
-                );
-            }
-            GatewayProblem::NotSaving { .. } => rows.push(row().key("gw-not-saving").w_full().child(ui::error(k, &text))),
-            GatewayProblem::SaveFailed { .. } => rows.push(row().key("gw-save-failed").w_full().child(ui::error(k, &text))),
-            GatewayProblem::ServedNotSaved { .. } => rows.push(row().key("gw-served-not-saved").w_full().child(ui::error(k, &text))),
-        }
-    }
-    rows
-}
-
-fn problem_text(p: &GatewayProblem) -> String {
-    match p {
-        GatewayProblem::MovedAside { file, moved_to, error } => format!(
-            "Mirage couldn't read your saved connections and rules ({error}), so it started without them and moved the file to {moved_to}. To get them back, quit Mirage, repair that file and move it back to {file}, replacing what was saved since."
-        ),
-        GatewayProblem::NotSaving { file, error, move_error } => format!(
-            "Mirage couldn't read your saved connections and rules from {file} ({error}) or move the file aside ({move_error}), so it started without them and won't save changes. Move that file out of the way, then quit and reopen Mirage."
-        ),
-        GatewayProblem::SaveFailed { file, error } => {
-            format!(
-                "Mirage couldn't save your connections and rules to {file} ({error}), so changes since its last save are lost when the gateway restarts or Mirage quits. It tries again with your next change."
-            )
-        }
-        GatewayProblem::ServedNotSaved { file, error } => format!(
-            "Mirage couldn't save which planted pages your clients have read to {file} ({error}), so a client that asks for a planted page gets a failed fetch: a page left in its cache would outlive what Mirage knows of it. It tries again with the next planted page."
-        ),
-    }
-}
-
-pub(crate) fn gateway_status(s: &State, k: &Kit) -> (rune::Color, String, Option<String>) {
+pub(crate) fn gateway_says(s: &State, k: &Kit) -> GatewaySays {
     let g = &s.gw;
     match &g.phase {
-        Phase::Running => (k.c.success.icon, g.summary(), None),
-        Phase::Starting => (k.c.icon_faint, "starting…".into(), None),
-        Phase::Paused => (k.c.icon_faint, "paused".into(), Some(format!("Clients pointed at the gateway get no answer until you resume it. Resume here or from {}.", crate::tray::TRAY))),
+        Phase::Running => {
+            let proxy = g.proxy_port.map_or_else(|| "no proxy".to_owned(), |p| format!("proxy :{p}"));
+            let armed = match g.armed {
+                0 => String::new(),
+                1 => " · 1 rule armed".to_owned(),
+                n => format!(" · {n} rules armed"),
+            };
+            GatewaySays { tone: k.c.success.icon, hollow: false, head: format!("Running on :{}", g.port), under: Some(format!("{proxy}{armed}")), help: None }
+        }
+        Phase::Starting => GatewaySays { tone: k.c.icon_faint, hollow: true, head: "Starting…".into(), under: None, help: None },
+        Phase::Paused => GatewaySays {
+            tone: k.c.warning.icon,
+            hollow: true,
+            head: "Gateway paused".into(),
+            under: Some("Not answering".into()),
+            help: Some(format!("Clients pointed at the gateway get no answer until you resume it. Resume here or from {}.", crate::tray::TRAY)),
+        },
         Phase::Failed(why) => {
             let help = match why {
                 GatewayFailure::PortInUse(_) => "Another program (another Mirage, or `mirage serve`) listens there. Pick other ports in Settings, or stop that program and press Retry.",
                 GatewayFailure::Other(_) => "Fix it in Settings (ports, upstream), then press Retry.",
             };
-            (k.c.danger.icon, format!("not running: {why}"), Some(help.to_owned()))
+            GatewaySays { tone: k.c.danger.icon, hollow: false, head: "Gateway not running".into(), under: Some(crate::ui::sentence(&why.to_string())), help: Some(help.to_owned()) }
         }
     }
 }
@@ -183,12 +109,12 @@ pub(crate) fn resume_gateway(s: &mut State) {
     );
 }
 
-fn on_key(s: &mut State, ev: &rune::KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if rune_kit::shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
         return true;
     }
-    false
+    commands::late(s, ev, tx)
 }
 
 fn on_close(s: &mut State, tx: &mut Tx) {
@@ -242,16 +168,23 @@ fn quit_on_signals(app: rune::AppHandle<State>) {
     let _ = std::thread::Builder::new().name("mirage-signals".into()).spawn(listen);
 }
 
+/// The kit's own sidebar toggle draws the app's icon for it.
+fn swap(icon: &rune::Icon) -> Option<&'static rune::Icon> {
+    std::ptr::eq(icon, &rune_kit::shell::SIDEBAR).then_some(&crate::ui::icons::SIDEBAR)
+}
+
 /// `backend` is None offline, for scenes and screenshots.
 pub fn build(backend: Option<Backend>) -> rune::App<State> {
     let spec =
         AppSpec { scenes: SCENES, on_key: Some(on_key), min_size: Some((900.0, 560.0)), fonts: theme::FONTS, families: theme::FAMILIES, ..AppSpec::without_init("Mirage", (1280.0, 800.0), view) };
+    rune::text::set_icon_swap(Some(swap));
     // A bundled app gets its icon from the bundle; this gives `cargo run` the same one.
     let _ = rune::set_app_icon(include_bytes!("../assets/icon.png").as_slice());
-    let app = rune::App::new(spec);
+    let app = rune::App::new(spec).on_key_capture(commands::capture);
     let Some(backend) = backend else {
         return app.init(|| State::new(None)).chrome(chrome());
     };
+    let app = app.color_scheme(backend.settings().general.appearance.scheme());
     let handle = app.handle();
     #[cfg(unix)]
     quit_on_signals(handle.clone());
@@ -293,7 +226,7 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             }
         });
         // Work a settings change put off lands when the last running chat turn ends; Settings and the
-        // top bar follow then, not at the next tick.
+        // gateway's line follow then, not at the next tick.
         let follower = ready.clone();
         let following = std::thread::Builder::new().name("mirage-landed".into()).spawn(move || {
             let mut seen = follower.backend.landed();

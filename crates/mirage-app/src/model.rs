@@ -367,8 +367,18 @@ pub fn points(d: Option<f64>) -> String {
     }
 }
 
+fn local(t: chrono::DateTime<impl chrono::TimeZone>) -> String {
+    t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// A log's `created` as the local day and minute, or as written where it isn't a time.
 pub fn short_time(created: &str) -> String {
-    created.get(..16).unwrap_or(created).replace('T', " ")
+    chrono::DateTime::parse_from_rfc3339(created).map_or_else(|_| created.get(..16).unwrap_or(created).replace('T', " "), local)
+}
+
+/// A time kept as seconds since 1970, as [`short_time`] gives a log's: the local day and minute.
+pub fn when(seconds: f64) -> String {
+    chrono::DateTime::from_timestamp(seconds as i64, 0).map(local).unwrap_or_default()
 }
 
 pub fn mark(v: Option<&Value>) -> String {
@@ -398,6 +408,14 @@ pub fn short_name(path: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_logs_time_and_a_clocks_read_in_one_zone() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-14T18:02:11+00:00").unwrap();
+        assert_eq!(short_time("2026-12-14T18:02:11+00:00"), when(at.timestamp() as f64));
+        assert_eq!(short_time("2026-12-15T02:02:11+08:00"), short_time("2026-12-14T18:02:11+00:00"), "whatever offset the log wrote it in");
+        assert_eq!(short_time("soon"), "soon", "what isn't a time is shown as written");
+    }
 
     #[test]
     fn an_environment_says_why_it_cant_run() {

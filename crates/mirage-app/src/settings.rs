@@ -22,9 +22,39 @@ pub enum OnClose {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Appearance {
+    /// The system's, following it as it changes.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn dark(self, system_dark: bool) -> bool {
+        match self {
+            Appearance::System => system_dark,
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+
+    /// The same choice for the window's native chrome.
+    pub fn scheme(self) -> rune::ColorScheme {
+        match self {
+            Appearance::System => rune::ColorScheme::System,
+            Appearance::Light => rune::ColorScheme::Light,
+            Appearance::Dark => rune::ColorScheme::Dark,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
+    pub appearance: Appearance,
     pub on_close: OnClose,
     pub dock_while_closed: bool,
     /// What the person asked for; the OS login item is the truth, and Settings shows that.
@@ -33,7 +63,7 @@ pub struct General {
 
 impl Default for General {
     fn default() -> Self {
-        General { on_close: OnClose::KeepRunning, dock_while_closed: false, open_at_login: false }
+        General { appearance: Appearance::System, on_close: OnClose::KeepRunning, dock_while_closed: false, open_at_login: false }
     }
 }
 
@@ -463,6 +493,24 @@ mod tests {
         assert_eq!(s.gateway.port, 9000);
         assert_eq!(s.gateway.proxy_port, DEFAULT_PROXY_PORT);
         assert_eq!(s.evals, EvalSettings::default());
+    }
+
+    #[test]
+    fn appearance_is_stored_by_name_and_follows_the_system_when_unset() {
+        for (appearance, stored) in [(Appearance::System, "system"), (Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Settings::default();
+            s.general.appearance = appearance;
+            s.save(dir.path()).unwrap();
+            let text = std::fs::read_to_string(settings_path(dir.path())).unwrap();
+            assert!(text.contains(&format!("appearance = \"{stored}\"")), "{text}");
+            assert_eq!(Settings::load(dir.path()).unwrap().general.appearance, appearance);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(settings_path(dir.path()), "[general]\non_close = \"quit\"\n").unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap().general.appearance, Appearance::System);
+        assert!(Appearance::System.dark(true) && !Appearance::System.dark(false));
+        assert!(Appearance::Dark.dark(false) && !Appearance::Light.dark(true));
     }
 
     #[test]

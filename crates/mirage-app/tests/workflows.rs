@@ -161,7 +161,11 @@ fn environments_app(size: (f32, f32)) -> (App, tempfile::TempDir, PathBuf) {
 }
 
 fn yaml_of(lib: &Path) -> String {
-    std::fs::read_to_string(lib.join("recall/environment.yaml")).unwrap()
+    yaml_of_named(lib, "recall")
+}
+
+fn yaml_of_named(lib: &Path, name: &str) -> String {
+    std::fs::read_to_string(lib.join(name).join("environment.yaml")).unwrap()
 }
 
 #[test]
@@ -186,13 +190,59 @@ fn actions_that_read_the_saved_file_ask_about_unsaved_edits() {
     let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
     let edited = yaml_of(&lib).replace("now: 2026-12-15", "now: 2026-12-14");
     app.act(|s| s.library.yaml = rune::TextEdit::new(edited.clone()));
+    app.click("environment-more");
     app.click("environment-fork");
     assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Fork));
     assert!(app.held.is_empty(), "nothing forks before the answer");
     app.click("unsaved-save");
     app.run_all();
     assert_eq!(yaml_of(&lib), edited, "saved first");
-    assert!(app.rt.state.environments.iter().any(|r| r.name == "recall-fork"), "then forked: {:?}", app.rt.state.environments.iter().map(|r| &r.name).collect::<Vec<_>>());
+    assert_eq!(app.rt.state.library.fork_name.text, "recall-fork", "then Fork asks its name, with a free one in the field");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("recall"));
+    app.click("fork-create");
+    app.run_all();
+    assert!(app.rt.state.library.fork_error.is_some() && app.rt.find("fork-name").is_some(), "a name that is taken says so in the dialog");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("recall-mine"));
+    app.click("fork-create");
+    app.run_all();
+    assert!(app.rt.find("fork-name").is_none());
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall-mine"), "the fork opens");
+    assert!(yaml_of_named(&lib, "recall-mine").contains("base: ../recall"), "built on the one that was open");
+}
+
+/// A fork answered after its dialog was cancelled is listed, and leaves a newer dialog's draft.
+#[test]
+fn a_fork_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
+    app.click("environment-more");
+    app.click("environment-fork");
+    app.click("fork-create");
+    let first = app.held.len() - 1;
+    app.click("fork-cancel");
+    app.click("environment-more");
+    app.click("environment-fork");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("mine"));
+    app.run(first);
+    app.run_all();
+    assert!(lib.join("recall-fork/environment.yaml").exists(), "the first fork was made");
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"), "without opening it");
+    assert!(app.rt.find("fork-name").is_some(), "the newer dialog stays");
+    assert_eq!(app.rt.state.library.fork_name.text, "mine");
+}
+
+#[test]
+fn running_an_edited_environment_from_another_screen_asks_on_its_page() {
+    let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
+    let edited = format!("{}\n# pending change\n", yaml_of(&lib));
+    app.act(|s| {
+        s.library.yaml = rune::TextEdit::new(edited);
+        s.enter(Screen::Runs);
+        environments::run_on(s, "recall");
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.screen, Screen::Environments);
+    assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Run));
+    assert!(app.rt.find("unsaved-save").is_some() && !app.rt.state.run_sheet.open);
 }
 
 /// The list's right-click actions on an environment that isn't open wait for it to load, so its
@@ -215,6 +265,7 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Fork));
     assert!(environments::dirty(&app.rt.state), "the draft is back in the editor");
     app.click("unsaved-ignore");
+    app.click("fork-create");
     app.run_all();
     assert!(lib.join("recall-fork/environment.yaml").exists(), "Use the saved file forks it");
     app.act(|s| {
@@ -232,6 +283,8 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     app.act(|s| environments::on_menu(s, "other", environments::DiskAction::Fork));
     app.run_all();
     assert_eq!(app.rt.state.library.confirm, None);
+    app.click("fork-create");
+    app.run_all();
     assert!(lib.join("other-fork/environment.yaml").exists());
     assert_ne!(app.rt.state.library.selected.as_deref(), Some("recall"), "the fork is open now");
     std::fs::remove_dir_all(lib.join("recall")).unwrap();
@@ -518,7 +571,7 @@ fn connection(name: &str) -> mirage_gateway::Target {
     mirage_gateway::Target::Connection { name: name.into() }
 }
 
-/// Each row's Attach says what that row is: Default everyone, a connection that connection, and
+/// Each level's Attach says what that level is: Default everyone, a connection that connection, and
 /// a conversation that conversation on its connection, though a connection is named like it.
 /// The conversation row is put on screen as the gateway would list it once a client on `a` names
 /// its conversation `alpha` (this gateway runs in process, so no client can reach it).
@@ -540,17 +593,19 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
     app.act(|s| connections::select(s, "alpha"));
     app.run_all();
     app.act(seen_on_a);
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("recall".into()));
     app.click("attach");
     app.run_all();
     assert_eq!(targets(&app), [connection("alpha")]);
+    assert!(app.rt.find("attach-picker").is_none(), "attached, so its dialog is put away");
 
     app.act(|s| connections::select(s, "a"));
     app.run_all();
     app.act(seen_on_a);
+    app.act(|s| connections::select_conversation(s, "alpha"));
+    app.click("own-change");
     app.act(|s| {
-        connections::select_conversation(s, "alpha");
-        s.connections.own_editing = true;
         s.connections.own_environment = Some("recall".into());
         s.connections.own_web = mirage_core::Variant::Control;
     });
@@ -563,6 +618,7 @@ fn attaching_from_a_row_targets_that_row_whatever_else_is_named_like_it() {
 
     app.act(|s| connections::select(s, mirage_app::state::EVERY_CLIENT));
     app.run_all();
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("recall".into()));
     app.click("attach");
     app.run_all();
@@ -824,10 +880,29 @@ fn a_conversations_environment_shows_after_a_restart_and_detaches_before_it_is_s
 }
 
 #[test]
+fn an_attach_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = connections_app_on(on_library(&library(dir.path(), "lib")), &["a"]);
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.click("attach-change");
+    app.act(|s| s.connections.attach_environment = Some("recall".into()));
+    app.click("attach");
+    let first = app.held.len() - 1;
+    app.click("attach-cancel");
+    app.click("attach-change");
+    app.run(first);
+    app.run_all();
+    assert_eq!(app.backend.gateway_status().unwrap().rules.len(), 1, "the first attach happened");
+    assert!(app.rt.find("attach-picker").is_some(), "the newer dialog stays");
+}
+
+#[test]
 fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();
     app.act(|s| connections::select(s, "a"));
     app.run_all();
+    app.click("attach-change");
     app.act(|s| s.connections.attach_environment = Some("no-such-environment".into()));
     app.click("attach");
     let attaching = app.held.len() - 1;
@@ -835,9 +910,30 @@ fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     app.run(attaching);
     app.run_all();
     assert_eq!(app.rt.state.connections.message, None, "A's failure isn't B's");
+    assert!(app.rt.find("attach-picker").is_none(), "nor is A's dialog");
     assert!(!app.rt.state.connections.busy);
     let notice = app.rt.state.notice.clone().unwrap_or_default();
     assert!(notice.starts_with("Couldn't change what a reads"), "{notice}");
+}
+
+/// An attach the gateway refuses says so in the dialog, which stays open on what was picked, and
+/// Cancel takes the refusal away with it.
+#[test]
+fn an_attach_that_failed_says_so_in_its_dialog() {
+    let mut app = connections_app();
+    app.act(|s| connections::select(s, "a"));
+    app.run_all();
+    app.click("attach-change");
+    app.act(|s| s.connections.attach_environment = Some("no-such-environment".into()));
+    app.click("attach");
+    app.run_all();
+    assert!(matches!(app.rt.state.connections.message, Some(Err(_))), "{:?}", app.rt.state.connections.message);
+    assert!(app.rt.find("attach-error").is_some() && app.rt.find("attach-picker").is_some(), "in the dialog, still open");
+    assert!(app.rt.find("connection-message").is_none(), "not also behind it");
+    assert_eq!(app.rt.state.connections.attach_environment.as_deref(), Some("no-such-environment"), "what was picked stays");
+    app.click("attach-cancel");
+    assert!(app.rt.find("attach-picker").is_none());
+    assert_eq!(app.rt.state.connections.message, None, "the refusal was the dialog's");
 }
 
 #[test]
@@ -978,8 +1074,7 @@ fn a_long_judge_result_scrolls_and_never_crowds_out_the_transcript() {
     assert!(rt.find("judge-open-run").is_some() && rt.find("judge-row-19").is_some(), "every branch has its line");
     let scroll = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("judge-scroll")).unwrap();
     assert!(scroll.focusable, "the lines are a Tab stop, so a keyboard reaches any that overflow");
-    let one = height(&scene("chat-fork", (900.0, 560.0), |_| {}), "judge");
-    assert!(height(&rt, "judge") <= one + 20.0, "20 judged branches take {} of 560, one fork {one}", height(&rt, "judge"));
+    assert!(height(&rt, "judge") <= 100.0, "20 judged branches take {} of 560", height(&rt, "judge"));
     assert!(height(&rt, "chat-scroll") >= 140.0, "the transcript keeps {} of 560", height(&rt, "chat-scroll"));
 }
 
@@ -1327,7 +1422,11 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     clients.sign_in(Client::Codex, SignIn::Out);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Settings);
     assert_eq!(clients.sign_ins_asked(), [0, 0], "another tab shows: no client is run");
-    let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
+    // A sign-in's key is on its status mark, whose word is the text inside it.
+    let said = |app: &App, key: &str| {
+        let [x, y, w, h] = app.rect(key);
+        app.rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).find_map(|e| e.text)
+    };
     app.click("settings-tabs/segments/segment4");
     assert_eq!(app.rt.state.settings.tab, Tab::Accounts);
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("checking…"), "beside its name, as a key's status is");
@@ -1672,4 +1771,19 @@ fn credentials_the_shell_brings_after_the_first_model_list_make_the_provider_cal
         s.on_tick();
     });
     assert!(app.held.is_empty(), "the list was asked for again though it is current");
+}
+
+/// The theme is a setting as any switch is: picked, it is saved at once, and a start reads it back.
+#[test]
+fn the_theme_picked_is_saved() {
+    use mirage_app::settings::Appearance;
+    let mut app = App::new(Settings::default(), (1280.0, 800.0), Screen::Settings);
+    assert_eq!(app.rt.state.settings.appearance, Appearance::System);
+    app.click("settings-appearance/segment2");
+    app.run_all();
+    assert_eq!(app.backend.settings().general.appearance, Appearance::Dark);
+    assert_eq!(app.rt.state.settings.saved.general.appearance, Appearance::Dark);
+    assert_eq!(app.rt.state.settings.appearance, Appearance::Dark, "the form keeps the pick once the save lands");
+    let file = std::fs::read_to_string(app.home().join("settings.toml")).unwrap();
+    assert!(file.contains("appearance = \"dark\""), "{file}");
 }

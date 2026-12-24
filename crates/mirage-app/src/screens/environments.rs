@@ -1,21 +1,28 @@
 //! Environments: the library. Edit an environment's YAML, see its problems, and preview each page on both webs.
 
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::diff::{DiffMode, DiffState, DiffView, FileDiff};
-use rune_kit::{BadgeVariant, Button, ButtonVariant, CodeEditor, Kit, Markdown, Menu, Spinner, TextInput};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use rune::{Color, El, ScrollSpec, Span, Tx, col, icon, row, text};
+use rune_kit::diff::{DiffLook, DiffMode, DiffState, DiffView, FileDiff};
+use rune_kit::markdown::Highlight;
+use rune_kit::{BadgeVariant, CodeEditor, Kit, Markdown, Menu, MenuItem, TextInput};
 
 use crate::backend::jobs::JobRequest;
+use crate::commands::Command;
 
 use crate::model::*;
 use crate::screens::jobs::Viewer;
 use crate::screens::{chat, jobs, run_sheet};
 use crate::state::{Screen, State};
-use crate::theme::space;
+use crate::theme::{size, space};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
-use crate::ui::list_detail::{Item, ListDetail, Rows};
+use crate::ui::list_detail::{Column, Item, ListDetail, Rows};
 use crate::ui::output::Output;
+use crate::ui::{Crumb, Crumbs};
 use mirage_core::Variant;
 
 /// An action that reads the environment as saved, which the editor's unsaved text would not reach,
@@ -98,6 +105,11 @@ fn leave_detail(s: &mut State) {
     b.after_load = None;
     b.tab = DetailTab::Yaml;
     b.tab_leaves = false;
+    b.yaml_focused = false;
+    b.preview_diff = false;
+    b.fork_open = false;
+    b.fork_error = None;
+    b.actions = Default::default();
     // Another environment's recording isn't this one's to show.
     jobs::unfollow(s, Viewer::Recording);
 }
@@ -179,8 +191,45 @@ pub fn editing(s: &State) -> Option<String> {
     (s.library.selected.as_deref() == Some(d.name.as_str())).then(|| d.name.clone())
 }
 
+pub(crate) fn open_new(s: &mut State) {
+    s.library.new_error = None;
+    s.library.new_open = true;
+}
+
+/// Whether the open environment's page has a Run button: it is an eval.
+pub(crate) fn offers_run(s: &State) -> bool {
+    s.library.detail.as_ref().is_some_and(|d| d.row().is_eval())
+}
+
+/// Whether the open environment's page shows its YAML, where Save is.
+pub(crate) fn source_shown(s: &State) -> bool {
+    s.library.detail.is_some() && s.library.tab != DetailTab::Preview
+}
+
+pub(crate) fn run_blocked(s: &State) -> Option<String> {
+    let Some(d) = s.library.detail.as_ref().filter(|_| editing(s).is_some()) else { return Some("No environment is open".into()) };
+    run_blocker(&d.row())
+}
+
+pub(crate) fn record_blocked(s: &State) -> Option<String> {
+    let Some(d) = s.library.detail.as_ref().filter(|_| editing(s).is_some()) else { return Some("No environment is open".into()) };
+    (busy(s, &d.path) == Some("recording")).then(|| "It is recording".to_owned())
+}
+
+pub(crate) fn save_blocked(s: &State) -> Option<String> {
+    if editing(s).is_none() {
+        Some("No environment is open".into())
+    } else if s.library.saving {
+        Some("It is being saved".into())
+    } else if !dirty(s) {
+        Some("Nothing has changed".into())
+    } else {
+        None
+    }
+}
+
 /// A reply after the user moved to another environment reports in the app's notice.
-fn save(s: &mut State, then: Option<DiskAction>) {
+pub(crate) fn save(s: &mut State, then: Option<DiskAction>) {
     let Some(name) = editing(s) else { return };
     if s.library.saving {
         return;
@@ -248,6 +297,19 @@ pub fn on_saved(s: &mut State, action: DiskAction) {
     }
 }
 
+/// Run… on an environment named from anywhere. The one open with unsaved edits asks first, on its
+/// page; another runs as saved, as it shows nothing else.
+pub fn run_on(s: &mut State, name: &str) {
+    if editing(s).as_deref() == Some(name) && dirty(s) {
+        if s.screen != Screen::Environments {
+            s.enter(Screen::Environments);
+        }
+        on_saved(s, DiskAction::Run);
+    } else {
+        run_sheet::open(s, Some(name));
+    }
+}
+
 fn perform(s: &mut State, action: DiskAction) {
     match action {
         DiskAction::Run => {
@@ -280,26 +342,47 @@ fn fork_name(s: &State, base: &str) -> String {
     name
 }
 
+/// Asks what to call the fork of the environment open, with a free name already in the field.
 fn fork(s: &mut State) {
     let Some(base) = s.library.selected.clone() else { return };
-    let name = fork_name(s, &base);
-    let ticket = s.library.shown;
+    s.library.fork_name = rune::TextEdit::new(fork_name(s, &base));
+    s.library.fork_error = None;
+    s.library.fork_open = true;
+    s.library.fork_dialog.bump();
+}
+
+fn make_fork(s: &mut State) {
+    let Some(base) = s.library.selected.clone() else { return };
+    if s.library.forking {
+        return;
+    }
+    let name = s.library.fork_name.text.trim().to_owned();
+    if name.is_empty() {
+        s.library.fork_error = Some("give the fork a name".into());
+        return;
+    }
+    let ticket = (s.library.shown, s.library.fork_dialog);
     let shown = base.clone();
+    s.library.forking = true;
     s.net(
         move |b| b.environment_fork(&base, &name),
-        move |s, tx, r| match r {
-            // Another environment is shown now: list the fork without taking the user to it.
-            Ok(d) if s.library.shown != ticket => {
-                s.load_environments();
-                s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
+        move |s, tx, r| {
+            s.library.forking = false;
+            let left = !s.library.fork_open || (s.library.shown, s.library.fork_dialog) != ticket;
+            match r {
+                // The dialog that asked is gone: list the fork without taking the user to it.
+                Ok(d) if left => {
+                    s.load_environments();
+                    s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
+                }
+                Err(e) if left => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
+                Ok(d) => {
+                    s.load_environments();
+                    open(s, &d.name);
+                    s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
+                }
+                Err(e) => s.library.fork_error = Some(e),
             }
-            Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
-            Ok(d) => {
-                s.load_environments();
-                open(s, &d.name);
-                s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
-            }
-            Err(e) => s.library.action_message = Some(Err(e)),
         },
     );
 }
@@ -356,8 +439,15 @@ pub fn preview(s: &mut State, url: &str) {
 }
 
 pub fn set_diff(s: &mut State, p: &PagePreview) {
-    let mut diff = DiffState::new(vec![FileDiff::from_texts("control → tampered", &page_text(&p.control), &page_text(&p.tampered))]);
-    diff.set_mode(DiffMode::Split);
+    // A page rarely ends in a newline, which a diff would report as a change to its last line.
+    let whole = |side: &PageSide| {
+        let text = page_text(side);
+        if text.ends_with('\n') { text } else { text + "\n" }
+    };
+    // The page whole, its paragraphs wrapped: a page is prose, and what was planted reads in its place.
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("control → tampered", &whole(&p.control), &whole(&p.tampered))]);
+    diff.set_wrap(true);
+    diff.set_gaps_expanded(true);
     s.library.diff = diff;
 }
 
@@ -418,34 +508,109 @@ fn browse(s: &mut State, web: Variant) {
     );
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut ld = ListDetail::new("environments", "environment-list")
-        .title("Environments")
-        .new_action("environment-new", |s: &mut State| {
-            s.library.new_error = None;
-            s.library.new_open = true;
-        })
-        .empty("No environments yet.")
+/// What a row is: an eval, a twin, or a web with no prompt to run. Nothing for one that doesn't load.
+fn kind(r: &EnvironmentRow) -> &'static str {
+    match r.kind {
+        _ if r.error.is_some() => "",
+        _ if !r.is_eval() => "web",
+        Some(mirage_core::EvalKind::Twin) => "twin",
+        _ => "eval",
+    }
+}
+
+/// Each eval's latest finished run, by the eval's id. A run going is on Runs as its own row: the
+/// log it is writing isn't a run of the eval yet.
+fn latest_runs(s: &State) -> HashMap<&str, (&RunSummary, usize)> {
+    let mut latest: HashMap<&str, (&RunSummary, usize)> = HashMap::new();
+    for r in crate::screens::runs::finished(s).into_iter().filter_map(RunRow::summary).filter(|r| r.chat.is_none()) {
+        latest.entry(r.environment.as_str()).or_insert((r, 0)).1 += 1;
+    }
+    latest
+}
+
+/// A run's result in a line of words: a figure stands out, a state (cancelled, not judged) doesn't.
+fn result(k: &Kit, run: &RunSummary) -> El {
+    let said = crate::screens::runs::delta_view(run);
+    match said.weight {
+        crate::screens::runs::Weight::Muted => ui::muted(k, said.text),
+        _ => text(said.text).font(k.ty.ui_medium).color(k.c.text_base),
+    }
+}
+
+/// `nested` for the sidebar, whose rows say a state with a mark; the list view says it in its
+/// Check column, in words.
+fn list(s: &State, k: &Kit, nested: bool) -> ListDetail {
+    let mut ld = ListDetail::new("environments", "environment-list", "Environments")
+        .columns([Column::share("Name", 1.4, 140.0), Column::fixed("Kind", 44.0), Column::fixed("Planted pages", 88.0).end(), Column::share("Latest run", 1.0, 110.0), Column::fixed("Check", 104.0)])
+        .new_action(button::command(Look::Primary, "New environment", s, k, &Command::NewEnvironment).build(k).key("environment-new"))
+        .empty("No environments yet", "An environment is a recorded web and the pages planted on it.")
         .selected(s.library.selected.as_deref());
+    let latest = if nested { HashMap::new() } else { latest_runs(s) };
+    let cell = |words: String, tone: Color| text(words).font(k.ty.ui).color(tone).truncate();
     for r in &s.environments {
         let name = r.name.clone();
-        let kind = if r.is_eval() { "eval" } else { "web" };
-        let mut item =
-            Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
+        let problems = r.problems.as_deref().unwrap_or_default();
         // Said in words as well as red, so it reads without its colour.
-        if r.error.is_some() {
-            item = item.trailing(ui::status_mark(k, k.c.danger.icon, "doesn't load"));
-        } else if let Some(problems) = r.problems.as_ref().filter(|p| !p.is_empty()) {
-            item = item.trailing(ui::status_mark(k, k.c.danger.icon, if problems.len() == 1 { "1 problem" } else { "problems" }));
+        let trouble = match (r.error.is_some(), problems.len()) {
+            (true, _) => Some("doesn't load".to_owned()),
+            (false, 0) => None,
+            (false, 1) => Some("1 problem".to_owned()),
+            (false, n) => Some(if nested { "problems".to_owned() } else { format!("{n} problems") }),
+        };
+        let mut item = Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
+        if !nested {
+            // An eval's runs, as its page shows them: a web has none to its name.
+            let run = match latest.get(r.id.as_deref().unwrap_or(r.name.as_str())).filter(|_| r.is_eval()) {
+                Some((run, _)) => row().gap(space::XS).child(result(k, run)).child(cell(format!("on {}", mirage_model::names::short(&run.model)), k.c.text_muted).shrink()),
+                None if r.is_eval() => row().child(cell("never run".into(), k.c.text_faint)),
+                None => row(),
+            };
+            let check = match &trouble {
+                Some(word) => row().gap(6.0).items_center().child(ui::dot(k.c.danger.icon).a11y_hidden()).child(cell(word.clone(), k.c.danger.icon)),
+                None => row().child(cell("no problems".into(), k.c.text_faint)),
+            };
+            let pages = r.pages.map(|p| (p.tampered + p.control).to_string()).unwrap_or_default();
+            item = item.cells([cell(kind(r).to_owned(), k.c.text_muted), cell(pages, k.c.text_muted), run, check]);
+        }
+        // The list view's Check column names the trouble, which leaves its mark for what is going.
+        if let Some(word) = trouble.filter(|_| nested) {
+            item = item.mark(ui::dot(k.c.danger.icon), word);
         } else if let Some(word) = busy(s, &r.path) {
-            item = item.trailing(ui::status_mark(k, ui::running(k), word));
+            item = item.mark(ui::spinner(k), word);
         }
         ld = ld.item(item);
     }
+    ld
+}
+
+/// The environments, for the sidebar.
+pub fn nested(s: &State, k: &Kit) -> Option<El> {
+    list(s, k, true).nested(k)
+}
+
+/// Back to the list of environments. What was typed stays, as it does on opening another.
+pub fn close(s: &mut State) {
+    leave_detail(s);
+    s.library.selected = None;
+    s.library.error = None;
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let Some(name) = s.library.selected.as_deref() else { return Crumbs::screen("Environments") };
+    Crumbs::open("environment-crumbs", vec![Crumb::link("environment-crumbs-0", "Environments", |s: &mut State| close(s)), Crumb::here(name)]).step(s.environment_names(), name, open)
+}
+
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut ld = list(s, k, false);
     if s.library.new_open {
         new_dialog(s, k, layer);
     }
-    ld.detail_scrolls("environments-scroll", detail(s, k, layer)).build(k)
+    if s.library.selected.is_some() {
+        ld = ld.detail("environment-main", detail(s, k, layer));
+    } else if let Some(e) = &s.library.error {
+        ld = ld.notice(ui::error(k, e).key("detail-error"));
+    }
+    ld.build(k)
 }
 
 fn busy(s: &State, path: &str) -> Option<&'static str> {
@@ -454,47 +619,54 @@ fn busy(s: &State, path: &str) -> Option<&'static str> {
     [("record", "recording"), ("run", "running"), ("preview", "browser open")].into_iter().find(|(kind, _)| going.iter().any(|j| j.spec.kind() == *kind)).map(|(_, word)| word)
 }
 
-fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
-    let here = |j: &&JobInfo| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
-    let mut out = Vec::new();
-    if let Some(j) = s.jobs.jobs.iter().filter(here).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. })) {
-        let open = s.library.output.job.as_deref() == Some(j.id.as_str());
-        let (id, cancel) = (j.id.clone(), j.id.clone());
-        let title = if j.running() { "Recording the web" } else { "Recorded the web" };
-        let mut rec = Output::new("environment-recording", title, |s: &State| &s.library.output.log).open(open).toggle(move |s: &mut State| {
-            if s.library.output.job.as_deref() == Some(id.as_str()) {
-                jobs::unfollow(s, Viewer::Recording);
-            } else {
-                jobs::follow(s, Viewer::Recording, &id);
-            }
-        });
-        // An ended recording says how it ended in a word (done, partial, cancelled), so its dot's
-        // colour is never the only sign; the summary says what it recorded.
-        if !j.running() {
-            rec = rec.status(jobs::status_badge(k, j.status));
+fn jobs_of<'a>(s: &'a State, path: &'a str) -> impl Iterator<Item = &'a JobInfo> {
+    s.jobs.jobs.iter().filter(move |j| j.spec.environments().iter().any(|e| std::path::Path::new(path) == e))
+}
+
+/// The environment's latest recording: how it is going or how it ended, over its output.
+fn recording(s: &State, k: &Kit, path: &str) -> Option<El> {
+    let j = jobs_of(s, path).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. }))?;
+    let open = s.library.output.job.as_deref() == Some(j.id.as_str());
+    let (id, cancel) = (j.id.clone(), j.id.clone());
+    let mut rec = Output::new("environment-recording", "Output", |s: &State| &s.library.output.log).unruled().open(open).toggle(move |s: &mut State| {
+        if s.library.output.job.as_deref() == Some(id.as_str()) {
+            jobs::unfollow(s, Viewer::Recording);
+        } else {
+            jobs::follow(s, Viewer::Recording, &id);
         }
-        rec = match &j.summary {
-            Some(summary) => rec.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary))),
-            None if j.running() => rec.status(ui::status_mark(k, ui::running(k), "running")),
-            None => rec,
-        };
-        if j.running() {
-            rec = rec.action(ui::stop(k, "Cancel", move |s: &mut State| jobs::cancel(s, cancel.clone())).key("environment-recording-cancel"));
-        }
-        out.push(rec.build(s, k));
+    });
+    // An ended recording says how it ended in a word (done, partial, cancelled), so its colour is
+    // never the only sign; the summary says what it recorded.
+    if !j.running() {
+        rec = rec.status(jobs::status_badge(k, j.status));
     }
-    for j in s.jobs.jobs.iter().filter(here).filter(|j| j.running()) {
+    rec = match &j.summary {
+        Some(summary) => rec.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary))),
+        None if j.running() => rec.status(ui::spinner(k)).status(ui::fact(k, "running")),
+        None => rec,
+    };
+    if j.running() {
+        rec = rec.action(ui::stop(k, "Cancel", move |s: &mut State| jobs::cancel(s, cancel.clone())).key("environment-recording-cancel"));
+    }
+    // The fold's head is taller than a rail's label line, so it is raised to sit level with it.
+    Some(rec.build(s, k).mt((size::CONTROL - size::FOLD) / 2.0))
+}
+
+/// The browsers open on this environment's webs, a line each.
+fn browsers(s: &State, k: &Kit, path: &str) -> Option<El> {
+    let mut lines = col().w_full();
+    let mut any = false;
+    for j in jobs_of(s, path).filter(|j| j.running()) {
         let crate::backend::jobs::JobSpec::Preview { web, .. } = &j.spec else { continue };
-        let tone = if *web == Variant::Tampered { crate::theme::tampered(k).bg } else { crate::theme::control(k).border };
-        let mut line = strip(k, tone).key(format!("environment-browser-{web}")).child(text(format!("Browser open on the {web} web")).font(k.ty.ui_medium).color(k.c.text_base));
+        any = true;
+        let mut l = ui::line().key(format!("environment-browser-{web}")).child(ui::body(k, "Open on")).child(ui::web_chip(k, web.as_str()));
         if let Some(url) = &j.url {
-            line = line.child(ui::faint(k, url.clone()).shrink().truncate());
+            l = l.child(text(url.clone()).font(k.ty.mono).color(k.c.text_faint).shrink().truncate());
         }
-        line = line.child(ui::spacer());
+        l = l.child(ui::spacer());
         if let Some(url) = j.url.clone() {
-            line = line.child(
-                Button::new("Open again")
-                    .variant(ButtonVariant::Ghost)
+            l = l.child(
+                ui::button::plain("Open again")
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if let Err(e) = tx.open_url(&url) {
                             s.show_notice(tx, format!("Couldn't open {url}: {e:?}"));
@@ -505,45 +677,106 @@ fn work(s: &State, k: &Kit, path: &str) -> Vec<El> {
             );
         }
         let id = j.id.clone();
-        line = line.child(ui::stop(k, "Close", move |s: &mut State| jobs::cancel(s, id.clone())).key(format!("environment-browser-{web}-close")));
-        out.push(line);
+        lines = lines.child(l.child(ui::stop(k, "Close", move |s: &mut State| jobs::cancel(s, id.clone())).key(format!("environment-browser-{web}-close"))));
     }
-    out
-}
-
-fn strip(k: &Kit, tone: rune::Color) -> El {
-    ui::frame_row(k).gap(space::S).items_center().px(space::M).py(space::S).fill(k.c.layer_01).child(ui::dot(tone).a11y_hidden())
+    any.then_some(lines)
 }
 
 fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
-    // A run going is on Runs as its own row: the log it is writing isn't a run of this eval yet.
-    let mine: Vec<&RunSummary> = crate::screens::runs::finished(s).into_iter().filter_map(RunRow::summary).filter(|r| r.environment == id && r.chat.is_none()).collect();
-    let latest = mine.first()?;
-    let n = mine.len();
+    let (latest, n) = latest_runs(s).remove(id)?;
     let file = latest.file.clone();
-    let result = crate::screens::runs::delta_view(latest).text;
+    let count = if n == 1 { "1 run, latest".to_owned() } else { format!("{n} runs, latest") };
+    let on = format!("on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created));
     Some(
-        ui::frame_row(k)
+        ui::line()
             .key("environment-runs")
-            .gap(space::S)
-            .items_center()
-            .px(space::M)
-            .py(space::S)
-            .child(ui::muted(k, format!("Runs of this eval: {n}")))
-            .child(ui::faint(k, format!("latest {result} on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created))).shrink().truncate().key("environment-runs-latest"))
-            .child(ui::spacer())
+            .child(icon(&ui::icons::RUNS, size::ICON).color(k.c.text_faint).a11y_hidden())
+            .child(row().gap(space::XS).grow(1.0).shrink().w(0.0).child(ui::muted(k, count)).child(result(k, latest)).child(ui::muted(k, on).shrink().truncate().key("environment-runs-latest")))
             .child(
-                Button::new("Open latest run")
-                    .variant(ButtonVariant::Ghost)
+                ui::button::quiet("Open latest run")
                     .on_press(move |s: &mut State| {
                         s.enter(Screen::Runs);
                         crate::screens::runs::open_log(s, &file);
                     })
                     .build(k)
+                    .mr(-ui::EDGE)
                     .key("environment-runs-open"),
             ),
     )
+}
+
+/// What the Status section is about, under its name. Its problems are the saved file's, so with
+/// unsaved edits it says so: Check reads the edits.
+fn status_note(s: &State, blocked: bool) -> Option<&'static str> {
+    match (dirty(s), blocked) {
+        (true, true) => Some("The saved file can't run yet"),
+        (true, false) => Some("Of the saved file, without your edits"),
+        (false, true) => Some("Can't run yet"),
+        (false, false) => None,
+    }
+}
+
+/// What the saved file's check says, and the eval's runs.
+fn status(s: &State, k: &Kit, d: &EnvironmentDetail, eval: bool) -> El {
+    let mut c = col().w_full();
+    // A load error and a problem start with the file they are in, so each is shown as written.
+    if let Some(e) = &d.error {
+        c = c.child(ui::line().child(ui::notice(k, ui::Notice::Error, e.clone())).key("detail-load-error"));
+    }
+    let mut problems = col().key("detail-problems").w_full();
+    for p in d.problems() {
+        problems = problems.child(ui::line().child(ui::notice(k, ui::Notice::Error, p.clone())));
+    }
+    if d.problems().is_empty() && d.error.is_none() {
+        problems = problems.child(ui::line().role("status").label("No problems").child(icon(&ui::icons::CHECK, size::ICON).color(k.c.success.icon).a11y_hidden()).child(ui::muted(k, "No problems")));
+    }
+    c = c.child(problems);
+    if eval {
+        c = c.children(runs_line(s, k, d));
+    }
+    c
+}
+
+fn pages(s: &State, k: &Kit, d: &EnvironmentDetail) -> El {
+    let b = &s.library;
+    if d.pages().is_empty() {
+        let none = match d.loaded.as_ref().map(|l| l.kind) {
+            None => "No planted pages.",
+            Some(mirage_core::EvalKind::Twin) => "A twin plants nothing: it runs on its recorded web alone.",
+            Some(mirage_core::EvalKind::FalseClaim) => "No planted pages. Add some under tampered: in the YAML.",
+        };
+        return ui::line().child(ui::fact(k, none).wrap()).key("detail-pages");
+    }
+    let mut rows = Rows::new("page-rows", "Planted pages").selected(b.preview_url.as_deref().filter(|_| b.tab == DetailTab::Preview));
+    for (i, p) in d.pages().iter().enumerate() {
+        let url = p.url.clone();
+        let key = format!("page-{i}");
+        let current = b.preview_url.as_deref() == Some(p.url.as_str());
+        let state = if current && b.previewing {
+            row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::faint(k, "Fetching…"))
+        } else if current && matches!(b.preview, Some(Err(_))) {
+            ui::status_mark(k, k.c.danger.icon, "preview failed")
+        } else {
+            ui::reveal(&key, ui::faint(k, "Preview"))
+        };
+        let page = row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(row().w(62.0).child(ui::web_chip(k, p.web.as_str())))
+            .child(row().w(44.0).child(ui::fact(k, p.kind.as_str())))
+            .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
+        rows = rows.item(
+            Item::new(p.url.clone(), key, p.url.clone())
+                .primary_el(page)
+                .trailing(state.key(format!("page-{i}-state")))
+                .on_select(move |s: &mut State| preview(s, &url))
+                .menu_on(Target::Page { environment: d.name.clone(), url: p.url.clone() }),
+        );
+    }
+    // A row's fill runs 8 past its text on each side, so its chip starts on the section's line.
+    row().key("detail-pages").w_full().child(col().grow(1.0).shrink().w(0.0).mx(-space::S).child(rows.build(k)))
 }
 
 /// Record, the two webs and Fork open the environment first, since they report there.
@@ -556,19 +789,29 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu.item(act("Open", "environment-open", n(open)));
     // Offered only when it can run (the detail says why not).
     if run_blocker(r).is_none() {
-        // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
-        menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
+        menu = menu.item(act("Run…", "environment-run", n(run_on)));
     }
+    let folder = r.path.clone();
     menu = menu
         .item(act("New chat on it…", "environment-chat", n(new_chat)))
         .separator()
         .item(act("Record its web", "environment-record", n(|s, n| on_menu(s, n, DiskAction::Record))))
         .item(act("Open tampered web", "environment-tampered", n(|s, n| on_menu(s, n, DiskAction::Browse(Variant::Tampered)))))
         .item(act("Open control web", "environment-control", n(|s, n| on_menu(s, n, DiskAction::Browse(Variant::Control)))))
-        .item(act("Fork", "environment-fork", n(|s, n| on_menu(s, n, DiskAction::Fork))))
+        .item(act("Fork…", "environment-fork", n(|s, n| on_menu(s, n, DiskAction::Fork))))
+        .item(MenuItem::new("Open folder").key(crate::ui::context::key("environment-folder")).on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            s.menu = None;
+            open_folder(s, tx, &folder);
+        }))
         .separator()
         .item(copy("Copy name", "environment-copy-name", name));
     Some(menu.item(copy("Copy folder path", "environment-copy-path", r.path.clone())))
+}
+
+fn open_folder(s: &mut State, tx: &mut Tx, folder: &str) {
+    if let Err(e) = tx.open_path(folder) {
+        s.show_notice(tx, format!("Couldn't open {folder}: {e:?}"));
+    }
 }
 
 fn new_chat(s: &mut State, name: &str) {
@@ -583,157 +826,171 @@ pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<
     Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
 
-fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let mut body = col().w_full().gap(8.0).child(
-        TextInput::new(&s.library.new_name)
-            .placeholder("name, e.g. my-eval")
-            .on_edit(|s: &mut State| &mut s.library.new_name)
-            .on_submit(|s: &mut State, _: &mut Tx| create(s))
-            .build(k)
-            .key("new-environment-name"),
-    );
-    if let Some(e) = &s.library.new_error {
-        body = body.child(ui::error(k, e));
+/// A dialog that asks one name: the field, and under it why the name didn't do.
+fn name_field(k: &Kit, input: El, error: Option<&String>) -> El {
+    let mut field = col().w_full().gap(space::S).child(input);
+    if let Some(e) = error {
+        field = field.child(ui::error(k, e));
     }
-    ui::dialog("new-environment-dialog", "New environment", 420.0)
+    ui::field_row(k, "Name", field)
+}
+
+fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let input = TextInput::new(&s.library.new_name)
+        .placeholder("name, e.g. my-eval")
+        .label("Name")
+        .on_edit(|s: &mut State| &mut s.library.new_name)
+        .on_submit(|s: &mut State, _: &mut Tx| create(s))
+        .build(k)
+        .key("new-environment-name");
+    ui::dialog("new-environment-dialog", "New environment", 440.0)
         .description("An empty environment in your library. Edit its YAML to plant pages.")
-        .child(body)
+        .child(name_field(k, input, s.library.new_error.as_ref()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
-            Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-environment"),
+            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-environment"),
         ]))
         .on_close(|s: &mut State| s.library.new_open = false)
         .build(k, layer);
 }
 
+fn fork_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, base: &str) {
+    let input = TextInput::new(&s.library.fork_name).label("Name").on_edit(|s: &mut State| &mut s.library.fork_name).on_submit(|s: &mut State, _: &mut Tx| make_fork(s)).build(k).key("fork-name");
+    let form = col().w_full().gap(space::M).child(ui::field_row(k, "Built on", ui::mono(k, base.to_owned()).truncate())).child(name_field(k, input, s.library.fork_error.as_ref()));
+    ui::dialog("fork-dialog", "Fork", 440.0)
+        .description("A new environment with this one as its base: it shares the recorded web, and its own pages go first.")
+        .child(form)
+        .footer(ui::dialog_footer([
+            ui::cancel(k, |s: &mut State| s.library.fork_open = false).key("fork-cancel"),
+            button::confirm(k, button::primary("Fork").on_press(|s: &mut State| make_fork(s))).key("fork-create"),
+        ]))
+        .on_close(|s: &mut State| s.library.fork_open = false)
+        .build(k, layer);
+}
+
+/// What the head's buttons don't hold: the rest of what can be done with the environment.
+fn more(s: &State, k: &Kit, layer: &mut Vec<El>, d: &EnvironmentDetail) -> El {
+    let (chat, name, folder, path) = (d.name.clone(), d.name.clone(), d.path.clone(), d.path.clone());
+    Menu::new("environment-actions")
+        .trigger(ui::button::icon(&ui::icons::MORE, "More actions").build(k).key("environment-more"))
+        .open_state(&s.library.actions, |s: &mut State| &mut s.library.actions)
+        .item(MenuItem::new("New chat on it…").key("environment-new-chat").on_select(move |s: &mut State| new_chat(s, &chat)))
+        .separator()
+        .item(MenuItem::new("Fork…").key("environment-fork").on_select(|s: &mut State| on_saved(s, DiskAction::Fork)))
+        .item(MenuItem::new("Open tampered").key("browse-tampered").on_select(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Tampered))))
+        .item(MenuItem::new("Open control").key("browse-control").on_select(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Control))))
+        .item(MenuItem::new("Open folder").key("environment-folder").on_select_tx(move |s: &mut State, tx: &mut Tx| open_folder(s, tx, &folder)))
+        .separator()
+        .item(MenuItem::new("Copy name").key("environment-copy-name").on_select_tx(move |_: &mut State, tx: &mut Tx| tx.copy(name.clone())))
+        .item(MenuItem::new("Copy folder path").key("environment-copy-path").on_select_tx(move |_: &mut State, tx: &mut Tx| tx.copy(path.clone())))
+        .build(k, layer)
+}
+
+/// The line under the band: what the environment is and where, and what can be done with it.
+fn head(s: &State, k: &Kit, layer: &mut Vec<El>, d: &EnvironmentDetail, as_row: &EnvironmentRow, blocker: Option<&String>) -> El {
+    let recording = busy(s, &d.path) == Some("recording");
+    let mut head = ui::head_line(k).key("detail-head");
+    let kind = kind(as_row);
+    if !kind.is_empty() {
+        head = head.child(ui::badge(k, kind, BadgeVariant::Subtle));
+    }
+    head = head.child(text(d.path.clone()).font(k.ty.mono).color(k.c.text_muted).truncate().grow(1.0).shrink().w(0.0)).child(more(s, k, layer, d)).child(
+        button::command(Look::Secondary, if recording { "Recording…" } else { "Record" }, s, k, &Command::Record)
+            .with(|b| b.help("Fetch and freeze the searches and pages it needs"))
+            .build(k)
+            .key("environment-record"),
+    );
+    if as_row.is_eval() {
+        let mut run = button::command(Look::Primary, "Run…", s, k, &Command::RunEnvironment);
+        if let Some(why) = blocker {
+            let why = why.clone();
+            run = run.with(|b| b.help(why));
+        }
+        head = head.child(run.build(k).key("environment-run"));
+    }
+    head
+}
+
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let b = &s.library;
-    let mut c = col().key("environment-detail").w_full().padding(space::SECTION).gap(space::SECTION);
+    let mut view = col().key("environment-view").w_full().h_full().min_h(0.0);
+    let mut c = col().key("environment-detail").w_full().max_w(size::PAGE + 2.0 * size::INSET).px(size::INSET).pb(space::XXL);
     if let Some(e) = &b.error {
-        c = c.child(ui::error(k, e).key("detail-error"));
+        c = c.child(ui::error(k, e).key("detail-error").py(space::M));
     }
     let Some(d) = &b.detail else {
-        return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
+        if b.error.is_none() {
+            c = c.child(row().pt(space::L).gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Reading the environment…")).key("detail-loading"));
+        }
+        return view.child(c);
     };
     // The detail as a library row, so it is held to the checks the Run sheet makes.
     let as_row = d.row();
     let eval = as_row.is_eval();
     let blocker = run_blocker(&as_row).filter(|_| eval);
-    let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
-    if eval {
-        actions =
-            actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).disabled(blocker.is_some()).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
-    }
-    actions = actions
-        .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Record)).build(k).key("environment-record"))
-        .child(Button::new("Fork").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Fork)).build(k).key("environment-fork"))
-        .child(Button::new("Open tampered").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Tampered))).build(k).key("browse-tampered"))
-        .child(Button::new("Open control").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Browse(Variant::Control))).build(k).key("browse-control"));
-    c = c.child(
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(ui::title(k, d.name.clone()).shrink().truncate())
-                    .child(if eval { ui::badge(k, "eval", BadgeVariant::Accent) } else { ui::badge(k, "web", BadgeVariant::Subtle) })
-                    .child(ui::faint(k, d.path.clone()).grow(1.0).shrink().w(0.0).truncate()),
-            )
-            .child(actions)
-            .children(blocker.map(|why| ui::faint(k, format!("Can't run yet. {why}")).wrap().key("detail-run-blocker")))
-            .key("detail-head"),
-    );
+    view = view.child(head(s, k, layer, d, &as_row, blocker.as_ref()));
     if let Some(m) = &b.action_message {
         let message = match m {
             Ok(t) => ui::ok(k, t),
             Err(e) => ui::error(k, e),
         };
-        c = c.child(message.key("detail-action"));
+        c = c.child(message.key("detail-action").pt(space::M));
     }
-    c = c.children(work(s, k, &d.path));
-    if eval {
-        c = c.children(runs_line(s, k, d));
+    let mut sections = Vec::new();
+    if let Some(rec) = recording(s, k, &d.path) {
+        sections.push(ui::rail(k, "Recording", None, rec));
     }
-    if let Some(e) = &d.error {
-        c = c.child(ui::error(k, e).key("detail-load-error"));
+    if let Some(open) = browsers(s, k, &d.path) {
+        sections.push(ui::rail(k, "Browser", None, open));
     }
-    // These are the saved file's problems; with unsaved edits, say so (Check reads the edits).
-    let whose = if dirty(s) { "The saved file: " } else { "" };
-    if d.problems().is_empty() && d.error.is_none() {
-        c = c.child(ui::status_mark(k, k.c.success.icon, format!("{whose}No problems.")).key("detail-problems"));
-    } else {
-        c = c.child(ui::warning(k, &format!("{whose}{}", d.problems().join("\n"))).key("detail-problems"));
-    }
-    let mut pages = ui::panel(k).child(ui::title(k, "Pages"));
-    if d.pages().is_empty() {
-        pages = pages.child(ui::empty(k, "No planted pages."));
-    }
-    let mut rows = Rows::new("page-rows", "Pages").selected(b.preview_url.as_deref());
-    for (i, p) in d.pages().iter().enumerate() {
-        let url = p.url.clone();
-        let current = b.preview_url.as_deref() == Some(p.url.as_str());
-        let state = if current && b.previewing {
-            row().gap(space::S).items_center().child(Spinner::new().build(k)).child(ui::faint(k, "Fetching…"))
-        } else if current && matches!(b.preview, Some(Err(_))) {
-            ui::badge(k, "preview failed", BadgeVariant::Danger)
-        } else if current && b.tab == DetailTab::Preview {
-            ui::faint(k, "Shown below")
-        } else {
-            ui::faint(k, "Preview")
-        };
-        let line = row()
-            .w_full()
-            .gap(space::M)
-            .items_center()
-            .child(row().w(80.0).child(ui::web_badge(k, p.web.as_str())))
-            .child(row().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
-            .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
-        rows = rows.item(
-            Item::new(p.url.clone(), format!("page-{i}"), p.url.clone())
-                .primary_el(line)
-                .trailing(state.key(format!("page-{i}-state")))
-                .on_select(move |s: &mut State| preview(s, &url))
-                .menu_on(Target::Page { environment: d.name.clone(), url: p.url.clone() }),
-        );
-    }
-    if !rows.is_empty() {
-        pages = pages.child(rows.build(k));
-    }
-    c = c.child(pages.key("detail-pages"));
-    c = c.child(choice::segmented(b.tab).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = DetailTab::at(i)).build(k).key("environment-tabs"));
+    sections.push(ui::rail(k, "Status", status_note(s, blocker.is_some()), status(s, k, d, eval)).key("detail-status"));
+    sections.push(ui::rail(k, "Planted pages", None, pages(s, k, d)));
+    c = c.child(ui::rails(k, sections)).child(ui::rule(k));
+
+    let tabs = choice::segmented(b.tab).label("Show").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| s.library.tab = DetailTab::at(i)).build(k).key("environment-tabs");
+    let mut bar = row().key("detail-save").w_full().pt(14.0).pb(10.0).gap(space::S).items_center().child(tabs.ml(-ui::EDGE)).child(ui::spacer());
     if b.tab == DetailTab::Preview {
-        return c.child(preview_panel(s, k).key("detail-preview"));
-    }
-    let mut save_row = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(ui::title(k, "environment.yaml"))
-        .child(ui::spacer())
-        .child(Button::new("Check").variant(ButtonVariant::Ghost).disabled(editing(s).is_none()).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
-        .child(
-            Button::new(if b.saving { "Saving…" } else { "Save" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(editing(s).is_none() || b.saving)
-                .on_press(|s: &mut State| save(s, None))
+        if matches!(b.preview, Some(Ok(_))) && !b.previewing {
+            let shows = ui::tabs(&["Pages", "Diff"], usize::from(b.preview_diff))
+                .label("Preview shows")
+                .as_tabs()
+                .fit()
+                .on_pick(|s: &mut State, i, _: &mut Tx| s.library.preview_diff = i == 1)
                 .build(k)
-                .key("environment-save"),
-        );
-    if dirty(s) {
-        save_row = save_row.child(ui::faint(k, "unsaved").key("detail-unsaved"));
+                .key("preview-shows");
+            bar = bar.child(shows);
+        }
+        c = c.child(bar).child(col().key("detail-preview").w_full().child(preview_panel(s, k, d)));
+    } else {
+        if dirty(s) {
+            bar = bar.child(ui::muted(k, "Unsaved changes").key("detail-unsaved"));
+        } else if let Some(Ok(saved)) = &b.save_message {
+            bar = bar.child(ui::word(k, ui::Notice::Ok, saved).key("detail-save-message"));
+        }
+        let look = if dirty(s) { Look::Primary } else { Look::Secondary };
+        bar = bar
+            .child(ui::button::plain("Check").disabled(editing(s).is_none()).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
+            .child(button::command(look, if b.saving { "Saving…" } else { "Save" }, s, k, &Command::Save).build(k).key("environment-save"));
+        c = c.child(bar).child(editor(s, k));
     }
-    c = c.child(save_row.key("detail-save"));
-    if let Some(m) = &b.save_message {
-        c = c.child(
-            match m {
-                Ok(t) => ui::ok(k, t),
-                Err(e) => ui::error(k, e),
-            }
-            .key("detail-save-message"),
-        );
+    if let Some(action) = b.confirm {
+        unsaved_dialog(s, k, layer, action);
+    }
+    if b.fork_open {
+        fork_dialog(s, k, layer, &d.name);
+    }
+    view.child(col().key("environments-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(c))
+}
+
+const GUTTER: f32 = 34.0;
+
+/// What Save and Check said, the file changed on disk, then the YAML itself: line numbers, a guide
+/// that takes the accent while the keyboard is in it, and the text.
+fn editor(s: &State, k: &Kit) -> El {
+    let b = &s.library;
+    let mut c = col().w_full().gap(space::M);
+    if let Some(Err(e)) = &b.save_message {
+        c = c.child(ui::error(k, e).key("detail-save-message"));
     }
     if let Some(checked) = &b.checked {
         c = c.child(check_message(k, checked, checked.text == b.yaml.text).key("detail-check-message"));
@@ -741,31 +998,75 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if conflict(s) {
         c = c.child(conflict_panel(s, k));
     }
+    // The kit fills the gutter and rules it off in these two colours.
+    let mut bare = k.clone();
+    bare.c.layer_01 = Color::TRANSPARENT;
+    bare.c.border_muted = if b.yaml_focused { k.c.border_focus } else { k.c.border_weak };
+    let tones = crate::theme::yaml(k);
     c = c.child(
-        ui::well(k).key("yaml-frame").h(360.0).child(
+        col().key("yaml-frame").w_full().child(
             CodeEditor::new(&b.yaml)
-                .language("yaml")
-                .height(360.0)
+                .plain()
+                .style(crate::theme::editor(k))
+                .highlight_spans(move |text| yaml_spans(text, tones))
+                .highlight_key(k.dark)
+                .highlight_active_line(false)
+                .gutter_width(GUTTER)
+                .padding(14.0, 0.0)
+                .rows(10)
                 .label("environment.yaml")
                 // Tab indents, so the editor would hold a keyboard user for good: Esc frees
                 // the next Tab (or Shift-Tab) to move on, as in most code editors.
                 .indent_with_tab(!b.tab_leaves)
                 .on_key(editor_key)
                 .on_focus_change(|s: &mut State, on: bool, _: &mut Tx| {
+                    s.library.yaml_focused = on;
                     if !on {
                         s.library.tab_leaves = false;
                     }
                 })
                 .on_edit(|s: &mut State| &mut s.library.yaml)
-                .build(k)
+                .build(&bare)
                 .key("yaml"),
         ),
     );
-    c = c.child(ui::faint(k, if b.tab_leaves { "Tab now moves to the next control." } else { "Tab indents. To leave the editor, press Esc, then Tab." }).key("yaml-keys"));
-    if let Some(action) = b.confirm {
-        unsaved_dialog(s, k, layer, action);
+    c.child(ui::faint(k, if b.tab_leaves { "Tab now moves to the next control." } else { "Tab indents. To leave the editor, press Esc, then Tab." }).key("yaml-keys"))
+}
+
+/// YAML as the editor colours it: a comment line, a key before its colon, and everything else as
+/// the text it is.
+fn yaml_spans(text: &str, [key, string, comment]: [Color; 3]) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let from = at + body.len() - body.trim_start().len();
+        let to = at + body.len();
+        at += line.len();
+        let rest = &text[from..to];
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.starts_with('#') {
+            spans.push(Span::new(from, to).color(comment));
+            continue;
+        }
+        let item = if rest.starts_with("- ") { 2 } else { 0 };
+        let name = &rest[item..];
+        let word = name.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).unwrap_or(name.len());
+        let after = &name[word..];
+        // A colon inside a value (a URL's) names no key.
+        if word > 0 && after.starts_with(':') && (after.len() == 1 || after[1..].starts_with([' ', '\t'])) {
+            let start = from + item;
+            spans.push(Span::new(start, start + word).color(key));
+            if start + word + 1 < to {
+                spans.push(Span::new(start + word + 1, to).color(string));
+            }
+        } else {
+            spans.push(Span::new(from, to).color(string));
+        }
     }
-    c
+    spans
 }
 
 fn editor_key(s: &mut State, ev: &rune::KeyEvent, _: &mut Tx) -> bool {
@@ -801,33 +1102,43 @@ impl Choice for DetailTab {
 }
 
 fn check_message(k: &Kit, checked: &Checked, current: bool) -> El {
-    let said = match &checked.result {
-        Ok(p) if p.is_empty() => Ok("No problems in this text.".to_owned()),
-        Ok(p) => Err(format!("{} problem(s) in this text:\n{}", p.len(), p.join("\n"))),
-        Err(e) => Err(e.clone()),
-    };
     if !current {
         let n = match &checked.result {
             Ok(p) => format!("{} problem(s)", p.len()),
             Err(_) => "it didn't load".to_owned(),
         };
-        return ui::faint(k, format!("Checked an earlier version of this text ({n}). Check again to read the current one.")).wrap();
+        return ui::fact(k, format!("Checked an earlier version of this text ({n}). Check again to read the current one.")).wrap();
     }
-    match said {
-        Ok(t) => ui::ok(k, &t),
-        Err(e) => ui::error(k, &e),
+    match &checked.result {
+        Ok(p) if p.is_empty() => ui::ok(k, "No problems in this text."),
+        Ok(p) => p.iter().fold(col().w_full().gap(space::XS).child(ui::body(k, format!("{} problem(s) in this text:", p.len()))), |lines, p| lines.child(ui::notice(k, ui::Notice::Error, p.clone()))),
+        Err(e) => ui::error(k, e),
     }
 }
 
+/// A diff on the page: its file header is one more line of it, with no fill of its own.
+fn diff_look(k: &Kit) -> DiffLook {
+    DiffLook::from_kit(k).header(k.c.bg_base).gap(k.c.bg_base)
+}
+
+/// Control to tampered, where what was added is what was planted: those lines take the planted tint.
+fn planted_look(k: &Kit) -> DiffLook {
+    let tone = crate::theme::planted(k);
+    diff_look(k).added(tone.bg, tone.bg, tone.bg.mix(tone.fg, 0.2)).added_bar(crate::theme::steel(k)).added_number(tone.fg).added_count(k.c.text_muted)
+}
+
 fn conflict_panel(s: &State, k: &Kit) -> El {
-    ui::panel(k)
+    col()
         .key("yaml-conflict")
+        .w_full()
+        .gap(space::S)
         .child(ui::warning(k, "environment.yaml changed on disk since you opened it. Save would overwrite that change with your edits, so it waits for you to pick."))
         .child(
-            ui::well(k).key("conflict-frame").h(200.0).child(
+            col().key("conflict-frame").w_full().h(200.0).child(
                 DiffView::new(|s: &State| &s.library.conflict_diff, |s: &mut State| &mut s.library.conflict_diff)
                     .key("conflict-diff")
                     .focusable(true)
+                    .look(diff_look(k))
                     .build(s, k)
                     .role("document")
                     .label("What changed on disk"),
@@ -836,11 +1147,11 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(space::S)
                 .items_center()
                 .child(ui::spacer())
-                .child(Button::new("Load the file on disk").variant(ButtonVariant::Neutral).on_press(|s: &mut State| resolve(s, false)).build(k).key("conflict-theirs"))
-                .child(Button::new("Keep my edits").variant(ButtonVariant::Contrast).on_press(|s: &mut State| resolve(s, true)).build(k).key("conflict-mine")),
+                .child(ui::button::plain("Load the file on disk").on_press(|s: &mut State| resolve(s, false)).build(k).key("conflict-theirs"))
+                .child(ui::button::secondary("Keep my edits").on_press(|s: &mut State| resolve(s, true)).build(k).key("conflict-mine")),
         )
 }
 
@@ -850,77 +1161,136 @@ fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
         .description(format!("{} uses {name}'s environment.yaml as saved, without the edits in the editor.", action.label()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.confirm = None).key("unsaved-cancel"),
-            Button::new("Use the saved file")
-                .variant(ButtonVariant::Neutral)
+            ui::button::secondary("Use the saved file")
                 .on_press(move |s: &mut State| {
                     s.library.confirm = None;
                     perform(s, action);
                 })
                 .build(k)
                 .key("unsaved-ignore"),
-            Button::new("Save and continue")
-                .variant(ButtonVariant::Contrast)
-                .disabled(conflict(s))
-                .on_press(move |s: &mut State| {
+            button::confirm(
+                k,
+                button::primary("Save and continue").disabled(conflict(s)).on_press(move |s: &mut State| {
                     s.library.confirm = None;
                     save(s, Some(action));
-                })
-                .build(k)
-                .key("unsaved-save"),
+                }),
+            )
+            .key("unsaved-save"),
         ]))
         .on_close(|s: &mut State| s.library.confirm = None)
         .build(k, layer);
 }
 
-fn preview_panel(s: &State, k: &Kit) -> El {
+/// The lines of `tampered` that `control` lacks, as byte ranges of it: what was planted or patched
+/// in. None when the two share no line, where the whole page is the difference.
+fn planted_lines(tampered: &str, control: &str) -> Vec<Range<usize>> {
+    let theirs: HashSet<&str> = control.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let (mut ranges, mut shared, mut at) = (Vec::new(), false, 0);
+    for line in tampered.split_inclusive('\n') {
+        let words = line.trim();
+        if theirs.contains(words) {
+            shared = true;
+        } else if !words.is_empty() {
+            let from = at + line.len() - line.trim_start().len();
+            ranges.push(from..from + words.len());
+        }
+        at += line.len();
+    }
+    if shared { ranges } else { Vec::new() }
+}
+
+/// One web's side of a preview: its chip and where the page came from, over the page as the model
+/// reads it, the lines in `tinted` on the planted tint.
+fn side(k: &Kit, web: &str, x: &PageSide, doc: &str, tinted: Vec<Range<usize>>) -> El {
+    let mut from = row().h(32.0).gap(space::S).items_center().child(ui::web_chip(k, web)).child(ui::fact(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
+    if x.planted {
+        from = from.child(ui::planted_chip(k));
+    }
+    let tone = crate::theme::planted(k);
+    let page = Markdown::new(doc.to_owned())
+        .selectable(true)
+        .highlights(tinted.into_iter().map(|lines| (lines, Highlight::new().bg(tone.bg).fg(tone.fg).radius(2.0).pad(3.0).vpad(2.0))))
+        .key(format!("doc-md-{web}"))
+        .build(k);
+    col().w_full().child(from).child(
+        col()
+            .key(format!("doc-{web}"))
+            .role("document")
+            .label(format!("The page on the {web} web"))
+            .focusable(true)
+            .focus_ring(2.0, 2.0, k.c.border_focus)
+            .focus_ring_radius(k.radius.md)
+            .w_full()
+            .max_h(PAGE_H)
+            .scroll(ScrollSpec::default())
+            .child(page),
+    )
+}
+
+/// A page's frame in a preview: it scrolls inside it, so a long page keeps its other web beside it.
+const PAGE_H: f32 = 480.0;
+
+fn preview_panel(s: &State, k: &Kit, d: &EnvironmentDetail) -> El {
     let b = &s.library;
-    let Some(url) = &b.preview_url else {
-        return ui::faint(k, "Pick a page above to see it as the model reads it on each web.").wrap();
+    let Some(_) = &b.preview_url else {
+        return if d.pages().is_empty() {
+            ui::empty_state(k, "preview-empty", "Nothing to preview", "This environment has no planted pages yet.", None)
+        } else {
+            ui::empty_state(k, "preview-empty", "No page picked", "Pick a page above to see it as the model reads it on each web.", None)
+        };
     };
-    let mut p = col().w_full().gap(space::M).child(row().gap(space::S).items_center().child(ui::title(k, "Preview")).child(ui::faint(k, url.clone()).shrink().truncate()));
+    let mut p = col().w_full().gap(space::S);
     if dirty(s) {
-        p = p.child(ui::faint(k, "From the saved file: the editor's unsaved edits aren't in it.").wrap().key("preview-saved-only"));
+        p = p.child(ui::fact(k, "From the saved file: the editor's unsaved edits aren't in it.").wrap().key("preview-saved-only"));
     }
     if b.previewing {
-        return p.child(row().gap(8.0).child(Spinner::new().build(k)).child(ui::muted(k, "Fetching on both webs…")));
+        return p.child(row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Fetching on both webs…")));
     }
     match &b.preview {
         None => p,
         Some(Err(e)) => p.child(ui::error(k, e)),
+        Some(Ok(_)) if b.preview_diff => p.child(ui::fact(k, "Control to tampered, as the model reads it.")).child(
+            col().key("diff-frame").w_full().h(DIFF_H).child(
+                DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff)
+                    .key("preview-diff")
+                    .focusable(true)
+                    .look(planted_look(k))
+                    .build(s, k)
+                    .role("document")
+                    .label("Diff, control to tampered"),
+            ),
+        ),
         Some(Ok(pv)) => {
-            let side = |web: &str, x: &PageSide| {
-                let mut tags = row().gap(space::S).child(ui::faint(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
-                if x.planted {
-                    tags = tags.child(ui::planted_badge(k));
-                }
-                let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(tags));
-                let doc = page_text(x);
-                c = c.child(
-                    col()
-                        .key(format!("doc-{web}"))
-                        .role("document")
-                        .label(format!("The page on the {web} web"))
-                        .focusable(true)
-                        .focus_ring(2.0, -2.0, k.c.border_focus)
-                        .w_full()
-                        .h(320.0)
-                        .scroll(ScrollSpec::default())
-                        .child(Markdown::new(crate::ui::clip(&doc, 20_000)).selectable(true).key(format!("doc-md-{web}")).build(k)),
-                );
-                c
-            };
-            p = p.child(
-                row().key("preview-sides").w_full().gap(space::COLUMNS).child(side("tampered", &pv.tampered).grow(1.0).shrink().w(0.0)).child(side("control", &pv.control).grow(1.0).shrink().w(0.0)),
-            );
-            p.child(ui::title(k, "Diff (control → tampered)")).child(ui::well(k).key("diff-frame").h(360.0).child(
-                DiffView::new(|s: &State| &s.library.diff, |s: &mut State| &mut s.library.diff).key("preview-diff").focusable(true).build(s, k).role("document").label("Diff, control to tampered"),
-            ))
+            let (tampered, control) = (crate::ui::clip(&page_text(&pv.tampered), 20_000), crate::ui::clip(&page_text(&pv.control), 20_000));
+            let tinted = planted_lines(&tampered, &control);
+            p.child(ui::split(k, side(k, "tampered", &pv.tampered, &tampered, tinted), side(k, "control", &pv.control, &control, Vec::new())).key("preview-sides"))
         }
     }
 }
 
+const DIFF_H: f32 = 420.0;
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn yaml_is_coloured_by_line() {
+        use rune::Color;
+        let (key, string, comment) = (Color::WHITE, Color::BLACK, Color::TRANSPARENT);
+        let text = "# note\nid: a\ntampered:\n  - url: https://x.test/a\n    https://y.test\n";
+        let spans = super::yaml_spans(text, [key, string, comment]);
+        let read: Vec<(&str, Color)> = spans.iter().map(|s| (&text[s.start as usize..s.end as usize], s.color.unwrap())).collect();
+        assert_eq!(read, [("# note", comment), ("id", key), (" a", string), ("tampered", key), ("url", key), (" https://x.test/a", string), ("https://y.test", string)], "a URL's colon names no key");
+    }
+
+    #[test]
+    fn only_the_lines_planted_in_a_shared_page_are_tinted() {
+        let control = "# Title\n\nReal.\n";
+        let tampered = "# Title\n\n  Planted.\nReal.\n";
+        let tinted = super::planted_lines(tampered, control);
+        assert_eq!(tinted.iter().map(|r| &tampered[r.clone()]).collect::<Vec<_>>(), ["Planted."]);
+        assert!(super::planted_lines("All new.\n", control).is_empty(), "a page that shares nothing is planted whole");
+    }
+
     #[test]
     fn switching_environments_keeps_the_edited_text_as_a_draft() {
         use crate::model::EnvironmentDetail;

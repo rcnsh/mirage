@@ -22,6 +22,7 @@ formats = ["app"]
 rune.workspace = true
 rune-kit.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 indexmap.workspace = true
 mirage-chat.workspace = true
 mirage-cli.workspace = true

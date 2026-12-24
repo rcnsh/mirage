@@ -1,6 +1,6 @@
 //! The Tools field the Run sheet and New chat share: which profile's web tools a model on its API gets.
 
-use rune::{El, Tx, col};
+use rune::{El, Tx, col, row};
 use rune_kit::Kit;
 
 use mirage_eval::Routed;
@@ -28,7 +28,7 @@ pub fn line(picked: ProfilePick, on_api: &[Routed]) -> Result<String, String> {
 /// through a client, which brings its own tools) greys out the whole control.
 pub fn field(k: &Kit, key: &str, picked: ProfilePick, on_api: &[Routed], lens: fn(&mut State) -> &mut ProfilePick) -> El {
     let unavailable = on_api.iter().find_map(|m| m.native_unavailable(Read::Ahead));
-    let mut control = choice::segmented(picked).label("Tools").width(None).on_pick(move |s: &mut State, i, _: &mut Tx| {
+    let mut control = choice::segmented(picked).label("Tools").fit().on_pick(move |s: &mut State, i, _: &mut Tx| {
         let pick = ProfilePick::at(i);
         *lens(s) = pick;
     });
@@ -44,5 +44,5 @@ pub fn field(k: &Kit, key: &str, picked: ProfilePick, on_api: &[Routed], lens: f
         }
     };
     let control = control.aria_disabled(on_api.is_empty()).build(k).key(key.to_owned());
-    col().w_full().gap(space::S).child(control).child(note.key(format!("{key}-line")))
+    col().w_full().gap(space::XS).child(row().child(control)).child(note.key(format!("{key}-line")))
 }

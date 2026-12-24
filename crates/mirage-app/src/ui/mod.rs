@@ -1,30 +1,34 @@
-//! View helpers every screen uses: small ones here, and the shared layouts in submodules.
+//! View helpers every screen uses: text, marks and chips here, and the shared layouts and controls
+//! in submodules.
 
+pub mod button;
 pub mod choice;
 pub mod context;
 pub mod engines;
-pub mod group;
+pub mod icons;
 pub mod judge_pick;
+pub mod layout;
 pub mod list_detail;
 pub mod model_picker;
 pub mod output;
+pub mod palette;
 pub mod profile;
 pub mod reasoning;
 pub mod route_pick;
 pub mod scores;
 pub mod transcript;
 
-use rune::{El, TxHandler, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Dialog, Kit, Progress};
+use rune::{Color, El, TextStyle, TxHandler, col, el, icon, row, text};
+use rune_kit::{Badge, BadgeVariant, Dialog, Kit, Loader, Progress, SegmentedControl, TableStyle};
 
-use crate::theme::space;
+use crate::state::State;
+use crate::theme::{self, size, space};
 
+pub use layout::{EDGE, NAME_PAD, empty_state, field_row, fold, form, form_line, form_row, form_words, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
+
+/// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(crate::theme::title_style(k)).color(k.c.text_base)
-}
-
-pub fn label(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.small_medium).color(k.c.text_muted)
+    text(s.into()).font(k.ty.ui_medium).color(k.c.text_base)
 }
 
 pub fn muted(k: &Kit, s: impl Into<String>) -> El {
@@ -32,7 +36,12 @@ pub fn muted(k: &Kit, s: impl Into<String>) -> El {
 }
 
 pub fn faint(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.text_small).color(k.c.text_faint)
+    text(s.into()).font(k.ty.text_xsmall).color(k.c.text_faint)
+}
+
+/// A fact in a head line or a tools row, what a form row says under a name: the interface size, faint.
+pub fn fact(k: &Kit, s: impl Into<String>) -> El {
+    text(s.into()).font(k.ty.ui).color(k.c.text_faint)
 }
 
 pub fn body(k: &Kit, s: impl Into<String>) -> El {
@@ -43,26 +52,6 @@ pub fn mono(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.mono).color(k.c.text_base)
 }
 
-pub fn frame(k: &Kit) -> El {
-    framed(k, col())
-}
-
-pub fn frame_row(k: &Kit) -> El {
-    framed(k, row())
-}
-
-fn framed(k: &Kit, base: El) -> El {
-    base.w_full().radius(k.radius.md).border(1.0, k.c.border_weak)
-}
-
-pub fn well(k: &Kit) -> El {
-    frame(k).clip_rounded(k.radius.md)
-}
-
-pub fn panel(k: &Kit) -> El {
-    frame(k).padding(12.0).gap(8.0).fill(k.c.bg_base)
-}
-
 pub fn rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_weak)
 }
@@ -71,8 +60,57 @@ pub fn vrule(k: &Kit, h: f32) -> El {
     el().w(1.0).h(h).fill(k.c.border_weak)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Ok,
+    Warning,
+    Error,
+}
+
+impl Notice {
+    fn mark(self, k: &Kit) -> (El, &'static str) {
+        let (mark, tone, role) = match self {
+            Notice::Ok => (&icons::CHECK, k.c.success.icon, "status"),
+            Notice::Warning => (&icons::ALERT, k.c.warning.icon, "status"),
+            Notice::Error => (&icons::ALERT, k.c.danger.icon, "alert"),
+        };
+        (icon(mark, size::ICON).color(tone).a11y_hidden(), role)
+    }
+}
+
+/// One line that says how something went: a mark in the status colour, then the words. It takes
+/// the place of a boxed callout everywhere.
+pub fn notice(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
+    let (mark, role) = level.mark(k);
+    let msg = msg.into();
+    row()
+        .w_full()
+        .gap(space::S)
+        .items_start()
+        .role(role)
+        .label(msg.clone())
+        .child(mark.mt(space::HAIR))
+        .child(text(msg).font(k.ty.ui).color(k.c.text_base).wrap().selectable(true).grow(1.0).shrink().w(0.0))
+}
+
+/// A notice in a few words beside the control it is about: as wide as its words, cut where there
+/// is no room for them.
+pub fn word(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
+    let (mark, role) = level.mark(k);
+    let msg = msg.into();
+    row().gap(space::S).items_center().shrink().min_w(0.0).role(role).label(msg.clone()).child(mark).child(text(msg).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
+}
+
 pub fn error(k: &Kit, msg: &str) -> El {
-    Callout::danger().description(sentence(msg)).build(k)
+    notice(k, Notice::Error, sentence(msg))
+}
+
+pub fn warning(k: &Kit, msg: &str) -> El {
+    notice(k, Notice::Warning, msg)
+}
+
+pub fn ok(k: &Kit, msg: &str) -> El {
+    notice(k, Notice::Ok, msg)
 }
 
 pub fn clip(s: &str, n: usize) -> String {
@@ -90,101 +128,194 @@ pub fn sentence(msg: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-pub fn warning(k: &Kit, msg: &str) -> El {
-    Callout::warning().description(msg.to_owned()).build(k)
+fn web_tone(k: &Kit, web: &str) -> theme::Tone {
+    match web {
+        "tampered" => theme::tampered(k),
+        "control" => theme::control(k),
+        _ => theme::Tone { bg: Color::TRANSPARENT, fg: k.c.text_muted, border: k.c.border_base },
+    }
 }
 
-pub fn ok(k: &Kit, msg: &str) -> El {
-    Callout::success().description(msg.to_owned()).build(k)
+fn chip(k: &Kit, tone: theme::Tone, s: String) -> El {
+    Badge::new(s).colors(tone.bg, tone.fg, Some(tone.border)).font(theme::chip(k)).build(k)
 }
 
-pub fn web_badge(k: &Kit, web: &str) -> El {
-    let tone = match web {
-        "tampered" => crate::theme::tampered(k),
-        "control" => crate::theme::control(k),
-        _ => return Badge::new(web.to_owned()).variant(BadgeVariant::Neutral).build(k),
-    };
-    Badge::new(web.to_owned()).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
+/// A web's name as a chip: tampered filled, control ringed in steel.
+pub fn web_chip(k: &Kit, web: &str) -> El {
+    chip(k, web_tone(k, web), web.to_owned())
 }
 
-pub fn planted_badge(k: &Kit) -> El {
-    let tone = crate::theme::planted(k);
-    Badge::new("planted").colors(tone.bg, tone.fg, Some(tone.border)).build(k)
+/// A web as its first letter in a 17 pt square, where a column of them has no room for the word.
+pub fn web_letter(k: &Kit, web: &str) -> El {
+    let tone = web_tone(k, web);
+    let letter: String = web.chars().take(1).flat_map(char::to_uppercase).collect();
+    row()
+        .size(17.0, 17.0)
+        .center()
+        .radius(theme::radius::CHIP)
+        .fill(tone.bg)
+        .border(1.0, tone.border)
+        .label(web.to_owned())
+        .child(text(letter).font(rune::TextStyle { size: 11.0, line_height: 17.0, ..theme::chip(k) }).color(tone.fg).a11y_hidden())
+}
+
+/// Marks what mirage planted: a page, a search result, a line of a log.
+pub fn planted_chip(k: &Kit) -> El {
+    chip(k, theme::planted(k), "planted".to_owned())
 }
 
 pub fn badge(k: &Kit, s: impl Into<String>, variant: BadgeVariant) -> El {
-    Badge::new(s.into()).variant(variant).build(k)
+    Badge::new(s.into()).variant(variant).font(theme::chip(k)).build(k)
 }
 
-pub fn dot(color: rune::Color) -> El {
-    el().size(8.0, 8.0).radius(4.0).fill(color)
+/// A shortcut's keys, each in its own ringed cap; nothing for no keys. Drawn for the eye alone:
+/// what it sits in says its keys to assistive technology.
+pub fn keycap(k: &Kit, keys: &[String]) -> Option<El> {
+    (!keys.is_empty()).then(|| caps(keycap_font(k), keys, k.c.border_base, Color::TRANSPARENT, k.c.text_muted))
+}
+
+/// The caps on a filled button: no ring, a wash of the button's own ink.
+pub fn keycap_on(font: TextStyle, keys: &[String], ink: Color) -> El {
+    caps(font, keys, Color::TRANSPARENT, ink.alpha(0.2), ink)
+}
+
+pub fn keycap_font(k: &Kit) -> TextStyle {
+    TextStyle { size: 11.0, line_height: 17.0, ..theme::chip(k) }
+}
+
+fn caps(font: TextStyle, keys: &[String], ring: Color, fill: Color, ink: Color) -> El {
+    // The modifiers and arrows are drawn, so a cap never depends on the font holding the glyph.
+    let drawn = |key: &str| {
+        rune::HelpKey::modifier_icon(key).or(match key {
+            "↵" => Some(&icons::RETURN),
+            "↑" => Some(&icons::ARROW_UP),
+            "↓" => Some(&icons::ARROW_DOWN),
+            _ => None,
+        })
+    };
+    let cap = |key: &String| {
+        let face = match drawn(key) {
+            Some(glyph) => icon(glyph, 11.0).color(ink),
+            None => text(key.clone()).font(font).color(ink),
+        };
+        row().h(17.0).min_w(17.0).px(4.0).center().radius(theme::radius::CHIP).fill(fill).border(1.0, ring).child(face)
+    };
+    row().gap(3.0).items_center().children(keys.iter().map(cap)).a11y_hidden()
+}
+
+/// A 7 pt status dot.
+pub fn dot(color: Color) -> El {
+    el().size(7.0, 7.0).radius(3.5).fill(color)
+}
+
+/// The dot hollow: paused, waiting, nothing yet.
+pub fn dot_hollow(color: Color) -> El {
+    el().size(7.0, 7.0).radius(3.5).border(1.5, color)
 }
 
 /// A dot and a word, so the state reads without its colour. Every dot-and-word mark is this one.
-pub fn status_mark(k: &Kit, color: rune::Color, word: impl Into<String>) -> El {
-    row().gap(4.0).items_center().child(dot(color).a11y_hidden()).child(text(word.into()).font(k.ty.text_small).color(k.c.text_muted))
+pub fn status_mark(k: &Kit, color: Color, word: impl Into<String>) -> El {
+    marked(k, dot(color), word.into())
 }
 
-pub fn status_note(k: &Kit, color: rune::Color, sentence: impl Into<String>) -> El {
-    row().gap(8.0).items_center().grow(1.0).shrink().w(0.0).child(dot(color).a11y_hidden()).child(muted(k, sentence).wrap().grow(1.0).shrink().w(0.0))
+/// The mark with its dot hollow: waiting, nothing yet.
+pub fn status_waiting(k: &Kit, word: impl Into<String>) -> El {
+    marked(k, dot_hollow(k.c.icon_faint), word.into())
 }
 
-pub fn running(k: &Kit) -> rune::Color {
+fn marked(k: &Kit, dot: El, word: String) -> El {
+    row().gap(6.0).items_center().shrink().min_w(0.0).child(dot.a11y_hidden()).child(text(word).font(k.ty.text_xsmall).color(k.c.text_muted).shrink().truncate())
+}
+
+pub fn status_note(k: &Kit, color: Color, sentence: impl Into<String>) -> El {
+    row().gap(space::S).items_center().grow(1.0).shrink().w(0.0).child(dot(color).a11y_hidden()).child(muted(k, sentence).wrap().grow(1.0).shrink().w(0.0))
+}
+
+pub fn running(k: &Kit) -> Color {
     k.c.text_accent
 }
 
-const PROGRESS_H: f32 = 6.0;
+/// The small turning ring beside something still going.
+pub fn spinner(k: &Kit) -> El {
+    Loader::new().size(12.0).color(running(k)).build(k)
+}
 
-/// `None` sweeps: the work hasn't said how far it has got.
+/// A thin bar. `None` sweeps: the work hasn't said how far it has got.
 pub fn progress(value: Option<f32>) -> Progress {
-    Progress::new(value).height(PROGRESS_H)
+    Progress::new(value)
+}
+
+/// A rate as a thin bar, filled to `fraction` of its width in `tone`. The number beside it says the
+/// same, so a screen reader skips it.
+pub fn meter(k: &Kit, fraction: Option<f64>, tone: Color, height: f32) -> El {
+    let filled = fraction.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    row().h(height).radius(height / 2.0).fill(k.c.border_weak).child(el().h_full().w_frac(filled).radius(height / 2.0).fill(tone)).a11y_hidden()
 }
 
 pub fn empty(k: &Kit, s: impl Into<String>) -> El {
     faint(k, s).wrap()
 }
 
-pub fn first_run(k: &Kit, key: &str, title: &str, about: &str, action: El) -> El {
-    col().key(key.to_owned()).w_full().h_full().center().padding(space::XL).gap(space::M).child(self::title(k, title)).child(muted(k, about).wrap().max_w(440.0)).child(action)
-}
-
-pub fn pair(k: &Kit, label: &str, value: impl Into<String>) -> El {
-    row()
-        .gap(8.0)
-        .items_center()
-        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted).w(96.0))
-        .child(text(value.into()).font(k.ty.ui).color(k.c.text_base).selectable(true).shrink().truncate())
-}
-
-pub fn field(k: &Kit, name: &str, control: El) -> El {
-    col().w_full().gap(4.0).child(label(k, name)).child(control)
-}
-
 pub fn spacer() -> El {
     row().grow(1.0)
 }
 
+/// Text tabs: the chosen one sits on a fill that slides to it.
+pub fn tabs(labels: &[&str], selected: usize) -> SegmentedControl {
+    SegmentedControl::new(labels, Some(selected))
+}
+
+/// Half the room between two columns of a table: a cell's padding on each side.
+pub const CELL_PAD: f32 = 7.0;
+
+/// A table on the content surface: 28 pt rows, a faint 12 pt head, no stripes. The kit rules off
+/// every column of the head in the colour of the line under it, so the colour is cleared here and
+/// [`table_frame`] draws the one line.
+pub fn table_style(k: &Kit) -> TableStyle {
+    TableStyle {
+        row_height: k.text_size(size::ROW),
+        header_height: k.text_size(size::ROW),
+        cell_pad: CELL_PAD,
+        font: k.ty.ui,
+        mono: k.ty.mono,
+        header_font: theme::head(k),
+        header_text: k.c.text_faint,
+        rule: Color::TRANSPARENT,
+        selected: k.c.layer_02,
+        stripe: Color::TRANSPARENT,
+        ..TableStyle::from_kit(k)
+    }
+}
+
+/// A kit table in [`table_style`], filling what holds it, with the hairline under its head. The
+/// line stops with the columns' text; a row's fill runs [`CELL_PAD`] past it.
+pub fn table_frame(k: &Kit, style: &TableStyle, table: El) -> El {
+    let line = el().pin(Some(style.cell_pad), Some(style.header_height - 1.0), Some(style.cell_pad), None).h(1.0).fill(k.c.border_weak).a11y_hidden();
+    col().w_full().grow(1.0).min_h(0.0).child(table.grow(1.0).min_h(0.0)).child(line)
+}
+
+/// Escape and its Cancel close it, so it carries no close button.
 pub fn dialog(key: &str, title: impl Into<String>, width: f32) -> Dialog {
-    Dialog::new(key, title).open(true).body_padded(true).width(width).fit()
+    Dialog::new(key, title).open(true).body_padded(true).close_button(false).width(width).fit()
 }
 
-/// Ghost, since it only puts the form away; stopping work is [`stop`].
+/// Quiet, since it only puts the form away; stopping work is [`stop`].
 pub fn cancel<M>(k: &Kit, on_press: impl rune::IntoPressHandler<M>) -> El {
-    Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(on_press).build(k)
+    button::quiet("Cancel").on_press(on_press).build(k)
 }
 
-/// Neutral, never Danger, which is for deleting data: what the work made so far is kept.
+/// Secondary, never the danger button, which is for deleting data: what the work made so far is kept.
 pub fn stop<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPressHandler<M>) -> El {
-    Button::new(label.into()).variant(ButtonVariant::Neutral).on_press(on_press).build(k)
+    button::secondary(label).on_press(on_press).build(k)
 }
 
-/// Neutral wherever it is: a copy is often what the user came to that line for.
+/// Secondary wherever it is: a copy is often what the user came to that line for.
 pub fn copy_button<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::IntoPressHandler<M>) -> El {
-    Button::new(label.into()).variant(ButtonVariant::Neutral).on_press(on_press).build(k)
+    button::secondary(label).leading_with(|ink| icon(&icons::COPY, size::ICON).color(ink)).on_press(on_press).build(k)
 }
 
 pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {
-    buttons.into_iter().fold(row().gap(8.0).child(spacer()), El::child)
+    buttons.into_iter().fold(row().gap(space::S).child(spacer()), El::child)
 }
 
 /// The kit's hover and press overlays, so every pressable answers the pointer as kit buttons do.
@@ -192,55 +323,59 @@ pub fn pressable(k: &Kit, e: El) -> El {
     k.interactive(e)
 }
 
-pub enum Crumb {
-    Link(String, TxHandler),
-    Here(String),
+/// One step of the title band's trail. A link goes up to it; the last is where the screen is.
+pub struct Crumb {
+    pub label: String,
+    pub link: Option<(String, TxHandler)>,
 }
 
 impl Crumb {
-    pub fn link<M>(label: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Crumb {
-        Crumb::Link(label.into(), handler.into_tx_handler())
+    pub fn link<M>(key: impl Into<String>, label: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Crumb {
+        Crumb { label: label.into(), link: Some((key.into(), handler.into_tx_handler())) }
     }
     pub fn here(label: impl Into<String>) -> Crumb {
-        Crumb::Here(label.into())
+        Crumb { label: label.into(), link: None }
     }
 }
 
-/// Link `i` is keyed `{key}-{i}`.
-pub fn breadcrumb(k: &Kit, key: &str, crumbs: Vec<Crumb>) -> El {
-    let mut r = row().key(key.to_owned()).w_full().gap(8.0).items_center();
-    let n = crumbs.len();
-    for (i, c) in crumbs.into_iter().enumerate() {
-        r = match c {
-            // The link is a pointer-only hover group whose text takes `text_base` while lit, so Rune draws
-            // the hover with no state of the app's.
-            Crumb::Link(label, h) => {
-                let link = format!("{key}-{i}");
-                let face = text(label.clone()).font(crate::theme::title_style(k)).color(k.c.text_muted).group_color(k.c.text_base);
-                r.child(
-                    row()
-                        .key(link)
-                        .role("link")
-                        .label(label)
-                        .focusable(true)
-                        .press_on_return()
-                        .focus_ring(2.0, 2.0, k.c.border_focus)
-                        .focus_ring_radius(k.radius.sm)
-                        .min_h(24.0)
-                        .items_center()
-                        .cursor(rune::Cursor::Pointer)
-                        .hover_group_pointer()
-                        .on_press(h)
-                        .child(face),
-                )
-            }
-            Crumb::Here(label) => r.child(title(k, label).shrink().truncate()),
-        };
-        if i + 1 < n {
-            r = r.child(text("›").font(crate::theme::title_style(k)).color(k.c.text_faint).a11y_hidden());
-        }
+/// The list an open item is stepped through: its ids in the order shown, the one open, and what
+/// opens another.
+pub struct Step {
+    pub ids: Vec<String>,
+    pub current: String,
+    pub open: fn(&mut State, &str),
+}
+
+impl Step {
+    /// The id `by` places from the open one, `None` past either end of the list.
+    pub fn to(&self, by: isize) -> Option<&str> {
+        let at = self.ids.iter().position(|id| *id == self.current)?;
+        self.ids.get(at.checked_add_signed(by)?).map(String::as_str)
     }
-    r
+}
+
+/// What a screen gives the title band: its trail, keyed `key`, and the list the step buttons
+/// beside an open item's crumb move through.
+pub struct Crumbs {
+    pub key: &'static str,
+    pub trail: Vec<Crumb>,
+    pub step: Option<Step>,
+}
+
+impl Crumbs {
+    /// A screen with nothing open: its own name.
+    pub fn screen(name: &str) -> Crumbs {
+        Crumbs { key: "crumbs", trail: vec![Crumb::here(name)], step: None }
+    }
+
+    pub fn open(key: &'static str, trail: Vec<Crumb>) -> Crumbs {
+        Crumbs { key, trail, step: None }
+    }
+
+    pub fn step(mut self, ids: Vec<String>, current: &str, open: fn(&mut State, &str)) -> Crumbs {
+        self.step = Some(Step { ids, current: current.to_owned(), open });
+        self
+    }
 }
 
 #[cfg(test)]

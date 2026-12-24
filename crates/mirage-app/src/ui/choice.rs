@@ -69,6 +69,10 @@ impl Choice for Variant {
     const ALL: &'static [Variant] = &VARIANTS;
 
     fn label(self) -> &'static str {
-        self.as_str()
+        match self {
+            Variant::Tampered => "Tampered",
+            Variant::Control => "Control",
+            Variant::Twin => "Twin",
+        }
     }
 }

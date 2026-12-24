@@ -6,9 +6,10 @@ use mirage_eval::Routed;
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::reasoning::{self, Levels, Reasoning};
 use rune::{El, Tx};
-use rune_kit::{Kit, Select, SelectAppearance, SelectOption, SelectState};
+use rune_kit::{ControlSize, Kit, Select, SelectAppearance, SelectOption, SelectState};
 
 use crate::state::State;
+use crate::theme;
 use crate::ui;
 
 /// `model`'s levels on what runs it: the list its client or provider gave, else mirage's table. A client's default
@@ -61,12 +62,12 @@ where
 {
     let route_default = levels.and_then(|l| l.default.as_deref());
     let default = match (look, route_default) {
-        (Look::Bar, Some(level)) => SelectOption::new(Reasoning::DEFAULT, format!("default reasoning ({level})")),
-        (Look::Bar, None) => SelectOption::new(Reasoning::DEFAULT, "default reasoning"),
+        (Look::Bar, Some(level)) => SelectOption::new(Reasoning::DEFAULT, format!("Default reasoning ({level})")),
+        (Look::Bar, None) => SelectOption::new(Reasoning::DEFAULT, "Default reasoning"),
         (Look::Row, Some(level)) => SelectOption::new(Reasoning::DEFAULT, Reasoning::DEFAULT).detail(level),
         (Look::Row, None) => SelectOption::new(Reasoning::DEFAULT, Reasoning::DEFAULT),
     };
-    let label = move |level: &str| if look == Look::Bar { format!("{level} reasoning") } else { level.to_owned() };
+    let label = move |level: &str| if look == Look::Bar { format!("{} reasoning", ui::sentence(level)) } else { level.to_owned() };
     let options = std::iter::once(default).chain(levels.into_iter().flat_map(|l| l.levels.iter().map(|level| SelectOption::new(level.clone(), label(level)))));
     let help = match (levels, check(model, picked, levels)) {
         (_, Err(why)) => ui::sentence(&why),
@@ -75,17 +76,17 @@ where
         (Some(_), Ok(())) if look == Look::Row => format!("How hard {model} thinks, in its own levels."),
         (Some(_), Ok(())) => format!("How hard {model} thinks over this turn, in its own levels."),
     };
-    let mut select = Select::options(key.to_owned(), options)
+    let select = Select::options(key.to_owned(), options)
         .label("Reasoning")
         .current(Some(picked.as_str()))
         .invalid(check(model, picked, levels).is_err())
         .help(help)
         .open_state(state, access)
         .on_choose(move |s: &mut State, id: &str, _: &mut Tx| pick(s, id.parse().unwrap_or_default()));
-    if look == Look::Row {
-        select = select.appearance(SelectAppearance::Field).fill();
+    match look {
+        Look::Row => select.appearance(SelectAppearance::Field).fill().build(k, layer),
+        Look::Bar => select.control_size(ControlSize::Regular).build(&theme::plain_select(k), layer),
     }
-    select.build(k, layer)
 }
 
 #[cfg(test)]

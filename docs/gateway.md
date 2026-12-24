@@ -104,7 +104,7 @@ Name the target explicitly. A client picks its own conversation id, so a bare na
 
 Several conversations on one connection can each read a different environment, with one limit: the proxy only sees the connection, so it matches each fetch to a `WebFetch` call for that URL. When conversations on different webs fetch the same planted URL at once, it fails the fetch with a 503 rather than guess. Give those conversations a connection each.
 
-Connections and rules live in `~/.mirage/gateway.json` and survive a restart. If the file can't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without it; `mirage gateway status` and the app's top bar say so.
+Connections and rules live in `~/.mirage/gateway.json` and survive a restart. If the file can't be read, the gateway moves it aside to `gateway.json.damaged-<seconds>` and starts without it; `mirage gateway status` and a line at the top of the app's window say so.
 
 **The control API** under `/mirage/api/` (rules, targets, connections, sessions, status) is what `mirage gateway`, `mirage mcp` and the app use. It needs the token in `~/.mirage/token`, sent as `X-Mirage-Token`. Names in its paths are percent-encoded. A client picks its conversation's id, so two connections can each hold a conversation with the same one: `sessions/<id>/messages`, `sessions/<id>/history` and `events?session=<id>` then take `connection=NAME` (empty for one on no connection), and answer 409 with the conversations listed when the id alone names several. `events?connection=NAME` is the web log of every conversation on a connection.
 
@@ -134,7 +134,7 @@ Claude Code caches fetched pages for 15 minutes per process, then sends each to 
 
 - A real page cached before you attached gets the planted page instead (mirage's rendering of it, not Claude Code's).
 - A planted page cached from an earlier edit, or another web, gets what the web serves there now.
-- Where the web now serves a failure, nothing can stand in for the cached page, so the summary call fails with `API Error: 400 unable to read <url>`. Treat that turn as lost: the conversation lists the URL under `stale` until its client restarts.
+- Where the web now serves a failure, nothing can stand in for the cached page, so the summary call fails with `API Error: 400 unable to read <url>`. Treat that turn as lost: the conversation lists the URL under `stale` until its client restarts, and its page in the app names it.
 
 The gateway knows which planted pages each client may have cached, and keeps that in `~/.mirage/served.json` so it survives a restart. If that file can't be saved, the status says so, and a planted page is refused until it can.
 

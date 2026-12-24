@@ -1,27 +1,78 @@
-//! The list-and-detail layout: a side list of rows and the detail of the one selected.
+//! A screen with a list. Its items sit in the sidebar under the screen's row ([`ListDetail::nested`]),
+//! and the main column ([`ListDetail::build`]) is the open one, or with none open the list view: a
+//! table of them all under a tools row.
 //!
 //! The keyboard model for every list lives here ([`Rows`]): the list is one Tab stop entering on the
 //! selected row, arrows move focus without opening, Return or Space opens, the Menu key or Shift+F10
 //! opens its menu. Focus shows as a ring inside the row, selection as its fill, so the two read apart.
 
 use rune::{El, ScrollSpec, TxHandler, col, row, text};
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::Kit;
 
-use crate::theme::space;
+use crate::theme::{size, space};
 use crate::ui::context::{self, Target};
 
-pub const LIST_WIDTH: f32 = 260.0;
-/// The most of the screen's width the list takes: at the window's minimum (900 points, less the
-/// sidebar) this leaves the detail about 490 points.
-pub const LIST_MAX_SHARE: f32 = 0.3;
+/// How a row is drawn: nested in the sidebar, a line of the list view's table, or a row of a list
+/// inside a screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Nested,
+    Line,
+    Inside,
+}
+
+/// A column of a list view: what its head says, and how wide it is.
+pub struct Column {
+    head: String,
+    width: Width,
+    end: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Width {
+    Share(f32, f32),
+    Fixed(f32),
+}
+
+impl Column {
+    /// A share of the room the fixed columns leave, never under `min`.
+    pub fn share(head: &str, share: f32, min: f32) -> Column {
+        Column { head: head.to_owned(), width: Width::Share(share, min), end: false }
+    }
+
+    /// As wide as `width` while there is room, narrower in a small window.
+    pub fn fixed(head: &str, width: f32) -> Column {
+        Column { head: head.to_owned(), width: Width::Fixed(width), end: false }
+    }
+
+    /// Set against the column's end, as a number is.
+    pub fn end(mut self) -> Column {
+        self.end = true;
+        self
+    }
+
+    fn cell(&self, el: El) -> El {
+        let cell = match self.width {
+            Width::Share(share, min) => row().grow(share).shrink().w(0.0).min_w(min),
+            Width::Fixed(width) => row().w(width).shrink().min_w(0.0),
+        };
+        let cell = if self.end { cell.justify_end() } else { cell };
+        cell.items_center().child(el.shrink().min_w(0.0))
+    }
+}
+
+/// The room at a list view row's end for an item's [`mark`](Item::mark).
+const MARK: f32 = 16.0;
+const COLUMN_GAP: f32 = 14.0;
 
 pub struct Item {
     id: String,
     key: String,
     primary: String,
     primary_el: Option<El>,
-    secondary: Option<El>,
+    cells: Vec<El>,
     trailing: Option<El>,
+    mark: Option<(El, String)>,
     on_select: Option<TxHandler>,
     menu: Option<Target>,
     label: Option<String>,
@@ -30,7 +81,7 @@ pub struct Item {
 impl Item {
     /// `id` is what [`ListDetail::selected`] is compared with.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
-        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, secondary: None, trailing: None, on_select: None, menu: None, label: None }
+        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, cells: Vec::new(), trailing: None, mark: None, on_select: None, menu: None, label: None }
     }
 
     /// It names the row unless [`label`](Self::label) does.
@@ -39,17 +90,24 @@ impl Item {
         self
     }
 
-    pub fn secondary(self, k: &Kit, s: impl Into<String>) -> Self {
-        self.secondary_el(text(s.into()).font(k.ty.text_small).color(k.c.text_muted).truncate())
-    }
-
-    pub fn secondary_el(mut self, el: El) -> Self {
-        self.secondary = Some(el);
+    /// What the list view shows in each column after the first ([`ListDetail::columns`]), in order.
+    pub fn cells(mut self, cells: impl IntoIterator<Item = El>) -> Self {
+        self.cells = cells.into_iter().collect();
         self
     }
 
+    /// What sits at the row's end. Wrapped in [`reveal`](crate::ui::reveal) with the row's key, it
+    /// shows only under the pointer or the keyboard.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing = Some(el);
+        self
+    }
+
+    /// The small state mark at the row's end (a spinner, a bad dot), in the sidebar and in a list
+    /// view with [columns](ListDetail::columns). `says` is what it means, which names the row after
+    /// its own name.
+    pub fn mark(mut self, el: El, says: impl Into<String>) -> Self {
+        self.mark = Some((el, says.into()));
         self
     }
 
@@ -69,19 +127,28 @@ impl Item {
         self
     }
 
-    fn build(self, k: &Kit, selected: bool, boxed: bool) -> El {
+    fn build(self, k: &Kit, selected: bool, form: Form, columns: Option<&[Column]>) -> El {
+        let name = if selected || form != Form::Nested { k.ty.ui_medium } else { k.ty.ui };
+        let ink = if selected || form != Form::Nested { k.c.text_base } else { k.c.text_muted };
+        let mut label = self.label;
+        if form == Form::Nested
+            && label.is_none()
+            && let Some((_, says)) = &self.mark
+        {
+            label = Some(format!("{}, {says}", self.primary));
+        }
         let primary = match self.primary_el {
             Some(el) => el.shrink().min_w(0.0),
-            None => text(self.primary).font(k.ty.ui_medium).color(k.c.text_base).shrink().truncate(),
+            None => text(self.primary).font(name).color(ink).shrink().truncate(),
         };
-        let mut first = row().w_full().gap(space::S).items_center().child(primary);
-        if let Some(t) = self.trailing {
-            first = first.child(rune::row().grow(1.0)).child(t);
-        }
-        // The ring is drawn inside the row, so the list's scroll clip never cuts it.
+        // The ring is drawn inside the row, so a scroll clip never cuts it.
         let ring = 2.0;
-        let mut el = col()
-            .key(self.key)
+        let base = match form {
+            Form::Line => row().h(size::ROW).gap(COLUMN_GAP).items_center(),
+            Form::Nested | Form::Inside => row().h(size::ROW).gap(space::S).items_center(),
+        };
+        let mut el = base
+            .key(if form == Form::Line { format!("list-{}", self.key) } else { self.key })
             .role("option")
             .checked(selected)
             .focusable(true)
@@ -90,35 +157,33 @@ impl Item {
             .focus_ring(ring, -ring, k.c.border_focus)
             .focus_ring_radius(k.radius.md)
             .w_full()
-            // The list's header insets its text 12 too, so a row's name starts under it.
-            .px(space::M)
-            .py(space::S)
-            .gap(space::HAIR)
+            .px(space::S)
             .radius(k.radius.md)
-            .fill(if selected {
-                k.c.layer_02
-            } else if boxed {
-                k.c.page
-            } else {
-                k.c.bg_base
-            })
-            .child(first);
-        if boxed {
-            el = el.border(1.0, k.c.border_weak);
-        }
-        if let Some(l) = self.label {
+            .hover_group()
+            .fill(if selected { k.c.layer_02 } else { k.c.bg_base });
+        el = match form {
+            Form::Nested => el.child(primary.grow(1.0)).children(self.mark.map(|(m, _)| row().w(size::ICON).center().child(m).a11y_hidden())),
+            Form::Line => {
+                let mut cells = std::iter::once(primary).chain(self.cells);
+                let row = columns.into_iter().flatten().fold(el, |row, column| row.child(column.cell(cells.next().unwrap_or_else(rune::el))));
+                // The row is named by its cells, so the mark says its own words after them.
+                row.child(rune::row().w(MARK).center().children(self.mark.map(|(m, says)| rune::row().role("img").label(says).child(m.a11y_hidden()))))
+            }
+            Form::Inside => match self.trailing {
+                Some(t) => el.child(primary).child(rune::row().grow(1.0)).child(t),
+                None => el.child(primary),
+            },
+        };
+        if let Some(l) = label {
             el = el.label(l);
         }
-        if let Some(second) = self.secondary {
-            el = el.child(second);
-        }
-        // A row that opens something answers the pointer as a kit button does. The selected row
-        // keeps its fill under the pointer, so hovering a row never reads as selecting it (and
-        // pressing it again opens what is already open); a row with no press gets no hover.
+        // A row that opens something answers the pointer. The selected row keeps its fill under the
+        // pointer, so hovering a row never reads as selecting it (and pressing it again opens what
+        // is already open); a row with no press gets no hover.
         if let Some(h) = self.on_select {
             el = el.on_press(h);
             if !selected {
-                el = super::pressable(k, el);
+                el = k.interactive_with(el, k.c.layer_01, k.c.layer_03);
             }
         }
         if let Some(target) = self.menu {
@@ -133,17 +198,13 @@ pub struct Rows {
     label: String,
     items: Vec<Item>,
     selected: Option<String>,
-    boxed: bool,
+    form: Form,
+    columns: Option<Vec<Column>>,
 }
 
 impl Rows {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, boxed: false }
-    }
-
-    pub fn boxed(mut self) -> Self {
-        self.boxed = true;
-        self
+        Rows { key: key.into(), label: label.into(), items: Vec::new(), selected: None, form: Form::Inside, columns: None }
     }
 
     pub fn item(mut self, item: Item) -> Self {
@@ -167,12 +228,13 @@ impl Rows {
     }
 
     pub fn build(self, k: &Kit) -> El {
-        // Manual activation: arrowing only moves focus, since opening a row replaces the detail
-        // (and may load it), and Return opens it. The ends stop rather than wrap, as a list does.
-        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(if self.boxed { 6.0 } else { 2.0 });
+        // Manual activation: arrowing only moves focus, since opening a row replaces what the main
+        // column shows (and may load it), and Return opens it. The ends stop rather than wrap, as a
+        // list does.
+        let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(if self.form == Form::Nested { 1.0 } else { 0.0 });
         for item in self.items {
             let selected = self.selected.as_deref() == Some(item.id.as_str());
-            list = list.child(item.build(k, selected, self.boxed));
+            list = list.child(item.build(k, selected, self.form, self.columns.as_deref()));
         }
         list
     }
@@ -182,43 +244,55 @@ impl Rows {
 pub struct ListDetail {
     key: String,
     list_key: String,
-    title: Option<String>,
-    new: Option<(String, TxHandler)>,
-    new_label: String,
+    title: String,
+    columns: Vec<Column>,
+    new: Option<El>,
     notices: Vec<El>,
-    empty: Option<String>,
+    empty: Option<[String; 2]>,
     items: Vec<Item>,
     selected: Option<String>,
     detail: Option<(String, El, bool)>,
 }
 
 impl ListDetail {
-    pub fn new(key: impl Into<String>, list_key: impl Into<String>) -> Self {
-        ListDetail { key: key.into(), list_key: list_key.into(), title: None, new: None, new_label: "New".into(), notices: Vec::new(), empty: None, items: Vec::new(), selected: None, detail: None }
+    /// `title` is what the items are, in the plural: "Chats".
+    pub fn new(key: impl Into<String>, list_key: impl Into<String>, title: impl Into<String>) -> Self {
+        ListDetail {
+            key: key.into(),
+            list_key: list_key.into(),
+            title: title.into(),
+            columns: Vec::new(),
+            new: None,
+            notices: Vec::new(),
+            empty: None,
+            items: Vec::new(),
+            selected: None,
+            detail: None,
+        }
     }
 
-    pub fn title(mut self, title: impl Into<String>) -> Self {
-        self.title = Some(title.into());
+    /// The list view's table: an item's name under the first column, its [cells](Item::cells)
+    /// under the rest.
+    pub fn columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
+        self.columns = columns.into_iter().collect();
         self
     }
 
-    pub fn new_action<M>(mut self, key: impl Into<String>, handler: impl rune::IntoPressHandler<M>) -> Self {
-        self.new = Some((key.into(), handler.into_tx_handler()));
+    /// The list view's primary action: the button that runs the screen's New command.
+    pub fn new_action(mut self, button: El) -> Self {
+        self.new = Some(button);
         self
     }
 
-    pub fn new_label(mut self, label: impl Into<String>) -> Self {
-        self.new_label = label.into();
-        self
-    }
-
+    /// A line above whatever the main column shows.
     pub fn notice(mut self, el: El) -> Self {
         self.notices.push(el);
         self
     }
 
-    pub fn empty(mut self, s: impl Into<String>) -> Self {
-        self.empty = Some(s.into());
+    /// What the list view says with no items: a heading and a sentence.
+    pub fn empty(mut self, title: &str, about: &str) -> Self {
+        self.empty = Some([title.to_owned(), about.to_owned()]);
         self
     }
 
@@ -237,51 +311,61 @@ impl ListDetail {
         self
     }
 
-    /// Scrolling as a whole, for a detail that is one long page.
+    /// The open item, scrolling as a whole: one long page. Without a detail the main column is the
+    /// list view.
     pub fn detail_scrolls(mut self, key: impl Into<String>, el: El) -> Self {
         self.detail = Some((key.into(), el, true));
         self
     }
 
-    /// Scrolling its own parts (a chat's transcript between a header and a composer).
+    /// The open item, scrolling its own parts (a chat's transcript between a header and a composer).
     pub fn detail(mut self, key: impl Into<String>, el: El) -> Self {
         self.detail = Some((key.into(), el, false));
         self
     }
 
+    /// The items for the sidebar, behind a guide line under the screen's row. `k` is the sidebar's kit.
+    pub fn nested(self, k: &Kit) -> Option<El> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let rows = Rows { key: format!("{}-rows", self.list_key), label: self.title, items: self.items, selected: self.selected, form: Form::Nested, columns: None };
+        Some(col().key(self.list_key).w_full().pl(15.0).pt(1.0).pb(space::XS).child(col().w_full().pl(space::S).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base).child(rows.build(k))))
+    }
+
+    /// The main column.
     pub fn build(self, k: &Kit) -> El {
-        let mut list = col().key(format!("{}-body", self.list_key)).w_full().gap(2.0);
-        for n in self.notices {
-            list = list.child(n);
+        let mut screen = col().key(self.key).w_full().h_full().min_h(0.0);
+        if !self.notices.is_empty() {
+            screen = screen.child(col().w_full().px(size::INSET).pb(space::S).gap(space::S).children(self.notices));
         }
-        if self.items.is_empty()
-            && let Some(e) = self.empty
-        {
-            list = list.child(super::empty(k, e).w_full());
-        }
-        let name = self.title.clone().unwrap_or_else(|| self.list_key.clone());
-        list = list.child(Rows::new(format!("{}-rows", self.list_key), name).items(self.items).selected(self.selected.as_deref()).build(k));
-        let mut frame = col().key(self.list_key.clone()).w(LIST_WIDTH).max_w_frac(LIST_MAX_SHARE).h_full().min_h(0.0).fill(k.c.bg_base).border(1.0, k.c.border_weak);
-        if self.title.is_some() || self.new.is_some() {
-            let mut head = row().key(format!("{}-head", self.list_key)).w_full().px(space::M).pt(space::M).pb(space::XS).gap(space::S).items_center();
-            if let Some(t) = self.title {
-                head = head.child(crate::ui::label(k, t).shrink().truncate());
-            }
-            head = head.child(row().grow(1.0));
-            if let Some((key, h)) = self.new {
-                head = head.child(Button::new(self.new_label).variant(ButtonVariant::Neutral).on_press(h).build(k).key(key));
-            }
-            frame = frame.child(head);
-        }
-        frame = frame.child(col().key(format!("{}-scroll", self.list_key)).w_full().grow(1.0).min_h(0.0).padding(8.0).scroll(ScrollSpec::default()).child(list));
-        let mut screen = row().key(self.key).w_full().h_full().min_h(0.0).child(frame);
         if let Some((key, el, scrolls)) = self.detail {
-            let mut d = col().key(key).grow(1.0).shrink().w(0.0).h_full().min_h(0.0);
+            let mut d = col().key(key).w_full().grow(1.0).min_h(0.0);
             if scrolls {
                 d = d.scroll(ScrollSpec::default());
             }
-            screen = screen.child(d.child(el));
+            return screen.child(d.child(el));
         }
-        screen
+        let n = self.items.len();
+        let noun = self.title.to_lowercase();
+        let count = if n == 1 { format!("1 {}", noun.strip_suffix('s').unwrap_or(&noun)) } else { format!("{n} {noun}") };
+        let mut tools = super::tools(k).child(super::faint(k, count).key(format!("{}-count", self.list_key)).grow(1.0).shrink().truncate());
+        let new = self.new;
+        let body = if n == 0 {
+            let [title, about] = self.empty.unwrap_or_else(|| [format!("No {noun} yet"), String::new()]);
+            col().w_full().px(space::S).child(super::empty_state(k, &format!("{}-empty", self.list_key), &title, &about, new))
+        } else {
+            tools = tools.children(new);
+            let mut table = col().w_full();
+            let name = |s: String| text(s).font(crate::theme::head(k)).color(k.c.text_faint).truncate();
+            // The rows' fills run 8 past the text on each side; the hairline stops with the text.
+            let heads = self.columns.iter().fold(row(), |heads, column| heads.child(column.cell(name(column.head.clone())))).child(row().w(MARK)).w_full().h(size::ROW).gap(COLUMN_GAP).items_center();
+            table = table.child(col().key(format!("{}-heads", self.list_key)).w_full().px(space::S).fill(k.c.bg_base).sticky_top(0.0).child(heads).child(super::rule(k)));
+            let rows = Rows { key: format!("{}-table", self.list_key), label: self.title, items: self.items, selected: None, form: Form::Line, columns: Some(self.columns) };
+            table.child(col().w_full().pt(space::XS).child(rows.build(k)))
+        };
+        // Rows inset their text 8, so a row's name starts on the content's inset.
+        let inset = size::INSET - space::S;
+        screen.child(tools).child(col().key(format!("{}-view", self.list_key)).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(col().w_full().px(inset).pb(space::XXL).child(body)))
     }
 }

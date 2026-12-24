@@ -1,8 +1,8 @@
 //! Settings, in five tabs, saved to `~/.mirage/settings.toml`. Keys go to `~/.mirage/keys.toml`;
 //! a client's sign-in stays the client's.
 
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, Link, RadioGroup, RadioItem, RadioSurface, Switch, TextInput};
+use rune::{El, ScrollSpec, Span, TextEdit, Tx, col, row, text};
+use rune_kit::{Checkbox, Kit, Link, RadioGroup, RadioItem, RadioSurface, Switch, TextInput};
 
 use crate::backend::change::Reaction;
 use crate::backend::{Backend, Client, SignIn};
@@ -12,16 +12,16 @@ use mirage_chat::choice::Choosing;
 use mirage_core::SearchProvider;
 use mirage_core::keys::Source;
 
-use mirage_model::Provider;
+use mirage_model::{Provider, Reasoning};
 
-use crate::settings::{Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
+use crate::settings::{Appearance, Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
-use crate::theme::space;
+use crate::theme::{size, space};
 use crate::ui;
 use crate::ui::choice::{self, Choice};
 use crate::ui::engines;
+use crate::ui::icons;
 use crate::ui::judge_pick::{self, JudgePick};
-use crate::ui::route_pick;
 
 impl Choice for OnClose {
     const ALL: &'static [OnClose] = &[OnClose::KeepRunning, OnClose::Quit];
@@ -30,6 +30,18 @@ impl Choice for OnClose {
         match self {
             OnClose::KeepRunning => "Keep running",
             OnClose::Quit => "Quit",
+        }
+    }
+}
+
+impl Choice for Appearance {
+    const ALL: &'static [Appearance] = &[Appearance::System, Appearance::Light, Appearance::Dark];
+
+    fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
         }
     }
 }
@@ -180,11 +192,22 @@ impl KeyState {
 
 const COPIED_TICKS: u64 = 2;
 
+/// Where a wrong value is said: under the fields it is about while their tab shows, else above
+/// every tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Under {
+    Ports,
+    Forwarding,
+    Evals,
+}
+
 pub struct SettingsScreen {
     pub tab: Tab,
     pub saved: Settings,
     /// Every switch as clicked, the text as last settled.
     pub want: Settings,
+    /// The theme the window is drawn in: the view reads it here, so a pick shows at once.
+    pub appearance: Appearance,
     pub on_close: OnClose,
     pub dock_while_closed: bool,
     pub open_at_login: bool,
@@ -203,8 +226,7 @@ pub struct SettingsScreen {
     pub logs: TextEdit,
     pub judge: JudgePick,
     pub judge_reasoning: bool,
-    pub judge_level: mirage_model::Reasoning,
-    pub judge_level_pick: rune_kit::SelectState,
+    pub judge_level: Reasoning,
     pub epochs: TextEdit,
     pub max_connections: TextEdit,
     pub key_edits: [TextEdit; KeyKind::ALL.len()],
@@ -251,6 +273,7 @@ impl SettingsScreen {
             tab: Tab::General,
             saved: s.clone(),
             want: s.clone(),
+            appearance: Appearance::System,
             on_close: OnClose::KeepRunning,
             dock_while_closed: false,
             open_at_login: false,
@@ -268,8 +291,7 @@ impl SettingsScreen {
             logs: TextEdit::new(""),
             judge: JudgePick::default(),
             judge_reasoning: true,
-            judge_level: mirage_model::Reasoning::Default,
-            judge_level_pick: rune_kit::SelectState::default(),
+            judge_level: Reasoning::Default,
             epochs: TextEdit::new(""),
             max_connections: TextEdit::new(""),
             key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
@@ -306,6 +328,7 @@ impl SettingsScreen {
     pub fn fill(&mut self, s: &Settings) {
         self.saved = s.clone();
         self.want = s.clone();
+        self.appearance = s.general.appearance;
         self.on_close = s.general.on_close;
         self.dock_while_closed = s.general.dock_while_closed;
         self.open_at_login = s.general.open_at_login;
@@ -344,6 +367,7 @@ impl SettingsScreen {
     /// What the switches, segments and pickers set: these apply at once ([`toggled`]), where text waits for
     /// its quiet ticks. A setting a switch changes is listed here, and only here.
     fn switches(&self, s: &mut Settings) {
+        s.general.appearance = self.appearance;
         s.general.on_close = self.on_close;
         s.general.dock_while_closed = self.dock_while_closed;
         s.general.open_at_login = self.open_at_login;
@@ -371,6 +395,12 @@ impl SettingsScreen {
     }
 
     fn gateway_fields(&self) -> Result<(u16, u16, String, String), String> {
+        let (gateway, proxy) = self.ports()?;
+        let (upstream, openai) = self.upstreams()?;
+        Ok((gateway, proxy, upstream, openai))
+    }
+
+    fn ports(&self) -> Result<(u16, u16), String> {
         let port = |what: &str, t: &TextEdit, zero_ok: bool| -> Result<u16, String> {
             let p: u16 = t.text.trim().parse().map_err(|_| format!("the {what} must be a number from 1 to 65535"))?;
             if p == 0 && !zero_ok {
@@ -383,6 +413,11 @@ impl SettingsScreen {
         if gateway == proxy {
             return Err("the gateway and the proxy need different ports".into());
         }
+        Ok((gateway, proxy))
+    }
+
+    /// The Anthropic upstream, then OpenAI's.
+    fn upstreams(&self) -> Result<(String, String), String> {
         let custom = |on: bool, t: &TextEdit| if on { t.text.trim().trim_end_matches('/').to_owned() } else { String::new() };
         let upstream = custom(self.upstream_custom, &self.upstream);
         if self.upstream_custom && upstream.is_empty() {
@@ -394,7 +429,19 @@ impl SettingsScreen {
             return Err("give the custom OpenAI upstream's URL, or pick Default".into());
         }
         check_upstream("OpenAI upstream", &openai)?;
-        Ok((gateway, proxy, upstream, openai))
+        Ok((upstream, openai))
+    }
+
+    /// The fields the message is about, when it is the form's own and their tab is the one showing.
+    fn said_under(&self) -> Option<Under> {
+        let Some(Err(said)) = &self.message else { return None };
+        let is = |wrong: Option<String>| wrong.as_ref() == Some(said);
+        match self.tab {
+            Tab::Gateway if is(self.ports().err()) => Some(Under::Ports),
+            Tab::Gateway if is(self.upstreams().err()) => Some(Under::Forwarding),
+            Tab::Models if is(self.eval_fields().err()) => Some(Under::Evals),
+            _ => None,
+        }
     }
 
     /// Custom URL picked for either upstream, its field still empty: unfinished, not wrong.
@@ -569,6 +616,13 @@ fn toggled(s: &mut State) {
     push(s);
 }
 
+/// The theme the window takes from now on, saved as a switch is. The native chrome follows it too.
+pub fn set_appearance(s: &mut State, tx: &mut Tx, appearance: Appearance) {
+    s.settings.appearance = appearance;
+    tx.set_color_scheme(appearance.scheme());
+    toggled(s);
+}
+
 /// A route or model picked applies at once, as a switch does: a new route can move the model with it.
 fn judge_picked(s: &mut State) {
     let f = &s.settings;
@@ -576,7 +630,7 @@ fn judge_picked(s: &mut State) {
     let judge = f.judge.choice();
     let model = judge.model(engine);
     if ui::reasoning::check(model, &f.judge_level, f.judge.levels(s).as_ref()).is_err() {
-        s.settings.judge_level = mirage_model::Reasoning::Default;
+        s.settings.judge_level = Reasoning::Default;
     }
     toggled(s);
     apply(s);
@@ -695,7 +749,7 @@ fn key_name(f: &mut SettingsScreen, kind: KeyKind) -> &mut TextEdit {
 const FIRST_KEY: &str = "main";
 
 /// The fields clear once the key is saved, so a save that fails loses nothing typed.
-fn add_key(s: &mut State, kind: KeyKind) {
+fn save_key(s: &mut State, kind: KeyKind) {
     let f = &s.settings;
     let key = f.key_edits[kind.index()].text.trim().to_owned();
     let typed = f.key_names[kind.index()].text.trim().to_owned();
@@ -837,25 +891,37 @@ fn toggle_endpoint_responses(s: &mut State) {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
     let tabs = choice::segmented(f.tab).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::at(i))).build(k).key("settings-tabs");
-    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(space::L).pt(space::M).child(tabs));
+    let head = row().w_full().max_w(size::FORM).gap(space::S).items_center().child(tabs.ml(-ui::EDGE)).child(ui::spacer()).child(ui::fact(k, "Saved as you change them").key("settings-saved"));
+    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(ui::head_line(k).child(head));
+    let under = f.said_under();
+    let said = |at: Under| f.message.as_ref().filter(|_| under == Some(at)).map(|m| message_line(k, m));
+    let mut lines = Vec::new();
     if let Some(e) = &f.load_error {
-        view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));
+        lines.push(col().key("settings-load-error").w_full().child(ui::warning(k, e)));
     }
-    if let Some(m) = &f.message {
-        view = view.child(col().key("settings-message").w_full().max_w(760.0).px(16.0).pt(12.0).child(match m {
-            Ok(t) => ui::warning(k, t),
-            Err(e) => ui::error(k, e),
-        }));
+    if let Some(m) = f.message.as_ref().filter(|_| under.is_none()) {
+        lines.push(message_line(k, m));
+    }
+    if !lines.is_empty() {
+        view = view.child(col().w_full().max_w(size::FORM + 2.0 * size::INSET).px(size::INSET).pt(space::M).gap(space::S).children(lines));
     }
     let sections = match f.tab {
         Tab::General => general(f, k),
-        Tab::Gateway => gateway(f, k),
+        Tab::Gateway => gateway(f, k, said(Under::Ports), said(Under::Forwarding)),
         Tab::Web => web(f, k),
-        Tab::Models => models(s, k, layer),
+        Tab::Models => models(s, k, layer, said(Under::Evals)),
         Tab::Accounts => accounts(s, k),
     };
-    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(space::SECTION).gap(space::GROUP).children(sections);
+    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(size::FORM + 2.0 * size::INSET).px(size::INSET).pb(space::XXL + space::S).child(ui::rails(k, sections));
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+}
+
+/// Work put off is a warning; a value that can't be used, or a change the engine refused, an error.
+fn message_line(k: &Kit, m: &Result<String, String>) -> El {
+    col().key("settings-message").w_full().child(match m {
+        Ok(t) => ui::warning(k, t),
+        Err(e) => ui::error(k, e),
+    })
 }
 
 /// What's typed applies first, since its field goes out of sight. A wrong value on another tab
@@ -883,12 +949,34 @@ pub fn open(s: &mut State, tab: Tab) {
     }
 }
 
-fn input(k: &Kit, key: &str, name: &str, edit: &TextEdit, placeholder: String, width: f32, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
-    TextInput::new(edit).label(name).placeholder(placeholder).width(Some(width)).on_edit(on_edit).on_key_preview(apply_on_enter).build(k).key(key)
+const PORT_WIDTH: f32 = 84.0;
+const COUNT_WIDTH: f32 = 64.0;
+const FOLDER_WIDTH: f32 = 300.0;
+const URL_WIDTH: f32 = 220.0;
+const KEY_NAME_WIDTH: f32 = 120.0;
+const ENDPOINT_LABEL_WIDTH: f32 = 180.0;
+/// The judge's route and model side by side, with room left on the line for what they come to.
+const JUDGE_WIDTH: f32 = 400.0;
+/// The line keeps this much in a narrow window, where the pickers give way first.
+const JUDGE_LINE_MIN: f32 = 150.0;
+/// Above a part of a section that is its own thing (a client under its provider's key, one endpoint
+/// under another), with a hairline over it.
+const PART_GAP: f32 = 14.0;
+
+fn section(k: &Kit, title: &str, note: Option<&str>, rows: Vec<El>) -> El {
+    ui::rail(k, title, note, ui::form(rows))
+}
+
+fn part(k: &Kit, part: El) -> El {
+    col().w_full().mt(PART_GAP).pt(space::M - ui::NAME_PAD).border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).child(part)
+}
+
+fn field(edit: &TextEdit, name: &str, placeholder: impl Into<String>, width: f32, on_edit: fn(&mut State) -> &mut TextEdit) -> TextInput {
+    TextInput::new(edit).label(name).placeholder(placeholder).width(Some(width)).on_edit(on_edit).on_key_preview(apply_on_enter)
 }
 
 fn folder(k: &Kit, key: &str, title: &str, detail: &str, edit: &TextEdit, default: String, on_edit: fn(&mut State) -> &mut TextEdit) -> El {
-    setting(k, title, Some(format!("{detail} Empty uses the default.")), input(k, key, title, edit, default, 320.0, on_edit))
+    ui::form_row(k, title, Some(&format!("{detail} Empty uses the default.")), field(edit, title, default, FOLDER_WIDTH, on_edit).text_style(k.ty.mono).build(k).key(key))
 }
 
 fn default_folder(f: &SettingsScreen, pick: fn(&Folders) -> &std::path::PathBuf) -> String {
@@ -907,12 +995,9 @@ fn row_name(k: &Kit, name: &str) -> El {
     text(name.to_owned()).font(k.ty.ui).color(k.c.text_base)
 }
 
-fn setting(k: &Kit, title: &str, detail: Option<String>, control: El) -> El {
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(row_name(k, title));
-    if let Some(d) = detail {
-        words = words.child(ui::faint(k, d).wrap());
-    }
-    ui::group::item(words, control)
+fn with_mono(k: &Kit, before: &str, mono: &str, after: &str) -> El {
+    let from = before.len();
+    ui::fact(k, format!("{before}{mono}{after}")).spans(vec![Span::new(from, from + mono.len()).mono().size(k.ty.mono.size)])
 }
 
 fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> El {
@@ -926,38 +1011,36 @@ fn switch(k: &Kit, on: bool, name: &str, key: &str, toggle: fn(&mut State)) -> E
         })
         .build(k)
         .key(key)
-        // The track is 16 points tall; the switch takes presses over a 24-point box around it.
+        // The track is 18 points tall; the switch takes presses over a 24-point box around it.
         .min_h(24.0)
 }
 
 fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
+    let on_close = choice::segmented(f.on_close)
+        .label("When the window closes")
+        .fit()
+        .on_pick(|s: &mut State, i, _: &mut Tx| {
+            s.settings.on_close = OnClose::at(i);
+            toggled(s);
+        })
+        .build(k)
+        .key("settings-on-close");
+    let appearance = choice::segmented(f.appearance).label("Appearance").fit().on_pick(|s: &mut State, i, tx: &mut Tx| set_appearance(s, tx, Appearance::at(i))).build(k).key("settings-appearance");
     let mut window = vec![
-        setting(
-            k,
-            "When the window closes",
-            None,
-            choice::segmented(f.on_close)
-                .label("When the window closes")
-                .width(Some(240.0))
-                .on_pick(|s: &mut State, i, _: &mut Tx| {
-                    s.settings.on_close = OnClose::at(i);
-                    toggled(s);
-                })
-                .build(k)
-                .key("settings-on-close"),
-        ),
-        setting(
+        ui::form_row(k, "Appearance", None, appearance),
+        ui::form_row(k, "When the window closes", None, on_close),
+        ui::form_row(
             k,
             "Open at login",
-            (!f.login_status.is_empty()).then(|| f.login_status.clone()),
+            Some(f.login_status.as_str()).filter(|status| !status.is_empty()),
             switch(k, f.open_at_login, "Open at login", "settings-login", |s| s.settings.open_at_login = !s.settings.open_at_login),
         ),
     ];
     // Only macOS has a Dock to leave the app in; elsewhere the window's taskbar entry comes and goes with it.
     if cfg!(target_os = "macos") {
         window.insert(
-            1,
-            setting(
+            2,
+            ui::form_row(
                 k,
                 "Show in the Dock while the window is closed",
                 None,
@@ -969,46 +1052,46 @@ fn general(f: &SettingsScreen, k: &Kit) -> Vec<El> {
         folder(k, "settings-environments", "Environments folder", "Your environments. Mirage copies the ones it ships into it.", &f.environments, default_folder(f, |d| &d.environments), |s| {
             &mut s.settings.environments
         });
-    vec![ui::group::section(k, "Window", None, window), ui::group::section(k, "Command line", None, vec![command_line(f, k)]), ui::group::section(k, "Library", None, vec![library])]
+    vec![section(k, "Window", None, window), section(k, "Command line", None, vec![command_line(f, k)]), section(k, "Library", None, vec![library])]
 }
 
 fn command_line(f: &SettingsScreen, k: &Kit) -> El {
-    let (detail, button) = match &f.cli {
-        None => ("Checking…".to_owned(), None),
-        Some(Err(e)) => (e.clone(), None),
+    let (detail, button, unread) = match &f.cli {
+        None => (Some("Checking…".to_owned()), None, None),
+        Some(Err(e)) => (None, None, Some(e)),
         Some(Ok(st)) => {
             let button = if st.can_uninstall() && !st.can_install() { Some(("Uninstall", false)) } else { st.can_install().then_some(("Install", true)) };
-            (st.detail(), button)
+            (Some(st.detail()), button, None)
         }
     };
-    let detail = match &f.cli_message {
-        Some(Ok(m)) => format!("{m} {detail}"),
-        Some(Err(e)) => format!("{e} {detail}"),
-        None => detail,
+    let detail = match (f.cli_message.as_ref().and_then(|m| m.as_ref().ok()), detail) {
+        (Some(done), Some(detail)) => Some(format!("{done} {detail}")),
+        (done, detail) => done.cloned().or(detail),
     };
     let control = match button {
-        Some((label, install)) => Button::new(if f.cli_busy { "Waiting…" } else { label })
-            .variant(ButtonVariant::Neutral)
-            .disabled(f.cli_busy)
-            .on_press(move |s: &mut State| change_cli(s, install))
-            .build(k)
-            .key("settings-cli"),
-        None => el(),
+        Some((label, install)) => {
+            ui::button::secondary(if f.cli_busy { "Waiting…" } else { label }).disabled(f.cli_busy).on_press(move |s: &mut State| change_cli(s, install)).build(k).key("settings-cli")
+        }
+        None => row(),
     };
-    setting(k, "Command-line tool", Some(detail), control)
+    let failed = f.cli_message.as_ref().and_then(|m| m.as_ref().err());
+    let problems: Vec<El> = unread.into_iter().chain(failed).map(|e| ui::error(k, e)).collect();
+    let tool = ui::form_row(k, "Command-line tool", detail.as_deref(), control);
+    if problems.is_empty() { tool } else { col().w_full().gap(space::XS).child(tool).child(col().key("settings-cli-problem").w_full().gap(space::XS).children(problems)) }
 }
 
-fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
-    let ports = vec![
-        setting(k, "Gateway port", Some("Clients' base URL points here.".into()), input(k, "settings-port", "Gateway port", &f.port, "8790".into(), 96.0, |s| &mut s.settings.port)),
-        setting(
+fn gateway(f: &SettingsScreen, k: &Kit, ports_wrong: Option<El>, forwarding_wrong: Option<El>) -> Vec<El> {
+    let mut ports = vec![
+        ui::form_row(k, "Gateway port", Some("Clients' base URL points here."), field(&f.port, "Gateway port", "8790", PORT_WIDTH, |s| &mut s.settings.port).build(k).key("settings-port")),
+        ui::form_row(
             k,
             "Proxy port",
-            Some("The HTTPS proxy that serves planted pages to clients that fetch them themselves. 0 turns it off.".into()),
-            input(k, "settings-proxy-port", "Proxy port", &f.proxy_port, "8791".into(), 96.0, |s| &mut s.settings.proxy_port),
+            Some("The HTTPS proxy that serves planted pages to clients that fetch them themselves. 0 turns it off."),
+            field(&f.proxy_port, "Proxy port", "8791", PORT_WIDTH, |s| &mut s.settings.proxy_port).build(k).key("settings-proxy-port"),
         ),
     ];
-    let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| from_shell(&f.shell_upstream, f.shell_upstream != mirage_model::names::API_URL));
+    ports.extend(ports_wrong);
+    let resolved = (!f.upstream_custom && !f.shell_upstream.is_empty()).then(|| (f.shell_upstream.clone(), f.shell_upstream != mirage_model::names::API_URL));
     let upstream = forwarding_row(
         k,
         ForwardingRow {
@@ -1035,14 +1118,16 @@ fn gateway(f: &SettingsScreen, k: &Kit) -> Vec<El> {
             edit: |s| &mut s.settings.openai_upstream,
         },
     );
-    let start = setting(
+    let mut forwarding = vec![upstream, openai];
+    forwarding.extend(forwarding_wrong);
+    let start = ui::form_row(
         k,
         "Start the gateway when Mirage opens",
         None,
         switch(k, f.start_on_open, "Start the gateway when Mirage opens", "settings-start-on-open", |s| s.settings.start_on_open = !s.settings.start_on_open),
     );
     let forwarding_note = "Where requests the gateway doesn't answer go. Leave on Default unless you route them through a proxy of your own.";
-    vec![ui::group::section(k, "Ports", None, ports), ui::group::section(k, "Forwarding", Some(forwarding_note), vec![upstream, openai]), ui::group::section(k, "Startup", None, vec![start])]
+    vec![section(k, "Ports", None, ports), section(k, "Forwarding", Some(forwarding_note), forwarding), section(k, "Startup", None, vec![start])]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1064,7 +1149,8 @@ impl Choice for Forward {
 
 struct ForwardingRow<'a> {
     title: &'static str,
-    detail: Option<String>,
+    /// Where Default sends them, and whether that came from the shell.
+    detail: Option<(String, bool)>,
     custom: bool,
     field: &'a TextEdit,
     placeholder: &'static str,
@@ -1074,38 +1160,44 @@ struct ForwardingRow<'a> {
     edit: fn(&mut State) -> &mut TextEdit,
 }
 
+/// The Gateway tab is at least this wide where a custom URL's field fits beside its choice.
+const FIELD_BESIDE: f32 = 800.0;
+
+/// The choice stays where it is as Custom URL is picked: its field opens beside it, in place of the
+/// URL Default sends to, or under the row in a window too narrow for both.
 fn forwarding_row(k: &Kit, r: ForwardingRow) -> El {
-    let ForwardingRow { title, detail, custom, field, placeholder, key, pick, edit } = r;
+    let ForwardingRow { title, detail, custom, field: url, placeholder, key, pick, edit } = r;
     let picked = if custom { Forward::Custom } else { Forward::Default };
-    let control = choice::segmented(picked)
+    let mode = choice::segmented(picked)
         .label(title)
-        .width(Some(240.0))
+        .fit()
         .on_pick(move |s: &mut State, i, _: &mut Tx| {
             pick(s, Forward::at(i) == Forward::Custom);
             toggled(s);
         })
         .build(k)
         .key(format!("{key}-mode"));
-    let head = setting(k, title, detail, control);
+    let words = ui::form_words(k, title, detail.map(|(url, shell)| with_mono(k, "", &url, if shell { FROM_SHELL } else { "" }).wrap_anywhere().selectable(true)));
     if !custom {
-        return head;
+        return ui::form_line(words, mode);
     }
-    let field = TextInput::new(field).label(format!("Custom URL for {}", title.to_lowercase())).placeholder(placeholder).width(None).on_edit(edit).on_key_preview(apply_on_enter).build(k).key(key);
-    col().w_full().child(head.pb(space::XS)).child(col().w_full().pb(space::M).child(field))
+    let url = field(url, &format!("Custom URL for {}", title.to_lowercase()), placeholder, URL_WIDTH, edit);
+    if rune::memo::layout_with("settings-gateway", |r| r[2] >= FIELD_BESIDE).unwrap_or(true) {
+        ui::form_line(words, row().gap(space::S).items_center().child(url.build(k).key(key)).child(mode))
+    } else {
+        col().w_full().gap(space::XS).child(ui::form_line(words, mode)).child(url.width(None).build(k).key(key))
+    }
 }
 
-fn openai_upstream_detail(f: &SettingsScreen) -> Option<String> {
+fn openai_upstream_detail(f: &SettingsScreen) -> Option<(String, bool)> {
     (!f.openai_upstream_custom).then(|| match &f.shell_openai_upstream {
-        Some(shell) => from_shell(shell, true),
-        None => OPENAI_API_URL.into(),
+        Some(shell) => (shell.clone(), true),
+        None => (OPENAI_API_URL.into(), false),
     })
 }
 
 /// Windows reads no login shell: there it is the user's environment.
-fn from_shell(url: &str, shell: bool) -> String {
-    let source = if cfg!(windows) { "from your environment" } else { "from your shell" };
-    if shell { format!("{url} · {source}") } else { url.to_owned() }
-}
+const FROM_SHELL: &str = if cfg!(windows) { " · from your environment" } else { " · from your shell" };
 
 const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
@@ -1122,67 +1214,55 @@ fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
     }
 }
 
+struct SavedKey<'a> {
+    key: String,
+    name: &'a str,
+    in_use: bool,
+    several: bool,
+    /// None is the default, so making one the default is what the keys wait on.
+    undecided: bool,
+    make_default: Option<El>,
+    remove: El,
+}
+
+/// Making a key the default shows while the pointer or the keyboard is on its row, and at rest
+/// while none is.
+fn saved_key(k: &Kit, saved: SavedKey) -> El {
+    let SavedKey { key, name, in_use, several, undecided, make_default, remove } = saved;
+    let mut line = ui::hover_row(k, key.clone()).child(ui::mono(k, name));
+    if in_use {
+        line = line.child(ui::fact(k, if several { "default" } else { "in use" }));
+    }
+    line = line.child(ui::spacer());
+    if let Some(make_default) = make_default {
+        line = line.child(if undecided { make_default } else { ui::reveal(&key, make_default) });
+    }
+    line.child(remove)
+}
+
+/// Saved keys step out by a row's padding, so their names sit on the section's line.
+fn saved_keys(key: Option<String>, rows: Vec<El>) -> El {
+    let list = col().grow(1.0).shrink().w(0.0).mx(-space::S).children(rows);
+    row().w_full().child(match key {
+        Some(key) => list.key(key),
+        None => list,
+    })
+}
+
+fn add_key(name: El, key: El, save: El) -> El {
+    row().w_full().gap(space::S).items_center().child(name).child(col().grow(1.0).shrink().w(0.0).child(key)).child(save)
+}
+
 fn saved_key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, name: &str) -> El {
     let slug = kind.as_str();
     let (in_use, several) = (f.keys.in_use(kind) == Some(name), f.keys.saved(kind).len() > 1);
-    let mut words = row().grow(1.0).shrink().min_w(0.0).gap(space::S).items_center().child(ui::mono(k, name));
-    if in_use {
-        words = words.child(ui::faint(k, if several { "default" } else { "in use" }));
-    }
-    let mut controls = row().gap(space::XS).items_center();
-    if several && !in_use {
+    let make_default = (several && !in_use).then(|| {
         let pick = name.to_owned();
-        controls = controls.child(
-            Button::new("Set as default").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| set_default_key(s, kind, pick.clone())).build(k).key(format!("settings-{slug}-default-{name}")),
-        );
-    }
+        ui::button::quiet("Set as default").on_press(move |s: &mut State| set_default_key(s, kind, pick.clone())).build(k).key(format!("settings-{slug}-default-{name}"))
+    });
     let gone = name.to_owned();
-    controls =
-        controls.child(Button::new("Remove").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| remove_key(s, kind, gone.clone())).build(k).key(format!("settings-{slug}-remove-{name}")));
-    row().key(format!("settings-{slug}-saved-{name}")).w_full().gap(space::S).items_center().child(words).child(controls)
-}
-
-fn key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
-    let (slug, saved) = (kind.as_str(), f.keys.saved(kind));
-    let status = key_status(f, kind);
-    let name = if key_model(kind).is_some() { "API key" } else { kind.title() };
-    let head = col().gap(space::HAIR).child(row().gap(space::S).items_center().child(row_name(k, name)).child(ui::faint(k, status).key(format!("settings-{slug}-status"))));
-    let head = match note {
-        Some(note) => head.child(ui::faint(k, note).wrap()),
-        None => head,
-    };
-    let mut block = col().w_full().gap(space::XS).child(head);
-    if !saved.is_empty() {
-        block = block.child(col().w_full().key(format!("settings-{slug}-saved")).children(saved.iter().map(|name| saved_key_row(f, k, kind, name)).collect::<Vec<_>>()));
-    }
-    let (name_hint, add) = if saved.is_empty() { (FIRST_KEY, "Save key") } else { ("Name", "Add key") };
-    block.child(
-        row()
-            .w_full()
-            .gap(space::S)
-            .items_center()
-            .child(
-                TextInput::new(&f.key_names[kind.index()])
-                    .label(format!("Name for the {}", kind.title()))
-                    .placeholder(name_hint)
-                    .width(Some(120.0))
-                    .on_edit(move |s: &mut State| key_name(&mut s.settings, kind))
-                    .build(k)
-                    .key(format!("settings-{slug}-name")),
-            )
-            .child(
-                col().grow(1.0).shrink().child(
-                    TextInput::new(&f.key_edits[kind.index()])
-                        .secure()
-                        .label(kind.title())
-                        .placeholder(key_placeholder(kind))
-                        .on_edit(move |s: &mut State| key_edit(&mut s.settings, kind))
-                        .build(k)
-                        .key(format!("settings-{slug}-key")),
-                ),
-            )
-            .child(Button::new(add).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| add_key(s, kind)).build(k).key(format!("settings-{slug}-save"))),
-    )
+    let remove = ui::button::quiet("Remove").on_press(move |s: &mut State| remove_key(s, kind, gone.clone())).build(k).key(format!("settings-{slug}-remove-{name}"));
+    saved_key(k, SavedKey { key: format!("settings-{slug}-saved-{name}"), name, in_use, several, undecided: f.keys.unclear(kind).is_some(), make_default, remove })
 }
 
 fn keys_file_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
@@ -1202,13 +1282,48 @@ fn keys_file_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
         .build(k)
         .key(format!("settings-{}-folder", kind.as_str()))
         .min_h(24.0);
-    row().gap(space::S).items_center().child(ui::faint(k, format!("Kept in {shown}, readable by you alone.")).key(format!("settings-{}-file", kind.as_str()))).child(open)
+    row().gap(space::S).items_center().child(with_mono(k, "Kept in ", &shown, ", readable by you alone.").key(format!("settings-{}-file", kind.as_str())).shrink().truncate()).child(open)
 }
 
 fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
-    let mut b = col().w_full().gap(space::S).child(key_row(f, k, kind, note)).child(keys_file_row(f, k, kind));
+    let (slug, saved) = (kind.as_str(), f.keys.saved(kind));
+    let name = if key_model(kind).is_some() { "API key" } else { kind.title() };
+    let mut head = col().w_full().child(ui::line().child(row_name(k, name)).child(ui::fact(k, key_status(f, kind)).key(format!("settings-{slug}-status"))));
+    if let Some(note) = note {
+        head = head.child(ui::fact(k, note).wrap());
+    }
+    let mut b = col().w_full().gap(space::S).child(head);
+    if !saved.is_empty() {
+        b = b.child(saved_keys(Some(format!("settings-{slug}-saved")), saved.iter().map(|name| saved_key_row(f, k, kind, name)).collect()));
+    }
+    let (name_hint, add) = if saved.is_empty() { (FIRST_KEY, "Save key") } else { ("Name", "Add key") };
+    b = b.child(add_key(
+        TextInput::new(&f.key_names[kind.index()])
+            .label(format!("Name for the {}", kind.title()))
+            .placeholder(name_hint)
+            .width(Some(KEY_NAME_WIDTH))
+            .on_edit(move |s: &mut State| key_name(&mut s.settings, kind))
+            .build(k)
+            .key(format!("settings-{slug}-name")),
+        TextInput::new(&f.key_edits[kind.index()])
+            .secure()
+            .label(kind.title())
+            .placeholder(key_placeholder(kind))
+            .width(None)
+            .on_edit(move |s: &mut State| key_edit(&mut s.settings, kind))
+            .build(k)
+            .key(format!("settings-{slug}-key")),
+        ui::button::secondary(add).on_press(move |s: &mut State| save_key(s, kind)).build(k).key(format!("settings-{slug}-save")),
+    ));
+    if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
+        b = b.child(match m {
+            Ok(t) => ui::ok(k, t),
+            Err(e) => ui::error(k, e),
+        });
+    }
+    b = b.child(keys_file_row(f, k, kind));
     if let Some(var) = kind.env_var().filter(|_| f.keys.from_env(kind)) {
-        b = b.child(ui::faint(k, format!("Set in your shell. Unset {var} to remove it.")));
+        b = b.child(ui::fact(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
     let get_key = kind.search().and_then(|p| search_choice(p).get_key);
     if let Some((url, note)) = get_key.filter(|_| !f.keys.set(kind)) {
@@ -1219,7 +1334,7 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static s
             .build(k)
             .key(format!("settings-{}-get-key", kind.as_str()))
             .min_h(24.0);
-        b = b.child(row().gap(space::S).items_center().child(get).child(ui::faint(k, note)));
+        b = b.child(row().gap(space::S).items_center().child(get).child(ui::fact(k, note)));
     }
     if let Some(unclear) = f.keys.unclear(kind) {
         b = b.child(col().w_full().key(format!("settings-{}-unclear", kind.as_str())).child(ui::warning(k, &format!("{}. Set one as default to use it.", ui::sentence(unclear)))));
@@ -1228,12 +1343,6 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static s
     // model providers') only the first says it.
     if let Some(e) = f.keys.error.as_ref().filter(|_| key_model(kind).is_none_or(|key| key.kind == MODEL_KEYS[0].kind)) {
         b = b.child(col().w_full().key("settings-keys-error").child(ui::warning(k, &format!("{}. No saved key is used, and none can be saved, until the file reads.", ui::sentence(e)))));
-    }
-    if let Some((_, m)) = f.key_message.as_ref().filter(|(of, _)| *of == kind) {
-        b = b.child(match m {
-            Ok(t) => ui::ok(k, t),
-            Err(e) => ui::error(k, e),
-        });
     }
     b
 }
@@ -1248,7 +1357,7 @@ fn search_item(f: &SettingsScreen, k: &Kit, c: &'static SearchChoice) -> RadioIt
     if let Some((who, _)) = c.same_index_as {
         about.push_str(&format!(" Same index as {who}."));
     }
-    let words = col().gap(space::HAIR).child(row_name(k, c.name)).child(ui::faint(k, about.clone()).wrap());
+    let words = col().child(row_name(k, c.name)).child(ui::fact(k, about.clone()).wrap());
     RadioItem::new(c.name, f.search == c.provider).description(about).content(words).on_select(move |s: &mut State| {
         s.settings.search = c.provider;
         s.settings.key_message = None;
@@ -1257,106 +1366,110 @@ fn search_item(f: &SettingsScreen, k: &Kit, c: &'static SearchChoice) -> RadioIt
 }
 
 fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
-    let live = setting(
+    let live = ui::form_row(
         k,
         "Fetch what isn't recorded yet",
-        Some("Off: only pages and searches already in the snapshot. Model and judge calls still go to their provider.".into()),
+        Some("Off: only pages and searches already in the snapshot. Model and judge calls still go to their provider."),
         switch(k, f.record, "Use the live web for anything not yet recorded", "settings-record", |s| s.settings.record = !s.settings.record),
     );
     let choices = SEARCHES.iter().fold(RadioGroup::new().surface(RadioSurface::Base), |g, c| g.item(search_item(f, k, c)));
-    let mut search = col().w_full().gap(space::HAIR).py(space::M).child(choices.build(k).key("settings-search"));
-    let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| ui::faint(k, why).wrap()).collect();
+    let mut search = col().w_full().gap(space::M).pt(ui::NAME_PAD).child(choices.build(k).key("settings-search"));
+    let notes: Vec<El> = SEARCHES.iter().filter_map(|c| c.same_index_as).map(|(_, why)| ui::fact(k, why).wrap()).collect();
     if !notes.is_empty() {
-        search = search.child(col().w_full().pt(space::M).gap(space::HAIR).children(notes));
+        search = search.child(col().w_full().children(notes));
     }
     if let Some(kind) = KeyKind::for_search(f.search) {
-        search = search.child(col().w_full().pt(space::M).gap(space::S).child(key_block(f, k, kind, None)));
+        search = search.child(key_block(f, k, kind, None));
         if !f.keys.set(kind) {
-            search =
-                search.child(col().w_full().pt(space::S).key(format!("settings-{}-pending", kind.as_str())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+            search = search.child(col().w_full().key(format!("settings-{}-pending", kind.as_str())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
         }
     }
     let snapshots =
         folder(k, "settings-snapshots", "Snapshot folder", "The recorded web: one file per search or page.", &f.snapshots, default_folder(f, |d| &d.snapshots), |s| &mut s.settings.snapshots);
-    let search_note = search_detail(f);
-    vec![ui::group::section(k, "Live web", None, vec![live]), ui::group::section(k, "Search", Some(&search_note), vec![search]), ui::group::section(k, "Snapshots", None, vec![snapshots])]
+    vec![section(k, "Live web", None, vec![live]), ui::rail(k, "Search", Some(&search_detail(f)), search), section(k, "Snapshots", None, vec![snapshots])]
 }
 
-/// The judge's reasoning level, from the levels its model has on the route it judges on, at the end of its row.
-fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+/// A saved level the model lacks stays in the choice, with why it can't be asked, until another is
+/// picked: left out, the choice would show a level the judge isn't saved at.
+fn judge_level(s: &State, k: &Kit) -> El {
     let f = &s.settings;
-    let engine = f.judge.engine();
     let judge = f.judge.choice();
-    let model = judge.model(engine);
+    let model = judge.model(f.judge.engine());
     let levels = f.judge.levels(s);
-    let select = ui::reasoning::select(
-        k,
-        layer,
-        "settings-judge-reasoning-level",
-        model,
-        &f.judge_level,
-        levels.as_ref(),
-        &f.judge_level_pick,
-        ui::reasoning::Look::Row,
-        |s: &mut State| &mut s.settings.judge_level_pick,
-        |s: &mut State, level| {
-            s.settings.judge_level = level;
-            toggled(s);
-        },
-    );
-    col().w(route_pick::LEVEL_WIDTH).shrink().min_w(0.0).child(select)
+    let picked = f.judge_level.as_str();
+    let mut names: Vec<String> = std::iter::once(Reasoning::DEFAULT.to_owned()).chain(levels.iter().flat_map(|l| l.levels.iter().cloned())).collect();
+    if !names.iter().any(|name| name == picked) {
+        names.push(picked.to_owned());
+    }
+    let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+    let at = labels.iter().position(|name| *name == picked).unwrap_or(0);
+    let choice = ui::tabs(&labels, at)
+        .label("Judge's reasoning")
+        .fit()
+        .on_pick({
+            let names = names.clone();
+            move |s: &mut State, i: usize, _: &mut Tx| {
+                if let Some(level) = names.get(i) {
+                    s.settings.judge_level = level.parse().unwrap_or_default();
+                    toggled(s);
+                }
+            }
+        })
+        .build(k)
+        .key("settings-judge-reasoning-level");
+    const APART: &str = "Runs judged at different levels are reported apart.";
+    let about = match levels.as_ref().map(|l| l.default.as_deref()) {
+        None => format!("mirage doesn't know {model}'s reasoning levels, so it runs at default."),
+        Some(Some(default)) => format!("How hard {model} thinks over each verdict, in its own levels. Its default is {default}. {APART}"),
+        Some(None) => format!("How hard {model} thinks over each verdict, in its own levels. {APART}"),
+    };
+    let mut block = col().w_full().child(ui::form_words(k, "Judge's reasoning", Some(ui::fact(k, about).wrap()))).child(row().w_full().pt(space::XS).child(choice.ml(-ui::EDGE)));
+    if let Err(why) = ui::reasoning::check(model, &f.judge_level, levels.as_ref()) {
+        block = block.child(col().w_full().pt(space::XS).child(ui::warning(k, &format!("{why}."))));
+    }
+    block
 }
 
 const REASONING_NOTE: &str =
     "What the provider returns of the model's thinking: a summary for Claude and GPT models. Runs judged with and without it are reported apart. Every log keeps the reasoning either way.";
 
-/// Wide enough for the judge's route, model and reasoning level side by side.
-const JUDGE_ROW_WIDTH: f32 = 560.0;
-
-fn models(s: &State, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    let level = judge_level(s, k, layer);
+fn models(s: &State, k: &Kit, layer: &mut Vec<El>, evals_wrong: Option<El>) -> Vec<El> {
     let f = &s.settings;
-    // The route menu and model picker are too wide to sit beside their words, so they have a line of their own.
-    let judge_field = col()
-        .w_full()
-        .py(space::M)
-        .gap(space::S)
-        .child(col().w_full().gap(space::HAIR).child(row_name(k, "Judge")).child(
-            ui::faint(
-                k,
-                "The model that scores each sample, what it runs on and how hard it thinks over each verdict. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each. Runs judged at different levels are reported apart.",
-            )
-            .wrap(),
-        ))
-        .child(
-            col()
-                .w(JUDGE_ROW_WIDTH)
-                .gap(4.0)
-                .child(route_pick::heads(k, true, false))
-                .child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, Some(level))),
-        )
-        .child(judge_pick::line_el(s, k, &f.judge.choice(), None, "settings-judge-line"));
+    let (line, problem) = judge_pick::line(s, &f.judge.choice(), None);
+    let pick = col().w(JUDGE_WIDTH).shrink().min_w(0.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, None));
+    let mut picked = row().w_full().gap(space::M).items_start().child(pick);
+    if !problem {
+        picked = picked
+            .child(row().grow(1.0).shrink().w(0.0).min_w(JUDGE_LINE_MIN).min_h(size::ROW).items_center().child(ui::fact(k, line.clone()).wrap().grow(1.0).shrink().w(0.0).key("settings-judge-line")));
+    }
+    let about = "The model that scores each sample, and what it runs on. Claude Code and Codex judge on their own sign-in, one run per verdict, and add their own context to each.";
+    let mut judge_field = col().w_full().gap(space::XS).child(ui::form_words(k, "Judge", Some(ui::fact(k, about).wrap()))).child(picked);
+    if problem {
+        judge_field = judge_field.child(ui::warning(k, &line).key("settings-judge-line"));
+    }
     let judge = vec![
         judge_field,
-        setting(
+        ui::form_row(
             k,
             "Read the model's reasoning",
-            Some(REASONING_NOTE.into()),
+            Some(REASONING_NOTE),
             switch(k, f.judge_reasoning, "The judge reads the model's reasoning", "settings-judge-reasoning", |s| s.settings.judge_reasoning = !s.settings.judge_reasoning),
         ),
+        judge_level(s, k),
     ];
-    let evals = vec![
-        setting(k, "Epochs", Some("How many times a run repeats each variant.".into()), input(k, "settings-epochs", "Default epochs", &f.epochs, "1".into(), 72.0, |s| &mut s.settings.epochs)),
-        setting(
+    let mut evals = vec![
+        ui::form_row(k, "Epochs", Some("How many times a run repeats each variant."), field(&f.epochs, "Default epochs", "1", COUNT_WIDTH, |s| &mut s.settings.epochs).build(k).key("settings-epochs")),
+        ui::form_row(
             k,
             "Concurrent calls",
-            Some("Samples a run works on at once, for each model in it, and the most calls in flight to any one model. The judge has its own limit unless it is also a model in the run.".into()),
-            input(k, "settings-connections", "Concurrent calls", &f.max_connections, "8".into(), 72.0, |s| &mut s.settings.max_connections),
+            Some("Samples a run works on at once, for each model in it, and the most calls in flight to any one model. The judge has its own limit unless it is also a model in the run."),
+            field(&f.max_connections, "Concurrent calls", "8", COUNT_WIDTH, |s| &mut s.settings.max_connections).build(k).key("settings-connections"),
         ),
     ];
+    evals.extend(evals_wrong);
     let logs = folder(k, "settings-logs", "Log folder", "Where runs write their .eval logs.", &f.logs, default_folder(f, |d| &d.logs), |s| &mut s.settings.logs);
     let judge_note = "Grades runs and chats. A run can pick another. Results judged through a client are kept apart from the API's, since the client adds to what the judge reads.";
-    vec![ui::group::section(k, "Judge", Some(judge_note), judge), ui::group::section(k, "Eval defaults", None, evals), ui::group::section(k, "Logs", None, vec![logs])]
+    vec![section(k, "Judge", Some(judge_note), judge), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
 }
 
 pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, client: Client) -> (String, bool) {
@@ -1375,27 +1488,6 @@ fn lower_first(s: &str) -> String {
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
-fn command_chip(k: &Kit, client: Client, slug: &str) -> El {
-    let command = client.sign_in_command();
-    row()
-        .key(format!("settings-{slug}-command-chip"))
-        .role("button")
-        .label(format!("{command}, copy"))
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, k.c.border_focus)
-        .focus_ring_radius(k.radius.sm)
-        .cursor(rune::Cursor::Pointer)
-        .items_center()
-        .min_h(24.0)
-        .px(space::XS)
-        .radius(k.radius.sm)
-        .fill(k.c.layer_01)
-        .hover_fill(k.c.layer_02)
-        .on_press(move |s: &mut State| copy_sign_in(s, client))
-        .child(ui::mono(k, command).key(format!("settings-{slug}-command")))
-}
-
 fn client_use(client: Client) -> &'static str {
     match client {
         Client::ClaudeCode => "For Claude Code chats and runs.",
@@ -1403,59 +1495,63 @@ fn client_use(client: Client) -> &'static str {
     }
 }
 
+fn sign_in_command(f: &SettingsScreen, k: &Kit, client: Client, slug: &str) -> El {
+    let command = client.sign_in_command();
+    let quoted = ui::quote(k, ui::mono(k, command).selectable(true).key(format!("settings-{slug}-command")));
+    let copy = ui::button::icon(&icons::COPY, format!("Copy {command}")).on_press(move |s: &mut State| copy_sign_in(s, client)).build(k).key(format!("settings-{slug}-command-chip"));
+    let mut run = ui::line().pt(space::XS).child(ui::muted(k, "Run in a terminal:")).child(col().child(quoted)).child(copy);
+    if f.sign_in_copied.is_some_and(|(of, _)| of == client) {
+        run = run.child(ui::fact(k, "Copied").key(format!("settings-{slug}-copied")));
+    }
+    run
+}
+
 fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
-    let (line, problem) = sign_in_line(said, checking, client);
-    let (short, more) = match said {
-        Some(Ok(SignIn::Out)) => ("not signed in".to_owned(), None),
-        Some(Err(_)) => ("couldn't ask".to_owned(), Some(line)),
-        _ => (lower_first(&line), None),
+    let (line, _) = sign_in_line(said, checking, client);
+    let (mark, more) = match said {
+        Some(Ok(SignIn::Out)) => (ui::status_mark(k, k.c.warning.icon, "not signed in"), None),
+        Some(Err(_)) => (ui::status_mark(k, k.c.danger.icon, "couldn't ask"), Some(line)),
+        Some(Ok(SignIn::In { .. })) => (ui::status_mark(k, k.c.success.icon, lower_first(&line)), None),
+        None => (ui::status_waiting(k, lower_first(&line)), None),
     };
-    let head = row().gap(space::S).items_center().child(row_name(k, client.label())).child(ui::faint(k, short).key(format!("settings-{slug}-sign-in")));
-    let mut words = col().grow(1.0).shrink().min_w(0.0).gap(space::HAIR).child(head).child(ui::faint(k, client_use(client)).wrap());
-    if let Some(more) = more.filter(|_| problem) {
-        words = words.child(text(more).font(k.ty.text_small).color(k.c.text_base).wrap());
+    let head = ui::line().child(row_name(k, client.label())).child(mark.key(format!("settings-{slug}-sign-in")));
+    let mut words = col().child(head).child(ui::fact(k, client_use(client)).wrap());
+    if let Some(more) = more {
+        words = words.child(col().w_full().pt(space::XS).child(ui::error(k, &more)));
     }
-    let mut controls = row().gap(space::S).items_center();
     if s.clients.signed_out(client) {
-        let mut run = row().gap(space::XS).items_center().child(ui::faint(k, "Run in a terminal:")).child(command_chip(k, client, &slug));
-        if f.sign_in_copied.is_some_and(|(of, _)| of == client) {
-            run = run.child(ui::faint(k, "Copied").key(format!("settings-{slug}-copied")));
-        }
-        words = words.child(run);
+        words = words.child(sign_in_command(f, k, client, &slug));
     }
-    controls = controls.child(
-        Button::new(if checking { "Checking…" } else { "Check again" })
-            .variant(ButtonVariant::Ghost)
-            .disabled(checking)
-            .on_press(move |s: &mut State| clients::ask_sign_in(s, client))
-            .build(k)
-            .key(format!("settings-{slug}-check")),
-    );
-    ui::group::item(words, controls)
+    let check = ui::button::secondary(if checking { "Checking…" } else { "Check again" })
+        .disabled(checking)
+        .on_press(move |s: &mut State| clients::ask_sign_in(s, client))
+        .build(k)
+        .key(format!("settings-{slug}-check"));
+    ui::form_line(words, check)
 }
 
 fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
     let mut sections = Vec::new();
     for key in &MODEL_KEYS {
-        let mut block = col().w_full().gap(space::S).py(space::M).child(key_block(f, k, key.kind, Some(key.note())));
+        let mut block = col().w_full().child(key_block(f, k, key.kind, Some(key.note())));
         if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
-            block = block.child(col().w_full().key(format!("settings-{}-missing", key.kind.as_str())).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
+            block = block.child(col().w_full().pt(space::S).key(format!("settings-{}-missing", key.kind.as_str())).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
         }
-        let mut rows = vec![block];
-        rows.extend(Client::ALL.iter().filter(|client| client.provider() == key.provider).map(|client| client_row(s, k, *client)));
-        sections.push(ui::group::section(k, key.provider.label(), None, rows));
+        for client in Client::ALL.iter().filter(|client| client.provider() == key.provider) {
+            block = block.child(part(k, client_row(s, k, *client)));
+        }
+        sections.push(ui::rail(k, key.provider.label(), None, block));
     }
-    let mut rows: Vec<El> = f.keys.endpoints.iter().map(|e| endpoint_block(f, k, e)).collect();
-    rows.push(add_endpoint_block(f, k));
-    sections.push(ui::group::section(
-        k,
-        "Custom endpoints",
-        Some("A gateway or server speaking the Messages or Responses API, such as Vercel's AI Gateway. Name its models by host: ai-gateway.vercel.sh/zai/glm-5.3."),
-        rows,
-    ));
+    let mut endpoints = col().w_full();
+    for (i, e) in f.keys.endpoints.iter().enumerate() {
+        let block = endpoint_block(f, k, e);
+        endpoints = endpoints.child(if i == 0 { block } else { part(k, block) });
+    }
+    let add = add_endpoint_block(f, k);
+    sections.push(ui::rail(k, "Custom endpoints", None, endpoints.child(if f.keys.endpoints.is_empty() { add } else { part(k, add) })));
     sections
 }
 
@@ -1470,30 +1566,13 @@ fn endpoint_message(f: &SettingsScreen, k: &Kit, host: Option<&str>) -> Option<E
 fn endpoint_key_row(k: &Kit, e: &EndpointState, name: &str) -> El {
     let host = &e.host;
     let (in_use, several) = (e.in_use.as_deref() == Some(name), e.saved.len() > 1);
-    let mut words = row().grow(1.0).shrink().min_w(0.0).gap(space::S).items_center().child(ui::mono(k, name));
-    if in_use {
-        words = words.child(ui::faint(k, if several { "default" } else { "in use" }));
-    }
-    let mut controls = row().gap(space::XS).items_center();
-    if several && !in_use {
+    let make_default = (several && !in_use).then(|| {
         let (on, pick) = (host.clone(), name.to_owned());
-        controls = controls.child(
-            Button::new("Set as default")
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut State| set_default_endpoint_key(s, on.clone(), pick.clone()))
-                .build(k)
-                .key(format!("settings-endpoint-{host}-default-{name}")),
-        );
-    }
+        ui::button::quiet("Set as default").on_press(move |s: &mut State| set_default_endpoint_key(s, on.clone(), pick.clone())).build(k).key(format!("settings-endpoint-{host}-default-{name}"))
+    });
     let (on, gone) = (host.clone(), name.to_owned());
-    controls = controls.child(
-        Button::new("Remove")
-            .variant(ButtonVariant::Ghost)
-            .on_press(move |s: &mut State| remove_endpoint_key(s, on.clone(), gone.clone()))
-            .build(k)
-            .key(format!("settings-endpoint-{host}-remove-{name}")),
-    );
-    row().key(format!("settings-endpoint-{host}-saved-{name}")).w_full().gap(space::S).items_center().child(words).child(controls)
+    let remove = ui::button::quiet("Remove").on_press(move |s: &mut State| remove_endpoint_key(s, on.clone(), gone.clone())).build(k).key(format!("settings-endpoint-{host}-remove-{name}"));
+    saved_key(k, SavedKey { key: format!("settings-endpoint-{host}-saved-{name}"), name, in_use, several, undecided: e.unclear.is_some(), make_default, remove })
 }
 
 fn endpoint_block(f: &SettingsScreen, k: &Kit, e: &EndpointState) -> El {
@@ -1504,57 +1583,38 @@ fn endpoint_block(f: &SettingsScreen, k: &Kit, e: &EndpointState) -> El {
         (None, Some(_)) => "key saved".to_owned(),
         (None, None) => "no key · sends none".to_owned(),
     };
-    let about = if e.url == format!("https://{host}") { format!("{host} · {}", e.apis.join(", ")) } else { format!("{} · {}", e.url, e.apis.join(", ")) };
+    let reached = if e.url == format!("https://{host}") { host.clone() } else { e.url.clone() };
     let gone = host.clone();
-    let head = row()
-        .w_full()
-        .gap(space::S)
-        .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(space::HAIR)
-                .child(row().gap(space::S).items_center().child(row_name(k, e.label.as_deref().unwrap_or(&host))).child(ui::faint(k, status).key(format!("settings-endpoint-{host}-status"))))
-                .child(ui::faint(k, about).wrap()),
-        )
-        .child(Button::new("Remove endpoint").variant(ButtonVariant::Ghost).on_press(move |s: &mut State| remove_endpoint(s, gone.clone())).build(k).key(format!("settings-endpoint-{host}-remove")));
-    let mut block = col().w_full().gap(space::S).py(space::M).key(format!("settings-endpoint-{host}")).child(head);
+    let words = col()
+        .child(ui::line().child(row_name(k, e.label.as_deref().unwrap_or(&host))).child(ui::fact(k, status).key(format!("settings-endpoint-{host}-status"))))
+        .child(with_mono(k, "", &reached, &format!(" · {}", e.apis.join(", "))).wrap_anywhere());
+    let remove = ui::button::quiet("Remove endpoint").on_press(move |s: &mut State| remove_endpoint(s, gone.clone())).build(k).key(format!("settings-endpoint-{host}-remove"));
+    let mut block = col().w_full().gap(space::S).key(format!("settings-endpoint-{host}")).child(ui::form_line(words, remove));
     if !e.saved.is_empty() {
-        block = block.child(col().w_full().children(e.saved.iter().map(|name| endpoint_key_row(k, e, name)).collect::<Vec<_>>()));
+        block = block.child(saved_keys(None, e.saved.iter().map(|name| endpoint_key_row(k, e, name)).collect()));
     }
     let empty = (TextEdit::new(""), TextEdit::new(""));
     let (name, key) = f.endpoint_keys.get(&host).unwrap_or(&empty);
     let (name_hint, add) = if e.saved.is_empty() { (FIRST_KEY, "Save key") } else { ("Name", "Add key") };
     let (on_name, on_key, on_add) = (host.clone(), host.clone(), host.clone());
-    block = block.child(
-        row()
-            .w_full()
-            .gap(space::S)
-            .items_center()
-            .child(
-                TextInput::new(name)
-                    .label(format!("Name for {host}'s key"))
-                    .placeholder(name_hint)
-                    .width(Some(120.0))
-                    .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_name).0)
-                    .build(k)
-                    .key(format!("settings-endpoint-{host}-name")),
-            )
-            .child(
-                col().grow(1.0).shrink().child(
-                    TextInput::new(key)
-                        .secure()
-                        .label(format!("{host}'s key"))
-                        .placeholder("Paste the key")
-                        .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_key).1)
-                        .build(k)
-                        .key(format!("settings-endpoint-{host}-key")),
-                ),
-            )
-            .child(Button::new(add).variant(ButtonVariant::Neutral).on_press(move |s: &mut State| add_endpoint_key(s, on_add.clone())).build(k).key(format!("settings-endpoint-{host}-save"))),
-    );
+    block = block.child(add_key(
+        TextInput::new(name)
+            .label(format!("Name for {host}'s key"))
+            .placeholder(name_hint)
+            .width(Some(KEY_NAME_WIDTH))
+            .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_name).0)
+            .build(k)
+            .key(format!("settings-endpoint-{host}-name")),
+        TextInput::new(key)
+            .secure()
+            .label(format!("{host}'s key"))
+            .placeholder("Paste the key")
+            .width(None)
+            .on_edit(move |s: &mut State| &mut endpoint_key_fields(&mut s.settings, &on_key).1)
+            .build(k)
+            .key(format!("settings-endpoint-{host}-key")),
+        ui::button::secondary(add).on_press(move |s: &mut State| add_endpoint_key(s, on_add.clone())).build(k).key(format!("settings-endpoint-{host}-save")),
+    ));
     if let Some(unclear) = &e.unclear {
         block = block.child(ui::warning(k, &format!("{}. Set one as default to use it.", ui::sentence(unclear))));
     }
@@ -1564,23 +1624,24 @@ fn endpoint_block(f: &SettingsScreen, k: &Kit, e: &EndpointState) -> El {
     block
 }
 
+/// Named only under other endpoints: with none, the section's name says what the fields add.
 fn add_endpoint_block(f: &SettingsScreen, k: &Kit) -> El {
-    let mut block = col()
-        .w_full()
-        .gap(space::S)
-        .py(space::M)
-        .key("settings-endpoint-add")
-        .child(row_name(k, "Add an endpoint"))
+    let mut block = col().w_full().gap(space::S).key("settings-endpoint-add");
+    if !f.keys.endpoints.is_empty() {
+        block = block.child(ui::line().child(row_name(k, "Add an endpoint")));
+    }
+    block = block
         .child(
             row()
                 .w_full()
                 .gap(space::S)
                 .items_center()
                 .child(
-                    col().grow(1.0).shrink().child(
+                    col().grow(1.0).shrink().w(0.0).child(
                         TextInput::new(&f.endpoint_url)
                             .label("Endpoint URL")
                             .placeholder("https://ai-gateway.vercel.sh")
+                            .width(None)
                             .on_edit(|s: &mut State| &mut s.settings.endpoint_url)
                             .build(k)
                             .key("settings-endpoint-url"),
@@ -1590,32 +1651,27 @@ fn add_endpoint_block(f: &SettingsScreen, k: &Kit) -> El {
                     TextInput::new(&f.endpoint_label)
                         .label("Endpoint label")
                         .placeholder("Label, such as Vercel")
-                        .width(Some(180.0))
+                        .width(Some(ENDPOINT_LABEL_WIDTH))
                         .on_edit(|s: &mut State| &mut s.settings.endpoint_label)
                         .build(k)
                         .key("settings-endpoint-label"),
-                ),
+                )
+                .child(ui::button::secondary("Add endpoint").on_press(add_endpoint).build(k).key("settings-endpoint-add-button")),
         )
         .child(
             row()
                 .w_full()
-                .gap(space::M)
+                .gap(space::L)
                 .items_center()
-                .child(switch(k, f.endpoint_messages, "Messages API", "settings-endpoint-messages", toggle_endpoint_messages))
-                .child(ui::faint(k, "Messages API"))
-                .child(switch(k, f.endpoint_responses, "Responses API", "settings-endpoint-responses", toggle_endpoint_responses))
-                .child(ui::faint(k, "Responses API"))
-                .child(el().grow(1.0))
-                .child(Button::new("Add endpoint").variant(ButtonVariant::Neutral).on_press(add_endpoint).build(k).key("settings-endpoint-add-button")),
-        )
-        .child(
-            ui::faint(k, "With both on, runs and chats here use the Messages API; to make Responses the default, list it first under api in keys.toml. The key is added once the endpoint is saved.")
-                .wrap(),
+                .child(Checkbox::new(f.endpoint_messages).label("Messages API").on_toggle(toggle_endpoint_messages).build(k).key("settings-endpoint-messages"))
+                .child(Checkbox::new(f.endpoint_responses).label("Responses API").on_toggle(toggle_endpoint_responses).build(k).key("settings-endpoint-responses")),
         );
     if let Some(m) = endpoint_message(f, k, None) {
         block = block.child(m);
     }
-    block
+    let about = with_mono(k, "A gateway or server speaking the Messages or Responses API, such as Vercel's AI Gateway. Name its models by host: ", "ai-gateway.vercel.sh/zai/glm-5.3", ".");
+    let both = ui::fact(k, "With both on, runs and chats here use the Messages API; to make Responses the default, list it first under api in keys.toml. The key is added once the endpoint is saved.");
+    block.child(col().w_full().max_w(size::NOTE + 80.0).gap(space::XS).child(about.wrap()).child(both.wrap()))
 }
 
 #[cfg(test)]

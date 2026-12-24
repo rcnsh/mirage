@@ -5,29 +5,34 @@
 //! This file holds the list and a connection's level; `setup` how a client connects,
 //! `conversation` a conversation's level, and `eval` the Make an eval dialog.
 
-use rune::{El, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
+use rune::{El, ScrollSpec, Tx, col, icon, row, text};
+use rune_kit::{Kit, Menu, MenuItem, MenuState, Select, SelectAppearance, TextInput};
 
 use crate::backend::gateway::Phase;
+use crate::bridge::Generation;
+use crate::commands::Command;
 use crate::model::*;
 use crate::state::{ConnectionsScreen, EVERY_CLIENT, State};
 use crate::ui;
+use crate::ui::button::{self, Look};
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
-use crate::ui::list_detail::{Item, ListDetail};
+use crate::ui::list_detail::{Column, Item, ListDetail};
+use crate::ui::{Crumb, Crumbs};
 use mirage_core::Variant;
 
 mod conversation;
 mod eval;
 mod setup;
 
-use crate::theme::space;
+use crate::theme::{size, space};
+pub(crate) use conversation::leave_conversation;
 pub use conversation::{ConversationTab, conversation_menu, select_conversation, select_unseen, unseen_menu};
-use conversation::{conversation_level, conversations_panel, leave_conversation_state, unseen_level};
+use conversation::{conversation_level, conversation_title, conversations, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
 use eval::run_new_eval;
 pub use setup::ClientKind;
-use setup::{Pick, copy, copy_setup, follow_gateway, just_copied, load_setup, setup_panel};
+use setup::{Pick, copy, copy_setup, follow_gateway, just_copied, load_setup, setup};
 
 /// One call, so each conversation's rule and tier are of the same moment as its connection's and
 /// the default rule.
@@ -81,10 +86,7 @@ pub fn refresh(s: &mut State) {
                         c.transcript = transcript;
                     }
                     c.error = None;
-                    if c.selected.is_none() {
-                        let first = c.routing.connections.first().map_or_else(|| EVERY_CLIENT.to_owned(), |x| x.name.clone());
-                        shown(s, &first);
-                    } else if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
+                    if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
                         && conversation_count(s, &name) > 0
                     {
                         s.connections.setup_folded = true;
@@ -214,11 +216,12 @@ pub(super) fn named(shown: &Shown) -> String {
     }
 }
 
-/// While `from` is on screen the answer goes in its banner; once the user has moved on, a success
-/// says nothing and a failure goes to the app's notice, naming what it was for.
-fn done(s: &mut State, tx: &mut Tx, from: Shown, r: Result<String, String>) {
+/// While `from` is on screen the answer goes in its banner; once the user has moved on, to another
+/// row or a newer Attach dialog, a success says nothing and a failure goes to the app's notice,
+/// naming what it was for.
+fn done(s: &mut State, tx: &mut Tx, from: Shown, opening: Generation, r: Result<String, String>) {
     s.connections.busy = false;
-    if shown_now(s) != from {
+    if shown_now(s) != from || s.connections.attach_opening != opening {
         if let Err(e) = r {
             s.show_notice(tx, format!("Couldn't change what {} reads: {e}", named(&from)));
         }
@@ -287,15 +290,16 @@ fn attach(s: &mut State, environment: Option<String>, web: Variant, target: Rule
     }
     s.connections.busy = true;
     let path = s.environment_path(&name);
-    let from = shown_now(s);
-    s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, r));
+    let (from, opening) = (shown_now(s), s.connections.attach_opening);
+    s.net(move |b| b.arm(&path, web, &target).map(|_| format!("{name} ({web} web) attached.")), move |s, tx, r| done(s, tx, from, opening, r));
 }
 
 /// `from` is what shows, or the connection whose right-click menu it was. A rule the gateway no
 /// longer has (another operator got there first) says so.
 fn detach(s: &mut State, from: Shown, rule: Option<String>, then: String) {
     let Some(rule) = rule else { return };
-    s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, r));
+    let opening = s.connections.attach_opening;
+    s.net(move |b| b.disarm(Some(&rule)).map(|removed| if removed == 0 { "It was already detached; nothing changed.".into() } else { then }), move |s, tx, r| done(s, tx, from, opening, r));
 }
 
 fn connection_falls_back(s: &State, connection: &str) -> String {
@@ -305,59 +309,118 @@ fn connection_falls_back(s: &State, connection: &str) -> String {
     }
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+fn list(s: &State, k: &Kit) -> ListDetail {
     let c = &s.connections;
-    let conversations = |n: usize| if n == 1 { "1 conversation".to_string() } else { format!("{n} conversations") };
-    let mut ld = ListDetail::new("connections", "connection-list").title("Connections").selected(c.selected.as_deref());
-    // A connection made while the gateway is down couldn't be used, so New waits for it.
-    if s.gw.running() {
-        ld = ld.new_action("connection-new", |s: &mut State| {
-            s.connections.new_error = None;
-            s.connections.new_open = true;
-        });
-    }
-    let entry = |key: String, name: &str, title: String, count: String, rule: Option<&Rule>, inherited: Option<&Rule>| {
-        let open = name.to_owned();
-        let trailing = if just_copied(s, &format!("row:{name}")) { ui::faint(k, "Copied").key(format!("{key}-copied")) } else { ui::faint(k, count) };
-        Item::new(name, key, title).trailing(trailing).secondary_el(environment_tag(k, rule, inherited)).on_select(move |s: &mut State| select(s, &open)).menu_on(Target::Connection(name.to_owned()))
-    };
+    let mut ld = ListDetail::new("connections", "connection-list", "Connections")
+        .columns([Column::share("Name", 1.0, 140.0), Column::share("Reads", 2.0, 200.0), Column::fixed("Conversations", 110.0).end()])
+        .selected(c.selected.as_deref());
+    // A connection made while the gateway is down couldn't be used, so it shows none and New waits for it.
     if !s.gw.running() {
-        let ld = ld.empty("Connections show here while the gateway runs.");
-        return ld.detail_scrolls("connections-scroll", detail(s, k, layer)).build(k);
+        return ld;
     }
+    ld = ld.new_action(button::command(Look::Primary, "New connection", s, k, &Command::NewConnection).build(k).key("connection-new"));
+    let entry = |key: String, name: &str, title: String, count: usize, rule: Option<&Rule>, inherited: Option<&Rule>| {
+        let open = name.to_owned();
+        let mut item = Item::new(name, key, title)
+            .cells([reads_cell(k, rule, inherited), text(count.to_string()).font(k.ty.ui).color(k.c.text_muted)])
+            .on_select(move |s: &mut State| select(s, &open))
+            .menu_on(Target::Connection(name.to_owned()));
+        if just_copied(s, &format!("row:{name}")) {
+            item = item.mark(icon(&ui::icons::CHECK, 12.0).color(k.c.success.icon), "Copied");
+        }
+        item
+    };
     let default = c.routing.default.as_ref();
     for x in &c.routing.connections {
-        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), conversations(x.conversations.len()), x.rule.as_ref(), default));
+        ld = ld.item(entry(format!("connection-{}", x.name), &x.name, x.name.clone(), x.conversations.len(), x.rule.as_ref(), default));
     }
-    ld = ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), conversations(c.routing.loose.len()), default, None));
+    ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), c.routing.loose.len(), default, None))
+}
+
+/// The connections, for the sidebar.
+pub fn nested(s: &State, k: &Kit) -> Option<El> {
+    list(s, k).nested(k)
+}
+
+/// Back to the list of connections.
+pub fn close(s: &mut State) {
+    s.connections.selected = None;
+    s.connections.message = None;
+    leave_conversation_state(s);
+}
+
+pub(crate) fn open_new(s: &mut State) {
+    s.connections.new_error = None;
+    s.connections.new_open = true;
+}
+
+pub(crate) fn in_conversation(s: &State) -> bool {
+    conversation_title(s).is_some()
+}
+
+/// Each connection as the palette names it: what opens it, and its title.
+pub(crate) fn listed(s: &State) -> Vec<(String, String)> {
+    if !s.gw.running() {
+        return Vec::new();
+    }
+    names(s).into_iter().map(|name| (name.clone(), if name == EVERY_CLIENT { "Default".to_owned() } else { name })).collect()
+}
+
+fn names(s: &State) -> Vec<String> {
+    s.connections.routing.connections.iter().map(|x| x.name.clone()).chain([EVERY_CLIENT.to_owned()]).collect()
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let c = &s.connections;
+    let Some(selected) = c.selected.as_deref().filter(|_| s.gw.running()) else { return Crumbs::screen("Connections") };
+    let name = if selected == EVERY_CLIENT { "Default" } else { selected };
+    let up = Crumb::link("connection-crumbs-0", "Connections", |s: &mut State| close(s));
+    if let Some(here) = conversation_title(s) {
+        return Crumbs::open("conversation-crumbs", vec![up, Crumb::link("conversation-crumbs-0", name, |s: &mut State| leave_conversation(s)), Crumb::here(here)]);
+    }
+    Crumbs::open("connection-crumbs", vec![up, Crumb::here(name)]).step(names(s), selected, select)
+}
+
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &s.connections;
+    let mut ld = list(s, k);
     if c.new_open {
         new_dialog(s, k, layer);
     }
     if let Some(name) = &c.removing {
         remove_dialog(s, k, layer, name);
     }
-    let detail = detail(s, k, layer);
-    ld.detail_scrolls("connections-scroll", detail).build(k)
+    // A stopped gateway has no connections to list: the page says why and offers the fix.
+    if !s.gw.running() {
+        return ld.detail("connection-main", gateway_down(s, k)).build(k);
+    }
+    if c.selected.is_some() {
+        return ld.detail("connection-main", detail(s, k, layer)).build(k);
+    }
+    if let Some(e) = &c.error {
+        ld = ld.notice(ui::error(k, e));
+    }
+    ld.build(k)
 }
 
 fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let mut body = col().w_full().gap(8.0).child(
-        TextInput::new(&s.connections.new_name)
-            .placeholder("name, e.g. research")
-            .on_edit(|s: &mut State| &mut s.connections.new_name)
-            .on_submit(|s: &mut State, _: &mut Tx| create(s))
-            .build(k)
-            .key("new-connection-name"),
-    );
+    let input = TextInput::new(&s.connections.new_name)
+        .placeholder("name, e.g. research")
+        .label("Name")
+        .on_edit(|s: &mut State| &mut s.connections.new_name)
+        .on_submit(|s: &mut State, _: &mut Tx| create(s))
+        .build(k)
+        .key("new-connection-name");
+    let mut field = col().w_full().gap(space::S).child(input);
     if let Some(e) = &s.connections.new_error {
-        body = body.child(ui::error(k, e));
+        field = field.child(ui::error(k, e));
     }
-    ui::dialog("new-connection-dialog", "New connection", 420.0)
+    ui::dialog("new-connection-dialog", "New connection", 440.0)
         .description("A named client setup. Start a client with it, and attach an environment to every conversation it has.")
-        .child(body)
+        .child(ui::field_row(k, "Name", field))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.connections.new_open = false).key("new-connection-cancel"),
-            Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-connection"),
+            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-connection"),
         ]))
         .on_close(|s: &mut State| s.connections.new_open = false)
         .build(k, layer);
@@ -382,8 +445,7 @@ fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
         .description(goes.join(" "))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.connections.removing = None).key("remove-connection-cancel"),
-            Button::new("Remove")
-                .variant(ButtonVariant::Danger)
+            ui::button::danger(k, "Remove")
                 .on_press(move |s: &mut State| {
                     s.connections.removing = None;
                     remove(s, gone.clone())
@@ -395,11 +457,13 @@ fn remove_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, name: &str) {
         .build(k, layer);
 }
 
-fn environment_tag(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
+/// What a connection reads, for the list view: its own environment, the default's, or the real web.
+fn reads_cell(k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
+    let named = |r: &Rule, name: String| row().gap(space::S).items_center().child(ui::web_chip(k, r.variant.as_str())).child(text(name).font(k.ty.ui).color(k.c.text_muted).shrink().truncate());
     match (rule, inherited) {
-        (Some(r), _) => row().gap(space::S).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, short_name(&r.environment).to_owned()).shrink().truncate()),
-        (None, Some(r)) => row().gap(space::S).items_center().child(ui::web_badge(k, r.variant.as_str())).child(ui::faint(k, format!("{} · default", short_name(&r.environment))).shrink().truncate()),
-        (None, None) => ui::faint(k, "real web"),
+        (Some(r), _) => named(r, short_name(&r.environment).to_owned()),
+        (None, Some(r)) => named(r, format!("{} · default", short_name(&r.environment))),
+        (None, None) => text("the real web").font(k.ty.ui).color(k.c.text_faint),
     }
 }
 
@@ -457,73 +521,88 @@ pub fn connection_menu(s: &State, name: &str, menu: Menu) -> Option<Menu> {
     Some(connection_actions(menu.item(act("Open", "connection-open", move |s| select(s, &open))), &context::key(""), name, rule_on(s, name), |s| s.menu = None))
 }
 
+/// How the last action went. A failed attach says so in its dialog while that is open.
 fn message(s: &State, k: &Kit) -> Option<El> {
     let c = &s.connections;
-    let m = c.message.as_ref()?;
-    Some(match m {
+    Some(match c.message.as_ref()? {
         Ok(t) => {
-            let mut r = row().key("connection-message").w_full().gap(8.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::ok(k, t)));
+            let mut r = row().key("connection-message").w_full().gap(space::S).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::ok(k, t)));
             if let Some(name) = c.made_eval.clone() {
-                r = r.child(Button::new("Run it…").variant(ButtonVariant::Neutral).on_press(move |s: &mut State| run_new_eval(s, &name)).build(k).key("eval-run"));
+                r = r.child(ui::button::secondary("Run it…").on_press(move |s: &mut State| run_new_eval(s, &name)).build(k).key("eval-run"));
             }
             r
         }
+        Err(_) if attaching(s).is_some() => return None,
         Err(e) => ui::error(k, e).key("connection-message"),
     })
 }
 
-pub fn upstreams(status: &GatewayStatus) -> String {
-    match &status.openai_upstream {
-        Some(openai) => format!("upstream {} · OpenAI API keys {openai}", status.upstream),
-        None => format!("upstream {}", status.upstream),
+/// Where the gateway sends what it doesn't answer: each upstream's name, then its URL.
+fn upstreams(status: &GatewayStatus) -> Vec<(&'static str, &str)> {
+    std::iter::once(("Upstream", status.upstream.as_str())).chain(status.openai_upstream.as_deref().map(|openai| ("OpenAI API keys", openai))).collect()
+}
+
+/// A level's page: its head line, then what scrolls under it.
+fn page(head: El, body: El) -> El {
+    col().w_full().h_full().min_h(0.0).child(head).child(col().key("connections-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+}
+
+/// What scrolls on a level's page, starting with what the gateway and the last action said.
+fn body(s: &State, k: &Kit) -> El {
+    let mut body = col().key("connection-detail").w_full().max_w(size::PAGE + 2.0 * size::INSET).px(size::INSET).pb(space::XXL);
+    if let Some(e) = &s.connections.error {
+        body = body.child(ui::error(k, e).pt(space::M));
     }
+    body.children(message(s, k).map(|m| m.pt(space::M)))
 }
 
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.connections;
-    let mut body = col().key("connection-detail").w_full().padding(space::SECTION).gap(space::SECTION);
-    if !s.gw.running() {
-        return body.child(gateway_down(s, k));
-    }
-    if let Some(e) = &c.error {
-        body = body.child(ui::error(k, e));
-    }
-    let Some(selected) = c.selected.clone() else {
-        return body.child(ui::muted(k, "Pick a connection on the left, or make one."));
-    };
-    let conversations = conversations_of(s);
+    let Some(selected) = c.selected.clone() else { return col() };
     if c.unseen.is_some() {
         if let Some(x) = unseen_shown(s) {
-            return unseen_level(s, k, body, &selected, x);
+            return unseen_level(s, k, x);
         }
     } else if let Some(x) = c.conversation.as_deref().and_then(|id| conversation_row(s, id)) {
-        return conversation_level(s, k, layer, body, &selected, x);
+        return conversation_level(s, k, layer, x);
     }
     let every = selected == EVERY_CLIENT;
     let rule = selected_rule(s);
 
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, if every { "Default".to_owned() } else { selected.clone() }).shrink().truncate());
-    head = head.child(ui::spacer());
-    if let Some(st) = &c.status {
-        head = head.child(ui::faint(k, upstreams(st)).shrink().truncate().key("gateway-upstreams"));
+    let mut about = row().key("gateway-upstreams").gap(6.0).items_center().grow(1.0).shrink().w(0.0);
+    if every {
+        about = about.child(ui::fact(k, "Clients that name no connection"));
     }
+    for (i, (name, url)) in c.status.iter().flat_map(upstreams).enumerate() {
+        let name = if every || i > 0 { format!("· {name}") } else { name.to_owned() };
+        about = about.child(ui::fact(k, name)).child(text(url.to_owned()).font(k.ty.mono).color(k.c.text_faint).shrink().truncate());
+    }
+    let mut head = ui::head_line(k).key("connection-head").child(about);
     if !every || rule.is_some() {
-        let trigger = Button::new("⋯").variant(ButtonVariant::GhostMuted).help("More actions").build(k).label("More actions").min_w(28.0);
         let close: fn(&mut State) = |s| s.connections.actions = MenuState::default();
-        let menu = Menu::new("connection-actions").trigger(trigger).open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
+        let menu = Menu::new("connection-actions")
+            .trigger(ui::button::icon(&ui::icons::MORE, "More actions").build(k).key("connection-more"))
+            .open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
         head = head.child(connection_actions(menu, "actions-", &selected, rule, close).build(k, layer));
     }
-    body = body.child(head.key("connection-head"));
-    if let Some(m) = message(s, k) {
-        body = body.child(m);
-    }
+
     let inherited = if every { None } else { c.routing.default.as_ref() };
-    let target = if every { RuleTarget::Everyone } else { RuleTarget::Connection { name: selected.clone() } };
-    body = body.child(environment_panel(s, k, layer, rule, inherited, target));
+    let seen = conversations_of(s);
+    let mut sections = vec![ui::rail(k, "Reads", None, reads(s, k, rule, inherited)).key("environment-panel")];
     if !every {
-        body = body.child(setup_panel(s, k, conversations, has_conversations(s, &selected)));
+        sections.push(ui::rail(k, "Connect a client", None, setup(s, k, seen, has_conversations(s, &selected))).key("setup-panel"));
     }
-    body.child(conversations_panel(k, conversations, unseen_of(s), every))
+    sections.push(ui::rail(k, "Conversations", None, conversations(k, seen, unseen_of(s), every)).key("conversations-panel"));
+    if attaching(s) == Some(Level::Connection) {
+        let target = if every { RuleTarget::Everyone } else { RuleTarget::Connection { name: selected.clone() } };
+        let (title, about) = if every {
+            ("Set the default environment", "Each connection and conversation without an environment of its own reads it, from its next search or fetch.".to_owned())
+        } else {
+            ("Attach an environment", format!("Applies to every conversation on {selected}, from its next search or fetch."))
+        };
+        attach_dialog(s, k, layer, Level::Connection, target, title, about);
+    }
+    page(head, body(s, k).child(ui::rails(k, sections)))
 }
 
 fn gateway_down(s: &State, k: &Kit) -> El {
@@ -532,38 +611,36 @@ fn gateway_down(s: &State, k: &Kit) -> El {
         Phase::Paused => ("The gateway is paused", "Clients pointed at it get no answer until you resume it.".to_owned(), Some("Resume")),
         Phase::Starting | Phase::Running => ("The gateway is starting", "Connections show here once it listens.".to_owned(), None),
     };
-    let mut buttons = row().w_full().gap(8.0).items_center();
+    let failed = matches!(s.gw.phase, Phase::Failed(_));
+    let mut fix = col().grow(1.0).shrink().w(0.0).gap(space::M);
+    // Paused and starting say all there is in their sentence; a failure has a way out to name.
+    if let Some(help) = crate::app::gateway_says(s, k).help.filter(|_| failed) {
+        fix = fix.child(ui::fact(k, help).wrap());
+    }
+    let mut buttons = row().gap(space::S).items_center();
     if let Some(label) = action {
-        buttons = buttons.child(Button::new(label).variant(ButtonVariant::Contrast).on_press(|s: &mut State| crate::app::resume_gateway(s)).build(k).key("gateway-retry"));
+        buttons = buttons.child(ui::button::primary(label).on_press(|s: &mut State| crate::app::resume_gateway(s)).build(k).key("gateway-retry"));
     }
-    if matches!(s.gw.phase, Phase::Failed(_)) {
-        buttons = buttons.child(
-            Button::new("Open Settings")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut State| crate::screens::settings::open(s, crate::screens::settings::Tab::Gateway))
-                .build(k)
-                .key("gateway-settings"),
-        );
+    if failed {
+        buttons =
+            buttons.child(ui::button::secondary("Open Settings").on_press(|s: &mut State| crate::screens::settings::open(s, crate::screens::settings::Tab::Gateway)).build(k).key("gateway-settings"));
     }
-    let help = crate::app::gateway_status(s, k).2.unwrap_or_else(|| "Clients can't connect until it runs.".to_owned());
-    ui::panel(k).key("gateway-down").child(ui::title(k, head)).child(ui::body(k, why)).child(ui::faint(k, help).wrap()).child(buttons)
+    let fix = (failed || action.is_some()).then(|| fix.child(buttons));
+    col().w_full().px(size::INSET).child(ui::empty_state(k, "gateway-down", head, &why, fix))
 }
 
-fn reading(k: &Kit, lead: &str, rule: Option<&Rule>, whence: &str) -> El {
-    let mut r = row().w_full().gap(8.0).items_center().child(ui::muted(k, lead.to_owned()));
-    match rule {
-        Some(rule) => {
-            r = r.child(ui::mono(k, short_name(&rule.environment).to_owned()).truncate()).child(ui::web_badge(k, rule.variant.as_str()));
-            if !whence.is_empty() {
-                r = r.child(ui::faint(k, whence.to_owned()).shrink().truncate());
-            }
-        }
-        None => r = r.child(ui::muted(k, "the real web").shrink().truncate()),
-    }
-    r
+/// What a level reads and where that comes from: its web's chip, the environment in mono, then
+/// `whence`. With no rule it reads the real web.
+fn reading(k: &Kit, rule: Option<&Rule>, whence: &str) -> El {
+    let words = row().gap(space::S).items_center().grow(1.0).shrink().w(0.0);
+    let Some(rule) = rule else { return words.child(text("The real web").font(k.ty.ui).color(k.c.text_base)) };
+    words
+        .child(ui::web_chip(k, rule.variant.as_str()))
+        .child(ui::mono(k, short_name(&rule.environment).to_owned()).shrink().truncate())
+        .child(ui::fact(k, whence.to_owned()).ml(space::S).shrink().truncate())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
     Connection,
     Conversation,
@@ -582,9 +659,46 @@ impl Level {
             Level::Conversation => (&mut c.own_environment, &mut c.own_pick, &mut c.own_web),
         }
     }
+    fn seed(self, s: &mut State) {
+        match self {
+            Level::Connection => seed_attach(s),
+            Level::Conversation => conversation::seed_own(s),
+        }
+    }
 }
 
-fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: RuleTarget, on_cancel: Option<fn(&mut State)>) -> El {
+/// The level whose Attach dialog is open: the connection's while no conversation is, a
+/// conversation's only for one the gateway has a row for.
+fn attaching(s: &State) -> Option<Level> {
+    let c = &s.connections;
+    match c.conversation.as_deref() {
+        None => c.attach_editing.then_some(Level::Connection),
+        Some(id) => (c.own_editing && c.unseen.is_none() && conversation_row(s, id).is_some()).then_some(Level::Conversation),
+    }
+}
+
+/// Opens a level's Attach dialog on what the level reads now.
+fn open_attach(s: &mut State, level: Level) {
+    level.seed(s);
+    let c = &mut s.connections;
+    c.message = None;
+    c.attach_opening.bump();
+    match level {
+        Level::Connection => c.attach_editing = true,
+        Level::Conversation => c.own_editing = true,
+    }
+}
+
+/// Closing takes the dialog's refusal with it, which was about what it held.
+fn close_attach(s: &mut State, level: Level) {
+    level.seed(s);
+    if matches!(s.connections.message, Some(Err(_))) {
+        s.connections.message = None;
+    }
+}
+
+/// Attach… and Change…: the environment and the web `target` reads from then on.
+fn attach_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: RuleTarget, title: &str, about: String) {
     let prefix = level.prefix();
     let c = &s.connections;
     let (current, pick, web) = match level {
@@ -592,80 +706,68 @@ fn web_picker(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: Rul
         Level::Conversation => (c.own_environment.clone(), &c.own_pick, c.own_web),
     };
     let names = s.environment_names();
+    let mut popups = Vec::new();
     let select = Select::new(format!("{prefix}-environment"), &names)
         .label("Environment")
-        .placeholder("Environment")
+        .placeholder("Pick an environment")
         .current(current.as_deref())
         .open_state(pick, move |s: &mut State| level.slots(&mut s.connections).1)
         .on_choose(move |s: &mut State, v: &str, _: &mut Tx| *level.slots(&mut s.connections).0 = Some(v.to_owned()))
         .appearance(SelectAppearance::Field)
         .fill()
-        .build(k, layer);
-    let mut buttons = row().w_full().gap(8.0).items_center().child(ui::spacer());
-    if let Some(cancel) = on_cancel {
-        buttons = buttons.child(ui::cancel(k, move |s: &mut State| cancel(s)).key(format!("{prefix}-cancel")));
-    }
+        .build(k, &mut popups);
+    let webs = choice::segmented(web).label("Web").fit().on_pick(move |s: &mut State, i, _: &mut Tx| *level.slots(&mut s.connections).2 = Variant::at(i)).build(k).key(format!("{prefix}-web"));
+    let form = col().key(format!("{prefix}-picker")).w_full().gap(space::L).child(ui::field_row(k, "Environment", select).key(format!("{prefix}-environment-field"))).child(ui::field_row(
+        k,
+        "Web",
+        row().child(webs),
+    ));
     let attach_key = match level {
-        Level::Connection => "attach".to_owned(),
-        Level::Conversation => "own-attach".to_owned(),
+        Level::Connection => "attach",
+        Level::Conversation => "own-attach",
     };
-    buttons =
-        buttons.child(Button::new("Attach").variant(ButtonVariant::Contrast).disabled(c.busy).on_press(move |s: &mut State| attach(s, current.clone(), web, target.clone())).build(k).key(attach_key));
-    col()
-        .key(format!("{prefix}-picker"))
-        .w_full()
-        .gap(8.0)
-        .child(
-            row().w_full().gap(space::S).items_end().child(col().key(format!("{prefix}-environment-field")).grow(1.0).shrink().w(0.0).child(select)).child(
-                choice::segmented(web).label("Web").fit().on_pick(move |s: &mut State, i, _: &mut Tx| *level.slots(&mut s.connections).2 = Variant::at(i)).build(k).key(format!("{prefix}-web")),
-            ),
-        )
-        .child(buttons)
+    let buttons = ui::dialog_footer([
+        ui::cancel(k, move |s: &mut State| close_attach(s, level)).key(format!("{prefix}-cancel")),
+        button::confirm(k, button::primary("Attach").disabled(c.busy).on_press(move |s: &mut State| attach(s, current.clone(), web, target.clone()))).key(attach_key),
+    ]);
+    let footer = match &c.message {
+        Some(Err(e)) => col().w_full().gap(space::S).child(ui::error(k, e).key(format!("{prefix}-error"))).child(buttons),
+        _ => buttons,
+    };
+    ui::dialog(&format!("{prefix}-dialog"), title, 460.0).description(about).child(form).footer(footer).on_close(move |s: &mut State| close_attach(s, level)).build(k, layer);
+    layer.extend(popups);
 }
 
-fn environment_panel(s: &State, k: &Kit, layer: &mut Vec<El>, rule: Option<&Rule>, inherited: Option<&Rule>, target: RuleTarget) -> El {
-    let c = &s.connections;
-    let line = match (rule, inherited) {
-        (Some(_), _) => reading(k, "Reads", rule, "attached here"),
-        (None, Some(r)) => reading(k, "Reads", Some(r), "the default for every client"),
-        (None, None) => reading(k, "Reads", None, ""),
+/// A connection's Reads section: what it reads, what that applies to, and the buttons that change it.
+fn reads(s: &State, k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
+    let every = s.connections.selected.as_deref() == Some(EVERY_CLIENT);
+    let words = match (rule, inherited) {
+        (Some(_), _) => reading(k, rule, "attached here"),
+        (None, Some(_)) => reading(k, inherited, "the default for every client"),
+        (None, None) => reading(k, None, ""),
     };
-    let rule_id = rule.map(|r| r.id.clone());
-    let editing = c.attach_editing || rule.is_none();
-    let mut head = row().w_full().gap(8.0).items_center().child(ui::title(k, "Environment")).child(ui::spacer());
-    if !editing {
-        head = head.child(
-            Button::new("Change…")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut State| {
-                    seed_attach(s);
-                    s.connections.attach_editing = true;
-                })
-                .build(k)
-                .key("attach-change"),
-        );
-    }
-    if rule_id.is_some() {
-        head = head.child(
-            Button::new("Detach")
-                .variant(ButtonVariant::Ghost)
+    let mut line = ui::line()
+        .key("attach-current")
+        .child(words)
+        .child(ui::button::secondary(if rule.is_some() { "Change…" } else { "Attach…" }).on_press(|s: &mut State| open_attach(s, Level::Connection)).build(k).key("attach-change"));
+    if let Some(id) = rule.map(|r| r.id.clone()) {
+        line = line.child(
+            ui::button::quiet("Detach")
                 .on_press(move |s: &mut State| {
                     let then = connection_falls_back(s, s.connections.selected.as_deref().unwrap_or(EVERY_CLIENT));
-                    detach(s, shown_now(s), rule_id.clone(), then)
+                    detach(s, shown_now(s), Some(id.clone()), then)
                 })
                 .build(k)
                 .key("detach"),
         );
     }
-    let mut p = ui::panel(k).key("environment-panel").child(head).child(line.key("attach-current"));
-    if editing {
-        let cancel: Option<fn(&mut State)> = rule.is_some().then_some(|s: &mut State| seed_attach(s));
-        p = p.child(web_picker(s, k, layer, Level::Connection, target, cancel));
-    }
-    let hint = if c.selected.as_deref() != Some(EVERY_CLIENT) {
-        "Applies to every conversation on this connection, from its next search or fetch."
-    } else {
-        "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below came from clients that name no connection."
+    let hint = match (every, rule.is_some()) {
+        (false, true) => "Applies to every conversation on this connection, from its next search or fetch.",
+        (false, false) => "Attach an environment and every conversation on this connection reads it.",
+        (true, true) => {
+            "The default for every client: each connection and conversation without an environment of its own reads this. The conversations below came from clients that name no connection."
+        }
+        (true, false) => "Attach an environment and each connection and conversation without one of its own reads it. The conversations below came from clients that name no connection.",
     };
-    p.child(ui::faint(k, hint).wrap())
+    col().w_full().gap(space::XS).child(line).child(ui::fact(k, hint).wrap())
 }

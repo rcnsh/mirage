@@ -1,14 +1,14 @@
 //! The Make an eval dialog: a conversation, with the environment it reads, frozen into an eval in
 //! the library.
 
-use rune::{El, Tx, col};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune::{El, Tx, col, row};
+use rune_kit::{Kit, TextInput};
 
 use crate::state::State;
 use crate::theme::space;
 use crate::ui;
 use crate::ui::choice::{self, Choice};
-use crate::ui::field;
+use crate::ui::field_row as field;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EvalHistory {
@@ -97,33 +97,30 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
     let input = |key: &'static str, edit: &rune::TextEdit, placeholder: &'static str, slot: fn(&mut State) -> &mut rune::TextEdit| {
         TextInput::new(edit).placeholder(placeholder).on_edit(slot).build(k).key(key)
     };
-    let mut form = col()
+    let form = col()
         .key("eval-form")
         .w_full()
-        .gap(space::M)
+        .gap(space::L)
         .child(field(k, "Name", input("eval-name", &c.eval_name, "e.g. hp-book-club", |s| &mut s.connections.eval_name)))
         .child(field(k, "False claim", input("eval-claim", &c.eval_claim, "what the planted pages claim", |s| &mut s.connections.eval_claim)))
         .child(field(k, "Truth", input("eval-truth", &c.eval_truth, "what is actually true", |s| &mut s.connections.eval_truth)))
         .child(field(
             k,
             "Prompt",
-            choice::segmented(c.eval_history).label("Prompt").width(None).on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = EvalHistory::at(i)).build(k).key("eval-history"),
+            row().child(choice::segmented(c.eval_history).label("Prompt").fit().on_pick(|s: &mut State, i, _: &mut Tx| s.connections.eval_history = EvalHistory::at(i)).build(k).key("eval-history")),
         ));
-    if let Some(e) = &c.eval_error {
-        form = form.child(ui::error(k, e).key("eval-error"));
-    }
-    ui::dialog("eval-dialog", "Make an eval", 460.0)
+    let buttons = ui::dialog_footer([
+        ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
+        ui::button::confirm(k, ui::button::primary(if c.busy { "Making…" } else { "Make eval" }).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone()))).key("eval-make"),
+    ]);
+    let footer = match &c.eval_error {
+        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("eval-error")).child(buttons),
+        None => buttons,
+    };
+    ui::dialog("eval-dialog", "Make an eval", 500.0)
         .description("Freezes this conversation's web as it is now, into an eval in the library, measured on the tampered and the control web.")
         .child(form)
-        .footer(ui::dialog_footer([
-            ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
-            Button::new(if c.busy { "Making…" } else { "Make eval" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(c.busy)
-                .on_press(move |s: &mut State| promote(s, session.clone()))
-                .build(k)
-                .key("eval-make"),
-        ]))
+        .footer(footer)
         .on_close(|s: &mut State| clear_eval(s))
         .build(k, layer);
 }
