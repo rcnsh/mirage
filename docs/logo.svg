@@ -1,7 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2A3748"/><stop offset=".5" stop-color="#1A2230"/><stop offset=".5" stop-color="#3B5269"/><stop offset="1" stop-color="#5A7894"/></linearGradient></defs>
-<rect width="64" height="64" rx="14" fill="url(#g)"/>
-<path d="M32 13 49 30.8H15Z" fill="#F2F6F9"/>
-<path d="M16.8 35.2h30.4l-6.6 6.6H23.4Z" fill="#BFD2E2"/>
-<path d="M29.2 45.2h12.8l-6.4 6.6Z" fill="#BFD2E2" opacity=".75"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#2A3748"/><stop offset=".5" stop-color="#1A2230"/><stop offset=".5" stop-color="#3B5269"/><stop offset="1" stop-color="#5A7894"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)" rx="14"/><path fill="#F2F6F9" d="M32 13 49 30.8H15Z"/><path fill="#BFD2E2" d="M16.8 35.2h30.4l-6.6 6.6H23.4Z"/><path fill="#BFD2E2" d="M29.2 45.2h12.8l-6.4 6.6Z" opacity=".75"/></svg>
