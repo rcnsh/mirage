@@ -84,14 +84,21 @@ pub enum Notice {
     Error,
 }
 
+impl Notice {
+    fn mark(self, k: &Kit) -> (El, &'static str) {
+        let (mark, tone, role) = match self {
+            Notice::Ok => (&icons::CHECK, k.c.success.icon, "status"),
+            Notice::Warning => (&icons::ALERT, k.c.warning.icon, "status"),
+            Notice::Error => (&icons::ALERT, k.c.danger.icon, "alert"),
+        };
+        (icon(mark, size::ICON).color(tone).a11y_hidden(), role)
+    }
+}
+
 /// One line that says how something went: a mark in the status colour, then the words. It takes
 /// the place of a boxed callout everywhere.
 pub fn notice(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
-    let (mark, tone, role) = match level {
-        Notice::Ok => (&icons::CHECK, k.c.success.icon, "status"),
-        Notice::Warning => (&icons::ALERT, k.c.warning.icon, "status"),
-        Notice::Error => (&icons::ALERT, k.c.danger.icon, "alert"),
-    };
+    let (mark, role) = level.mark(k);
     let msg = msg.into();
     row()
         .w_full()
@@ -99,8 +106,16 @@ pub fn notice(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
         .items_start()
         .role(role)
         .label(msg.clone())
-        .child(icon(mark, size::ICON).color(tone).mt(space::HAIR).a11y_hidden())
+        .child(mark.mt(space::HAIR))
         .child(text(msg).font(k.ty.ui).color(k.c.text_base).wrap().selectable(true).grow(1.0).shrink().w(0.0))
+}
+
+/// A notice in a few words beside the control it is about: as wide as its words, cut where there
+/// is no room for them.
+pub fn word(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
+    let (mark, role) = level.mark(k);
+    let msg = msg.into();
+    row().gap(space::S).items_center().shrink().min_w(0.0).role(role).label(msg.clone()).child(mark).child(text(msg).font(k.ty.ui).color(k.c.text_base).shrink().truncate())
 }
 
 pub fn error(k: &Kit, msg: &str) -> El {

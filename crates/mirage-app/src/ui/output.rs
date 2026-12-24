@@ -22,11 +22,12 @@ pub struct Output {
     open: bool,
     toggle: Option<TxHandler>,
     actions: Vec<El>,
+    ruled: bool,
 }
 
 impl Output {
     pub fn new(key: impl Into<String>, title: impl Into<String>, log: fn(&State) -> &AnsiLog) -> Output {
-        Output { key: key.into(), title: title.into(), log, status: Vec::new(), open: false, toggle: None, actions: Vec::new() }
+        Output { key: key.into(), title: title.into(), log, status: Vec::new(), open: false, toggle: None, actions: Vec::new(), ruled: true }
     }
 
     pub fn status(mut self, el: El) -> Self {
@@ -50,6 +51,12 @@ impl Output {
         self
     }
 
+    /// Without the hairline under it, where what holds it rules it off (a rail section).
+    pub fn unruled(mut self) -> Self {
+        self.ruled = false;
+        self
+    }
+
     pub fn build(self, s: &State, k: &Kit) -> El {
         let key = self.key;
         let log = self.log;
@@ -62,7 +69,10 @@ impl Output {
         if self.open {
             head = head.child(ui::button::icon(&icons::COPY, "Copy output").on_press(move |s: &mut State, tx: &mut rune::Tx| tx.copy(log(s).plain_text())).build(k).key(format!("{key}-copy")));
         }
-        let mut c = col().key(key.clone()).w_full().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(head.children(self.actions));
+        let mut c = col().key(key.clone()).w_full().child(head.children(self.actions));
+        if self.ruled {
+            c = c.border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+        }
         if self.open {
             // The kit fills the line numbers' gutter and rules it off in these two colours.
             let mut bare = k.clone();

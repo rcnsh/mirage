@@ -106,6 +106,8 @@ impl Item {
         self
     }
 
+    /// What sits at the row's end. Wrapped in [`reveal`](crate::ui::reveal) with the row's key, it
+    /// shows only under the pointer or the keyboard.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing = Some(el);
         self
@@ -151,7 +153,11 @@ impl Item {
         };
         // The ring is drawn inside the row, so a scroll clip never cuts it.
         let ring = 2.0;
-        let base = if form == Form::Stacked { col().py(6.0).gap(space::HAIR) } else { row().h(size::ROW).gap(if form == Form::Line { COLUMN_GAP } else { space::S }).items_center() };
+        let base = match form {
+            Form::Stacked if self.secondary.is_some() => col().py(6.0).gap(space::HAIR),
+            Form::Stacked => col().h(size::ROW).justify_center(),
+            Form::Line | Form::Nested => row().h(size::ROW).gap(if form == Form::Line { COLUMN_GAP } else { space::S }).items_center(),
+        };
         let mut el = base
             .key(if form == Form::Line { format!("list-{}", self.key) } else { self.key })
             .role("option")
@@ -164,6 +170,7 @@ impl Item {
             .w_full()
             .px(space::S)
             .radius(k.radius.md)
+            .hover_group()
             .fill(if selected { k.c.layer_02 } else { k.c.bg_base });
         el = match form {
             Form::Nested => el.child(primary.grow(1.0)).children(self.mark.map(|(m, _)| row().w(size::ICON).center().child(m).a11y_hidden())),
@@ -245,10 +252,11 @@ impl Rows {
         // Manual activation: arrowing only moves focus, since opening a row replaces what the main
         // column shows (and may load it), and Return opens it. The ends stop rather than wrap, as a
         // list does.
+        let two_lines = self.items.iter().any(|i| i.secondary.is_some());
         let mut list = col().key(self.key).role("listbox").label(self.label).focus_group().no_focus_follows().focus_group_wrap(false).w_full().gap(match self.form {
             Form::Nested => 1.0,
-            Form::Line => 0.0,
-            Form::Stacked => space::HAIR,
+            Form::Stacked if two_lines => space::HAIR,
+            Form::Line | Form::Stacked => 0.0,
         });
         for item in self.items {
             let selected = self.selected.as_deref() == Some(item.id.as_str());

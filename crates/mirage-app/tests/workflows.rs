@@ -161,7 +161,11 @@ fn environments_app(size: (f32, f32)) -> (App, tempfile::TempDir, PathBuf) {
 }
 
 fn yaml_of(lib: &Path) -> String {
-    std::fs::read_to_string(lib.join("recall/environment.yaml")).unwrap()
+    yaml_of_named(lib, "recall")
+}
+
+fn yaml_of_named(lib: &Path, name: &str) -> String {
+    std::fs::read_to_string(lib.join(name).join("environment.yaml")).unwrap()
 }
 
 #[test]
@@ -186,13 +190,24 @@ fn actions_that_read_the_saved_file_ask_about_unsaved_edits() {
     let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
     let edited = yaml_of(&lib).replace("now: 2026-12-15", "now: 2026-12-14");
     app.act(|s| s.library.yaml = rune::TextEdit::new(edited.clone()));
+    app.click("environment-more");
     app.click("environment-fork");
     assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Fork));
     assert!(app.held.is_empty(), "nothing forks before the answer");
     app.click("unsaved-save");
     app.run_all();
     assert_eq!(yaml_of(&lib), edited, "saved first");
-    assert!(app.rt.state.environments.iter().any(|r| r.name == "recall-fork"), "then forked: {:?}", app.rt.state.environments.iter().map(|r| &r.name).collect::<Vec<_>>());
+    assert_eq!(app.rt.state.library.fork_name.text, "recall-fork", "then Fork asks its name, with a free one in the field");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("recall"));
+    app.click("fork-create");
+    app.run_all();
+    assert!(app.rt.state.library.fork_error.is_some() && app.rt.find("fork-name").is_some(), "a name that is taken says so in the dialog");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("recall-mine"));
+    app.click("fork-create");
+    app.run_all();
+    assert!(app.rt.find("fork-name").is_none());
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall-mine"), "the fork opens");
+    assert!(yaml_of_named(&lib, "recall-mine").contains("base: ../recall"), "built on the one that was open");
 }
 
 /// The list's right-click actions on an environment that isn't open wait for it to load, so its
@@ -215,6 +230,7 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Fork));
     assert!(environments::dirty(&app.rt.state), "the draft is back in the editor");
     app.click("unsaved-ignore");
+    app.click("fork-create");
     app.run_all();
     assert!(lib.join("recall-fork/environment.yaml").exists(), "Use the saved file forks it");
     app.act(|s| {
@@ -232,6 +248,8 @@ fn a_menu_action_on_another_environment_asks_about_its_kept_draft() {
     app.act(|s| environments::on_menu(s, "other", environments::DiskAction::Fork));
     app.run_all();
     assert_eq!(app.rt.state.library.confirm, None);
+    app.click("fork-create");
+    app.run_all();
     assert!(lib.join("other-fork/environment.yaml").exists());
     assert_ne!(app.rt.state.library.selected.as_deref(), Some("recall"), "the fork is open now");
     std::fs::remove_dir_all(lib.join("recall")).unwrap();

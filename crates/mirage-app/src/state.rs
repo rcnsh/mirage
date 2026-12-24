@@ -266,7 +266,16 @@ pub struct LibraryScreen {
     pub new_open: bool,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
+    /// The Fork dialog, on the environment open: the fork's name, and why it wasn't made.
+    pub fork_open: bool,
+    pub fork_name: TextEdit,
+    pub fork_error: Option<String>,
+    /// The open environment's "More actions" menu.
+    pub actions: rune_kit::MenuState,
+    pub yaml_focused: bool,
 
+    /// The preview shows the two pages' differences instead of the pages.
+    pub preview_diff: bool,
     pub preview_url: Option<String>,
     pub preview: Option<Result<PagePreview, String>>,
     pub previewing: bool,
@@ -462,7 +471,13 @@ impl State {
                 new_open: false,
                 new_name: TextEdit::new(""),
                 new_error: None,
+                fork_open: false,
+                fork_name: TextEdit::new(""),
+                fork_error: None,
+                actions: Default::default(),
+                yaml_focused: false,
 
+                preview_diff: false,
                 preview_url: None,
                 preview: None,
                 previewing: false,

@@ -85,10 +85,10 @@ pub fn page(key: impl Into<String>, body: El) -> El {
     col().key(key.into()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(col().w_full().px(size::INSET).pb(space::XXL).child(body))
 }
 
-/// Two columns of equal width with a hairline between them.
+/// Two columns of equal width with a hairline between them, as tall as the taller.
 pub fn split(k: &Kit, left: El, right: El) -> El {
     let side = |e: El| col().grow(1.0).shrink().w(0.0).child(e);
-    row().w_full().items_start().child(side(left).pr(space::XL)).child(side(right).pl(space::XL).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak))
+    row().w_full().items_stretch().child(side(left).pr(space::XL)).child(side(right).pl(space::XL).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak))
 }
 
 /// Quoted text or code, behind a guide line down its left.

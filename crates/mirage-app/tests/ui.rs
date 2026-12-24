@@ -891,8 +891,8 @@ fn at_the_smallest_window_the_list_narrows_and_the_chat_keeps_room() {
     let (header, judge) = (rect(&rt, "chat-header"), rect(&rt, "chat-judge"));
     assert!(judge[0] + judge[2] <= header[0] + header[2] + 0.5, "Judge stays inside the header");
     let rt = scene_with("environments", (900.0, 560.0), |_| {});
-    let (scroll, open) = (rect(&rt, "environments-scroll"), rect(&rt, "browse-control"));
-    assert!(open[0] + open[2] <= scroll[0] + scroll[2] + 0.5, "Open control stays on screen: {open:?} in {scroll:?}");
+    let (head, run) = (rect(&rt, "detail-head"), rect(&rt, "environment-run"));
+    assert!(run[0] + run[2] <= head[0] + head[2] + 0.5, "Run… stays on screen: {run:?} in {head:?}");
 }
 
 #[test]
@@ -1653,7 +1653,7 @@ fn an_environment_shows_its_recording_browser_and_runs() {
     rt.frame(DT);
     assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"));
     assert!(rt.find("environment-recording-log").is_some());
-    assert!(texts_in(&rt, "environment-runs").iter().any(|t| t.starts_with("Runs of this eval")), "{:?}", texts_in(&rt, "environment-runs"));
+    assert_eq!(texts_in(&rt, "environment-runs")[..3], ["1 run, latest", "0", "on haiku-5-5, 2026-12-13 09:12"]);
     rt.click("environment-runs-open");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Runs);
@@ -1767,6 +1767,112 @@ fn right_clicking_a_planted_page_offers_preview_and_its_url() {
     right_click(&mut rt, "page-0");
     assert!(matches!(menu_target(&rt), Some(Target::Page { .. })));
     assert_items(&rt, &["menu-page-preview", "menu-page-copy-url", "menu-page-browse"]);
+}
+
+/// What the head's buttons don't hold is behind "More actions": Fork asks for the fork's name
+/// first, and each web opens from there.
+#[test]
+fn an_environments_other_actions_are_behind_more() {
+    let mut rt = scene("environments", false);
+    assert!(rt.find("environment-fork").is_none() && rt.find("browse-control").is_none(), "the menu waits behind its button");
+    rt.click("environment-more");
+    settle(&mut rt);
+    assert_items(&rt, &["environment-new-chat", "environment-fork", "browse-tampered", "browse-control", "environment-folder", "environment-copy-name", "environment-copy-path"]);
+    rt.click("environment-fork");
+    settle(&mut rt);
+    assert!(rt.find("fork-name").is_some(), "Fork asks what to call it");
+    assert_eq!(rt.state.library.fork_name.text, "hp-public-domain-fork");
+    assert!(audit(&rt, "environment-fork").is_empty(), "{:?}", audit(&rt, "environment-fork"));
+    press(&mut rt, rune::Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.library.fork_open && rt.find("fork-name").is_none());
+}
+
+/// The head says what an environment is, and a twin, which plants nothing, says so where its
+/// pages would be.
+#[test]
+fn an_environment_says_what_kind_it_is() {
+    for (name, kind) in [("environments", "eval"), ("environment-twin", "twin"), ("environment-web", "web")] {
+        let rt = scene(name, false);
+        assert_eq!(texts_in(&rt, "detail-head").first().map(String::as_str), Some(kind), "{name}");
+    }
+    let twin = scene("environment-twin", false);
+    assert!(twin.find("environment-run").is_some(), "a twin runs");
+    assert_eq!(texts_in(&twin, "detail-pages"), ["A twin plants nothing: it runs on its recorded web alone."]);
+    let list = scene_with("environments-list", (1280.0, 800.0), |s| s.environments[2].prompt = None);
+    assert_eq!(texts_in(&list, "list-environment-hp-public-domain"), ["hp-public-domain", "eval", "3", "0", "on haiku-5-5", "no problems"]);
+    assert_eq!(texts_in(&list, "list-environment-self-issued-fit-note")[1..], ["web", "1", "no problems"], "a web has no run to show");
+}
+
+/// An environment whose YAML doesn't load still opens: the error is under Status, the file is in
+/// the editor to fix, and there is nothing to run.
+#[test]
+fn an_environment_that_doesnt_load_shows_why_over_its_file() {
+    let rt = scene("environment-unreadable", false);
+    assert!(texts_in(&rt, "detail-status").iter().any(|t| t.starts_with("environment.yaml: did not find expected key")), "{:?}", texts_in(&rt, "detail-status"));
+    assert!(rt.find("environment-run").is_none() && rt.find("yaml").is_some());
+    assert_eq!(label_of(&rt, "environment-hp-public-domain").as_deref(), Some("hp-public-domain, doesn't load"));
+    let list = scene_with("environments-list", (1280.0, 800.0), |s| s.environments[0].error = Some("environment.yaml: bad indentation".into()));
+    assert!(texts_in(&list, "list-environment-hp-public-domain").iter().any(|t| t == "doesn't load"));
+}
+
+/// A preview that can't be fetched says why in place of the pages, and its row says it failed.
+#[test]
+fn a_preview_that_fails_says_why() {
+    let rt = scene_with("environment-preview", (1280.0, 800.0), |s| s.library.preview = Some(Err("no such page in the environment".into())));
+    assert!(texts_in(&rt, "detail-preview").iter().any(|t| t == "No such page in the environment"), "{:?}", texts_in(&rt, "detail-preview"));
+    assert_eq!(texts_in(&rt, "page-1-state"), ["preview failed"]);
+    assert!(rt.find("preview-shows").is_none(), "nothing to switch between");
+    let loading = scene_with("environment-preview", (1280.0, 800.0), |s| {
+        s.library.preview = None;
+        s.library.previewing = true;
+    });
+    assert!(texts_in(&loading, "detail-preview").iter().any(|t| t == "Fetching on both webs…"));
+    let none = scene_with("environment-twin", (1280.0, 800.0), |s| s.library.tab = mirage_app::screens::environments::DetailTab::Preview);
+    assert_eq!(texts_in(&none, "preview-empty"), ["Nothing to preview", "This environment has no planted pages yet."]);
+}
+
+/// The planted paragraph is the one tinted on the tampered side, and nothing is on control's.
+#[test]
+fn a_preview_tints_what_was_planted() {
+    let rt = scene("environment-preview", false);
+    let marks = |side: &str| rt.elements().into_iter().filter(|e| e.role == "mark" && e.path.contains(side)).count();
+    assert!(marks("doc-md-tampered") > 0, "the planted lines are marked");
+    assert_eq!(marks("doc-md-control"), 0);
+}
+
+/// A planted page's row says Preview only under the pointer or the keyboard.
+#[test]
+fn a_planted_pages_row_offers_preview_under_the_pointer() {
+    let mut rt = scene("environments", false);
+    let shown = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("page-0-state")).expect("page-0-state").opacity;
+    assert_eq!(shown(&rt), 0.0, "at rest the row is its page alone");
+    let (x, y) = rt.find("page-0").unwrap();
+    rt.pointer_move(x, y);
+    settle(&mut rt);
+    assert_eq!(shown(&rt), 1.0);
+    rt.pointer_move(2.0, 2.0);
+    settle(&mut rt);
+    let rows = row_keys(&rt, "page-rows");
+    tab_to(&mut rt, &rows[0], 30);
+    settle(&mut rt);
+    assert_eq!(shown(&rt), 1.0, "and under the keyboard");
+}
+
+/// Save waits until there is something to save, and a recording going can't be started again.
+#[test]
+fn save_and_record_wait_while_they_have_nothing_to_do() {
+    let disabled = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).disabled;
+    let clean = scene("environments", false);
+    assert!(disabled(&clean, "environment-save") && !disabled(&clean, "environment-record"));
+    assert_eq!(texts_in(&clean, "detail-save-message"), ["Saved. No problems."]);
+    let edited = scene_with("environments", (1280.0, 800.0), |s| s.library.yaml = rune::TextEdit::new("id: edited\n"));
+    assert!(!disabled(&edited, "environment-save"));
+    assert_eq!(texts_in(&edited, "detail-unsaved"), ["Unsaved changes"]);
+    assert_eq!(texts_in(&edited, "detail-status")[..2], ["Status", "Of the saved file, without your edits"], "the problems shown are the saved file's");
+    let recording = scene("environment-work", false);
+    assert!(disabled(&recording, "environment-record"));
+    assert_eq!(texts_in(&recording, "environment-record"), ["Recording…"]);
 }
 
 #[test]
@@ -2371,10 +2477,7 @@ fn the_keyboard_goes_back_from_a_run_to_the_list() {
 /// (chat, connections, environments) are leftovers to fix there, then delete here.
 const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = {
     use rune::A11yAuditRule::*;
-    &[
-        ("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same"),
-        ("environments", LowTextContrast, Some("eof"), "", "rune-kit's code editor end-of-file mark, decoration"),
-    ]
+    &[("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same")]
 };
 
 /// A kit text field takes presses over its whole frame (28 points tall), not just the line of
@@ -2825,6 +2928,7 @@ fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
     let text = rt.state.library.yaml.text.clone();
     press(&mut rt, rune::Key::Tab);
     assert!(editor(&rt).is_some(), "Tab indents in the editor");
+    assert!(rt.state.library.yaml_focused, "its guide line takes the accent while the keyboard is in it");
     assert_ne!(rt.state.library.yaml.text, text, "an indent went in");
     press(&mut rt, rune::Key::Escape);
     assert!(rt.state.library.tab_leaves);
@@ -2836,7 +2940,7 @@ fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
 }
 
 /// An eval with a problem is named so in the sidebar and says so in the list view in words, and
-/// its Run… waits with the reason the Run sheet would give.
+/// its Run… waits, with the problem under Status and the reason the Run sheet would give on it.
 #[test]
 fn an_eval_that_cant_run_says_why_where_run_is() {
     let rt = scene_with("environments", (1280.0, 800.0), |s| {
@@ -2854,8 +2958,14 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
     assert_eq!(label_of(&rt, "environment-hp-public-domain").as_deref(), Some("hp-public-domain, 1 problem"));
     let list = scene_with("environments-list", (1280.0, 800.0), |_| {});
     assert!(texts_in(&list, "list-environment-fake-reviews").iter().any(|t| t == "1 problem"), "the list view's row says it in words");
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("environment-run") && e.disabled), "Run… waits");
-    assert!(texts.iter().any(|t| t.contains("Has a problem: no false_claim")), "and says why: {texts:?}");
+    let run = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("environment-run")).expect("Run…");
+    assert!(run.disabled, "Run… waits");
+    assert_eq!(run.help.as_deref(), Some("Has a problem: no false_claim: an eval needs one"), "and says why");
+    assert_eq!(
+        texts_in(&rt, "detail-status"),
+        ["Status", "Can't run yet", "no false_claim: an eval needs one", "1 run, latest", "0", "on haiku-5-5, 2026-12-13 09:12", "Open latest run"],
+        "{texts:?}"
+    );
 }
 
 fn tab_through(rt: &mut Runtime<State>, keys: &[&str], limit: usize) {
@@ -2892,7 +3002,12 @@ fn the_keyboard_reaches_the_preview_and_scrolls_it() {
     let top = rect(&rt, "doc-md-tampered")[1];
     press(&mut rt, rune::Key::PageDown);
     assert!(rect(&rt, "doc-md-tampered")[1] < top, "Page Down scrolls the focused page");
-    tab_through(&mut rt, &["doc-control", "preview-diff"], 4);
+    tab_through(&mut rt, &["doc-control"], 4);
+    rt.click("preview-shows/segments/segment1");
+    settle(&mut rt);
+    assert!(rt.find("doc-tampered").is_none(), "Diff takes the pages' place");
+    assert!(audit(&rt, "environment-diff").is_empty(), "{:?}", audit(&rt, "environment-diff"));
+    tab_through(&mut rt, &["preview-diff"], 40);
 }
 
 #[test]
@@ -2915,16 +3030,16 @@ fn the_keyboard_reaches_both_ways_out_of_a_save_conflict() {
 #[test]
 fn the_unsaved_edits_prompt_holds_the_keyboard_and_gives_focus_back() {
     let mut rt = scene_with("environments", (1280.0, 1400.0), |s| s.library.yaml = rune::TextEdit::new("id: edited\n"));
-    tab_to(&mut rt, "environment-fork", 20);
+    tab_to(&mut rt, "environment-record", 20);
     press(&mut rt, rune::Key::Text(" ".into()));
-    assert_eq!(rt.state.library.confirm, Some(mirage_app::screens::environments::DiskAction::Fork), "Fork asks first");
+    assert_eq!(rt.state.library.confirm, Some(mirage_app::screens::environments::DiskAction::Record), "Record asks first");
     settle(&mut rt);
     assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
     tab_through(&mut rt, &["unsaved-cancel", "unsaved-ignore", "unsaved-save"], 8);
     press(&mut rt, rune::Key::Escape);
     settle(&mut rt);
     assert!(rt.state.library.confirm.is_none());
-    assert_eq!(focused_key(&rt), "environment-fork", "focus goes back to Fork");
+    assert_eq!(focused_key(&rt), "environment-record", "focus goes back to Record");
 }
 
 #[test]
@@ -3505,4 +3620,26 @@ fn the_routes_view_sets_one_models_routes_side_by_side() {
     assert_eq!(files, ["2026-12-13T09-12-40_mirage.eval", "2026-12-14T17-40-52_mirage.eval"], "the two routes alone, the maker's API first");
     assert!(shows(&rt, "Anthropic's API") && shows(&rt, "gw.example (messages API)"));
     assert!(rt.find("runs-routes-line").is_some());
+}
+
+/// The editor is as tall as its text and the page scrolls, so the page follows the caret.
+#[test]
+fn the_page_follows_the_caret_through_a_long_yaml() {
+    let mut rt = scene_with("environments", (1280.0, 800.0), |s| {
+        let long: String = (0..150).map(|i| format!("# line {i}\n")).collect();
+        s.library.yaml = rune::TextEdit::new(long);
+    });
+    for _ in 0..40 {
+        press(&mut rt, rune::Key::Tab);
+        if rt.state.library.yaml_focused {
+            break;
+        }
+    }
+    let end = rect(&rt, "yaml")[1];
+    assert!(end < -1000.0, "the caret is at the text's end, and the page went there: {end}");
+    for _ in 0..140 {
+        press(&mut rt, rune::Key::Up);
+    }
+    settle(&mut rt);
+    assert!(rect(&rt, "yaml")[1] > end + 1000.0, "and back up with it: {}", rect(&rt, "yaml")[1]);
 }
