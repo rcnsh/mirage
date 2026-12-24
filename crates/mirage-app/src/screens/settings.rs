@@ -837,12 +837,12 @@ fn toggle_endpoint_responses(s: &mut State) {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let f = &s.settings;
     let tabs = choice::segmented(f.tab).label("Settings").as_tabs().fit().on_pick(|s: &mut State, i, _: &mut Tx| pick_tab(s, Tab::at(i))).build(k).key("settings-tabs");
-    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().max_w(760.0).px(space::L).pt(space::M).child(tabs));
+    let mut view = col().key("settings-view").w_full().h_full().min_h(0.0).child(col().w_full().px(crate::theme::size::INSET - 9.0).child(tabs));
     if let Some(e) = &f.load_error {
-        view = view.child(col().key("settings-load-error").w_full().max_w(760.0).px(16.0).pt(12.0).child(ui::warning(k, e)));
+        view = view.child(col().key("settings-load-error").w_full().max_w(crate::theme::size::PAGE).px(crate::theme::size::INSET).pt(space::S).child(ui::warning(k, e)));
     }
     if let Some(m) = &f.message {
-        view = view.child(col().key("settings-message").w_full().max_w(760.0).px(16.0).pt(12.0).child(match m {
+        view = view.child(col().key("settings-message").w_full().max_w(crate::theme::size::PAGE).px(crate::theme::size::INSET).pt(space::S).child(match m {
             Ok(t) => ui::warning(k, t),
             Err(e) => ui::error(k, e),
         }));
@@ -854,7 +854,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Tab::Models => models(s, k, layer),
         Tab::Accounts => accounts(s, k),
     };
-    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(760.0).padding(space::SECTION).gap(space::GROUP).children(sections);
+    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(crate::theme::size::PAGE).px(crate::theme::size::INSET).pb(space::XXL).child(ui::rails(k, sections));
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 

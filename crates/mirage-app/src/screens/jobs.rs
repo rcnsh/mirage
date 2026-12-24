@@ -1,5 +1,5 @@
 //! The app's jobs (eval runs, recordings and browser previews) as the screens show them: they have no
-//! screen of their own, and the top bar counts what is running ([`activity`]).
+//! screen of their own, and the sidebar lists what is running ([`activity_row`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -9,9 +9,10 @@ use crate::bridge::{JobEvent, StreamState};
 use crate::model::*;
 use crate::screens::{environments, runs};
 use crate::state::{Followed, Screen, State};
+use crate::theme::space;
 use crate::ui;
-use rune::El;
-use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu, MenuItem};
+use rune::{El, col, row, text};
+use rune_kit::{BadgeVariant, Kit};
 
 pub fn load_jobs(s: &mut State) {
     s.net(
@@ -21,11 +22,6 @@ pub fn load_jobs(s: &mut State) {
                 let finished = ended_since(&s.jobs.jobs, &jobs);
                 s.jobs.jobs = listed_with(&s.jobs.jobs, jobs);
                 s.jobs.jobs_error = None;
-                // With nothing left running the top bar's list has no button to hang from, so it mustn't
-                // come back open with the next job.
-                if activity_line(s).is_none() {
-                    s.activity = Default::default();
-                }
                 runs::refilter(s);
                 if finished && matches!(s.screen, Screen::Runs | Screen::Environments) {
                     runs::load(s);
@@ -269,19 +265,47 @@ fn activity_item(j: &JobInfo) -> String {
     }
 }
 
-pub fn activity(s: &State, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    let line = activity_line(s)?;
-    let trigger = Button::new(line.clone()).variant(ButtonVariant::Neutral).help("What's running").build(k).label(format!("Running: {line}"));
-    let mut menu = Menu::new("activity").trigger(trigger).open_state(&s.activity, |s: &mut State| &mut s.activity);
-    for j in s.jobs.jobs.iter().filter(|j| j.running()) {
-        let id = j.id.clone();
-        menu = menu.item(MenuItem::new(activity_item(j)).key(format!("activity-{}", j.id)).on_select(move |s: &mut State| {
-            s.activity = Default::default();
-            show(s, &id);
-        }));
+/// A job's row in the sidebar's Running section: each model's run of each environment with how
+/// far it has got, or the one thing a recording or a browser is doing. A press goes to where the
+/// job shows, its run's page or its environment.
+pub fn activity_row(k: &Kit, j: &JobInfo) -> El {
+    let line = |what: String, about: Option<String>, more: El| {
+        let mut words = row().gap(space::XS).grow(1.0).shrink().min_w(0.0).child(text(what).font(k.ty.ui).color(k.c.text_muted).truncate().shrink());
+        if let Some(about) = about {
+            words = words.child(text(about).font(k.ty.ui).color(k.c.text_faint).truncate().shrink());
+        }
+        row().w_full().gap(space::S).items_center().child(words).child(more)
+    };
+    let id = j.id.clone();
+    let mut r = col()
+        .key(format!("activity-{}", j.id))
+        .label(activity_item(j))
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .focus_ring_radius(k.radius.md)
+        .w_full()
+        .px(space::S)
+        .py(space::XS)
+        .gap(space::XS)
+        .radius(k.radius.md)
+        .fill(k.c.bg_base)
+        .on_press(move |s: &mut State| show(s, &id));
+    match &j.spec {
+        JobSpec::Run(_) if !j.tasks.is_empty() => {
+            for t in &j.tasks {
+                let (value, count) = match &t.totals {
+                    Some(x) if x.total > 0 => (Some(x.finished as f32 / x.total as f32), format!("{}/{}", x.finished, x.total)),
+                    Some(_) => (Some(0.0), "starting".to_owned()),
+                    None => (Some(0.0), "waiting".to_owned()),
+                };
+                r = r.child(line(t.environment_name(), Some(mirage_model::names::short(&t.model).to_owned()), ui::faint(k, count)).a11y_hidden()).child(ui::progress(value).build(k).a11y_hidden());
+            }
+        }
+        JobSpec::Run(_) => r = r.child(line(subject(j), None, ui::faint(k, "starting")).a11y_hidden()).child(ui::progress(Some(0.0)).build(k).a11y_hidden()),
+        JobSpec::Record { .. } | JobSpec::Preview { .. } => r = r.child(line(activity_item(j), None, ui::spinner(k)).a11y_hidden()),
     }
-    // Keyed by the menu: `activity-trigger` is the button, which the list is anchored to.
-    Some(menu.build(k, layer))
+    k.interactive_with(r, k.c.layer_01, k.c.layer_02)
 }
 
 #[cfg(test)]

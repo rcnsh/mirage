@@ -5,9 +5,8 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{BadgeVariant, Button, ButtonVariant, Kit, Menu};
 
 use crate::model::{Api, Conversation, ConversationRow, Tier, UnseenConversation, short_name};
-use crate::state::{EVERY_CLIENT, State};
+use crate::state::State;
 use crate::ui;
-use crate::ui::Crumb;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act};
 use crate::ui::list_detail::{Item, Rows};
@@ -16,7 +15,7 @@ use mirage_core::WebEvent;
 use mirage_core::world::EventSource;
 
 use super::eval::{clear_eval, eval_dialog, open_eval};
-use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, unseen_row, web_picker};
+use super::{Level, conversation_row, detach, message, reading, refresh, seed_from, selected_inherits, shown_now, unseen_row, unseen_shown, web_picker};
 use crate::theme::space;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,7 +61,7 @@ fn open(s: &mut State, id: &str, unseen: Option<&str>) {
     refresh(s);
 }
 
-fn leave_conversation(s: &mut State) {
+pub(super) fn leave_conversation(s: &mut State) {
     s.connections.message = None;
     s.connections.made_eval = None;
     leave_conversation_state(s);
@@ -133,6 +132,15 @@ impl Fallback {
     }
 }
 
+/// What the title band calls the open conversation.
+pub(super) fn conversation_title(s: &State) -> Option<String> {
+    let c = &s.connections;
+    if c.unseen.is_some() {
+        return unseen_shown(s).map(|x| Unseen::of(x).title.to_owned());
+    }
+    c.conversation.as_deref().and_then(|id| conversation_row(s, id)).map(|x| ui::clip(&prompt_of(x), 80))
+}
+
 fn prompt_of(x: &ConversationRow) -> String {
     let prompt = &x.conversation.first_prompt;
     if prompt.trim().is_empty() { "(no prompt yet)".to_owned() } else { prompt.replace('\n', " ") }
@@ -183,7 +191,7 @@ fn unseen_item(k: &Kit, x: &UnseenConversation) -> Item {
         .gap(space::S)
         .items_center()
         .child(ui::badge(k, "own environment", BadgeVariant::Warning))
-        .child(ui::web_badge(k, x.rule.variant.as_str()))
+        .child(ui::web_chip(k, x.rule.variant.as_str()))
         .child(ui::faint(k, short_name(&x.rule.environment).to_owned()).shrink().truncate());
     let trailing = row().gap(8.0).items_center().child(ui::mono(k, short_id(&x.id))).child(ui::faint(k, "›").a11y_hidden());
     Item::new(format!("unseen-{rule}"), format!("unseen-{rule}"), title)
@@ -217,7 +225,7 @@ pub(super) fn conversations_panel(k: &Kit, conversations: &[ConversationRow], un
             .menu_on(Target::Conversation(seen.id.clone()))
     });
     let rows = rows.chain(unseen.iter().map(|x| unseen_item(k, x)));
-    p.child(Rows::new("conversation-rows", "Conversations").boxed().items(rows).build(k))
+    p.child(Rows::new("conversation-rows", "Conversations").items(rows).build(k))
 }
 
 /// Each item opens the conversation first, so its result shows there.
@@ -268,12 +276,9 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, connection: &str, x: &UnseenConversation) -> El {
+pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, x: &UnseenConversation) -> El {
     let say = Unseen::of(x);
-    let crumbs = vec![Crumb::link(connection.to_owned(), |s: &mut State| leave_conversation(s)), Crumb::here(say.title)];
-    body = body
-        .child(row().key("conversation-head").w_full().gap(8.0).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(k, "conversation-crumbs", crumbs))))
-        .child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, say.note).shrink().truncate()));
+    body = body.child(row().w_full().gap(8.0).items_center().child(ui::mono(k, x.id.clone()).selectable(true).shrink().truncate()).child(ui::faint(k, say.note).shrink().truncate()));
     if let Some(m) = message(s, k) {
         body = body.child(m);
     }
@@ -291,34 +296,22 @@ pub(super) fn unseen_level(s: &State, k: &Kit, mut body: El, connection: &str, x
     body.child(web).child(ui::faint(k, say.why).wrap().key("conversation-unseen"))
 }
 
-pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, connection: &str, x: &ConversationRow) -> El {
+pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, mut body: El, x: &ConversationRow) -> El {
     let c = &s.connections;
-    let every = connection == EVERY_CLIENT;
-    let crumbs = vec![Crumb::link(if every { "Default".to_owned() } else { connection.to_owned() }, |s: &mut State| leave_conversation(s)), Crumb::here(ui::clip(&prompt_of(x), 80))];
     let own_rule = x.route.as_ref().filter(|_| x.own_rule()).map(|r| r.rule.id.clone());
     let can_eval = x.route.is_some();
-    let mut eval = Button::new("Make an eval…").variant(if c.own_editing { ButtonVariant::Neutral } else { ButtonVariant::Contrast }).disabled(!can_eval).on_press(|s: &mut State| open_eval(s));
+    let mut eval = if c.own_editing { ui::button::secondary("Make an eval…") } else { ui::button::primary("Make an eval…") }.disabled(!can_eval).on_press(|s: &mut State| open_eval(s));
     if !can_eval {
         eval = eval.help("Attach an environment first: an eval freezes the web this conversation reads.");
     }
-    body = body
-        .child(
-            row()
-                .key("conversation-head")
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(col().grow(1.0).shrink().w(0.0).child(ui::breadcrumb(k, "conversation-crumbs", crumbs)))
-                .child(eval.build(k).key("eval-open")),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(ui::mono(k, x.conversation.id.clone()).selectable(true).shrink().truncate())
-                .child(ui::faint(k, client_line(&x.conversation)).shrink().truncate().key("conversation-client")),
-        );
+    body = body.child(row().key("conversation-head").w_full().gap(8.0).items_center().child(ui::spacer()).child(eval.build(k).key("eval-open"))).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(ui::mono(k, x.conversation.id.clone()).selectable(true).shrink().truncate())
+            .child(ui::faint(k, client_line(&x.conversation)).shrink().truncate().key("conversation-client")),
+    );
     if let Some(m) = message(s, k) {
         body = body.child(m);
     }
@@ -428,7 +421,7 @@ fn web_log(s: &State, k: &Kit) -> El {
             .child(ui::spacer())
             .child(ui::faint(k, e.source.as_str()));
         if planted {
-            r = r.child(ui::planted_badge(k));
+            r = r.child(ui::planted_chip(k));
         }
         log = log.child(r);
     }

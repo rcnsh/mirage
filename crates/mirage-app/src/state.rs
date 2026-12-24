@@ -73,7 +73,6 @@ pub struct State {
     pub mirage_command: String,
     pub gw_help_hover: bool,
     pub gw_dismissed: HashSet<String>,
-    pub activity: MenuState,
     pub menu: Option<(crate::ui::context::Target, PointerPress)>,
     pub notice: Option<String>,
     pub tick: u64,
@@ -326,13 +325,12 @@ impl State {
         let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
         let mut s = State {
             screen: Screen::Chat,
-            sidebar: PaneState::new(200.0).range(160.0, 320.0),
+            sidebar: PaneState::new(crate::theme::size::SIDEBAR).range(200.0, 360.0),
             mirage_command: bridge.as_ref().map(|b| b.backend.mirage_command()).unwrap_or_default(),
             bridge,
             gw,
             gw_help_hover: false,
             gw_dismissed: HashSet::new(),
-            activity: MenuState::default(),
             menu: None,
             notice: None,
             tick: 0,

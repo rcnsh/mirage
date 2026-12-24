@@ -11,6 +11,7 @@ pub mod plan;
 pub mod scenes;
 pub mod screens;
 pub mod settings;
+pub mod shell;
 pub mod shellenv;
 pub mod state;
 pub mod theme;

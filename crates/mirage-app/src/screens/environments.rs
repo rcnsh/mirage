@@ -16,6 +16,7 @@ use crate::ui::choice::{self, Choice};
 use crate::ui::context::{Target, act, browse as open_in_browser, copy};
 use crate::ui::list_detail::{Item, ListDetail, Rows};
 use crate::ui::output::Output;
+use crate::ui::{Crumb, Crumbs};
 use mirage_core::Variant;
 
 /// An action that reads the environment as saved, which the editor's unsaved text would not reach,
@@ -418,14 +419,14 @@ fn browse(s: &mut State, web: Variant) {
     );
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut ld = ListDetail::new("environments", "environment-list")
-        .title("Environments")
-        .new_action("environment-new", |s: &mut State| {
+fn list(s: &State, k: &Kit) -> ListDetail {
+    let mut ld = ListDetail::new("environments", "environment-list", "Environments")
+        .heads("Name", "Kind")
+        .new_action("environment-new", "New environment", |s: &mut State| {
             s.library.new_error = None;
             s.library.new_open = true;
         })
-        .empty("No environments yet.")
+        .empty("No environments yet", "An environment is a recorded web and the pages planted on it.")
         .selected(s.library.selected.as_deref());
     for r in &s.environments {
         let name = r.name.clone();
@@ -434,18 +435,47 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             Item::new(r.name.clone(), format!("environment-{}", r.name), r.name.clone()).secondary(k, kind).on_select(move |s: &mut State| open(s, &name)).menu_on(Target::Environment(r.name.clone()));
         // Said in words as well as red, so it reads without its colour.
         if r.error.is_some() {
-            item = item.trailing(ui::status_mark(k, k.c.danger.icon, "doesn't load"));
+            item = item.trailing(ui::status_mark(k, k.c.danger.icon, "doesn't load")).mark(ui::dot(k.c.danger.icon), "doesn't load");
         } else if let Some(problems) = r.problems.as_ref().filter(|p| !p.is_empty()) {
-            item = item.trailing(ui::status_mark(k, k.c.danger.icon, if problems.len() == 1 { "1 problem" } else { "problems" }));
+            let word = if problems.len() == 1 { "1 problem" } else { "problems" };
+            item = item.trailing(ui::status_mark(k, k.c.danger.icon, word)).mark(ui::dot(k.c.danger.icon), word);
         } else if let Some(word) = busy(s, &r.path) {
-            item = item.trailing(ui::status_mark(k, ui::running(k), word));
+            item = item.trailing(ui::status_mark(k, ui::running(k), word)).mark(ui::spinner(k), word);
         }
         ld = ld.item(item);
     }
+    ld
+}
+
+/// The environments, for the sidebar.
+pub fn nested(s: &State, k: &Kit) -> Option<El> {
+    list(s, k).nested(k)
+}
+
+/// Back to the list of environments. What was typed stays, as it does on opening another.
+pub fn close(s: &mut State) {
+    leave_detail(s);
+    s.library.selected = None;
+    s.library.error = None;
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let Some(name) = s.library.selected.as_deref() else { return Crumbs::screen("Environments") };
+    let [previous, next] = crate::shell::steps(&s.environment_names(), name, open);
+    Crumbs::open("environment-crumbs", vec![Crumb::link("environment-crumbs-0", "Environments", |s: &mut State| close(s)), Crumb::here(name)]).step(previous, next)
+}
+
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut ld = list(s, k);
     if s.library.new_open {
         new_dialog(s, k, layer);
     }
-    ld.detail_scrolls("environments-scroll", detail(s, k, layer)).build(k)
+    if s.library.selected.is_some() {
+        ld = ld.detail_scrolls("environments-scroll", detail(s, k, layer));
+    } else if let Some(e) = &s.library.error {
+        ld = ld.notice(ui::error(k, e).key("detail-error"));
+    }
+    ld.build(k)
 }
 
 fn busy(s: &State, path: &str) -> Option<&'static str> {
@@ -600,7 +630,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(body)
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
-            Button::new("Create").variant(ButtonVariant::Contrast).on_press(|s: &mut State| create(s)).build(k).key("new-environment"),
+            ui::button::primary("Create").on_press(|s: &mut State| create(s)).build(k).key("new-environment"),
         ]))
         .on_close(|s: &mut State| s.library.new_open = false)
         .build(k, layer);
@@ -608,21 +638,18 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 
 fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let b = &s.library;
-    let mut c = col().key("environment-detail").w_full().padding(space::SECTION).gap(space::SECTION);
+    let mut c = col().key("environment-detail").w_full().px(crate::theme::size::INSET).pb(space::XXL).gap(space::SECTION);
     if let Some(e) = &b.error {
         c = c.child(ui::error(k, e).key("detail-error"));
     }
-    let Some(d) = &b.detail else {
-        return c.child(ui::muted(k, "Pick an environment on the left, or create one."));
-    };
+    let Some(d) = &b.detail else { return c };
     // The detail as a library row, so it is held to the checks the Run sheet makes.
     let as_row = d.row();
     let eval = as_row.is_eval();
     let blocker = run_blocker(&as_row).filter(|_| eval);
     let mut actions = row().key("detail-actions").w_full().gap(8.0).items_center().flex_wrap();
     if eval {
-        actions =
-            actions.child(Button::new("Run…").variant(ButtonVariant::Contrast).disabled(blocker.is_some()).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
+        actions = actions.child(ui::button::primary("Run…").disabled(blocker.is_some()).on_press(|s: &mut State| on_saved(s, DiskAction::Run)).build(k).key("environment-run"));
     }
     actions = actions
         .child(Button::new("Record").variant(ButtonVariant::Neutral).on_press(|s: &mut State| on_saved(s, DiskAction::Record)).build(k).key("environment-record"))
@@ -688,7 +715,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .w_full()
             .gap(space::M)
             .items_center()
-            .child(row().w(80.0).child(ui::web_badge(k, p.web.as_str())))
+            .child(row().w(80.0).child(ui::web_chip(k, p.web.as_str())))
             .child(row().w(70.0).child(ui::badge(k, p.kind.as_str(), BadgeVariant::Subtle)))
             .child(text(p.url.clone()).font(k.ty.mono).color(k.c.text_base).shrink().truncate());
         rows = rows.item(
@@ -714,14 +741,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(ui::title(k, "environment.yaml"))
         .child(ui::spacer())
         .child(Button::new("Check").variant(ButtonVariant::Ghost).disabled(editing(s).is_none()).on_press(|s: &mut State| check(s)).build(k).key("environment-check"))
-        .child(
-            Button::new(if b.saving { "Saving…" } else { "Save" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(editing(s).is_none() || b.saving)
-                .on_press(|s: &mut State| save(s, None))
-                .build(k)
-                .key("environment-save"),
-        );
+        .child(ui::button::primary(if b.saving { "Saving…" } else { "Save" }).disabled(editing(s).is_none() || b.saving).on_press(|s: &mut State| save(s, None)).build(k).key("environment-save"));
     if dirty(s) {
         save_row = save_row.child(ui::faint(k, "unsaved").key("detail-unsaved"));
     }
@@ -840,7 +860,7 @@ fn conflict_panel(s: &State, k: &Kit) -> El {
                 .items_center()
                 .child(ui::spacer())
                 .child(Button::new("Load the file on disk").variant(ButtonVariant::Neutral).on_press(|s: &mut State| resolve(s, false)).build(k).key("conflict-theirs"))
-                .child(Button::new("Keep my edits").variant(ButtonVariant::Contrast).on_press(|s: &mut State| resolve(s, true)).build(k).key("conflict-mine")),
+                .child(ui::button::primary("Keep my edits").on_press(|s: &mut State| resolve(s, true)).build(k).key("conflict-mine")),
         )
 }
 
@@ -858,8 +878,7 @@ fn unsaved_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, action: DiskAction) {
                 })
                 .build(k)
                 .key("unsaved-ignore"),
-            Button::new("Save and continue")
-                .variant(ButtonVariant::Contrast)
+            ui::button::primary("Save and continue")
                 .disabled(conflict(s))
                 .on_press(move |s: &mut State| {
                     s.library.confirm = None;
@@ -891,9 +910,9 @@ fn preview_panel(s: &State, k: &Kit) -> El {
             let side = |web: &str, x: &PageSide| {
                 let mut tags = row().gap(space::S).child(ui::faint(k, x.source.map(|s| s.as_str()).unwrap_or_default()));
                 if x.planted {
-                    tags = tags.child(ui::planted_badge(k));
+                    tags = tags.child(ui::planted_chip(k));
                 }
-                let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(tags));
+                let mut c = ui::panel(k).child(row().gap(8.0).items_center().child(ui::web_chip(k, web)).child(tags));
                 let doc = page_text(x);
                 c = c.child(
                     col()

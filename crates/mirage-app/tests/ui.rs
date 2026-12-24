@@ -86,6 +86,50 @@ fn the_sidebar_switches_screens() {
     assert_eq!(rt.state.screen, Screen::Environments);
 }
 
+/// The open screen's row in the sidebar goes back to its list view, whose rows open an item as the
+/// sidebar's do.
+#[test]
+fn the_open_screens_row_goes_back_to_its_list_and_a_row_there_opens_an_item() {
+    let mut rt = scene("environments", false);
+    assert!(rt.find("environment-list-view").is_none(), "an open environment takes the main column");
+    rt.click("nav-environments");
+    rt.frame(DT);
+    assert_eq!(rt.state.screen, Screen::Environments);
+    assert_eq!(rt.state.library.selected, None);
+    assert!(rt.find("environment-list-view").is_some() && rt.find("environment-detail").is_none());
+    assert_eq!(texts_in(&rt, "environment-list-count"), ["6 environments"]);
+    rt.click("list-environment-fake-reviews");
+    rt.frame(DT);
+    assert_eq!(rt.state.library.selected.as_deref(), Some("fake-reviews"));
+    rt.click("environment-crumbs-0");
+    rt.frame(DT);
+    assert_eq!(rt.state.library.selected, None, "the band's first crumb goes back too");
+}
+
+/// The band steps to the item before and after the open one, and stops at the list's ends.
+#[test]
+fn the_band_steps_through_a_lists_items() {
+    let mut rt = scene("environments", false);
+    let disabled = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).disabled;
+    assert!(disabled(&rt, "crumb-previous") && !disabled(&rt, "crumb-next"), "the first has none before it");
+    rt.click("crumb-next");
+    rt.frame(DT);
+    assert_eq!(rt.state.library.selected.as_deref(), Some("fake-reviews"));
+    rt.click("crumb-previous");
+    rt.frame(DT);
+    assert_eq!(rt.state.library.selected.as_deref(), Some("hp-public-domain"));
+}
+
+/// The sidebar's foot says what the gateway is doing and holds the one thing to do about it.
+#[test]
+fn the_sidebars_foot_offers_pause_while_running_and_resume_while_paused() {
+    let rt = scene("chat-fork", false);
+    assert!(rt.find("gw-pause").is_some() && rt.find("gw-resume").is_none());
+    let rt = scene("gateway-paused", false);
+    assert!(rt.find("gw-resume").is_some() && rt.find("gw-pause").is_none());
+    assert_eq!(texts_in(&rt, "gw-foot")[..2], ["Gateway paused", "Not answering"]);
+}
+
 #[test]
 fn a_connection_shows_its_environment_setup_and_conversations_and_drills_into_one() {
     let mut rt = scene("connections", false);
@@ -347,17 +391,19 @@ fn delete_asks_first() {
 }
 
 #[test]
-fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
+fn a_failed_gateway_says_why_in_the_sidebar_with_the_fix_behind_its_info_icon() {
     let mut s = State::new(None);
     let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
     seed(&mut s);
     s.gw_help_hover = false;
-    s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the bar
+    s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the sidebar's foot
     let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.frame(DT);
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
-    assert!(texts(&rt).iter().any(|t| t == "not running: port 8790 is in use"), "{:?}", texts(&rt));
+    for say in ["Gateway not running", "Port 8790 is in use"] {
+        assert!(texts(&rt).iter().any(|t| t == say), "{say}: {:?}", texts(&rt));
+    }
     let tip_shown = |rt: &Runtime<State>| texts(rt).iter().any(|t| t.contains("Pick other ports in Settings"));
     assert!(!tip_shown(&rt), "the fix stays hidden until asked for");
     let (x, y) = rt.find("gw-help").expect("info icon");
@@ -373,14 +419,16 @@ fn a_failed_gateway_is_one_line_with_the_fix_behind_its_info_icon() {
     assert!(!tip_shown(&rt), "leaving hides it");
     rt.click("gw-settings");
     rt.frame(DT);
-    assert_eq!(rt.state.screen, Screen::Settings, "the bar links to Settings");
+    assert_eq!(rt.state.screen, Screen::Settings, "the foot links to Settings");
     assert_eq!(rt.state.settings.tab, Tab::Gateway, "on the tab with the gateway's ports");
 }
 
 #[test]
 fn a_running_gateway_shows_its_ports_and_no_fix() {
     let rt = scene("chat-fork", false);
-    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("running on :8790 · proxy :8791 · 1 rule armed")));
+    for say in ["Running on :8790", "proxy :8791 · 1 rule armed"] {
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(say)), "{say}");
+    }
     assert!(rt.find("gw-help").is_none());
     assert!(rt.find("gw-resume").is_none());
     for key in ["gw-moved-0", "gw-not-saving", "gw-save-failed"] {
@@ -394,10 +442,9 @@ fn a_moved_aside_file_can_be_dismissed_and_a_failing_save_stays() {
     let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts(&rt).iter().any(|t| t.contains("moved the file to /Users/me/.mirage/gateway.json.damaged-1797465600")), "{:?}", texts(&rt));
     assert!(rt.find("gw-save-failed").is_some());
-    let (_, bar_y) = rt.find("gw-status").unwrap();
     let (_, moved_y) = rt.find("gw-moved-0").unwrap();
     let (_, screen_y) = rt.find("screen").unwrap();
-    assert!(bar_y < moved_y && moved_y < screen_y, "under the gateway line, above the screen");
+    assert!(moved_y < screen_y, "above the screen");
     rt.click("gw-moved-0-dismiss");
     rt.frame(DT);
     assert!(rt.find("gw-moved-0").is_none(), "dismissed");
@@ -773,7 +820,9 @@ fn at_the_smallest_window_the_list_narrows_and_the_chat_keeps_room() {
 
 #[test]
 fn new_in_each_list_opens_its_dialog() {
-    for (name, new, field) in [("chat-fork", "chat-new", "new-chat-start"), ("environments", "environment-new", "new-environment-name"), ("connections", "connection-new", "new-connection-name")] {
+    for (name, new, field) in
+        [("chat-list", "chat-new", "new-chat-start"), ("environments-list", "environment-new", "new-environment-name"), ("connections-list", "connection-new", "new-connection-name")]
+    {
         let mut rt = scene(name, false);
         assert!(rt.find(field).is_none(), "{name}: the form waits behind New");
         rt.click(new);
@@ -910,7 +959,11 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
         assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
     }
     assert!(!inside.iter().any(|t| t.contains("requests")), "no counts of requests it never made: {inside:?}");
-    assert!(texts(&rt).iter().any(|t| t == "3 conversations"), "the count is of conversations seen: {:?}", texts(&rt));
+    let list = scene_with("connections", (1280.0, 1400.0), |s| {
+        with_unseen(s);
+        mirage_app::screens::connections::close(s);
+    });
+    assert!(texts(&list).iter().any(|t| t == "3 conversations"), "the count is of conversations seen: {:?}", texts(&list));
 
     rt.click(&rows[3]);
     rt.frame(DT);
@@ -1419,14 +1472,14 @@ fn a_judged_chat_opens_its_log_in_runs() {
 }
 
 /// A recording shows on its environment with its output, which folds away and back; a browser
-/// open on one of its webs has Close; the list marks the environment busy; and the eval's runs
-/// are a press away.
+/// open on one of its webs has Close; the sidebar marks the environment busy and names it so;
+/// and the eval's runs are a press away.
 #[test]
 fn an_environment_shows_its_recording_browser_and_runs() {
     let mut rt = scene("environment-work", false);
     assert!(rt.find("environment-recording-log").is_some());
     assert!(rt.find("environment-browser-tampered-close").is_some());
-    assert!(texts_in(&rt, "environment-hp-public-domain").iter().any(|t| t == "recording"));
+    assert_eq!(label_of(&rt, "environment-hp-public-domain").as_deref(), Some("hp-public-domain, recording"));
     rt.click("environment-recording-toggle");
     rt.frame(DT);
     assert!(rt.find("environment-recording-log").is_none(), "Hide output folds it");
@@ -1441,13 +1494,11 @@ fn an_environment_shows_its_recording_browser_and_runs() {
     assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some("2026-12-13T09-12-40_mirage.eval"), "the latest run of it");
 }
 
-/// The top bar counts what is running anywhere, and its list goes to where each one shows.
+/// The sidebar counts what is running anywhere, and each row goes to where its job shows.
 #[test]
-fn the_top_bar_lists_what_is_running() {
+fn the_sidebar_lists_what_is_running() {
     let mut rt = scene("environment-work", false);
-    assert_eq!(texts_in(&rt, "activity-trigger"), ["1 run · 1 recording · 1 browser"]);
-    rt.click("activity-trigger");
-    rt.frame(DT);
+    assert_eq!(label_of(&rt, "running").as_deref(), Some("Running: 1 run · 1 recording · 1 browser"));
     rt.click("activity-7d3e01aa");
     settle(&mut rt);
     assert_eq!(rt.state.screen, Screen::Runs);
@@ -2093,9 +2144,17 @@ fn the_keyboard_reaches_a_second_connection_and_a_control_in_its_detail() {
     press(&mut rt, rune::Key::Enter);
     let second = rt.state.connections.selected.clone().expect("still one selected");
     assert_ne!(second, first, "Return on the next row selects it");
-    press(&mut rt, rune::Key::Tab);
-    let f = focused(&rt).expect("Tab goes on into the detail");
-    assert!(f.path.contains("connections-scroll"), "focus is in the detail: {:?} at {}", f.key, f.path);
+    // The sidebar's foot and the band's crumbs come between the list and the detail.
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        press(&mut rt, rune::Key::Tab);
+        let f = focused(&rt).expect("Tab goes on");
+        if f.path.contains("connections-scroll") {
+            return;
+        }
+        seen.push(f.path);
+    }
+    panic!("Tab never reached the detail: {seen:?}");
 }
 
 #[test]
@@ -2304,6 +2363,10 @@ fn every_run_scene_adds_up_to_its_samples() {
     assert_eq!((partial.summary.webs["control"].n, partial.summary.webs["control"].failed), (1, 1));
 }
 
+fn label_of(rt: &Runtime<State>, key: &str) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label)
+}
+
 fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
     let [x, y, w, h] = rect(rt, key);
     rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).filter_map(|e| e.text).collect()
@@ -2463,7 +2526,7 @@ fn the_screenshot_script_covers_every_stored_screenshot() {
 #[test]
 fn the_keyboard_opens_a_second_run_from_the_table() {
     let mut rt = scene("runs", false);
-    tab_to(&mut rt, "table", 6);
+    tab_to(&mut rt, "table", 8);
     press(&mut rt, rune::Key::Down);
     press(&mut rt, rune::Key::Down);
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "arrowing only selects");
@@ -2601,8 +2664,8 @@ fn the_yaml_editor_is_named_and_esc_lets_tab_leave_it() {
     assert!(editor(&rt).is_some(), "Shift-Tab goes back into it");
 }
 
-/// An eval with a problem says so in the list in words, and its Run… waits with the reason the
-/// Run sheet would give.
+/// An eval with a problem is named so in the sidebar and says so in the list view in words, and
+/// its Run… waits with the reason the Run sheet would give.
 #[test]
 fn an_eval_that_cant_run_says_why_where_run_is() {
     let rt = scene_with("environments", (1280.0, 800.0), |s| {
@@ -2617,7 +2680,9 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
         }
     });
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
-    assert!(texts.iter().any(|t| t == "1 problem"), "the list row says it in words: {texts:?}");
+    assert_eq!(label_of(&rt, "environment-hp-public-domain").as_deref(), Some("hp-public-domain, 1 problem"));
+    let list = scene_with("environments-list", (1280.0, 800.0), |_| {});
+    assert!(texts_in(&list, "list-environment-fake-reviews").iter().any(|t| t == "1 problem"), "the list view's row says it in words");
     assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("environment-run") && e.disabled), "Run… waits");
     assert!(texts.iter().any(|t| t.contains("Has a problem: no false_claim")), "and says why: {texts:?}");
 }
@@ -2833,13 +2898,11 @@ fn a_codex_that_lists_nothing_says_so_under_the_picker() {
 }
 
 /// A run's page and a recording on its environment each follow their own output: opening the
-/// recording from the top bar leaves the run's page following its run.
+/// recording from the sidebar leaves the run's page following its run.
 #[test]
 fn a_runs_page_and_a_recording_each_follow_their_own_output() {
     let mut rt = scene("run-running", false);
     let lines = rt.state.runs.output.log.line_count();
-    rt.click("activity-trigger");
-    rt.frame(DT);
     rt.click("activity-51aa0f3e");
     settle(&mut rt);
     assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"), "the recording's output, on its environment");

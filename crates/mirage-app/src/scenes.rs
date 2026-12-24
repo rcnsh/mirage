@@ -58,6 +58,11 @@ pub const SCENES: &[Scene] = &[
     ("about", about),
     ("gateway-failed", gateway_failed),
     ("gateway-problems", gateway_problems),
+    ("gateway-paused", gateway_paused),
+    ("sidebar-shut", sidebar_shut),
+    ("chat-list", chat_all),
+    ("connections-list", connections_all),
+    ("environments-list", environments_all),
 ];
 
 const ENVIRONMENT: &str = "/Users/me/.mirage/environments/hp-public-domain";
@@ -1188,4 +1193,29 @@ fn gateway_problems(s: &mut State) {
         },
         GatewayProblem::SaveFailed { file: "/Users/me/.mirage/gateway.json".into(), error: "No space left on device (os error 28)".into() },
     ];
+}
+
+fn gateway_paused(s: &mut State) {
+    chat_fork(s);
+    s.gw = GatewayInfo { phase: Phase::Paused, ..GatewayInfo::starting(8790, Some(8791)) };
+}
+
+fn sidebar_shut(s: &mut State) {
+    chat_fork(s);
+    s.sidebar = s.sidebar.collapsed();
+}
+
+fn chat_all(s: &mut State) {
+    chat_fork(s);
+    crate::screens::chat::close(s);
+}
+
+fn connections_all(s: &mut State) {
+    connections(s);
+    crate::screens::connections::close(s);
+}
+
+fn environments_all(s: &mut State) {
+    environments(s);
+    crate::screens::environments::close(s);
 }

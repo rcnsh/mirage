@@ -393,14 +393,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .items_center()
                 .child(text(line).font(k.ty.text_small).color(if ready { k.c.text_muted } else { k.c.text_faint }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
                 .child(ui::cancel(k, close).key("run-cancel"))
-                .child(
-                    Button::new(if l.starting { "Starting…" } else { "Start" })
-                        .variant(ButtonVariant::Contrast)
-                        .disabled(l.starting || !ready)
-                        .on_press(|s: &mut State| start(s))
-                        .build(k)
-                        .key("run-start"),
-                )
+                .child(ui::button::primary(if l.starting { "Starting…" } else { "Start" }).disabled(l.starting || !ready).on_press(|s: &mut State| start(s)).build(k).key("run-start"))
         })
         .on_close(close)
         .build(k, layer);

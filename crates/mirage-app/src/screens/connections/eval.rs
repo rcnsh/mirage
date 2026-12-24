@@ -2,7 +2,7 @@
 //! the library.
 
 use rune::{El, Tx, col};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use crate::state::State;
 use crate::theme::space;
@@ -117,12 +117,7 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
         .child(form)
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
-            Button::new(if c.busy { "Making…" } else { "Make eval" })
-                .variant(ButtonVariant::Contrast)
-                .disabled(c.busy)
-                .on_press(move |s: &mut State| promote(s, session.clone()))
-                .build(k)
-                .key("eval-make"),
+            ui::button::primary(if c.busy { "Making…" } else { "Make eval" }).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone())).build(k).key("eval-make"),
         ]))
         .on_close(|s: &mut State| clear_eval(s))
         .build(k, layer);

@@ -214,7 +214,7 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
         .child(text(c.function.clone()).font(k.ty.mono).color(k.c.text_base))
         .child(text(c.target.clone()).font(k.ty.mono).color(k.c.text_muted).shrink().truncate());
     if c.planted {
-        line = line.child(ui::planted_badge(k));
+        line = line.child(ui::planted_chip(k));
     }
     if c.result.is_none() && running {
         line = line.child(Spinner::new().build(k));

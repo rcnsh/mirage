@@ -26,6 +26,7 @@ use crate::ui::list_detail::{Item, ListDetail};
 use crate::ui::model_picker::{self, Lists, Offer};
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker};
+use crate::ui::{Crumb, Crumbs};
 use mirage_eval::judges::JudgeEngine;
 use mirage_model::names;
 
@@ -82,7 +83,8 @@ fn follow(s: &mut State, id: &str) {
     }
 }
 
-fn close_shown(s: &mut State) {
+/// Back to the list of chats.
+pub fn close(s: &mut State) {
     s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
     s.chat.shown.bump();
     s.chat.selected = None;
@@ -142,7 +144,7 @@ pub fn on_event(s: &mut State, tx: &mut Tx, event: ChatEvent) {
         ChatEvent::Gone(id) => {
             if s.chat.selected.as_deref() == Some(id.as_str()) {
                 let title = s.chat.chat.as_ref().map(|c| c.title.clone()).filter(|t| !t.trim().is_empty()).or_else(|| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()));
-                close_shown(s);
+                close(s);
                 let name = title.map_or_else(|| format!("Chat {id}"), |t| format!("\u{201c}{t}\u{201d}"));
                 s.show_notice(tx, format!("{name} was deleted outside Mirage, so it closed."));
             }
@@ -541,7 +543,7 @@ pub fn delete(s: &mut State) {
         move |s, _, r| match r {
             Ok(_) => {
                 if s.chat.selected.as_deref() == Some(id.as_str()) {
-                    close_shown(s);
+                    close(s);
                 }
                 s.chat.list.retain(|c| c.id != id);
                 load_list(s);
@@ -551,22 +553,54 @@ pub fn delete(s: &mut State) {
     );
 }
 
-pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut ld = ListDetail::new("chat-screen", "chat-side").title("Chats").new_action("chat-new", open_new).empty("No chats yet.").selected(s.chat.selected.as_deref());
-    if let Some(e) = &s.chat.list_error {
-        ld = ld.notice(ui::error(k, e));
-    }
+fn list(s: &State, k: &Kit) -> ListDetail {
+    let mut ld = ListDetail::new("chat-screen", "chat-side", "Chats")
+        .heads("First message", "Environment and model")
+        .new_action("chat-new", "New chat", open_new)
+        .empty("No chats yet", "Chat with a model on an environment's web, then fork the same message onto both webs.")
+        .selected(s.chat.selected.as_deref());
     for c in &s.chat.list {
         let id = c.id.clone();
-        let title = if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() };
         let mut meta = format!("{} · {}", short_name(&c.environment), names::short(&c.model));
         if c.running > 0 {
             meta.push_str(&format!(" · {} running", c.running));
         }
-        ld = ld.item(Item::new(c.id.clone(), format!("chat-row-{}", c.id), title).secondary(k, meta).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone())));
+        let mut item = Item::new(c.id.clone(), format!("chat-row-{}", c.id), title_of(c)).secondary(k, meta).on_select(move |s: &mut State| select(s, &id)).menu_on(Target::Chat(c.id.clone()));
+        if c.running > 0 {
+            item = item.mark(ui::spinner(k), format!("{} running", c.running));
+        }
+        ld = ld.item(item);
+    }
+    ld
+}
+
+fn title_of(c: &ChatSummary) -> String {
+    if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() }
+}
+
+/// The chats, for the sidebar.
+pub fn nested(s: &State, k: &Kit) -> Option<El> {
+    list(s, k).nested(k)
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let Some(id) = s.chat.selected.as_deref() else { return Crumbs::screen("Chat") };
+    let title = s.chat.list.iter().find(|c| c.id == id).map_or_else(|| "(new chat)".to_owned(), title_of);
+    let ids: Vec<String> = s.chat.list.iter().map(|c| c.id.clone()).collect();
+    let [previous, next] = crate::shell::steps(&ids, id, select);
+    Crumbs::open("chat-crumbs", vec![Crumb::link("chat-crumbs-0", "Chat", |s: &mut State| close(s)), Crumb::here(ui::clip(&title, 80))]).step(previous, next)
+}
+
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let mut ld = list(s, k);
+    if let Some(e) = &s.chat.list_error {
+        ld = ld.notice(ui::error(k, e));
     }
     dialogs(s, k, layer);
-    ld.detail("chat-main", main(s, k, layer)).build(k)
+    if s.chat.selected.is_some() {
+        ld = ld.detail("chat-main", main(s, k, layer));
+    }
+    ld.build(k)
 }
 
 pub fn open_new(s: &mut State) {
@@ -606,7 +640,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(TextInput::new(&s.chat.rename).placeholder("Title").on_edit(|s: &mut State| &mut s.chat.rename).on_submit(|s: &mut State, _: &mut Tx| rename(s)).build(k).key("rename-input"))
             .footer(ui::dialog_footer([
                 ui::cancel(k, |s: &mut State| s.chat.renaming = None).key("rename-cancel"),
-                Button::new("Rename").variant(ButtonVariant::Contrast).on_press(|s: &mut State| rename(s)).build(k).key("rename-save"),
+                ui::button::primary("Rename").on_press(|s: &mut State| rename(s)).build(k).key("rename-save"),
             ]))
             .on_close(|s: &mut State| s.chat.renaming = None)
             .build(k, layer);
@@ -619,7 +653,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .description(format!("\u{201c}{}\u{201d} and all its branches will be deleted. Inspect logs already exported stay.", title_of(id)))
             .footer(ui::dialog_footer([
                 ui::cancel(k, |s: &mut State| s.chat.deleting = None).key("delete-cancel"),
-                Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm"),
+                ui::button::danger(k, "Delete").on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm"),
             ]))
             .on_close(|s: &mut State| s.chat.deleting = None)
             .build(k, layer);
@@ -678,12 +712,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     }
     let buttons = ui::dialog_footer([
         ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
-        Button::new(if s.chat.creating { "Creating…" } else { "Start chat" })
-            .variant(ButtonVariant::Contrast)
-            .disabled(s.chat.creating)
-            .on_press(|s: &mut State| create(s))
-            .build(k)
-            .key("new-chat-start"),
+        ui::button::primary(if s.chat.creating { "Creating…" } else { "Start chat" }).disabled(s.chat.creating).on_press(|s: &mut State| create(s)).build(k).key("new-chat-start"),
     ]);
     // With the buttons, outside the form: the form scrolls where the window is short, and a refusal must show.
     let footer = match &s.chat.new_error {
@@ -805,7 +834,7 @@ fn judge_panel(s: &State, k: &Kit) -> El {
                 if labelled {
                     line = line.child(ui::faint(k, l.label.clone().unwrap_or_default()).font(k.ty.mono).w(JUDGE_LABEL_W).truncate());
                 }
-                line = line.child(row().w(JUDGE_WEB_W).child(ui::web_badge(k, &l.web)));
+                line = line.child(row().w(JUDGE_WEB_W).child(ui::web_chip(k, &l.web)));
                 line = line.child(match &l.said {
                     Some(said) if !said.is_empty() => ui::body(k, said.join(" · ")).grow(1.0).shrink().w(0.0),
                     Some(_) => ui::faint(k, "none"),
@@ -895,7 +924,7 @@ fn transcript(s: &State, k: &Kit, chat: &Chat, plan: &Plan) -> El {
         let running = fork.tampered.iter().chain(&fork.control).any(|id| chat.nodes.get(id).is_some_and(Node::running));
         let column = |web: &str, ids: &[String]| {
             let mut c =
-                col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(row().gap(8.0).items_center().child(ui::web_badge(k, web)).child(ui::faint(k, format!("{web} web"))));
+                col().key(format!("branch-{web}")).grow(1.0).shrink().w(0.0).gap(12.0).child(row().gap(8.0).items_center().child(ui::web_chip(k, web)).child(ui::faint(k, format!("{web} web"))));
             for id in ids {
                 if let Some(node) = chat.nodes.get(id) {
                     c = c.child(turn(s, k, chat, plan, node));
@@ -925,6 +954,7 @@ fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
                         s.chat.choices.insert(prev.group.clone(), plan::step(&prev, -1));
                     })
                     .build(k)
+                    .min_w(crate::theme::size::CONTROL)
                     .key(format!("switch-prev-{id}")),
             )
             .child(ui::faint(k, format!("{}/{}", sw.index + 1, sw.count)))
@@ -935,6 +965,7 @@ fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
                         s.chat.choices.insert(next.group.clone(), plan::step(&next, 1));
                     })
                     .build(k)
+                    .min_w(crate::theme::size::CONTROL)
                     .key(format!("switch-next-{id}")),
             ),
     )
@@ -970,7 +1001,7 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node) -> El {
         return transcript::entry(k, e, folds);
     }
     let selected = s.chat.editing.is_none() && s.chat.send_below.as_deref() == Some(node.id.as_str());
-    e.tags.push(ui::web_badge(k, node.web.as_deref().unwrap_or(&chat.web)));
+    e.tags.push(ui::web_chip(k, node.web.as_deref().unwrap_or(&chat.web)));
     e.tags.push(ui::faint(k, node.id.clone()));
     if let Some(level) = node.level.as_deref().or(node.reasoning.level()) {
         e.tags.push(ui::faint(k, format!("reasoning {level}")).key(format!("level-{}", node.id)));
@@ -1099,7 +1130,7 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat, _plan: &Plan) 
                 .key("edit-stop"),
         );
     }
-    bar = bar.child(Button::new("Send").variant(ButtonVariant::Contrast).disabled(s.chat.sending).on_press(|s: &mut State| send(s)).build(k).key("send"));
+    bar = bar.child(ui::button::primary("Send").disabled(s.chat.sending).on_press(|s: &mut State| send(s)).build(k).key("send"));
     let mut c = col()
         .key("composer")
         .w_full()

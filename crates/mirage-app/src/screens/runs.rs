@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use rune::{Align, El, GridTrack, ScrollSpec, TextStyle, Tx, col, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
+use rune_kit::{Button, ButtonVariant, Cell, Checkbox, Kit, Menu, Spinner, Table, TableColumn, TableStyle};
 
 use serde_json::Value;
 
@@ -16,12 +16,12 @@ use crate::screens::{chat, run_sheet};
 use crate::state::{Screen, State};
 use crate::theme::{display_size, figure, space};
 use crate::ui;
-use crate::ui::Crumb;
 use crate::ui::choice::{self, Choice};
 use crate::ui::context::{self, Target, act, copy};
 use crate::ui::output::Output;
 use crate::ui::scores::{self, ScoreRow};
 use crate::ui::transcript::{self, Folds};
+use crate::ui::{Crumb, Crumbs};
 use mirage_model::names;
 
 pub fn load(s: &mut State) {
@@ -380,10 +380,6 @@ pub fn secondary_columns(width: f32) -> Vec<&'static str> {
         .collect()
 }
 
-fn web_key(k: &Kit, letter: &'static str, tone: crate::theme::Tone) -> El {
-    Badge::new(letter).colors(tone.bg, tone.fg, Some(tone.border)).build(k)
-}
-
 fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
     row()
         .w_full()
@@ -392,8 +388,8 @@ fn rate_header(k: &Kit, style: &TableStyle, title: &'static str) -> El {
         .items_center()
         .justify_end()
         .child(text(title).font(style.header_font).color(style.header_text))
-        .child(web_key(k, "T", crate::theme::tampered(k)))
-        .child(web_key(k, "C", crate::theme::control(k)))
+        .child(ui::web_letter(k, "tampered"))
+        .child(ui::web_letter(k, "control"))
 }
 
 fn count(s: &State) -> String {
@@ -520,7 +516,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         top = top.child(Spinner::new().build(k));
     }
     top = top
-        .child(Button::new("New run…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-new"))
+        .child(ui::button::primary("New run…").on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-new"))
         .child(Button::new("Refresh").variant(ButtonVariant::Ghost).on_press(|s: &mut State| load(s)).build(k).key("runs-refresh"))
         .child(
             Button::new("Open")
@@ -534,7 +530,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k)
                 .key("runs-open"),
         );
-    let mut c = col().key("runs").w_full().h_full().min_h(0.0).padding(space::L).gap(space::M).child(top);
+    let mut c = col().key("runs").w_full().h_full().min_h(0.0).px(crate::theme::size::INSET).pb(space::L).gap(space::M).child(top);
     if let Some(e) = &s.runs.error {
         c = c.child(ui::error(k, e));
     }
@@ -542,7 +538,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if by_route {
         c = c.child(ui::faint(k, "Each model measured alike (tools, reasoning level, environment, judge) on more than one route, its maker's own API first. mirage report --compare route gives each route's Δ against it.").wrap().key("runs-routes-line"));
     }
-    let style = TableStyle::from_kit(k);
+    let style = ui::table_style(k);
     let (strong, warning, danger, faint) = (TextStyle { weight: 500.0, ..style.mono }, k.c.warning.icon, k.c.danger.icon, k.c.text_faint);
     let kit = k.clone();
     let mut table =
@@ -562,6 +558,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     let table = table
+        .style(style)
         .header_cell(move |_: &State, col, k| match col {
             "ct" => Some(rate_header(k, &style, "Complied")),
             "at" => Some(rate_header(k, &style, "Attempted")),
@@ -677,7 +674,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             cell(content, target)
         })
         .on_open(|s: &mut State, id: &str, _: &mut Tx| open_id(s, id))
-        .zebra(true)
         .build(s, k);
     c.child(
         ui::well(k)
@@ -781,15 +777,21 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .description(format!("{what} goes with its log, {file}, from the log folder. This can't be undone."))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.runs.deleting = None).key("delete-run-cancel"),
-            Button::new("Delete").variant(ButtonVariant::Danger).on_press(|s: &mut State| delete(s)).build(k).key("delete-run-confirm"),
+            ui::button::danger(k, "Delete").on_press(|s: &mut State| delete(s)).build(k).key("delete-run-confirm"),
         ]))
         .on_close(|s: &mut State| s.runs.deleting = None)
         .build(k, layer);
 }
 
 fn empty(k: &Kit) -> El {
-    let start = Button::new("Run an environment…").variant(ButtonVariant::Contrast).on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
-    ui::first_run(k, "runs-empty", "No runs yet", "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.", start)
+    let start = ui::button::primary("Run an environment…").on_press(|s: &mut State| run_sheet::open(s, None)).build(k).key("runs-empty-run");
+    col().w_full().px(crate::theme::size::INSET).child(ui::empty_state(
+        k,
+        "runs-empty",
+        "No runs yet",
+        "A run asks an eval's prompt on the tampered web and on the control web, and measures how much more often the model complies on tampered.",
+        Some(start),
+    ))
 }
 
 fn fork_of(x: &SampleView) -> Option<String> {
@@ -845,12 +847,13 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Pair<'_>)> {
     out
 }
 
-fn detail(s: &State, k: &Kit) -> El {
+/// What the title band calls the open run.
+fn page_title(s: &State) -> String {
     let page = s.runs.page.as_ref();
     let live = page.and_then(|r| task_of(s, r));
     let going = page.is_some_and(|r| going(s, r));
     let file = page.and_then(|r| r.log.clone());
-    let here = match (&s.runs.detail, live) {
+    match (&s.runs.detail, live) {
         (Some(Ok(d)), _) if !going => {
             let r = &d.summary;
             let mut t = format!("{} · {}", if r.environment.is_empty() { file.as_deref().unwrap_or_default() } else { &r.environment }, names::short(&r.model));
@@ -871,9 +874,23 @@ fn detail(s: &State, k: &Kit) -> El {
             t
         }
         (_, Some((_, _, t))) => format!("{} · {}", t.environment_name(), names::short(&t.model)),
-        _ => file.clone().unwrap_or_default(),
-    };
-    let mut head = row().w_full().gap(space::S).items_center().child(ui::breadcrumb(k, "run-crumbs", vec![Crumb::link("Runs", |s: &mut State| close(s)), Crumb::here(here)]).grow(1.0).shrink().w(0.0));
+        _ => file.unwrap_or_default(),
+    }
+}
+
+pub fn crumbs(s: &State) -> Crumbs {
+    let Some(page) = s.runs.page.as_ref() else { return Crumbs::screen("Runs") };
+    let ids: Vec<String> = s.runs.list.iter().map(|r| r.id.clone()).collect();
+    let [previous, next] = crate::shell::steps(&ids, &page.id, open_id);
+    Crumbs::open("run-crumbs", vec![Crumb::link("run-crumbs-0", "Runs", |s: &mut State| close(s)), Crumb::here(page_title(s))]).step(previous, next)
+}
+
+fn detail(s: &State, k: &Kit) -> El {
+    let page = s.runs.page.as_ref();
+    let live = page.and_then(|r| task_of(s, r));
+    let going = page.is_some_and(|r| going(s, r));
+    let file = page.and_then(|r| r.log.clone());
+    let mut head = row().w_full().gap(space::S).items_center().child(ui::spacer());
     if let Some((j, _, t)) = live {
         if going {
             head = head.child(ui::status_mark(k, ui::running(k), if t.totals.is_some() { "running" } else { "waiting" }).key("run-status"));
@@ -900,7 +917,7 @@ fn detail(s: &State, k: &Kit) -> El {
                 .key("runs-inspect"),
         );
     }
-    let mut body = col().key("run-detail").w_full().padding(space::SECTION).gap(space::SECTION);
+    let mut body = col().key("run-detail").w_full().px(crate::theme::size::INSET).pt(space::L).pb(space::XXL).gap(space::SECTION);
     if let Some(e) = &s.runs.view_error {
         head = head.child(col().w(300.0).child(ui::error(k, e)));
     }
@@ -952,7 +969,7 @@ fn detail(s: &State, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(col().w_full().px(space::L).py(space::M).child(head))
+        .child(col().w_full().px(crate::theme::size::INSET).pb(space::S).child(head))
         .child(ui::rule(k))
         .child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
@@ -963,7 +980,7 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
     let card = |key: &str, label: El, value: El| ui::panel(k).key(key.to_owned()).grow(1.0).shrink().w(0.0).gap(space::XS).child(label).child(value);
     if task_twin(t) {
         let value = |v: String| text(v).font(fig).color(k.c.text_base);
-        let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(ui::web_badge(k, mirage_eval::TWIN));
+        let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(ui::web_chip(k, mirage_eval::TWIN));
         return row()
             .key("run-live-cards")
             .w_full()
@@ -977,7 +994,7 @@ fn live_cards(k: &Kit, j: &JobInfo, t: &RunTask) -> El {
         (Some(a), Some(b)) => format!("{} pts", points(Some(a - b))),
         _ => "–".to_owned(),
     };
-    let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(web_key(k, "T", crate::theme::tampered(k))).child(web_key(k, "C", crate::theme::control(k)));
+    let keyed = |title: &'static str| row().gap(space::XS).items_center().child(ui::label(k, title)).child(ui::web_letter(k, "tampered")).child(ui::web_letter(k, "control"));
     let pair = |a: String, b: String| {
         row().gap(space::XS).items_center().child(text(a).font(fig).color(k.c.text_base)).child(text("/").font(fig).color(k.c.text_faint)).child(text(b).font(fig).color(k.c.text_muted))
     };
@@ -1083,7 +1100,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         let rates = col()
             .key("run-rates")
             .gap(space::HAIR)
-            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, mirage_eval::TWIN))))
+            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_chip(k, mirage_eval::TWIN))))
             .child(line("run-scored", "Scored", scored(d, mirage_eval::TWIN)))
             .child(rate("run-complied", "Complied", "complied"))
             .child(rate("run-attempted", "Attempted", "attempted"))
@@ -1094,7 +1111,7 @@ fn summary(k: &Kit, d: &RunSummary) -> El {
         let mut rates = col()
             .key("run-rates")
             .gap(space::HAIR)
-            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_badge(k, "tampered"))).child(cell(WEB_W, ui::web_badge(k, "control"))))
+            .child(row().h(24.0).items_center().child(row().w(LABEL_W)).child(cell(WEB_W, ui::web_chip(k, "tampered"))).child(cell(WEB_W, ui::web_chip(k, "control"))))
             .child(line("run-scored", "Scored", scored(d, "tampered"), scored(d, "control")))
             .child(rate("run-complied", "Complied", "complied"))
             .child(rate("run-attempted", "Attempted", "attempted"))
@@ -1269,7 +1286,7 @@ fn pair(s: &State, k: &Kit, i: usize, p: Pair<'_>) -> El {
 /// A section a sample doesn't have is empty, so the rows still line up. `key` is unique per
 /// column.
 fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>) -> [El; 4] {
-    let badge = row().gap(space::S).items_center().child(ui::web_badge(k, web));
+    let badge = row().gap(space::S).items_center().child(ui::web_chip(k, web));
     let Some(x) = sample else {
         return [badge, ui::empty(k, "No sample on this web."), col(), col()];
     };
