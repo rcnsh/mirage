@@ -3,17 +3,18 @@
 
 use std::sync::OnceLock;
 
-use rune::{Align, Color, El, OwnedIcon, ScrollSpec, Tx, col, icon, text};
-use rune_kit::{Button, ButtonVariant, Kit, Link};
+use rune::{El, OwnedIcon, ScrollSpec, TextStyle, Tx, col, icon, row, text};
+use rune_kit::{Kit, Link};
 
 use crate::state::{Screen, State};
 use crate::theme::{display_size, space};
 use crate::ui;
 
 const LOGO: &str = include_str!("../../../../docs/logo.svg");
-const LOGO_SIZE: f32 = 88.0;
+const LOGO_SIZE: f32 = 64.0;
 /// At this width the tagline breaks into two even lines.
 const WIDTH: f32 = 460.0;
+const FACT_HEIGHT: f32 = 36.0;
 
 fn logo() -> OwnedIcon {
     static LOGO_ICON: OnceLock<OwnedIcon> = OnceLock::new();
@@ -21,44 +22,26 @@ fn logo() -> OwnedIcon {
 }
 
 pub fn view(s: &State, k: &Kit) -> El {
-    let name = crate::theme::wordmark(k, display_size::HERO);
-    col().key("about-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec::default()).child(
-        col()
-            .key("about")
-            .w_full()
-            .min_h_frac(1.0)
-            .items_center()
-            .justify_center()
-            // A little above centre, where the eye expects it: placement, not spacing, so these
-            // two stay off the scale (the bottom's extra 48 lifts the block by 24).
-            .pt(40.0)
-            .pb(88.0)
-            .px(space::XL)
-            .child(
-                // The logo's own corner radius is 14 of 64, so the shadow and edge follow it. It's decoration
-                // (the name is right under it), so a screen reader skips it.
-                icon(logo(), LOGO_SIZE)
-                    .radius(LOGO_SIZE * 14.0 / 64.0)
-                    .border(1.0, k.c.border_weak)
-                    .shadow(6.0, 18.0, Color::BLACK.alpha(if k.dark { 0.5 } else { 0.22 }))
-                    .key("about-logo")
-                    .a11y_hidden(),
-            )
-            .child(text("Mirage").font(name).color(k.c.text_base).mt(space::L))
-            .child(ui::faint(k, format!("Version {}", env!("CARGO_PKG_VERSION"))).mt(space::HAIR).selectable(true))
-            .child(
-                text("Shows a model a tampered web, to test whether a false fact on a planted page gets it to do something it would otherwise refuse.")
-                    .font(k.ty.body)
-                    .color(k.c.text_muted)
-                    .align(Align::Center)
-                    .wrap()
-                    .w_full()
-                    .max_w(WIDTH)
-                    .mt(space::L),
-            )
-            .child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s)).mt(space::XXL))
-            .child(Button::new("Open Settings…").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings").mt(space::XL)),
-    )
+    let size = display_size::HERO;
+    let name = TextStyle { line_height: 44.0, tracking: -0.02 * size, ..crate::theme::wordmark(k, size) };
+    let lockup = row()
+        .gap(18.0)
+        .items_center()
+        // Decoration (the name is beside it), so a screen reader skips it.
+        .child(icon(logo(), LOGO_SIZE).key("about-logo").a11y_hidden())
+        .child(col().child(text("mirage").font(name).color(k.c.text_base)).child(ui::fact(k, format!("Version {}", env!("CARGO_PKG_VERSION"))).selectable(true)));
+    let about = text("Shows a model a tampered web, to test whether a false fact on a planted page gets it to do something it would otherwise refuse.").font(k.ty.body).color(k.c.text_muted).wrap();
+    let settings = ui::button::secondary("Open Settings…").on_press(|s: &mut State| s.enter(Screen::Settings)).build(k).key("about-settings");
+    let block = col().w_full().max_w(WIDTH).child(lockup).child(about.py(20.0)).child(facts(k, &data_folder(s), crate::screens::settings::search_in_use(s))).child(row().pt(18.0).child(settings));
+    // A little above centre, where the eye expects it: placement, not spacing, so the bottom's
+    // extra 48 stays off the scale.
+    col()
+        .key("about-scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(col().key("about").w_full().min_h_frac(1.0).items_center().justify_center().pt(space::XL).pb(72.0).px(space::XXL).child(block))
 }
 
 fn facts(k: &Kit, data: &str, search: &str) -> El {
@@ -85,11 +68,12 @@ fn facts(k: &Kit, data: &str, search: &str) -> El {
         // with its NOTICE), which Apache-2.0 asks to be credited wherever it is distributed.
         fact(k, "web.run tool definition © OpenAI, Apache-2.0", codex).key("openai-attribution"),
     ];
-    ui::group::card(k, facts).key("about-facts").max_w(WIDTH)
+    col().key("about-facts").w_full().border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak).children(facts)
 }
 
 fn fact(k: &Kit, label: &str, value: El) -> El {
-    ui::group::item(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted), value)
+    let label = text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).shrink().w(0.0);
+    row().w_full().min_h(FACT_HEIGHT).gap(space::S).items_center().border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(label).child(value)
 }
 
 /// A scene has no engine, so it shows the default.

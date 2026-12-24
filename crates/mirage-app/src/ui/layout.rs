@@ -37,13 +37,33 @@ pub fn line() -> El {
 /// out by it to put its words on the line.
 pub const EDGE: f32 = 9.0;
 
+/// A name's 20 pt line sits this far under the top of a 26 pt control line, so a section's first
+/// name is level with the section's own.
+pub const NAME_PAD: f32 = (size::CONTROL - 20.0) / 2.0;
+
+/// A rail section's form rows, one under another. With the padding a name carries, the 6 pt between
+/// them is the 12 the design keeps between rows.
+pub fn form(rows: Vec<El>) -> El {
+    col().w_full().gap(6.0).children(rows)
+}
+
 /// A form row: what a setting is called (and an optional note) with its control at the end.
 pub fn form_row(k: &Kit, label: &str, note: Option<&str>, control: El) -> El {
-    let mut words = col().grow(1.0).shrink().min_w(0.0).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap());
-    if let Some(n) = note {
-        words = words.child(super::faint(k, n.to_owned()).wrap());
+    form_line(form_words(k, label, note.map(|n| super::fact(k, n.to_owned()).wrap())), control)
+}
+
+/// A setting's name with what says more about it under it, no wider than a line reads well.
+pub fn form_words(k: &Kit, label: &str, note: Option<El>) -> El {
+    let words = col().py(NAME_PAD).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap());
+    match note {
+        Some(n) => words.child(row().w_full().max_w(size::NOTE).child(n.grow(1.0).shrink().w(0.0))),
+        None => words,
     }
-    row().w_full().gap(space::L).items_center().min_h(size::CONTROL).py(6.0).child(words).child(control)
+}
+
+/// A form row of anything: words from its start, their control at its end.
+pub fn form_line(words: El, control: El) -> El {
+    row().w_full().gap(space::L).items_center().min_h(size::CONTROL).child(words.grow(1.0).shrink().min_w(0.0)).child(control)
 }
 
 /// A dialog's field: its name in the label column, level with the control's first line, and the

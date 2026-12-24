@@ -728,6 +728,83 @@ fn a_bad_value_on_another_tab_doesnt_keep_you_off_it() {
     assert_eq!(rt.state.settings.tab, Tab::Web);
 }
 
+/// A wrong value is said where it is fixed, under its fields while their tab shows. What is about
+/// no field here (work a change put off) is said above the sections.
+#[test]
+fn a_wrong_value_is_said_under_its_fields() {
+    let y = |rt: &Runtime<State>, key: &str| rt.find(key).unwrap_or_else(|| panic!("{key} isn't drawn")).1;
+    let rt = scene("settings-gateway-invalid", false);
+    assert!(y(&rt, "settings-proxy-port") < y(&rt, "settings-message") && y(&rt, "settings-message") < y(&rt, "settings-upstream-mode"), "under the ports, above Forwarding");
+    let rt = scene("settings-models-invalid", false);
+    assert!(y(&rt, "settings-connections") < y(&rt, "settings-message") && y(&rt, "settings-message") < y(&rt, "settings-logs"), "under the eval defaults");
+    let rt = scene("settings-waiting", false);
+    assert!(y(&rt, "settings-message") < y(&rt, "settings-port"), "above the sections");
+    let rt = scene_with("settings-gateway-invalid", (1280.0, 800.0), |s| s.settings.tab = Tab::General);
+    assert!(y(&rt, "settings-message") < y(&rt, "settings-on-close"), "a tab without the field says it above its sections");
+}
+
+/// The judge's reasoning level is a choice among its model's own levels, applied as it is picked. A
+/// saved level the model lacks stays in the choice, with why it can't be asked.
+#[test]
+fn the_judges_reasoning_level_is_one_of_its_models_own() {
+    let offered = |rt: &Runtime<State>| texts_in(rt, "settings-judge-reasoning-level");
+    let mut rt = scene("settings-models", false);
+    for level in ["default", "low", "medium", "high", "xhigh", "max"] {
+        assert!(offered(&rt).iter().any(|t| t == level), "{level}: {:?}", offered(&rt));
+    }
+    rt.click("settings-judge-reasoning-level/segment2");
+    rt.frame(DT);
+    assert_eq!(rt.state.settings.want.evals.judge_level.as_str(), "medium", "picking applies, as a switch does");
+    let rt = scene("settings-models-invalid", false);
+    assert!(offered(&rt).iter().any(|t| t == "minimal"), "{:?}", offered(&rt));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("has no reasoning level minimal"))));
+}
+
+/// The command-line tool's row says what `mirage` in a terminal is now and offers the one thing to do
+/// about it; an install that failed is an error line under the row.
+#[test]
+fn the_command_line_tool_says_what_it_is_and_what_went_wrong() {
+    let label = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label.or(e.text)).unwrap_or_default();
+    let says = |rt: &Runtime<State>, part: &str| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(part)));
+    let rt = scene("settings", false);
+    assert_eq!(label(&rt, "settings-cli"), "Install");
+    assert!(rt.find("settings-cli-problem").is_none());
+    let rt = scene("settings-cli-installed", false);
+    assert_eq!(label(&rt, "settings-cli"), "Uninstall");
+    assert!(says(&rt, "Installed.") && says(&rt, "/Users/me/.cargo/bin/mirage comes first on your PATH"));
+    let rt = scene("settings-cli-failed", false);
+    assert!(rt.find("settings-cli-problem").is_some() && says(&rt, "the password dialog was cancelled"));
+    assert!(rt.find("settings-load-error").is_some(), "a settings file that didn't read is said above the sections");
+    let rt = scene_with("settings", (1280.0, 800.0), |s| s.settings.cli_busy = true);
+    assert_eq!(label(&rt, "settings-cli"), "Waiting…", "while the password dialog may be up");
+    let rt = scene_with("settings", (1280.0, 800.0), |s| s.settings.cli = Some(Ok(mirage_app::cli_link::CliStatus::Foreign)));
+    assert!(rt.find("settings-cli").is_none() && says(&rt, "is another program, so Mirage leaves it alone"));
+}
+
+/// Accounts lists each custom endpoint with its keys as a provider's are, and says of each client
+/// what it said of its sign-in beside its name.
+#[test]
+fn accounts_lists_endpoints_and_each_clients_sign_in() {
+    let mark = |rt: &Runtime<State>, key: &str| texts_in(rt, key).join(" ");
+    let tall = (1280.0, 1400.0);
+    let rt = scene_with("settings-endpoints", tall, |_| {});
+    let vercel = "settings-endpoint-ai-gateway.vercel.sh";
+    assert!(rt.find(&format!("{vercel}-default-pass")).is_some() && rt.find(&format!("{vercel}-default-team")).is_none(), "only the other key can be made the default");
+    assert!(rt.find(&format!("{vercel}-remove")).is_some() && rt.find("settings-endpoint-localhost:8080-key").is_some());
+    assert_eq!(mark(&rt, &format!("{vercel}-status")), "team in use");
+    assert_eq!(mark(&rt, "settings-endpoint-localhost:8080-status"), "no key · sends none");
+    assert!(rt.find("settings-endpoint-url").is_some() && rt.find("settings-endpoint-messages").is_some(), "the add form stays under them");
+    assert_eq!((mark(&rt, "settings-claude-code-sign-in"), mark(&rt, "settings-codex-sign-in")), ("signed in with a Claude Max subscription".to_owned(), "not signed in".to_owned()));
+    assert!(rt.find("settings-codex-command-chip").is_some() && rt.find("settings-claude-code-command-chip").is_none(), "the command to run only where it is signed out");
+
+    let rt = scene_with("settings-keys-unreadable", tall, |_| {});
+    assert_eq!((mark(&rt, "settings-claude-code-sign-in"), mark(&rt, "settings-codex-sign-in")), ("couldn't ask".to_owned(), "not checked yet".to_owned()));
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Couldn't ask Claude Code: no `claude` on PATH")));
+    let rt = scene_with("settings-clients", tall, |_| {});
+    assert_eq!(mark(&rt, "settings-codex-sign-in"), "signed in");
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Anthropic API key main saved.")));
+}
+
 #[test]
 fn about_carries_the_brave_search_attribution() {
     let rt = scene("about", false);
@@ -818,8 +895,8 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     rt.frame(DT);
     assert!(rt.state.settings.openai_upstream_custom);
     assert!(rt.find("settings-openai-upstream").is_some());
-    let under = texts(&rt).into_iter().skip_while(|t| t != "OpenAI API key requests").nth(1);
-    assert_eq!(under.as_deref(), Some("Default"), "no URL under the title: the field holds it now");
+    let after = texts(&rt).into_iter().skip_while(|t| t != "OpenAI API key requests").nth(1);
+    assert_eq!(after.as_deref(), Some(""), "no URL under the title: the field, still empty, takes its place");
     mirage_app::screens::settings::apply(&mut rt.state);
     assert!(rt.state.settings.message.is_none());
     rt.state.settings.openai_upstream = rune::TextEdit::new(" http://127.0.0.1:4000/v1/ ");

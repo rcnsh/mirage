@@ -5,7 +5,6 @@ pub mod button;
 pub mod choice;
 pub mod context;
 pub mod engines;
-pub mod group;
 pub mod icons;
 pub mod judge_pick;
 pub mod layout;
@@ -23,15 +22,11 @@ use rune_kit::{Badge, BadgeVariant, Dialog, Keybind, Kit, Loader, Progress, Segm
 
 use crate::theme::{self, size, space};
 
-pub use layout::{EDGE, empty_state, field_row, fold, form_row, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
+pub use layout::{EDGE, NAME_PAD, empty_state, field_row, fold, form, form_line, form_row, form_words, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
 
 /// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.ui_medium).color(k.c.text_base)
-}
-
-pub fn label(k: &Kit, s: impl Into<String>) -> El {
-    text(s.into()).font(k.ty.small_medium).color(k.c.text_muted)
 }
 
 pub fn muted(k: &Kit, s: impl Into<String>) -> El {
@@ -42,7 +37,7 @@ pub fn faint(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.text_xsmall).color(k.c.text_faint)
 }
 
-/// A fact in a head line or a tools row: the interface size, faint.
+/// A fact in a head line or a tools row, what a form row says under a name: the interface size, faint.
 pub fn fact(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.ui).color(k.c.text_faint)
 }

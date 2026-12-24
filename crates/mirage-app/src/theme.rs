@@ -395,6 +395,10 @@ pub mod size {
     pub const RAIL_PAD: f32 = 18.0;
     /// A page of rail sections is no wider.
     pub const PAGE: f32 = 1120.0;
+    /// A page of settings is no wider, so a control stays near the words it is for.
+    pub const FORM: f32 = 840.0;
+    /// What a form row says under a setting's name wraps no wider.
+    pub const NOTE: f32 = 560.0;
     /// A column of text to read, a chat before its fork, is no wider.
     pub const READING: f32 = 720.0;
     /// A dialog field's label column, and the gap to its control.
@@ -421,7 +425,7 @@ pub mod space {
 pub mod display_size {
     pub const FIGURE: f32 = 16.0;
     pub const LARGE: f32 = 24.0;
-    pub const HERO: f32 = 34.0;
+    pub const HERO: f32 = 40.0;
     pub const WORDMARK: f32 = 23.0;
     /// A run's Δ, and the unit after it.
     pub const DELTA: f32 = 60.0;

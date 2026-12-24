@@ -1369,7 +1369,11 @@ fn accounts_says_what_each_client_says_of_its_sign_in() {
     clients.sign_in(Client::Codex, SignIn::Out);
     let mut app = App::on(clients.outside(), Settings::default(), (1280.0, 800.0), Screen::Settings);
     assert_eq!(clients.sign_ins_asked(), [0, 0], "another tab shows: no client is run");
-    let said = |app: &App, key: &str| app.rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text);
+    // A sign-in's key is on its status mark, whose word is the text inside it.
+    let said = |app: &App, key: &str| {
+        let [x, y, w, h] = app.rect(key);
+        app.rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).find_map(|e| e.text)
+    };
     app.click("settings-tabs/segments/segment4");
     assert_eq!(app.rt.state.settings.tab, Tab::Accounts);
     assert_eq!(said(&app, "settings-codex-sign-in").as_deref(), Some("checking…"), "beside its name, as a key's status is");

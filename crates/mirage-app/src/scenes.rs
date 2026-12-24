@@ -60,6 +60,15 @@ pub const SCENES: &[Scene] = &[
     ("settings-brave", settings_brave),
     ("settings-models", settings_models),
     ("settings-accounts", settings_accounts),
+    ("settings-cli-installed", settings_cli_installed),
+    ("settings-cli-failed", settings_cli_failed),
+    ("settings-gateway-invalid", settings_gateway_invalid),
+    ("settings-gateway-custom", settings_gateway_custom),
+    ("settings-waiting", settings_waiting),
+    ("settings-models-invalid", settings_models_invalid),
+    ("settings-keys-unreadable", settings_keys_unreadable),
+    ("settings-endpoints", settings_endpoints),
+    ("settings-clients", settings_clients),
     ("about", about),
     ("gateway-failed", gateway_failed),
     ("gateway-problems", gateway_problems),
@@ -1530,6 +1539,100 @@ fn settings_accounts(s: &mut State) {
     s.settings.tab = Tab::Accounts;
     s.clients.answer(Client::ClaudeCode, Answer::SignIn(SignInAnswer::as_said(Ok(SignIn::In { with: Some("a Claude Max subscription".into()) }))));
     s.clients.answer(Client::Codex, Answer::SignIn(SignInAnswer::as_said(Ok(SignIn::Out))));
+}
+
+/// The command-line tool installed, with another `mirage` ahead of it on the PATH, and the login item waiting.
+fn settings_cli_installed(s: &mut State) {
+    settings(s);
+    let f = &mut s.settings;
+    f.open_at_login = true;
+    f.login_status = "Works only from the bundled Mirage.app.".into();
+    f.cli = Some(Ok(crate::cli_link::CliStatus::Installed { runs: crate::cli_link::Runs::Other("/Users/me/.cargo/bin/mirage".into()) }));
+    f.cli_message = Some(Ok("Installed.".into()));
+}
+
+/// An install that failed, and a settings file that didn't read at start.
+fn settings_cli_failed(s: &mut State) {
+    settings(s);
+    let f = &mut s.settings;
+    f.cli_message = Some(Err("couldn't link /usr/local/bin/mirage: the password dialog was cancelled".into()));
+    f.load_error = Some("/Users/me/.mirage/settings.toml: invalid type: string \"many\", expected u32. Mirage is using the defaults; changing a setting here replaces the file.".into());
+}
+
+/// A port that isn't one: said under the ports, where it is fixed.
+fn settings_gateway_invalid(s: &mut State) {
+    settings_gateway(s);
+    let f = &mut s.settings;
+    f.port = rune::TextEdit::new("87x");
+    f.message = Some(Err("the gateway port must be a number from 1 to 65535".into()));
+}
+
+/// A custom Anthropic upstream, and the OpenAI default taken from the shell.
+fn settings_gateway_custom(s: &mut State) {
+    settings_gateway(s);
+    let f = &mut s.settings;
+    f.upstream_custom = true;
+    f.upstream = rune::TextEdit::new("http://127.0.0.1:8317");
+    f.shell_openai_upstream = Some("http://127.0.0.1:4000/v1".into());
+}
+
+/// Work a change put off until running chat turns finish.
+fn settings_waiting(s: &mut State) {
+    settings_gateway(s);
+    s.settings.message = Some(Ok("The gateway restarts on the new settings once running chat turns finish.".into()));
+}
+
+/// Epochs out of range, a judge nothing can reach, and a saved level its model lacks.
+fn settings_models_invalid(s: &mut State) {
+    settings_models(s);
+    s.clients.answer(Client::Codex, Answer::SignIn(crate::backend::SignInAnswer::as_said(Ok(crate::backend::SignIn::Out))));
+    let f = &mut s.settings;
+    f.judge.with = mirage_eval::judges::JudgeWith::Codex;
+    f.judge_level = "minimal".parse().unwrap_or_default();
+    f.epochs = rune::TextEdit::new("0");
+    f.message = Some(Err("default epochs must be from 1 to 100".into()));
+}
+
+/// A keys file that doesn't read, a provider with no credentials, and clients that can't be asked or are being asked.
+fn settings_keys_unreadable(s: &mut State) {
+    settings(s);
+    s.settings.tab = Tab::Accounts;
+    let f = &mut s.settings;
+    f.keys = KeyState::default();
+    f.keys.error = Some("can't read the keys file /Users/me/.mirage/keys.toml: line 2 isn't TOML (invalid string)".into());
+    f.uncredentialed = vec![(mirage_model::Provider::OpenAi, "no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Settings › Accounts".into())];
+    s.clients.answer(Client::ClaudeCode, Answer::SignIn(crate::backend::SignInAnswer::as_said(Err("no `claude` on PATH".into()))));
+}
+
+/// Custom endpoints: one with two keys and a default, one with none, and a refused key name.
+fn settings_endpoints(s: &mut State) {
+    use crate::screens::settings::EndpointState;
+    settings_accounts(s);
+    let f = &mut s.settings;
+    f.keys = KeyState::default().with_saved(crate::settings::KeyKind::Anthropic, &["personal", "work"], None).with_shell_key(crate::settings::KeyKind::OpenAi);
+    f.keys.endpoints = vec![
+        EndpointState {
+            host: "ai-gateway.vercel.sh".into(),
+            label: Some("Vercel".into()),
+            url: "https://ai-gateway.vercel.sh".into(),
+            apis: vec!["messages", "responses"],
+            saved: vec!["pass".into(), "team".into()],
+            in_use: Some("team".into()),
+            unclear: None,
+        },
+        EndpointState { host: "localhost:8080".into(), label: None, url: "http://localhost:8080/v1".into(), apis: vec!["responses"], saved: Vec::new(), in_use: None, unclear: None },
+    ];
+    f.endpoint_message = Some((Some("localhost:8080".into()), Err("a key's name is lowercase letters, digits and hyphens".into())));
+}
+
+/// Both clients signed in, one by nothing it names, with a key saved a moment ago.
+fn settings_clients(s: &mut State) {
+    use crate::backend::{SignIn, SignInAnswer};
+    settings_accounts(s);
+    s.clients.answer(Client::Codex, Answer::SignIn(SignInAnswer::as_said(Ok(SignIn::In { with: None }))));
+    let f = &mut s.settings;
+    f.keys = KeyState::default().with_saved(crate::settings::KeyKind::Anthropic, &["main"], Some("main"));
+    f.key_message = Some((crate::settings::KeyKind::Anthropic, Ok("Anthropic API key main saved.".into())));
 }
 
 fn about(s: &mut State) {
