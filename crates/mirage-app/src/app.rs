@@ -226,7 +226,7 @@ pub fn build(backend: Option<Backend>) -> rune::App<State> {
             }
         });
         // Work a settings change put off lands when the last running chat turn ends; Settings and the
-        // top bar follow then, not at the next tick.
+        // gateway's line follow then, not at the next tick.
         let follower = ready.clone();
         let following = std::thread::Builder::new().name("mirage-landed".into()).spawn(move || {
             let mut seen = follower.backend.landed();

@@ -297,6 +297,19 @@ pub fn on_saved(s: &mut State, action: DiskAction) {
     }
 }
 
+/// Run… on an environment named from anywhere. The one open with unsaved edits asks first, on its
+/// page; another runs as saved, as it shows nothing else.
+pub fn run_on(s: &mut State, name: &str) {
+    if editing(s).as_deref() == Some(name) && dirty(s) {
+        if s.screen != Screen::Environments {
+            s.enter(Screen::Environments);
+        }
+        on_saved(s, DiskAction::Run);
+    } else {
+        run_sheet::open(s, Some(name));
+    }
+}
+
 fn perform(s: &mut State, action: DiskAction) {
     match action {
         DiskAction::Run => {
@@ -335,32 +348,41 @@ fn fork(s: &mut State) {
     s.library.fork_name = rune::TextEdit::new(fork_name(s, &base));
     s.library.fork_error = None;
     s.library.fork_open = true;
+    s.library.fork_dialog.bump();
 }
 
 fn make_fork(s: &mut State) {
     let Some(base) = s.library.selected.clone() else { return };
+    if s.library.forking {
+        return;
+    }
     let name = s.library.fork_name.text.trim().to_owned();
     if name.is_empty() {
         s.library.fork_error = Some("give the fork a name".into());
         return;
     }
-    let ticket = s.library.shown;
+    let ticket = (s.library.shown, s.library.fork_dialog);
     let shown = base.clone();
+    s.library.forking = true;
     s.net(
         move |b| b.environment_fork(&base, &name),
-        move |s, tx, r| match r {
-            // Another environment is shown now: list the fork without taking the user to it.
-            Ok(d) if s.library.shown != ticket => {
-                s.load_environments();
-                s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
+        move |s, tx, r| {
+            s.library.forking = false;
+            let left = !s.library.fork_open || (s.library.shown, s.library.fork_dialog) != ticket;
+            match r {
+                // The dialog that asked is gone: list the fork without taking the user to it.
+                Ok(d) if left => {
+                    s.load_environments();
+                    s.show_notice(tx, format!("Made {}, built on {shown}.", d.name));
+                }
+                Err(e) if left => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
+                Ok(d) => {
+                    s.load_environments();
+                    open(s, &d.name);
+                    s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
+                }
+                Err(e) => s.library.fork_error = Some(e),
             }
-            Err(e) if s.library.shown != ticket => s.show_notice(tx, format!("Forking {shown} failed: {e}")),
-            Ok(d) => {
-                s.load_environments();
-                open(s, &d.name);
-                s.library.action_message = Some(Ok(format!("Made {}, built on the one you had open. Its own pages go first.", d.name)));
-            }
-            Err(e) => s.library.fork_error = Some(e),
         },
     );
 }
@@ -767,8 +789,7 @@ pub fn menu(s: &State, name: &str, mut menu: Menu) -> Option<Menu> {
     menu = menu.item(act("Open", "environment-open", n(open)));
     // Offered only when it can run (the detail says why not).
     if run_blocker(r).is_none() {
-        // The one open with unsaved edits asks first; another runs as saved, as it shows nothing else.
-        menu = menu.item(act("Run…", "environment-run", n(|s, n| if editing(s).as_deref() == Some(n) { on_saved(s, DiskAction::Run) } else { run_sheet::open(s, Some(n)) })));
+        menu = menu.item(act("Run…", "environment-run", n(run_on)));
     }
     let folder = r.path.clone();
     menu = menu

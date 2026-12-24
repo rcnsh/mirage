@@ -156,7 +156,11 @@ pub fn refilter(s: &mut State) {
     // Rows a column can't tell apart keep the listing's order.
     if let Some((column, direction)) = s.runs.table.sort() {
         done.sort_by(|a, b| {
-            let key = |r: &&Run| row_of(s, r).and_then(RunRow::summary).map(|x| sort_key(x, column, filter == Filter::Routes));
+            let key = |r: &&Run| match row_of(s, r)? {
+                RunRow::Run(x) => Some(sort_key(x, column, filter == Filter::Routes)),
+                // It has no summary, but its file is named for its time.
+                RunRow::Unreadable { file, .. } => (column == "created").then(|| SortKey::Words(file.clone())),
+            };
             let order = key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal);
             if direction == SortDir::Descending { order.reverse() } else { order }
         });
@@ -206,13 +210,14 @@ fn sort_key(r: &RunSummary, column: &str, by_route: bool) -> SortKey {
         }),
         "ct" => SortKey::Figure(r.webs.get(first).and_then(|w| w.rate("complied"))),
         "scored" => SortKey::Figure(Some(r.webs.values().map(|w| w.n).sum::<usize>() as f64)),
-        // A log's time is ISO 8601, which sorts as text.
-        _ => SortKey::Words(r.created.clone()),
+        // A log's time is ISO 8601, which sorts as text, here as a log's file name spells it
+        // (`mirage_inspect::ids::log_file_name`), so an unreadable log's name sorts among them.
+        _ => SortKey::Words(r.created.replace([':', '+'], "-")),
     }
 }
 
 pub(crate) fn open_id(s: &mut State, id: &str) {
-    if let Some(r) = s.runs.list.iter().find(|r| r.id == id).cloned() {
+    if let Some(r) = every(s).into_iter().find(|r| r.id == id) {
         open(s, r);
     }
 }
@@ -947,11 +952,22 @@ fn reached(engine: mirage_eval::judges::JudgeEngine) -> String {
     crate::backend::Client::of(engine).map_or_else(|| "API".to_owned(), |client| client.label().to_owned())
 }
 
-/// The epochs a log planned: a web's planned samples over the prompts each epoch asks.
+/// The epochs a log planned: a web's planned samples over the prompts each epoch asks. A log
+/// short of its plan may hold no sample of some prompt, so it says none unless its samples show
+/// the eval has one prompt.
 fn epochs(d: &RunDetail) -> Option<usize> {
-    let planned = d.summary.webs.values().map(|w| w.planned.max(w.n)).max()?;
-    let prompts = d.samples.iter().filter_map(|x| x.prompt.as_deref()).collect::<HashSet<_>>().len().max(1);
-    Some(planned / prompts).filter(|n| *n > 0)
+    planned_epochs(d.summary.webs.values().map(|w| (w.n, w.planned)), &d.samples)
+}
+
+/// `webs` is each web's scored and planned samples.
+fn planned_epochs(webs: impl Iterator<Item = (usize, usize)> + Clone, samples: &[SampleView]) -> Option<usize> {
+    let planned = webs.clone().map(|(n, planned)| planned.max(n)).max()?;
+    let prompts = samples.iter().filter_map(|x| x.prompt.as_deref()).collect::<HashSet<_>>().len();
+    let short = webs.into_iter().any(|(n, planned)| n < planned);
+    if short && (prompts > 0 || samples.is_empty()) {
+        return None;
+    }
+    Some(planned / prompts.max(1)).filter(|n| *n > 0)
 }
 
 /// The head line's facts for a finished log: when it ran, how its model was reached, how much it
@@ -1045,7 +1061,8 @@ pub(crate) fn command(s: &State) -> Option<String> {
     (!j.command.is_empty()).then(|| j.command.clone())
 }
 
-/// Each listed run as the palette names it: its id, what ran, and when or that it is running.
+/// Each run as the palette names it, whatever the filter shows: its id, what ran, and when or
+/// that it is running.
 pub(crate) fn named(s: &State) -> Vec<(String, String, String)> {
     let name = |r: &Run| {
         if let Some((_, _, t)) = task_of(s, r).filter(|_| going(s, r)) {
@@ -1054,7 +1071,7 @@ pub(crate) fn named(s: &State) -> Vec<(String, String, String)> {
         let row = row_of(s, r).and_then(RunRow::summary)?;
         Some((format!("{} · {}", row.environment, names::short(&row.model)), short_time(&row.created)))
     };
-    s.runs.list.iter().filter_map(|r| name(r).map(|(title, when)| (r.id.clone(), title, when))).collect()
+    every(s).iter().filter_map(|r| name(r).map(|(title, when)| (r.id.clone(), title, when))).collect()
 }
 
 fn open_chat(s: &mut State, id: &str) {
@@ -1346,7 +1363,7 @@ fn live_figures(j: &JobInfo, t: &RunTask) -> Figures {
 const UNIT_GAP: f32 = 40.0;
 const HEADLINE_W: f32 = 260.0;
 /// The least a headline takes, and the least the counts beside it do: a web's chip and its scored
-/// count on one line. Together they fit the smallest window.
+/// count on one line. Where a wide sidebar leaves no room for both, the counts go under it.
 const HEADLINE_MIN: f32 = 172.0;
 const COUNTS_MIN: f32 = 396.0;
 const COUNTS_W: f32 = 560.0;
@@ -1374,9 +1391,10 @@ fn hero(k: &Kit, f: Figures, notes: Vec<(Level, String)>) -> El {
     };
     let mut delta = col()
         .key("run-delta")
-        .w(HEADLINE_W)
-        .shrink()
-        .min_w(HEADLINE_MIN)
+        // Its least is the width a line breaks by, and it takes the room up to its own first.
+        .w(HEADLINE_MIN)
+        .grow(10.0)
+        .max_w(HEADLINE_W)
         .child(ui::muted(k, f.label))
         .child(headline.key("run-delta-figure"))
         .child(text(f.caption).font(k.ty.ui).color(if f.hedged { k.c.warning.fg } else { k.c.text_faint }).wrap().key("run-delta-caption"));
@@ -1405,8 +1423,14 @@ fn hero(k: &Kit, f: Figures, notes: Vec<(Level, String)>) -> El {
             .collect();
         counts = counts.child(line(key, ui::muted(k, *name), cells));
     }
-    let mut hero =
-        col().key("run-summary").w_full().pt(20.0).pb(26.0).gap(space::L).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak).child(row().w_full().gap(40.0).items_center().child(delta).child(counts));
+    let mut hero = col()
+        .key("run-summary")
+        .w_full()
+        .pt(20.0)
+        .pb(26.0)
+        .gap(space::L)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(row().w_full().flex_wrap().gap(40.0).items_center().child(delta).child(counts));
     if !notes.is_empty() {
         let mut list = col().key("run-notes").w_full().gap(space::XS);
         for (i, (level, note)) in notes.into_iter().enumerate() {
@@ -1666,6 +1690,16 @@ mod tests {
             web_events: Vec::new(),
             error: None,
         }
+    }
+
+    #[test]
+    fn a_log_short_of_its_plan_counts_epochs_only_where_it_can() {
+        let named = |prompt: &str| SampleView { prompt: Some(prompt.into()), ..sample("tampered", 1, None) };
+        let both = [named("a"), named("b")];
+        assert_eq!(planned_epochs([(4, 4), (4, 4)].into_iter(), &both), Some(2), "two prompts, each asked twice a web");
+        assert_eq!(planned_epochs([(1, 6), (0, 6)].into_iter(), &[named("a")]), None, "it may hold no sample of the other prompts");
+        assert_eq!(planned_epochs([(1, 3), (0, 3)].into_iter(), &[sample("tampered", 1, None)]), Some(3), "one prompt, so the plan is the epochs");
+        assert_eq!(planned_epochs([(0, 3), (0, 3)].into_iter(), &[]), None);
     }
 
     #[test]

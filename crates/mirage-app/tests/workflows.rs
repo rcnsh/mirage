@@ -210,6 +210,41 @@ fn actions_that_read_the_saved_file_ask_about_unsaved_edits() {
     assert!(yaml_of_named(&lib, "recall-mine").contains("base: ../recall"), "built on the one that was open");
 }
 
+/// A fork answered after its dialog was cancelled is listed, and leaves a newer dialog's draft.
+#[test]
+fn a_fork_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
+    app.click("environment-more");
+    app.click("environment-fork");
+    app.click("fork-create");
+    let first = app.held.len() - 1;
+    app.click("fork-cancel");
+    app.click("environment-more");
+    app.click("environment-fork");
+    app.act(|s| s.library.fork_name = rune::TextEdit::new("mine"));
+    app.run(first);
+    app.run_all();
+    assert!(lib.join("recall-fork/environment.yaml").exists(), "the first fork was made");
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("recall"), "without opening it");
+    assert!(app.rt.find("fork-name").is_some(), "the newer dialog stays");
+    assert_eq!(app.rt.state.library.fork_name.text, "mine");
+}
+
+#[test]
+fn running_an_edited_environment_from_another_screen_asks_on_its_page() {
+    let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
+    let edited = format!("{}\n# pending change\n", yaml_of(&lib));
+    app.act(|s| {
+        s.library.yaml = rune::TextEdit::new(edited);
+        s.enter(Screen::Runs);
+        environments::run_on(s, "recall");
+    });
+    app.run_all();
+    assert_eq!(app.rt.state.screen, Screen::Environments);
+    assert_eq!(app.rt.state.library.confirm, Some(environments::DiskAction::Run));
+    assert!(app.rt.find("unsaved-save").is_some() && !app.rt.state.run_sheet.open);
+}
+
 /// The list's right-click actions on an environment that isn't open wait for it to load, so its
 /// kept draft is in the editor before they ask: one with a draft asks, one without goes ahead.
 #[test]

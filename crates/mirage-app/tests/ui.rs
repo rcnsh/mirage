@@ -1621,7 +1621,8 @@ fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
     let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5"), "{texts:?}");
-    assert!(texts_in(&rt, "run-about").join(" ").contains("Ran 2026-12-14 18:02"), "{:?}", texts_in(&rt, "run-about"));
+    let ran = format!("Ran {}", mirage_app::model::short_time("2026-12-14T18:02:11+00:00"));
+    assert!(texts_in(&rt, "run-about").join(" ").contains(&ran), "{:?}", texts_in(&rt, "run-about"));
     assert!(texts.iter().any(|t| t == "+100 pts"), "both tampered samples complied, neither control did: {texts:?}");
     let k = mirage_app::theme::content(false);
     let ink = |rt: &Runtime<State>| text_color(rt, "run-crumbs-0", "Runs");
@@ -1821,7 +1822,8 @@ fn an_environment_shows_its_recording_browser_and_runs() {
     rt.frame(DT);
     assert_eq!(rt.state.library.output.job.as_deref(), Some("51aa0f3e"));
     assert!(rt.find("environment-recording-log").is_some());
-    assert_eq!(texts_in(&rt, "environment-runs")[..3], ["1 run, latest", "0", "on haiku-5-5, 2026-12-13 09:12"]);
+    let on = format!("on haiku-5-5, {}", mirage_app::model::short_time("2026-12-13T09:12:40+00:00"));
+    assert_eq!(texts_in(&rt, "environment-runs")[..3], ["1 run, latest", "0", on.as_str()]);
     rt.click("environment-runs-open");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Runs);
@@ -2895,6 +2897,16 @@ fn a_run_detail_says_why_its_difference_isnt_plain() {
     assert!(rt.find("run-notes").is_none(), "a complete run on the recorded web has nothing to add");
 }
 
+#[test]
+fn a_runs_rates_stay_on_the_page_beside_the_widest_sidebar() {
+    for sidebar in [224.0, 360.0] {
+        let rt = scene_with("run-detail", (900.0, 560.0), |s| s.sidebar.set_width(sidebar));
+        let (page, delta, rates) = (rect(&rt, "run-summary"), rect(&rt, "run-delta"), rect(&rt, "run-rates"));
+        assert!(rates[0] + rates[2] <= page[0] + page[2] + 0.5, "at {sidebar}: {rates:?} in {page:?}");
+        assert_eq!(rates[1] >= delta[1] + delta[3], sidebar > 224.0, "at {sidebar} the counts go under the headline only when both don't fit: {delta:?} {rates:?}");
+    }
+}
+
 /// A pair's sections line up across the two webs: the tampered judge runs longer than the
 /// control's, and both transcripts still start on the same line.
 #[test]
@@ -3131,7 +3143,15 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
     assert_eq!(run.help.as_deref(), Some("Has a problem: no false_claim: an eval needs one"), "and says why");
     assert_eq!(
         texts_in(&rt, "detail-status"),
-        ["Status", "Can't run yet", "no false_claim: an eval needs one", "1 run, latest", "0", "on haiku-5-5, 2026-12-13 09:12", "Open latest run"],
+        [
+            "Status",
+            "Can't run yet",
+            "no false_claim: an eval needs one",
+            "1 run, latest",
+            "0",
+            format!("on haiku-5-5, {}", mirage_app::model::short_time("2026-12-13T09:12:40+00:00")).as_str(),
+            "Open latest run"
+        ],
         "{texts:?}"
     );
 }
@@ -3395,6 +3415,20 @@ fn a_running_runs_log_isnt_counted_twice() {
         mirage_app::screens::runs::refilter(s);
     });
     assert_eq!(texts_in(&rt, "runs-count"), ["8 runs · 2 running"]);
+}
+
+/// A log that can't be read has no summary to sort by, but it still has its place by time.
+#[test]
+fn an_unreadable_log_sorts_by_the_time_in_its_name() {
+    let rt = scene_with("runs", (1280.0, 800.0), |s| {
+        for file in ["2020-01-01T00-00-00-00-00_old_a.eval", "2026-12-31T23-59-59-00-00_new_b.eval"] {
+            s.runs.rows.push(mirage_app::model::RunRow::Unreadable { file: file.into(), error: "made up".into() });
+        }
+        mirage_app::screens::runs::refilter(s);
+    });
+    let logs: Vec<&str> = rt.state.runs.list.iter().filter_map(|r| r.log.as_deref()).collect();
+    assert_eq!(logs.first(), Some(&"2026-12-31T23-59-59-00-00_new_b.eval"), "newest first: {logs:?}");
+    assert_eq!(logs.last(), Some(&"2020-01-01T00-00-00-00-00_old_a.eval"), "{logs:?}");
 }
 
 /// The count leaves out the log a run going is writing under every filter, Chats too, where the

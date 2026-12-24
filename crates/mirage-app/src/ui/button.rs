@@ -31,7 +31,12 @@ pub fn quiet(label: impl Into<String>) -> Button {
 /// Filled in the bad colour: deleting data, and nothing else.
 pub fn danger(k: &Kit, label: impl Into<String>) -> Button {
     let (fill, ink) = (k.c.danger.icon, k.c.bg_base);
-    Button::new(label).variant(ButtonVariant::Contrast).skin_with(move |skin| skin.sheen(None).fill(fill).ink(ink).icon(ink))
+    // The kit's hover and pressed overlays are the primary fill's: opaque white in the dark theme.
+    Button::new(label).variant(ButtonVariant::Contrast).skin_with(move |skin| rune_kit::ButtonSkin {
+        hover: rune::Color::WHITE.alpha(0.12),
+        pressed: rune::Color::BLACK.alpha(0.1),
+        ..skin.sheen(None).fill(fill).ink(ink).icon(ink)
+    })
 }
 
 /// A 26 pt square with one icon. `label` names it and is its tooltip.

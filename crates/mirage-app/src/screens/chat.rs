@@ -52,6 +52,7 @@ pub fn select(s: &mut State, id: &str) {
         follow(s, id);
         return;
     }
+    stash(s);
     s.chat.selected = Some(id.to_owned());
     s.chat.chat = None;
     s.chat.revision = None;
@@ -68,10 +69,26 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.judge = None;
     s.chat.judging = false;
     s.chat.judged = None;
-    s.chat.sending = false;
-    s.chat.composer = rune::TextEdit::new("");
+    s.chat.sending = None;
+    s.chat.composer = rune::TextEdit::new(s.chat.drafts.remove(id).unwrap_or_default());
     s.chat.shown.bump();
     follow(s, id);
+}
+
+/// Keeps the open chat's unsent message for when it is opened again. A message on its way is
+/// sent, and an edit of an earlier one is given up, so neither is kept.
+fn stash(s: &mut State) {
+    let Some(id) = s.chat.selected.clone() else { return };
+    let draft = std::mem::replace(&mut s.chat.composer, rune::TextEdit::new("")).text.clone();
+    let gone = match &s.chat.sending {
+        Some((sent, edited)) => draft == *sent || s.chat.editing != *edited,
+        None => s.chat.editing.is_some(),
+    };
+    if gone || draft.trim().is_empty() {
+        s.chat.drafts.remove(&id);
+    } else {
+        s.chat.drafts.insert(id, draft);
+    }
 }
 
 fn follow(s: &mut State, id: &str) {
@@ -88,6 +105,7 @@ fn follow(s: &mut State, id: &str) {
 
 /// Back to the list of chats.
 pub fn close(s: &mut State) {
+    stash(s);
     s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
     s.chat.shown.bump();
     s.chat.selected = None;
@@ -96,7 +114,7 @@ pub fn close(s: &mut State) {
     s.chat.unsaved.clear();
     s.chat.judge = None;
     s.chat.judging = false;
-    s.chat.sending = false;
+    s.chat.sending = None;
     s.chat.editing = None;
     s.chat.stream = StreamState::Idle;
 }
@@ -253,7 +271,7 @@ fn edit_target(chat: &Chat, node: &Node) -> SendTo {
 
 pub fn send(s: &mut State) {
     let Some(chat) = &s.chat.chat else { return };
-    if s.chat.sending {
+    if s.chat.sending.is_some() {
         return; // Return pressed again before the last send came back
     }
     let text = s.chat.composer.text.trim().to_owned();
@@ -275,14 +293,14 @@ pub fn send(s: &mut State) {
     // The parents come from the copy on screen: the engine refuses them if the file moved on.
     let seen = s.chat.revision.clone();
     let reasoning = s.chat.reasoning.clone();
-    s.chat.sending = true;
+    s.chat.sending = Some((sent_text.clone(), edited.clone()));
     s.chat.send_error = None;
     // A reply after the chat shown changed (even A -> B -> A) is for a visit `select` reset.
     s.net_for(
         |s| s.chat.shown,
         move |b| b.chat_send(&id, seen.as_deref(), &parents, &text, webs.as_deref(), &reasoning),
         move |s, _, r| {
-            s.chat.sending = false;
+            s.chat.sending = None;
             match r {
                 Ok(_) => {
                     if s.chat.composer.text == sent_text {
@@ -548,6 +566,7 @@ pub fn delete(s: &mut State) {
                 if s.chat.selected.as_deref() == Some(id.as_str()) {
                     close(s);
                 }
+                s.chat.drafts.remove(&id);
                 s.chat.list.retain(|c| c.id != id);
                 load_list(s);
             }
@@ -1231,7 +1250,7 @@ pub(crate) fn judge_blocked(s: &State) -> Option<String> {
 pub(crate) fn send_blocked(s: &State) -> Option<String> {
     if s.chat.chat.is_none() {
         Some("No chat is open".into())
-    } else if s.chat.sending {
+    } else if s.chat.sending.is_some() {
         Some("The last message is still being sent".into())
     } else {
         None
@@ -1337,6 +1356,24 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leaving_a_chat_while_sending_keeps_only_a_newer_message() {
+        use crate::state::State;
+        let left_with = |composer: &str, editing: Option<Option<String>>, edited: Option<Option<String>>| {
+            let mut s = State::new(None);
+            s.chat.selected = Some("a".into());
+            s.chat.composer = rune::TextEdit::new(composer);
+            s.chat.editing = editing;
+            s.chat.sending = Some(("sent".into(), edited));
+            super::close(&mut s);
+            s.chat.drafts.remove("a")
+        };
+        assert_eq!(left_with("sent", None, None), None);
+        assert_eq!(left_with("next", None, None).as_deref(), Some("next"));
+        assert_eq!(left_with("next", Some(None), Some(None)).as_deref(), Some("next"), "typed after sending an edit");
+        assert_eq!(left_with("an edit", Some(None), None), None, "an edit begun meanwhile is given up");
+    }
+
     use super::*;
     use crate::model::{Chat, Node};
 

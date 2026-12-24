@@ -46,6 +46,7 @@ pub fn open(s: &mut State) {
         s.load_environments();
         runs::load(s);
         jobs::load_jobs(s);
+        connections::refresh(s);
     }
     s.menu = None;
     s.palette = Some(Palette { query: TextEdit::new(""), at: 0 });
@@ -187,6 +188,8 @@ fn run(s: &mut State, tx: &mut Tx, i: usize) {
 /// the field.
 pub fn key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(at) = s.palette.as_ref().map(|p| p.at) else { return false };
+    // As `view` shows it: the rows may have changed under the choice since a key last moved it.
+    let at = at.min(rows(s).len().saturating_sub(1));
     match ev.key {
         Key::Escape => close(s),
         Key::Enter => run(s, tx, at),

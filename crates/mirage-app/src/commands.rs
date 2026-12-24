@@ -148,6 +148,7 @@ impl Command {
                 let by = if *self == Command::Next { 1 } else { -1 };
                 match shell::crumbs(s).step {
                     None => no("Nothing is open"),
+                    Some(step) if !step.ids.contains(&step.current) => no("The list doesn't show this one"),
                     Some(step) if step.to(by).is_none() => no(if by > 0 { "This is the last one" } else { "This is the first one" }),
                     Some(_) => None,
                 }
@@ -245,7 +246,7 @@ impl Command {
                 on(s, Screen::Runs);
                 runs::open_id(s, id);
             }
-            Command::RunOn(name) => run_sheet::open(s, Some(name)),
+            Command::RunOn(name) => environments::run_on(s, name),
         }
     }
 

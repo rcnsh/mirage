@@ -227,6 +227,47 @@ fn a_key_whose_button_is_disabled_does_nothing() {
 }
 
 #[test]
+fn a_chat_left_with_a_message_unsent_has_it_when_opened_again() {
+    let mut rt = app("chat-single");
+    let id = rt.state.chat.selected.clone().expect("a chat is open");
+    rt.update(|s, _| s.chat.composer = TextEdit::new("half a thought"));
+    frames(&mut rt, 3);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.chat.selected.is_none() && rt.state.chat.composer.text.is_empty(), "Escape goes up to the list");
+    rt.update(move |s, _| mirage_app::screens::chat::select(s, &id));
+    assert_eq!(rt.state.chat.composer.text, "half a thought");
+}
+
+#[test]
+fn a_run_the_filter_hides_is_still_found_and_says_why_it_cant_be_stepped() {
+    use mirage_app::screens::runs::{self, Filter};
+    let mut rt = app_in("run-detail", false, |s| {
+        s.runs.filter = Filter::Chats;
+        runs::refilter(s);
+    });
+    assert!(rt.state.runs.page.is_some(), "the open run stays open");
+    for step in [Command::Next, Command::Previous] {
+        assert_eq!(step.blocked(&rt.state).as_deref(), Some("The list doesn't show this one"));
+    }
+    command(&mut rt, 'k');
+    letters(&mut rt, "fake");
+    let found = mirage_app::ui::palette::rows(&rt.state).into_iter().any(|r| matches!(r.command, Command::OpenRun(_)));
+    assert!(found, "the palette names every run, not the filter's");
+}
+
+#[test]
+fn return_in_the_palette_runs_the_row_shown_as_chosen() {
+    let mut rt = app("runs");
+    command(&mut rt, 'k');
+    letters(&mut rt, "abo");
+    // The rows changed under the choice, as when a list read again comes back shorter.
+    rt.update(|s, _| s.palette.as_mut().expect("open").at = 40);
+    frames(&mut rt, 3);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.screen, Screen::About, "the last row, which is the one filled");
+}
+
+#[test]
 fn escape_goes_up_a_level_once_nothing_nearer_takes_it() {
     let mut rt = app("run-detail");
     press(&mut rt, Key::Escape);
