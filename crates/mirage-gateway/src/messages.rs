@@ -1,7 +1,7 @@
 //! The Messages API's streamed (SSE) form: rebuild a message from events, and write one back out.
 //! Rebuilt on the JSON as it came, not mirage-model's typed message, which loses the order the API
 //! sent fields in and an `error` event's `request_id`, so would change the bytes every client gets
-//! (`tests/messages.rs` pins them).
+//! (`tests/it/messages.rs` pins them).
 
 use mirage_model::status_for;
 use mirage_model::stream::SseDecoder;

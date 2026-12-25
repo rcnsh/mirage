@@ -1,7 +1,7 @@
 //! A client-side clone of `web.run`, the client tool Codex gives OpenAI's models in place of a
 //! hosted `web_search`, answered from a [`World`] in the text the service returns. The format
 //! comes from recordings of the service (`tests/fixtures/openai_web_run.json`, which
-//! `tests/world.rs` pins this module's text to):
+//! `tests/it/world.rs` pins this module's text to):
 //!
 //! - **A call's answer** is its commands' answers joined by [`SEPARATOR`], in a fixed order
 //!   whatever order the call wrote them in: the searches (one list for every query), then

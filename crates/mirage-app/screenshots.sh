@@ -7,7 +7,7 @@
 #   crates/mirage-app/screenshots.sh --out DIR    # writes them to DIR instead, to compare
 #
 # SHOTS is the one list of what's stored: file name, scene, window size, theme. A test
-# (tests/ui.rs, the_screenshot_script_covers_every_stored_screenshot) fails when a file in
+# (tests/it/ui.rs, the_screenshot_script_covers_every_stored_screenshot) fails when a file in
 # screenshots/ isn't listed here or a listed scene doesn't exist.
 set -euo pipefail
 
