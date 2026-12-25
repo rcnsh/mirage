@@ -192,6 +192,8 @@ pub struct Outside {
     /// Read once while starting and merged with `env` ([`shellenv::merge`]).
     pub shell_env: ShellEnv,
     pub executable: Executable,
+    /// The environments copied into the library on start.
+    pub shipped: Vec<mirage_core::shipped::ShippedEnvironment>,
 }
 
 impl Outside {
@@ -215,6 +217,7 @@ impl Outside {
             }),
             client_judge: Arc::new(|client, home, env| Arc::new(ClientJudge::new(client, home, env.clone()))),
             listen: Listen::Ports,
+            shipped: super::shipped::environments(),
             login_item: Arc::new(SystemLoginItem),
             env: shellenv::launch_env(process_env()),
             shell_env: Arc::new(|| shellenv::login_shell_env(Duration::from_secs(10))),

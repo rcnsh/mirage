@@ -65,5 +65,6 @@ pub fn offline() -> Outside {
         env: HashMap::from([("ANTHROPIC_BASE_URL".to_owned(), DOWN.to_owned())]),
         shell_env: Arc::new(|| None),
         executable: Arc::new(|| Err(std::io::Error::other("a test has no app executable"))),
+        shipped: Vec::new(),
     }
 }
