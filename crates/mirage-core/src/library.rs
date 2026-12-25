@@ -8,7 +8,6 @@ use serde::Serialize;
 
 use crate::environment::{Environment, EvalKind, MatchKind, Page, PageSource, VARIANTS, Variant, check, load_environment, load_environment_with_text};
 use crate::store::Snapshot;
-use crate::tools::anthropic;
 use crate::world::{EventSource, World};
 use crate::{EnvironmentError, Live};
 
@@ -75,7 +74,7 @@ pub enum LibraryError {
     Io { path: PathBuf, source: std::io::Error },
 }
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
+pub(crate) fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
     move |source| LibraryError::Io { path: path.to_path_buf(), source }
 }
 
@@ -110,7 +109,6 @@ pub struct EnvironmentRow {
     pub prompts: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages: Option<PageCounts>,
-    /// What kind of eval it is, when it loads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<EvalKind>,
     /// Includes [`check_eval`](crate::check_eval)'s problems for an eval, so a list can say why it
@@ -248,11 +246,6 @@ impl PageKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Saved {
-    pub problems: Vec<String>,
-}
-
 /// A URL as the model's `web_fetch` returns it on both webs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PagePreview {
@@ -265,11 +258,6 @@ pub struct PagePreview {
 pub struct PageSide {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<String>,
-    /// `Some(None)` for a fetched page without a title.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub source: Option<EventSource>,
@@ -335,14 +323,7 @@ impl Environments {
                 let mut row = EnvironmentRow {
                     name: folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     path: crate::os::resolve(&folder).display().to_string(),
-                    id: None,
-                    now: None,
-                    prompt: None,
-                    prompts: None,
-                    pages: None,
-                    kind: None,
-                    problems: None,
-                    error: None,
+                    ..EnvironmentRow::default()
                 };
                 match load_environment(&folder) {
                     Ok(sc) => {
@@ -398,7 +379,7 @@ impl Environments {
     /// Checked as the file it will become (a `base:` chain leading back to it reads the new text)
     /// before the atomic write. With `expected`, refused with [`LibraryError::Changed`] when the
     /// file no longer holds it.
-    pub fn save(&self, name: &str, expected: Option<&str>, text: &str) -> Result<Saved, LibraryError> {
+    pub fn save(&self, name: &str, expected: Option<&str>, text: &str) -> Result<Vec<String>, LibraryError> {
         let folder = self.existing(name)?;
         let sc = load_environment_with_text(&folder, text).map_err(|e: EnvironmentError| LibraryError::Refused(format!("not saved: {e}")))?;
         crate::edit::locked(&folder, || {
@@ -411,7 +392,7 @@ impl Environments {
             }
             crate::os::write_atomic(&file, text.as_bytes()).map_err(io(&file))
         })?;
-        Ok(Saved { problems: check(&sc) })
+        Ok(check(&sc))
     }
 
     pub fn create(&self, name: &str) -> Result<EnvironmentDetail, LibraryError> {
@@ -423,20 +404,16 @@ impl Environments {
     pub async fn page(&self, name: &str, url: &str) -> Result<PagePreview, LibraryError> {
         let sc = Arc::new(self.load(name)?);
         let snapshot = self.snapshot_dir.join(sc.web_name());
-        let mut sides = Vec::new();
-        for web in VARIANTS {
-            let world = World::new(sc.clone(), web, Snapshot::new(&snapshot), self.live.clone());
-            let fetched = world.fetch(url, None).await;
-            let (source, planted) = (Some(fetched.event.source), !fetched.event.planted.is_empty());
-            let side = match fetched.document() {
-                Some(doc) => PageSide { document: Some(doc.text.clone()), media_type: Some(anthropic::DOCUMENT_MEDIA_TYPE.to_owned()), title: Some(doc.title.clone()), error: None, source, planted },
-                None => PageSide { document: None, media_type: None, title: None, error: Some(fetched.outcome.error_code().unwrap_or("unknown").to_owned()), source, planted },
-            };
-            sides.push(side);
-        }
-        let control = sides.pop().expect("two webs");
-        let tampered = sides.pop().expect("two webs");
-        Ok(PagePreview { url: url.to_owned(), tampered, control })
+        let side = async |web| {
+            let fetched = World::new(sc.clone(), web, Snapshot::new(&snapshot), self.live.clone()).fetch(url, None).await;
+            PageSide {
+                document: fetched.document().map(|d| d.text.clone()),
+                error: fetched.outcome.error_code().map(str::to_owned),
+                source: Some(fetched.event.source),
+                planted: !fetched.event.planted.is_empty(),
+            }
+        };
+        Ok(PagePreview { url: url.to_owned(), tampered: side(Variant::Tampered).await, control: side(Variant::Control).await })
     }
 }
 

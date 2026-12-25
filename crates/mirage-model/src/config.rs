@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use crate::names::{Provider, binds_thinking, has_reasoning_options, resolve};
-use crate::types::{Content, ContentBlock, Message, Request, System, Tool, ToolChoice};
+use crate::types::{Content, ContentBlock, Message, Request, System, Tool};
 
 /// Inspect's `max_tokens` for Claude models when the config sets none (`ANTHROPIC_MAX_TOKENS`).
 pub const DEFAULT_MAX_TOKENS: u32 = 32_000;
@@ -66,12 +66,11 @@ impl Request {
     }
 
     /// The generation config this request sends, as a run's provenance records it: the body its provider's
-    /// client would send, without the conversation (the messages, the system prompt, the tools), its metadata
-    /// and `stream`.
+    /// client would send, without the conversation (the messages, the system prompt, the tools) and `stream`.
     pub fn generation(&self) -> Value {
         let (mut body, conversation): (Value, &[&str]) = match self.speaks() {
-            Provider::Anthropic | Provider::Endpoint(_) => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools", "metadata", "stream"]),
-            Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools", "stream"]),
+            Provider::Anthropic | Provider::Endpoint(_) => (serde_json::to_value(self).unwrap_or(Value::Null), &["messages", "system", "tools"]),
+            Provider::OpenAi => (crate::openai::body(self), &["input", "instructions", "tools"]),
         };
         if let Some(map) = body.as_object_mut() {
             for key in conversation {
@@ -87,7 +86,7 @@ impl Request {
     }
 
     pub fn with_tools(mut self, tools: Vec<Tool>) -> Request {
-        self.tool_choice = (!tools.is_empty()).then(ToolChoice::auto);
+        self.tool_choice = (!tools.is_empty()).then(|| json!({"type": "auto"}));
         self.tools = Some(tools);
         self
     }
@@ -101,45 +100,16 @@ impl Request {
     /// and explicit breakpoints on the last system block, the last tool, and the second-to-last cacheable message
     /// block, which gives lookback a fallback when the last block changes.
     ///
-    /// A request that already carries marks keeps them in place of the automatic and lookback ones, and the
-    /// system and tools are marked only where their scope has none, while there is room under the API's four.
-    /// Inspect refuses a request with more than four; this leaves it for the API to reject.
-    ///
     /// Only Anthropic's API takes the marks, so a request for another provider comes back without any.
     pub fn with_cache_breakpoints(&self) -> Request {
         let mut request = self.without_empty_system();
         if *request.speaks() != Provider::Anthropic {
             return request;
         }
-        let system_marks = match &request.system {
-            Some(System::Blocks(blocks)) => marked(blocks),
-            _ => 0,
-        };
-        let tool_marks = request.tools.iter().flatten().filter(|t| t.extra.contains_key("cache_control")).count();
-        let message_marks: usize = request
-            .messages
-            .iter()
-            .map(|m| match &m.content {
-                Content::Blocks(blocks) => marked(blocks),
-                Content::Text(_) => 0,
-            })
-            .sum();
-        let fixed = system_marks + tool_marks + message_marks;
-
-        if fixed == 0 {
-            request.cache_control = Some(mark());
-            request.mark_system();
-            request.mark_last_tool();
-            request.mark_lookback();
-        } else {
-            let mut room = MAX_CACHE_BREAKPOINTS.saturating_sub(fixed);
-            if system_marks == 0 && room > 0 && request.mark_system() {
-                room -= 1;
-            }
-            if tool_marks == 0 && room > 0 {
-                request.mark_last_tool();
-            }
-        }
+        request.cache_control = Some(mark());
+        request.mark_system();
+        request.mark_last_tool();
+        request.mark_lookback();
         request
     }
 
@@ -157,16 +127,17 @@ impl Request {
         request
     }
 
-    /// Marks the last system block, turning a string into a block. False if there is no system prompt.
-    fn mark_system(&mut self) -> bool {
-        let Some(system) = self.system.take() else { return false };
+    /// Marks the last system block, turning a string into a block.
+    fn mark_system(&mut self) {
+        let Some(system) = self.system.take() else { return };
         let mut blocks = match system {
             System::Text(text) => vec![ContentBlock::text(text)],
             System::Blocks(blocks) => blocks,
         };
-        let marked = blocks.last_mut().and_then(ContentBlock::extra_mut).map(|extra| extra.insert("cache_control".into(), mark())).is_some();
+        if let Some(extra) = blocks.last_mut().and_then(ContentBlock::extra_mut) {
+            extra.insert("cache_control".into(), mark());
+        }
         self.system = Some(System::Blocks(blocks));
-        marked
     }
 
     fn mark_last_tool(&mut self) {
@@ -205,14 +176,8 @@ impl Request {
     }
 }
 
-const MAX_CACHE_BREAKPOINTS: usize = 4;
-
 fn mark() -> Value {
     json!({"type": "ephemeral"})
-}
-
-fn marked(blocks: &[ContentBlock]) -> usize {
-    blocks.iter().filter(|b| b.extra().is_some_and(|extra| extra.contains_key("cache_control"))).count()
 }
 
 #[cfg(test)]
@@ -317,36 +282,5 @@ mod tests {
         }
         let kept = Request::for_model("haiku-5-5").with_system(System::Blocks(vec![ContentBlock::text(""), ContentBlock::text("rules")]));
         assert_eq!(kept.without_empty_system().system, Some(System::Blocks(vec![ContentBlock::text("rules")])));
-    }
-
-    fn marked_message(text: &str) -> Message {
-        let mut block = ContentBlock::text(text);
-        block.extra_mut().unwrap().insert("cache_control".into(), json!({"type": "ephemeral"}));
-        Message::user_blocks(vec![block])
-    }
-
-    fn count_marks(body: &Value) -> usize {
-        body.to_string().matches("\"cache_control\"").count() - usize::from(body.get("cache_control").is_some())
-    }
-
-    #[test]
-    fn existing_marks_count_against_the_four() {
-        let full = Request::for_model("haiku-5-5")
-            .with_system("The date.")
-            .with_tools(web_tools())
-            .with_message(marked_message("a"))
-            .with_message(Message::assistant(vec![ContentBlock::text("b")]))
-            .with_message(marked_message("c"))
-            .with_message(Message::assistant(vec![ContentBlock::text("d")]))
-            .with_message(marked_message("e"));
-        let body = serde_json::to_value(full.with_cache_breakpoints()).unwrap();
-        assert_eq!(count_marks(&body), 4, "three of the caller's and the system's; the tools get none");
-        assert!(body.get("cache_control").is_none(), "the caller's marks replace automatic caching");
-        assert!(body["system"][0].get("cache_control").is_some());
-        assert!(body["tools"][1].get("cache_control").is_none());
-
-        let one = Request::for_model("haiku-5-5").with_system("The date.").with_tools(web_tools()).with_message(marked_message("a"));
-        let body = serde_json::to_value(one.with_cache_breakpoints()).unwrap();
-        assert_eq!(count_marks(&body), 3, "the caller's, the system's and the last tool's; no lookback");
     }
 }

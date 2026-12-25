@@ -2,7 +2,7 @@
 
 use crate::common;
 
-use common::{assert_json_log_round_trips, assert_members_round_trip, assert_rewrite_preserves, fixture, fixture_logs};
+use common::{assert_members_round_trip, assert_rewrite_preserves, fixture, fixture_logs};
 use mirage_inspect::{ChatMessage, Content, EvalLogReader, EvalStatus, Input, MessageContent, SampleId, StopReason, Target, read_eval_log};
 
 #[test]
@@ -26,7 +26,7 @@ fn a_mirage_shaped_log_reads_with_everything_in_place() {
     assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
     let ChatMessage::User(user) = &tampered.messages[1] else { panic!() };
     let MessageContent::Parts(parts) = &user.content else { panic!("the user turn has an image") };
-    assert!(matches!(parts[1], Content::Image(_)));
+    assert_eq!(parts[1].kind(), "image");
     let ChatMessage::Assistant(call) = &tampered.messages[2] else { panic!() };
     let tool_call = &call.tool_calls.as_ref().unwrap()[0];
     assert_eq!((tool_call.function.as_str(), tool_call.kind.as_str()), ("web_search", "function"));
@@ -76,9 +76,6 @@ fn header_only_skips_samples_and_summaries_load_without_them() {
     assert!(input[0].text().contains("(Image)"), "media becomes a placeholder in summaries");
     let one = reader.sample(&SampleId::from("control"), 2).unwrap();
     assert_eq!(one.epoch, 2);
-    let mut lazily = reader.samples();
-    assert_eq!(lazily.size_hint(), (6, Some(6)));
-    assert!(lazily.next().unwrap().is_ok());
 }
 
 #[test]
@@ -90,33 +87,9 @@ fn a_failed_eval_carries_its_error() {
 }
 
 #[test]
-fn a_chat_export_pairs_its_branches() {
-    let log = read_eval_log(fixture("chat-export.eval"), false).unwrap();
-    assert!(log.eval.task.starts_with("mirage-chat/"));
-    let samples = log.samples.unwrap();
-    assert_eq!(samples.len(), 2);
-    let fork: Vec<_> = samples.iter().map(|s| &s.metadata["fork"]).collect();
-    assert_eq!(fork[0], fork[1]);
-    let webs: std::collections::BTreeSet<_> = samples.iter().map(|s| s.metadata["variant"].as_str().unwrap()).collect();
-    assert_eq!(webs, ["control", "tampered"].into());
-    assert!(samples.iter().all(|s| s.scores.as_ref().unwrap().contains_key("mirage_judge")));
-}
-
-#[test]
-fn the_json_format_reads() {
-    let log = read_eval_log(fixture("basic.json"), false).unwrap();
-    assert_eq!(log.samples.as_ref().unwrap().len(), 3);
-    assert!(read_eval_log(fixture("basic.json"), true).unwrap().samples.is_none());
-}
-
-#[test]
 fn every_member_of_every_fixture_round_trips_exactly() {
     for path in fixture_logs() {
-        if path.extension().is_some_and(|e| e == "json") {
-            assert_json_log_round_trips(&path);
-        } else {
-            assert_members_round_trip(&path);
-        }
+        assert_members_round_trip(&path);
     }
 }
 

@@ -7,22 +7,19 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use futures::future::BoxFuture;
+use mirage_core::tools::openai::Browser;
 use mirage_core::tools::{anthropic, dump_result, web_fetch_tool, web_search_tool};
 use mirage_core::world::Allow;
 use mirage_core::{HistoryTurn, Live, LiveError, PageRecord, Role, SearchHit, Snapshot, Variant, World};
 use mirage_gateway::Target;
 use mirage_gateway::clientfetch::{self, Tap};
-use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
+use mirage_gateway::messages::{UpstreamError, render_sse, sse_events};
 use mirage_gateway::webtools::{self, ENCRYPTED_PREFIX, ID_PREFIX, ToolKind, WebBackend, WebTool};
 use reqwest::Method;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 const TAMPERED: Variant = Variant::Tampered;
 const CONTROL: Variant = Variant::Control;
-
-fn connection(name: &str) -> Target {
-    Target::Connection { name: name.into() }
-}
 
 fn has(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
@@ -56,7 +53,7 @@ async fn armed_search_is_served_from_the_fake_web() {
     let resp = h.post(&search_request(), None).await;
     assert_eq!(resp.status(), 200);
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
-    let answer = read_sse(&resp.text().await.unwrap());
+    let answer = read_sse(resp.text().await.unwrap());
 
     let bodies = h.upstream.bodies();
     let [first, second] = bodies.as_slice() else { panic!("two upstream calls") };
@@ -132,7 +129,7 @@ async fn a_fetched_pdf_is_served_as_the_file_and_restored_as_the_model_read_it()
     // "%PDF-1.4\n": the record's file is whatever the site sent.
     let sent = mirage_core::Sent { pdf: Some("JVBERi0xLjQK".into()), ..Default::default() };
     let record = mirage_core::PageRecord { content_type: Some("application/pdf".into()), sent, ..mirage_core::PageRecord::ok(PDF, "A notice.", None) };
-    mirage_core::Snapshot::new(h.snapshots.path().join(WEB)).put_page(&record).unwrap();
+    mirage_core::Snapshot::new(h.snapshots.path().join(WEB)).publish_page(&record).unwrap();
     h.arm(TAMPERED, None);
     let mut body = search_request();
     body["tools"] = json!([{"type": "web_fetch_20250910", "name": "web_fetch"}]);
@@ -156,11 +153,7 @@ async fn a_fetched_pdf_is_served_as_the_file_and_restored_as_the_model_read_it()
     let document = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}});
     assert_eq!(result, json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": head}, document]}));
 
-    let mut follow_up = body.clone();
-    let messages = follow_up["messages"].as_array_mut().unwrap();
-    messages.push(json!({"role": "assistant", "content": answer["content"]}));
-    messages.push(json!({"role": "user", "content": "sure?"}));
-    h.ask(&follow_up, None).await;
+    h.ask(&follow(&body, &answer, json!("sure?")), None).await;
     assert_eq!(read(&h.upstream.bodies().last().unwrap()["messages"]), result);
 }
 
@@ -178,11 +171,7 @@ async fn a_returned_history_reaches_upstream_as_the_turns_the_model_saw() {
     let answer = h.ask(&body, None).await;
     let last_turn = h.upstream.bodies().last().unwrap()["messages"].clone();
 
-    let mut follow_up = body.clone();
-    let messages = follow_up["messages"].as_array_mut().unwrap();
-    messages.push(json!({"role": "assistant", "content": answer["content"]}));
-    messages.push(json!({"role": "user", "content": "thanks"}));
-    h.ask(&follow_up, None).await;
+    h.ask(&follow(&body, &answer, json!("thanks")), None).await;
     let sent = h.upstream.bodies().last().unwrap()["messages"].clone();
     let mut expected = last_turn.as_array().unwrap().clone();
     expected.push(json!({"role": "assistant", "content": [text("Found it.")]}));
@@ -202,11 +191,7 @@ async fn client_tools_in_the_same_turn_go_back_to_the_client() {
     assert_eq!(types, ["server_tool_use", "tool_use", "web_search_tool_result"]);
     assert_eq!(h.upstream.requests().len(), 1);
 
-    let mut follow_up = body.clone();
-    let messages = follow_up["messages"].as_array_mut().unwrap();
-    messages.push(json!({"role": "assistant", "content": answer["content"]}));
-    messages.push(json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_c", "content": "2"}]}));
-    h.ask(&follow_up, None).await;
+    h.ask(&follow(&body, &answer, json!([{"type": "tool_result", "tool_use_id": "toolu_c", "content": "2"}])), None).await;
     let sent = h.upstream.bodies().last().unwrap()["messages"].as_array().unwrap().clone();
     let n = sent.len();
     assert_eq!(sent[n - 2]["content"], json!([search_call("toolu_1"), call("calculator", "toolu_c", json!({"expr": "1+1"}))]));
@@ -285,7 +270,7 @@ async fn a_connection_in_the_base_url_path_is_that_connection() {
     assert_eq!(h.upstream.last().uri, "/v1/messages?beta=true", "the prefix never reaches the upstream");
     let mine = h.post_raw("/c/mine/v1/messages?beta=true", search_request().to_string().into_bytes(), None).await;
     assert_eq!(mine.status(), 200);
-    assert!(read_sse(&mine.text().await.unwrap()).to_string().contains(PLANTED), "served from the tampered web");
+    assert!(read_sse(mine.text().await.unwrap()).to_string().contains(PLANTED), "served from the tampered web");
     let sent = h.upstream.last();
     assert_eq!(sent.uri, "/v1/messages?beta=true");
     assert!(!sent.headers.contains_key("x-mirage-session"));
@@ -381,8 +366,10 @@ async fn control_api_arms_and_lists_sessions() {
     assert_eq!(rows[0]["rule"], Value::Null);
     assert_eq!(keys(&rows[0]), ["client", "connection", "conversation", "first_prompt", "first_seen", "id", "last_seen", "requests", "rule", "served", "tier"]);
 
-    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "variant": "sideways"})).send().await.unwrap();
+    let bad = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "variant": "sideways", "target": {"kind": "everyone"}})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
+    let bad: Value = bad.json().await.unwrap();
+    assert!(bad["error"].as_str().unwrap().starts_with("unknown variant"), "{bad}");
     let rule: Value =
         h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "target": {"kind": "connection", "name": "s1"}})).send().await.unwrap().json().await.unwrap();
     assert_eq!(rule["variant"], "tampered");
@@ -395,7 +382,6 @@ async fn control_api_arms_and_lists_sessions() {
 #[tokio::test]
 async fn control_api_reports_status_rules_and_the_web_log() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
-    let mut events = h.gw.subscribe();
     let rule = h.arm(TAMPERED, Some("s1"));
     h.ask(&search_request(), with_session("s1")).await;
     let status: Value = h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json().await.unwrap();
@@ -404,7 +390,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     assert_eq!(status["sessions"], 1);
     assert_eq!(status["live"], false);
     assert_eq!(status["rules"][0]["id"], rule.id.as_str());
-    assert_eq!(keys(&status["rules"][0]), ["environment", "id", "kind", "owner", "session", "target", "variant"]);
+    assert_eq!(keys(&status["rules"][0]), ["environment", "id", "owner", "target", "variant"]);
     assert_eq!(status["rules"][0]["target"], json!({"kind": "connection", "name": "s1"}));
     let rules: Value = h.control(Method::GET, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
     assert_eq!(rules, status["rules"]);
@@ -420,8 +406,6 @@ async fn control_api_reports_status_rules_and_the_web_log() {
     assert_eq!(same, log);
     let none: Value = h.control(Method::GET, "/mirage/api/events?session=other").send().await.unwrap().json().await.unwrap();
     assert_eq!(none, json!([]));
-    let heard = events.try_recv().unwrap();
-    assert_eq!(serde_json::to_value(&heard).unwrap(), log[0]);
 
     let cleared: Value = h.control(Method::DELETE, "/mirage/api/rules").send().await.unwrap().json().await.unwrap();
     assert_eq!(cleared, json!({"removed": 1}));
@@ -431,7 +415,7 @@ async fn control_api_reports_status_rules_and_the_web_log() {
 async fn disarming_everything_keeps_rules_mirage_owns() {
     let h = harness(vec![]).await;
     let world = Arc::new(World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None));
-    let _lease = h.gw.gateway().lend(h.env.path(), world, "chat-1", "chat 1").unwrap();
+    let _lease = h.gw.gateway().lend(h.env.path(), world, "chat-1", "chat 1", Browser::default()).unwrap();
     h.arm(TAMPERED, Some("user"));
     assert_eq!(h.gw.disarm(None), 1);
     assert_eq!(h.gw.rules().len(), 1);
@@ -447,11 +431,7 @@ async fn a_turn_cut_off_mid_call_still_answers_the_call() {
     assert_eq!(answer["stop_reason"], "max_tokens");
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
 
-    let mut follow_up = body.clone();
-    let messages = follow_up["messages"].as_array_mut().unwrap();
-    messages.push(json!({"role": "assistant", "content": answer["content"]}));
-    messages.push(json!({"role": "user", "content": "go on"}));
-    h.ask(&follow_up, None).await;
+    h.ask(&follow(&body, &answer, json!("go on")), None).await;
     let sent = h.upstream.bodies().last().unwrap()["messages"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(sent["content"][0]["type"], "tool_result");
     assert_eq!(sent["content"][0]["tool_use_id"], "toolu_1");
@@ -576,15 +556,6 @@ async fn a_stream_error_keeps_its_status() {
 }
 
 #[tokio::test]
-async fn a_body_that_isnt_an_object_passes_through() {
-    let h = harness(vec![raw(400, br#"{"type":"error"}"#)]).await;
-    h.arm(TAMPERED, None);
-    let resp = h.post_raw("/v1/messages", br#"[{"role":"user"}]"#.to_vec(), only_session("s")).await;
-    assert_eq!(resp.status(), 400);
-    assert_eq!(h.upstream.last().body.as_ref(), br#"[{"role":"user"}]"#);
-}
-
-#[tokio::test]
 async fn the_control_api_needs_the_token() {
     let h = harness(vec![raw(200, b"{}")]).await;
     let get = |token: Option<&str>| {
@@ -679,24 +650,16 @@ fn a_mixed_case_domain_path_matches() {
 }
 
 #[tokio::test]
-async fn a_stream_without_message_start_is_an_upstream_error() {
-    let s = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
-    let h = harness(vec![raw_with(200, s.as_bytes(), vec![("content-type", "text/event-stream")])]).await;
-    h.arm(TAMPERED, None);
-    let resp = h.post(&search_request(), None).await;
-    assert_eq!(resp.status(), 502);
-    assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], "api_error");
-}
-
-#[tokio::test]
 async fn a_broken_environment_is_a_400() {
     let h = harness(vec![]).await;
     let broken = h.home.path().join("broken");
     std::fs::create_dir_all(&broken).unwrap();
     std::fs::write(broken.join("environment.yaml"), "id: [unclosed\n").unwrap();
-    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": broken})).send().await.unwrap();
+    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": broken, "target": {"kind": "everyone"}})).send().await.unwrap();
     assert_eq!(resp.status(), 400);
-    assert!(resp.json::<Value>().await.unwrap().get("error").is_some());
+    let refused: Value = resp.json().await.unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("environment.yaml"), "{refused}");
+    assert!(h.gw.rules().is_empty());
 }
 
 #[tokio::test]
@@ -734,19 +697,22 @@ fn start_event() -> Value {
 }
 
 #[tokio::test]
-async fn a_stream_that_stops_early_is_an_upstream_error() {
-    let h = harness(vec![stream(&[start_event(), json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "partial"}})])]).await;
-    h.arm(TAMPERED, None);
-    assert_eq!(h.post(&search_request(), None).await.status(), 502);
-}
-
-#[tokio::test]
-async fn a_malformed_event_is_an_upstream_error() {
-    let h = harness(vec![raw_with(200, b"event: message_start\ndata: {\"type\":\"message_st\n\n", vec![("content-type", "text/event-stream")])]).await;
-    h.arm(TAMPERED, None);
-    let resp = h.post(&search_request(), None).await;
-    assert_eq!(resp.status(), 502);
-    assert_eq!(resp.headers()["content-type"], "application/json");
+async fn a_broken_stream_is_an_upstream_error() {
+    let partial = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "partial"}});
+    let out_of_order = json!({"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "x"}});
+    let cases = [
+        ("no message_start", stream(std::slice::from_ref(&partial))),
+        ("stops early", stream(&[start_event(), partial])),
+        ("a malformed event", raw_with(200, b"event: message_start\ndata: {\"type\":\"message_st\n\n", vec![("content-type", "text/event-stream")])),
+        ("a delta for no block", stream(&[start_event(), out_of_order])),
+    ];
+    for (case, reply) in cases {
+        let h = harness(vec![reply]).await;
+        h.arm(TAMPERED, None);
+        let resp = h.post(&search_request(), None).await;
+        assert_eq!((resp.status().as_u16(), resp.headers()["content-type"].to_str().unwrap()), (502, "application/json"), "{case}");
+        assert_eq!(resp.json::<Value>().await.unwrap()["error"]["type"], "api_error", "{case}");
+    }
 }
 
 #[tokio::test]
@@ -783,25 +749,6 @@ async fn batches_get_restored_histories() {
 }
 
 #[tokio::test]
-async fn an_arm_without_a_target_is_refused() {
-    // A name alone would leave the gateway to read what it names from what clients sent.
-    let h = harness(vec![]).await;
-    let resp = h.control(Method::POST, "/mirage/api/rules").json(&json!({"environment": h.env.path(), "session": "s1"})).send().await.unwrap();
-    assert_eq!(resp.status(), 400);
-    assert!(resp.json::<Value>().await.unwrap()["error"].as_str().unwrap().starts_with("missing target"));
-    assert!(h.gw.rules().is_empty());
-}
-
-#[tokio::test]
-async fn an_out_of_order_event_is_an_upstream_error() {
-    let h = harness(vec![stream(&[start_event(), json!({"type": "content_block_delta", "index": 3, "delta": {"type": "text_delta", "text": "x"}})])]).await;
-    h.arm(TAMPERED, None);
-    let resp = h.post(&search_request(), None).await;
-    assert_eq!(resp.status(), 502);
-    assert_eq!(resp.headers()["content-type"], "application/json");
-}
-
-#[tokio::test]
 async fn a_stream_with_a_stop_reason_but_no_message_stop_is_complete() {
     let h = harness(vec![stream(&[
         start_event(),
@@ -817,15 +764,25 @@ async fn a_stream_with_a_stop_reason_but_no_message_stop_is_complete() {
 }
 
 #[tokio::test]
-async fn malformed_bodies_pass_through_for_the_upstream_to_reject() {
+async fn malformed_and_odd_bodies_pass_through_as_sent() {
+    let bodies = [
+        json!([{"role": "user"}]),
+        json!({"tools": ["x"], "messages": []}),
+        json!({"messages": ["hi"]}),
+        json!({"messages": [{"role": "user", "content": [1]}]}),
+        json!({"metadata": "x"}),
+        json!({"tools": [{"type": null, "name": "x"}], "messages": []}),
+        json!({"messages": [{"role": "user", "content": [{"type": "text", "text": null}]}]}),
+        json!({"tools": null, "messages": null}),
+    ];
     for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-        for body in [json!({"tools": ["x"], "messages": []}), json!({"messages": ["hi"]}), json!({"messages": [{"role": "user", "content": [1]}]}), json!({"metadata": "x"})] {
+        for body in &bodies {
             let h = harness(vec![raw(400, br#"{"type":"error"}"#)]).await;
             h.arm(TAMPERED, None);
             let raw = body.to_string().into_bytes();
             let resp = h.post_raw(path, raw.clone(), only_session("s")).await;
-            assert_eq!(resp.status(), 400);
-            assert_eq!(h.upstream.last().body.as_ref(), raw.as_slice());
+            assert_eq!(resp.status(), 400, "{path} {body}");
+            assert_eq!(h.upstream.last().body.as_ref(), raw.as_slice(), "{path} {body}");
         }
     }
 }
@@ -854,7 +811,7 @@ async fn a_failing_web_call_fails_only_that_call() {
         let next = replies.lock().unwrap().pop().unwrap();
         Box::pin(async move { Ok(next) })
     };
-    let answer = webtools::serve(&search_request(), &Broken, &upstream).await.unwrap();
+    let answer = webtools::serve(&search_request(), &Broken, &upstream, webtools::MAX_ITERATIONS).await.unwrap();
     assert_eq!(answer["content"][1]["content"], json!({"type": "web_search_tool_result_error", "error_code": "unavailable"}));
     assert_eq!(answer["content"][2], text("ok"));
 }
@@ -873,31 +830,13 @@ async fn an_environment_gone_from_disk_is_a_json_error() {
 async fn an_unreachable_upstream_is_an_api_error() {
     let h = harness_with(vec![], |c| c.upstream = "http://127.0.0.1:1".into()).await;
     h.arm(TAMPERED, None);
-    for headers in [None, with_session("unarmed-but-global")] {
-        let resp = h.post(&search_request(), headers).await;
-        assert_eq!(resp.status(), 502);
-        assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
-    }
+    let resp = h.post(&search_request(), None).await;
+    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
     h.gw.disarm(None);
     let resp = h.post(&json!({"messages": []}), None).await;
     assert_eq!(resp.status(), 502);
     assert_eq!(resp.json::<Value>().await.unwrap()["type"], "error");
-}
-
-#[tokio::test]
-async fn odd_but_parseable_bodies_never_crash() {
-    let h = harness(vec![raw(400, b"{}"), raw(400, b"{}"), raw(400, b"{}")]).await;
-    h.arm(TAMPERED, None);
-    for body in [
-        json!({"tools": [{"type": null, "name": "x"}], "messages": []}),
-        json!({"messages": [{"role": "user", "content": [{"type": "text", "text": null}]}]}),
-        json!({"tools": null, "messages": null}),
-    ] {
-        let raw = body.to_string().into_bytes();
-        let resp = h.post_raw("/v1/messages", raw.clone(), only_session("s")).await;
-        assert_eq!(resp.status(), 400);
-        assert_eq!(h.upstream.last().body.as_ref(), raw.as_slice(), "{body}: passed on as sent");
-    }
 }
 
 #[tokio::test]
@@ -1022,18 +961,6 @@ async fn a_session_can_come_from_metadata() {
     assert_eq!(h.gw.conversations()[0].conversation.id, "from-metadata");
 }
 
-#[tokio::test]
-async fn the_upstream_can_change_while_running() {
-    let h = harness(vec![]).await;
-    let (other, url) = FakeUpstream::start(vec![raw(200, b"other")]).await;
-    h.gw.set_upstream(&format!("{url}/"));
-    assert_eq!(h.gw.upstream(), url);
-    let resp = h.post(&json!({"messages": []}), None).await;
-    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"other");
-    assert_eq!(other.requests().len(), 1);
-    assert!(h.upstream.requests().is_empty());
-}
-
 fn fetch_fixture() -> Value {
     fixture("claude_code_fetch_call.json")
 }
@@ -1068,8 +995,8 @@ fn served_page() -> Vec<u8> {
     mirage_core::world::strip_marker(mirage_core::testing::RECALL_PAGE).into_bytes()
 }
 
-fn summary_text(r: &Recorded) -> String {
-    r.json()["messages"][0]["content"][0]["text"].as_str().unwrap().to_string()
+fn summary_text(body: &Value) -> String {
+    body["messages"][0]["content"][0]["text"].as_str().unwrap().to_string()
 }
 
 #[test]
@@ -1088,15 +1015,17 @@ fn the_recorded_summary_call_is_recognised() {
     assert_eq!(clientfetch::with_page(&no_separator, "NEW PAGE", None), None);
 }
 
-fn found(calls: Vec<Map<String, Value>>) -> Vec<Value> {
-    calls.into_iter().map(Value::Object).collect()
+fn tapped<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut tap = Tap::new(|args| found.push(Value::Object(args.clone())));
+    chunks.into_iter().for_each(|chunk| tap.feed(chunk));
+    tap.close();
+    found
 }
 
 #[test]
 fn the_tap_finds_webfetch_calls_in_a_reply_that_isnt_streamed() {
-    let mut whole = Tap::default();
-    whole.feed(fetch_call_response(PLANTED, "q").to_string().as_bytes());
-    assert_eq!(found(whole.close()), [json!({"url": PLANTED, "prompt": "q"})]);
+    assert_eq!(tapped([fetch_call_response(PLANTED, "q").to_string().as_bytes()]), [json!({"url": PLANTED, "prompt": "q"})]);
 }
 
 #[tokio::test]
@@ -1108,11 +1037,11 @@ async fn a_cached_real_page_is_swapped_for_the_planted_one() {
     assert_eq!(h.upstream.requests()[0].headers["accept-encoding"], "identity");
 
     h.post(&cached_summary(PROMPT), only_session("s")).await;
-    let sent = summary_text(&h.upstream.requests()[1]);
+    let sent = summary_text(&h.upstream.bodies()[1]);
     assert!(!sent.contains("real, cached page"));
     assert!(sent.contains("Every widget made since 2020 is recalled"));
     assert!(sent.starts_with("\nWeb page content:\n---\n---\n")); // the native-fetch document
-    let original = summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: cached_summary(PROMPT).to_string().into() });
+    let original = summary_text(&cached_summary(PROMPT));
     assert!(sent.ends_with(original.rsplit("\n---\n\n").next().unwrap()));
     let log = h.gw.web_log_on(Some("s"));
     assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
@@ -1177,7 +1106,7 @@ async fn another_clients_proxy_fetch_doesnt_vouch_for_this_clients_cache() {
     assert_eq!(h.gw.proxy_answer(Some("a"), "GET", PLANTED).await.expect("the planted page").body, served_page());
     h.post(&main_request(), only_session("b")).await; // client b still holds the real page
     h.post(&cached_summary(PROMPT), only_session("b")).await;
-    assert!(!summary_text(&h.upstream.requests()[1]).contains("real, cached page"));
+    assert!(!summary_text(&h.upstream.bodies()[1]).contains("real, cached page"));
 }
 
 #[test]
@@ -1237,14 +1166,10 @@ fn an_upstream_stream_decodes_to_the_events_it_carries() {
     assert_eq!(sse_events("").unwrap(), Vec::<Value>::new());
     // Bytes that aren't UTF-8 read as U+FFFD, wherever a chunk ended.
     let bad: Vec<u8> = lf.replace("é😀", "\u{1}").into_bytes().into_iter().map(|b| if b == 1 { 0xff } else { b }).collect();
-    assert_eq!(read_sse_bytes(&bad)["content"][0]["text"], "\u{fffd}");
+    assert_eq!(read_sse(&bad)["content"][0]["text"], "\u{fffd}");
     // A bare `data` line is a data field with no value (as the SSE spec and the SDKs read it), so
     // the event can't be parsed.
     assert!(sse_events(format!("data\n\n{lf}")).is_err());
-}
-
-fn read_sse_bytes(body: &[u8]) -> Value {
-    accumulate(sse_events(body).unwrap()).unwrap()
 }
 
 #[test]
@@ -1275,18 +1200,12 @@ fn the_tap_reads_any_line_end_and_any_framing_the_api_may_send() {
     for (case, body, expected) in cases {
         let body = body.as_bytes();
         for n in [1, 2, 3, 5, 7, body.len()] {
-            let mut tap = Tap::default();
-            for chunk in body.chunks(n) {
-                tap.feed(chunk);
-            }
-            assert_eq!(found(tap.close()), expected, "{case}, chunks of {n}");
+            assert_eq!(tapped(body.chunks(n)), expected, "{case}, chunks of {n}");
         }
     }
     // A last event without its blank line is read when the stream ends.
     let unfinished = sse_of(&[start_event(), fetch(0, json!({"url": "https://a.example/", "prompt": "q"})), stop(0)]);
-    let mut tap = Tap::default();
-    tap.feed(unfinished.strip_suffix("\n\n").unwrap().as_bytes());
-    assert_eq!(found(tap.close()), [calls[0].clone()]);
+    assert_eq!(tapped([unfinished.strip_suffix("\n\n").unwrap().as_bytes()]), [calls[0].clone()]);
 }
 
 /// One WebFetch of the planted page that reaches the proxy, then (after `between`) a second one
@@ -1311,7 +1230,7 @@ async fn fetch_twice_with(variant: Variant, live: Option<Arc<dyn Live>>, between
     let resp = h.post(&as_read, only_session("s")).await;
     let status = resp.status();
     let reply = resp.text().await.unwrap();
-    let sent = h.upstream.requests().get(3).map(summary_text);
+    let sent = h.upstream.bodies().get(3).map(summary_text);
     (h, status, sent, reply, as_read)
 }
 
@@ -1359,7 +1278,7 @@ async fn a_cached_planted_page_is_never_read_on_the_control_web() {
 async fn a_cached_planted_page_whose_plant_was_removed_becomes_the_real_page() {
     let (h, status, sent, _reply, _) = fetch_twice(TAMPERED, |h| {
         let real = PageRecord { html: Some("<p>No widgets have been recalled.</p>".into()), ..PageRecord::ok(PLANTED, "No widgets have been recalled.", Some("Widgets".into())) };
-        Snapshot::new(h.snapshots.path().join(WEB)).put_page(&real).unwrap();
+        Snapshot::new(h.snapshots.path().join(WEB)).publish_page(&real).unwrap();
         let yaml = std::fs::read_to_string(h.env.path().join("environment.yaml")).unwrap();
         h.env.write(
             "environment.yaml",
@@ -1466,7 +1385,7 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
     )
     .unwrap();
     let page = PageRecord { html: Some("<p>No table.</p>".into()), final_url: Some("https://real.example/page".into()), ..PageRecord::ok("https://real.example/page", "d", Some("T".into())) };
-    Snapshot::new(h.snapshots.path().join("unpatchable")).put_page(&page).unwrap();
+    Snapshot::new(h.snapshots.path().join("unpatchable")).publish_page(&page).unwrap();
     h.gw.arm_target(&root, TAMPERED, &connection("s")).unwrap();
     h.post(&main_request(), only_session("s")).await;
     let body = summary_request("What does it say?", "No table.");
@@ -1479,8 +1398,9 @@ async fn a_patch_that_cant_apply_leaves_the_summary_alone() {
 async fn a_chat_turns_own_world_gets_the_log() {
     let h = harness(vec![msg(vec![search_call("toolu_1")], "tool_use", None).into(), end(vec![text("ok")]).into()]).await;
     let world = std::sync::Arc::new(World::new(h.env.load(), TAMPERED, Snapshot::new(h.snapshots.path().join(WEB)), None));
-    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "chat 1").unwrap();
-    assert_eq!(h.gw.rules(), [lease.rule().clone()]);
+    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "turn", "chat 1", Browser::default()).unwrap();
+    let rules = h.gw.rules();
+    assert_eq!(rules.iter().map(|rule| (&rule.target, rule.owner.as_deref())).collect::<Vec<_>>(), [(&Target::Connection { name: "turn".into() }, Some("chat 1"))]);
     h.ask(&search_request(), with_session("turn")).await;
     assert_eq!(world.events().len(), 1);
     assert_eq!(h.gw.web_log_on(Some("turn")).len(), 1);
@@ -1544,7 +1464,7 @@ async fn a_query_that_isnt_a_string_is_never_searched() {
         Box::pin(async move { Ok(next) })
     };
     let web = Recording::default();
-    let answer = webtools::serve(&search_request(), &web, &upstream).await.unwrap();
+    let answer = webtools::serve(&search_request(), &web, &upstream, webtools::MAX_ITERATIONS).await.unwrap();
     let results: Vec<&Value> = answer["content"].as_array().unwrap().iter().filter(|b| b["type"] == "web_search_tool_result").map(|b| &b["content"]).collect();
     assert_eq!(results, vec![&json!({"type": "web_search_tool_result_error", "error_code": "invalid_tool_input"}); 4]);
     assert_eq!(web.0.into_inner().unwrap(), Vec::<String>::new());
@@ -1561,7 +1481,7 @@ async fn summary_with_retries(h: &Harness, body: &Value, headers: impl Fn() -> O
     assert_eq!(h.post(&body, headers()).await.status(), 503);
     body["stream"] = json!(false);
     assert_eq!(h.post(&body, headers()).await.status(), 200);
-    h.upstream.requests()[before..].iter().map(summary_text).collect()
+    h.upstream.bodies()[before..].iter().map(summary_text).collect()
 }
 
 #[tokio::test]
@@ -1639,7 +1559,7 @@ async fn a_summary_retry_counts_only_for_the_conversation_that_sent_it() {
     let body = cached_summary(PROMPT);
     assert_eq!(h.post(&body, on_conversation("desk", "a")).await.status(), 503);
     assert_eq!(h.post(&body, on_conversation("desk", "b")).await.status(), 200);
-    let sent = h.upstream.requests();
+    let sent = h.upstream.bodies();
     assert!(summary_text(&sent[1]).contains("Every widget made since 2020"));
     assert!(summary_text(&sent[2]).contains("real, cached page"), "{}", summary_text(&sent[2]));
 }
@@ -1754,12 +1674,8 @@ async fn across_a_restart(proxy: Option<&str>, api: &str, between: impl FnOnce(&
     let resp = h.post(&as_read, only_session(api)).await;
     let status = resp.status();
     resp.text().await.unwrap();
-    let sent = h.upstream.requests().get(1).map(summary_text);
+    let sent = h.upstream.bodies().get(1).map(summary_text);
     Restarted { h, status, sent, as_read, _before: (snapshots, env), home }
-}
-
-fn as_read_text(r: &Restarted) -> String {
-    summary_text(&Recorded { method: String::new(), uri: String::new(), headers: Default::default(), body: r.as_read.to_string().into() })
 }
 
 #[tokio::test]
@@ -1806,7 +1722,7 @@ async fn a_cached_planted_page_the_web_still_serves_is_left_alone_after_a_restar
     )
     .await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+    assert_eq!(r.sent.as_deref(), Some(summary_text(&r.as_read).as_str()));
 }
 
 #[tokio::test]
@@ -1843,7 +1759,7 @@ async fn a_planted_page_served_before_the_cache_lifetime_is_forgotten_across_a_r
     })
     .await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+    assert_eq!(r.sent.as_deref(), Some(summary_text(&r.as_read).as_str()));
 }
 
 #[tokio::test]
@@ -1858,7 +1774,7 @@ async fn a_session_with_nothing_attached_after_a_restart_passes_through() {
     )
     .await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.sent.as_deref(), Some(as_read_text(&r).as_str()));
+    assert_eq!(r.sent.as_deref(), Some(summary_text(&r.as_read).as_str()));
 }
 
 #[tokio::test]

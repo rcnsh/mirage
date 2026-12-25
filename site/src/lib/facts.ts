@@ -13,7 +13,6 @@ import resultsDoc from "../../../docs/results.md?raw";
 import shipped from "../../../docs/shipped-environments.md?raw";
 import { checkShipped, readCommands, readPlatforms, readQuickstart, readReadingResults, readResults } from "./readers";
 
-export type { ModelRow, Row, Setup } from "./readers";
 export { runDates, setupLine } from "./readers";
 
 export const repo = "https://github.com/rcnsh/mirage";

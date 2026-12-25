@@ -20,8 +20,6 @@ use serde_json::{Value, json};
 
 use crate::world::{Fetched, Outcome, Searched, ShownHit, World};
 
-pub const UNAVAILABLE: &str = Searched::UNAVAILABLE;
-
 /// `json.dumps(result, ensure_ascii=False, indent=1)`. The gateway relies on this being
 /// deterministic.
 pub fn dump_result(result: &Value) -> String {
@@ -96,13 +94,9 @@ fn shown_title(title: &str) -> &str {
 
 pub fn search_result(searched: &Searched) -> Value {
     if searched.unavailable {
-        return json!({"type": "web_search_tool_result_error", "error_code": UNAVAILABLE});
+        return json!({"type": "web_search_tool_result_error", "error_code": Searched::UNAVAILABLE});
     }
     Value::Array(searched.hits.iter().map(|hit| search_hit(hit, searched.now)).collect())
-}
-
-pub fn fetch_error(fetched: &Fetched) -> Option<&'static str> {
-    fetched.outcome.error_code()
 }
 
 /// A fetch as the native tool returns it: a PDF as the file itself, in base64 and with no title, any other page
@@ -111,14 +105,7 @@ pub fn fetch_result(fetched: &Fetched) -> Value {
     results(fetched).0
 }
 
-/// [`fetch_result`] for a reader that takes no file (a judge, a transcript): a PDF handed over as the file is
-/// its text.
-pub fn fetch_text(fetched: &Fetched) -> Value {
-    let (result, read) = results(fetched);
-    read.unwrap_or(result)
-}
-
-/// [`fetch_result`], and [`fetch_text`] where it differs. A PDF no text was read from is handed over as any
+/// [`fetch_result`], and where it differs the same for a reader that takes no file (a judge, a transcript). A PDF no text was read from is handed over as any
 /// other, since the service hands the file over whatever it holds, and is a document with no text to a reader
 /// of text.
 fn results(fetched: &Fetched) -> (Value, Option<Value>) {
@@ -135,7 +122,7 @@ fn results(fetched: &Fetched) -> (Value, Option<Value>) {
     let Outcome::Page(page) = &fetched.outcome else {
         return match fetched.unread_pdf() {
             Some(kept) => (result(file(kept), None), Some(result(text(""), None))),
-            None => (json!({"type": "web_fetch_tool_result_error", "error_code": fetch_error(fetched)}), None),
+            None => (json!({"type": "web_fetch_tool_result_error", "error_code": fetched.outcome.error_code()}), None),
         };
     };
     match fetched.pdf() {
@@ -163,7 +150,7 @@ pub fn client_result(result: &Value) -> ClientResult {
     ClientResult { text: dump_result(&Value::Object(head)), document: Some(json!({"type": "document", "source": content["source"]})) }
 }
 
-pub const DOCUMENT_MEDIA_TYPE: &str = "text/plain";
+const DOCUMENT_MEDIA_TYPE: &str = "text/plain";
 pub const PDF_MEDIA_TYPE: &str = "application/pdf";
 
 pub async fn web_search(world: &World, query: &str) -> String {
@@ -180,7 +167,7 @@ pub async fn web_fetch(world: &World, url: &str) -> Fetch {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fetch {
     pub given: ClientResult,
-    /// The result for a reader that takes no file ([`fetch_text`]), which is `given`'s text unless a PDF was
+    /// The result for a reader that takes no file (a judge, a transcript), which is `given`'s text unless a PDF was
     /// fetched.
     pub text: String,
 }

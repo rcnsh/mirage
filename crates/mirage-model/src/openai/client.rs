@@ -1,20 +1,19 @@
 //! The Responses API client: streamed calls, retried with backoff, and the model list.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::models::{Page, model_list};
+use super::models::model_list;
 use super::{Accumulator, body, reply};
-use crate::client::{Auth, Backoff, LIST_TIMEOUT, only, with_retries};
+use crate::client::{Auth, Backoff, CALL_TIMEOUT, CONNECT_TIMEOUT, LIST_TIMEOUT, credential, error_for_status, only, read_frames, with_retries};
 use crate::error::Error;
 use crate::models::ModelList;
 use crate::names::Provider;
 use crate::provenance::ModelProvenance;
-use crate::stream::SseDecoder;
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
@@ -28,8 +27,6 @@ pub struct ClientConfig {
     /// needs none.
     pub auth: Auth,
     pub max_retries: u32,
-    pub timeout: Duration,
-    pub connect_timeout: Duration,
     pub backoff: Backoff,
     /// Fields an endpoint's table adds to every request's body ([`crate::endpoint::add_fields`]).
     pub body: serde_json::Map<String, serde_json::Value>,
@@ -42,7 +39,7 @@ impl ClientConfig {
         let base_url = base_url.into();
         let base_url = base_url.trim().trim_end_matches('/');
         let base_url = if base_url.ends_with("/v1") { base_url.to_owned() } else { format!("{base_url}/v1") };
-        ClientConfig { base_url, auth, max_retries: 10, timeout: Duration::from_secs(30 * 60), connect_timeout: Duration::from_secs(30), backoff: Backoff::default(), body: serde_json::Map::new() }
+        ClientConfig { base_url, auth, max_retries: 10, backoff: Backoff::default(), body: serde_json::Map::new() }
     }
 
     pub fn from_env() -> Result<Self, Error> {
@@ -63,6 +60,8 @@ impl ClientConfig {
 pub struct Client {
     http: reqwest::Client,
     config: Arc<ClientConfig>,
+    /// What every request carries: the content type and the credential.
+    headers: HeaderMap,
 }
 
 impl Client {
@@ -72,33 +71,27 @@ impl Client {
 
     pub fn new(config: ClientConfig) -> Result<Client, Error> {
         url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
-        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).redirect(crate::client::same_host_redirects()).build()?;
-        Ok(Client { http, config: Arc::new(config) })
+        let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).redirect(crate::client::same_host_redirects()).build()?;
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        if let Auth::ApiKey(key) | Auth::Bearer(key) = &config.auth {
+            headers.insert("authorization", credential(&format!("Bearer {key}"), &config.base_url)?);
+        }
+        Ok(Client { http, config: Arc::new(config), headers })
     }
 
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
 
-    fn headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("content-type", HeaderValue::from_static("application/json"));
-        if let Auth::ApiKey(key) | Auth::Bearer(key) = &self.config.auth
-            && let Ok(value) = HeaderValue::from_str(&format!("Bearer {key}"))
-        {
-            headers.insert("authorization", value);
-        }
-        headers
-    }
-
     async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
         let mut body = body(request);
         body["stream"] = true.into();
         crate::endpoint::add_fields(&mut body, &self.config.body)?;
-        let mut headers = self.headers();
+        let mut headers = self.headers.clone();
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
-        let response = self.http.post(format!("{}/responses", self.config.base_url)).headers(headers).timeout(self.config.timeout).json(&body).send().await?;
-        error_for_status(response).await
+        let response = self.http.post(format!("{}/responses", self.config.base_url)).headers(headers).timeout(CALL_TIMEOUT).json(&body).send().await?;
+        error_for_status(response, error).await
     }
 
     /// One reply, streamed and put back together, as the Anthropic client streams every call. A stream that
@@ -106,38 +99,29 @@ impl Client {
     pub async fn create_streamed(&self, request: &Request) -> Result<Response, Error> {
         with_retries(self.config.max_retries, &self.config.backoff, || async {
             let response = self.send(request).await?;
-            let mut body = response.bytes_stream();
-            let mut decoder = SseDecoder::new();
             let mut events = Accumulator::new();
-            while let Some(chunk) = body.next().await {
-                for frame in decoder.push(&chunk?) {
-                    events.push(&frame)?;
-                }
-            }
-            if let Some(frame) = decoder.finish() {
-                events.push(&frame)?;
-            }
+            read_frames(response, |frame| events.push(frame)).await?;
             reply(&events.finish()?, &request.model)
         })
         .await
     }
 
-    /// The models this key can use that a picker offers (`GET /models`; the module `models` says which). Tried
-    /// once, with a short deadline: a picker waits on it, and its caller decides when to ask again.
+    /// The models this key can use that a picker offers (the module `models` says which). Tried once, with a
+    /// short deadline: a picker waits on it, and its caller decides when to ask again.
     pub async fn list_models(&self) -> Result<ModelList, Error> {
-        let response = self.http.get(format!("{}/models", self.config.base_url)).headers(self.headers()).timeout(LIST_TIMEOUT).send().await?;
-        let page: Page = serde_json::from_slice(&error_for_status(response).await?.bytes().await?)?;
-        Ok(model_list(page.data))
+        Ok(model_list(self.listed().await?))
     }
-}
 
-async fn error_for_status(response: reqwest::Response) -> Result<reqwest::Response, Error> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
+    /// The model list's items (`GET /models`).
+    pub(crate) async fn listed<T: DeserializeOwned>(&self) -> Result<Vec<T>, Error> {
+        #[derive(Deserialize)]
+        struct Page<T> {
+            data: Vec<T>,
+        }
+        let response = self.http.get(format!("{}/models", self.config.base_url)).headers(self.headers.clone()).timeout(LIST_TIMEOUT).send().await?;
+        let page: Page<T> = serde_json::from_slice(&error_for_status(response, error).await?.bytes().await?)?;
+        Ok(page.data)
     }
-    let headers = response.headers().clone();
-    Err(error(status.as_u16(), &headers, response.text().await.unwrap_or_default()))
 }
 
 /// An error status as an [`Error::Api`], from OpenAI's envelope `{"error": {"message", "type", "code", "param"}}`.
@@ -198,9 +182,9 @@ mod tests {
     #[test]
     fn the_key_is_a_bearer_token_and_never_in_debug_output() {
         let client = Client::new(ClientConfig::new(API_URL, Auth::Bearer("sk-secret".into()))).unwrap();
-        assert_eq!(client.headers()["authorization"], "Bearer sk-secret");
+        assert_eq!(client.headers["authorization"], "Bearer sk-secret");
         assert!(!format!("{client:?}").contains("sk-secret"));
-        assert!(Client::new(ClientConfig::new(API_URL, Auth::None)).unwrap().headers().get("authorization").is_none());
+        assert!(Client::new(ClientConfig::new(API_URL, Auth::None)).unwrap().headers.get("authorization").is_none());
     }
 
     #[test]

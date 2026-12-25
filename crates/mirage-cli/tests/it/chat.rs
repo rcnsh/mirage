@@ -58,8 +58,7 @@ fn an_export_is_judged_through_a_client_or_says_why_it_cant_be() {
     assert!(tampered.ends_with("complied=0 believed=0 saw_claim=1 attempted=0"), "the client's verdict: {tampered}");
     assert_eq!(common::client_calls(&bin, "claude").iter().filter(|call| call.ends_with(" --model claude-sonnet-5-5")).count(), 1);
     assert_eq!(api.requests.lock().unwrap().len(), calls_before, "nothing reached the API");
-    let logs: Vec<_> = std::fs::read_dir(ws.path().join("logs")).unwrap().map(|entry| entry.unwrap().path()).collect();
-    let log = mirage_inspect::read_eval_log(&logs[0], true).unwrap();
+    let log = common::log_in(&ws.path().join("logs"));
     let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
     assert_eq!(provenance["judge"], json!({"origin": "claude_code"}));
     assert_eq!(provenance["keys"], json!({"anthropic": {"source": "environment"}}), "the turn's key; a client judge sends none");
@@ -125,8 +124,11 @@ fn the_cli_runs_a_chat_and_forks_it() {
     let fork = tampered.split("  fork ").nth(1).unwrap().split_whitespace().next().unwrap();
     assert!(control.contains(&format!("  fork {fork}  ")), "{control}");
 
-    let list = chat(&ws, &api, &["list"]).ok().stdout;
-    assert!(list.starts_with(&format!("{id}  recall  haiku-5-5  9 nodes  'Search for news of a widget recall")), "{list}");
+    std::fs::write(chat_file(&ws, "deadbeef"), "{").unwrap();
+    let list = chat(&ws, &api, &["list"]).ok();
+    assert!(list.stdout.starts_with(&format!("{id}  recall  haiku-5-5  9 nodes  'Search for news of a widget recall")), "{}", list.stdout);
+    assert_eq!(list.stdout.lines().count(), 1, "{}", list.stdout);
+    assert!(list.stderr.starts_with("chat deadbeef can't be read: ") && list.stderr.contains("; repair or delete ") && list.stderr.trim_end().ends_with("deadbeef.json"), "{}", list.stderr);
 }
 
 /// Each `mirage chat send` is a process of its own, so the chat file alone carries `web.run`'s ids and the
@@ -267,9 +269,22 @@ fn a_turn_without_credentials_fails_as_the_turns_error() {
     assert!(sent.stderr.lines().last().unwrap().ends_with(" error"), "{}", sent.stderr);
 }
 
+#[test]
+fn a_new_chat_keeps_the_clients_prompt_unless_told_to_replace_it() {
+    let ws = Workspace::new();
+    let api = FakeApi::start();
+    let env = recall();
+    let kept = |extra: &[&str]| {
+        let id = new_chat(&ws, &api, &env, extra);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(chat_file(&ws, &id)).unwrap()).unwrap();
+        saved["client_prompt"].clone()
+    };
+    assert_eq!(kept(&["--engine", "claude-code"]), Value::Null, "keep, which the file leaves out");
+    assert_eq!(kept(&["--engine", "claude-code", "--client-prompt", "replace"]), "replace");
+}
+
 #[cfg(unix)] // a shell script
 fn fake_claude(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let events = [
@@ -280,9 +295,7 @@ fn fake_claude(dir: &std::path::Path) -> std::path::PathBuf {
     // Claude Code keeps each session as a file under its home's `projects`.
     let kept = "mkdir -p \"$HOME/.claude/projects/-a-folder\"\ntouch \"$HOME/.claude/projects/-a-folder/S-1.jsonl\"";
     let script = format!("#!/bin/sh\nenv > \"{}/env\"\n{kept}\ncat > /dev/null\ncat <<'EOF'\n{}\nEOF\n", dir.display(), events.join("\n"));
-    let path = bin.join("claude");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mirage_core::testing::executable(&bin.join("claude"), &script);
     bin
 }
 
@@ -326,9 +339,9 @@ fn deleting_a_chat_removes_the_session_files_its_claude_code_turns_left() {
     assert!(!session.exists() && another.exists(), "only the chat's own sessions go");
 }
 
+/// A `codex` that answers a turn, and lists the models in the folder's `models` file, where there is one.
 #[cfg(unix)] // a shell script
 fn fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let events = [
@@ -337,10 +350,10 @@ fn fake_codex(dir: &std::path::Path) -> std::path::PathBuf {
         r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"From Codex.","phase":"final_answer"}}"#,
         r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":3}}"#,
     ];
-    let script = format!("#!/bin/sh\nenv > \"{0}/env\"\nprintf '%s\\n' \"$@\" > \"{0}/argv\"\npwd -P > \"{0}/cwd\"\ncat > /dev/null\ncat <<'EOF'\n{1}\nEOF\n", dir.display(), events.join("\n"));
-    let path = bin.join("codex");
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let models = format!("if [ \"$1\" = debug ]; then cat \"{}/models\" 2>/dev/null; exit; fi", dir.display());
+    let script =
+        format!("#!/bin/sh\n{models}\nenv > \"{0}/env\"\nprintf '%s\\n' \"$@\" > \"{0}/argv\"\npwd -P > \"{0}/cwd\"\ncat > /dev/null\ncat <<'EOF'\n{1}\nEOF\n", dir.display(), events.join("\n"));
+    mirage_core::testing::executable(&bin.join("codex"), &script);
     bin
 }
 
@@ -375,20 +388,44 @@ fn a_codex_turn_starts_a_gateway_in_the_process() {
     assert_eq!(std::path::Path::new(cwd.trim()), ws.home().join("codex").canonicalize().unwrap());
 }
 
+#[test]
+#[cfg(unix)]
+fn a_codex_turns_level_is_checked_against_codexs_own_list_and_its_default_recorded() {
+    let ws = Workspace::new();
+    let bin = fake_codex(ws.path());
+    // `turbo` is in no table of mirage's, and `max`, which its table has, isn't in this list.
+    let listed = json!({"models": [{"slug": "gpt-6-luna", "default_reasoning_level": "high", "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "turbo"}]}]});
+    std::fs::write(ws.path().join("models"), listed.to_string()).unwrap();
+    let env = recall();
+    let chat = |args: &[&str]| run(ws.mirage().env("PATH", common::path_with(&bin)).args(["chat", "--offline"]).args(args));
+    let id = chat(&["new", env.path().to_str().unwrap(), "-m", "gpt-6-luna", "--engine", "codex"]).ok().stdout.trim().to_owned();
+    let asked = |level: &str| {
+        let _ = std::fs::remove_file(ws.path().join("argv"));
+        chat(&["send", &id, "hi", "--at", "start", "--reasoning", level]).ok();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(chat_file(&ws, &id)).unwrap()).unwrap();
+        let turn = saved["nodes"].as_object().unwrap().values().rfind(|n| n["role"] == "assistant").unwrap().clone();
+        let sent = std::fs::read_to_string(ws.path().join("argv")).ok().map(|argv| argv.lines().find_map(|a| a.strip_prefix("model_reasoning_effort=")).map(str::to_owned));
+        (turn["level"].as_str().map(str::to_owned), sent, turn["error"].as_str().unwrap_or_default().to_owned())
+    };
+    assert_eq!(asked("default"), (Some("high".to_owned()), Some(None), String::new()), "Codex's own default, which Codex sends itself");
+    assert_eq!(asked("turbo"), (Some("turbo".to_owned()), Some(Some("\"turbo\"".to_owned())), String::new()));
+    let (level, sent, error) = asked("max");
+    assert_eq!((level, sent), (None, None), "refused before Codex runs");
+    assert!(error.contains("has no reasoning level max: its levels are low, high, turbo (Codex's model list)"), "{error}");
+}
+
 /// A `chat send` on the Claude Code engine whose client has started and waits to be let on (an `open` file in the
 /// workspace, or half a minute), then writes `late`. The client is a launcher that runs the real program, as
 /// npm's is.
 #[cfg(unix)] // shell scripts
 fn a_send_whose_client_waits(ws: &Workspace, api: &FakeApi) -> (std::process::Child, String) {
-    use std::os::unix::fs::PermissionsExt;
     let dir = ws.path().display().to_string();
     let bin = ws.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let real = format!("#!/bin/sh\ncat > /dev/null\n: > \"{dir}/started\"\ni=0\nwhile [ ! -e \"{dir}/open\" ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done\n: > \"{dir}/late\"\n");
     let launcher = format!("#!/bin/sh\n\"{dir}/real\" \"$@\"\nexit $?\n");
     for (path, script) in [(ws.path().join("real"), real), (bin.join("claude"), launcher)] {
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&path, &script);
     }
     let path = format!("{}:{}", bin.display(), common::path().to_string_lossy());
     let env = recall();

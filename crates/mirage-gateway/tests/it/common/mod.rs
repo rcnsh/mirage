@@ -11,8 +11,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::response::Response;
 use http::HeaderMap;
-use mirage_core::testing::{TestEnvironment, recall};
-use mirage_core::{SearchHit, SearchRecord, Snapshot};
+use mirage_core::testing::{TestEnvironment, real_hits, recall};
+use mirage_core::{SearchRecord, Snapshot};
 use mirage_gateway::messages::{accumulate, render_sse, sse_events};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, Target};
 use serde_json::{Value, json};
@@ -44,14 +44,10 @@ pub fn recorded_headers() -> Vec<(String, String)> {
     recorded()["headers"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string())).collect()
 }
 
-pub fn hits() -> Vec<SearchHit> {
-    (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect()
-}
-
 pub fn snapshot_dir() -> TempDir {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(recall().load().web_name(), WEB);
-    Snapshot::new(dir.path().join(WEB)).put_search(&SearchRecord::new(QUERY, hits())).unwrap();
+    Snapshot::new(dir.path().join(WEB)).publish_search(&SearchRecord::new(QUERY, real_hits())).unwrap();
     dir
 }
 
@@ -90,8 +86,8 @@ pub fn search_request() -> Value {
     body
 }
 
-pub fn read_sse(text: &str) -> Value {
-    accumulate(sse_events(text).unwrap()).unwrap()
+pub fn read_sse(body: impl AsRef<[u8]>) -> Value {
+    accumulate(sse_events(body).unwrap()).unwrap()
 }
 
 pub enum Reply {
@@ -194,7 +190,7 @@ impl From<Value> for Reply {
 
 pub struct Harness {
     pub gw: GatewayHandle,
-    upstream_url: String,
+    pub upstream_url: String,
     pub upstream: FakeUpstream,
     pub client: reqwest::Client,
     pub snapshots: TempDir,
@@ -229,10 +225,6 @@ pub async fn harness_with(replies: Vec<Reply>, tweak: impl FnOnce(&mut GatewayCo
 }
 
 impl Harness {
-    pub fn upstream_url(&self) -> &str {
-        &self.upstream_url
-    }
-
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.gw.url())
     }
@@ -270,7 +262,7 @@ impl Harness {
     pub async fn ask(&self, body: &Value, headers: Option<Vec<(String, String)>>) -> Value {
         let resp = self.post(body, headers).await;
         assert_eq!(resp.status(), 200);
-        read_sse(&resp.text().await.unwrap())
+        read_sse(resp.text().await.unwrap())
     }
 
     /// Arms connection `connection` with one web of [`Harness::env`]; `None` arms everyone.

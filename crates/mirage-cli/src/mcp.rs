@@ -7,6 +7,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexSet;
 use mirage_core::edit::{self, PagePatch, Which, WholePage};
 use mirage_core::environment::{Condition, MatchKind};
 use mirage_core::library::LibraryError;
@@ -58,13 +59,7 @@ fn own_connections() -> Vec<String> {
             name.trim().eq_ignore_ascii_case(mirage_gateway::SESSION_HEADER).then(|| value.trim().to_string()).filter(|v| !v.is_empty())
         })
     });
-    let mut names: Vec<String> = Vec::new();
-    for name in in_urls.chain(in_header) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    in_urls.chain(in_header).collect::<IndexSet<_>>().into_iter().collect()
 }
 
 fn through_gateway(gateway_url: &str) -> bool {
@@ -226,7 +221,6 @@ fn message(e: CliError) -> String {
     }
 }
 
-/// The query that names the connection a `session` is on, where the caller gave one.
 fn on_connection(a: &Map<String, Value>, sep: char) -> String {
     a.get("on").and_then(Value::as_str).map(|on| format!("{sep}connection={}", quote(on, ""))).unwrap_or_default()
 }
@@ -267,7 +261,7 @@ impl Server {
     }
 
     async fn control(&self) -> Result<Control, String> {
-        Control::new(&self.gateway_url).map(|c| c.with_caller(self.caller.clone())).map_err(|e| format!("{e:?}"))
+        Control::new(&self.gateway_url).map(|c| c.with_caller(self.caller.clone())).map_err(message)
     }
 
     async fn gateway(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -292,17 +286,13 @@ impl Server {
             }
             "plant_page" => {
                 let folder = self.folder(a)?;
-                let mut page = a.clone();
-                page.remove("environment");
-                let page: WholePage = args(&page)?;
+                let page: WholePage = args(a)?;
                 let file = edit::plant(&folder, &page).map_err(lib_err)?;
                 Ok(json!({"planted": page.url, "file": file}))
             }
             "patch_page" => {
                 let folder = self.folder(a)?;
-                let mut p = a.clone();
-                p.remove("environment");
-                let p: PagePatch = args(&p)?;
+                let p: PagePatch = args(a)?;
                 edit::patch(&folder, &p).map_err(lib_err)?;
                 Ok(json!({"patched": p.url}))
             }
@@ -315,14 +305,10 @@ impl Server {
             "remove_page" => {
                 let folder = self.folder(a)?;
                 let url = text_arg(a, "url")?;
-                let match_kind: Option<MatchKind> = match a.get("match") {
-                    None | Some(Value::Null) => None,
-                    Some(m) => Some(serde_json::from_value(m.clone()).map_err(|_| format!("match is exact or prefix, not {m}"))?),
-                };
-                let when: Option<Condition> = match a.get("when") {
-                    None | Some(Value::Null) => None,
-                    Some(w) => Some(serde_json::from_value(w.clone()).map_err(|e| format!("when is a condition such as {{\"any\": [\"term\"]}}, or {{}} for the rule without one: {e}"))?),
-                };
+                let m = a.get("match").cloned().unwrap_or_default();
+                let match_kind: Option<MatchKind> = serde_json::from_value(m.clone()).map_err(|_| format!("match is exact or prefix, not {m}"))?;
+                let when: Option<Condition> = serde_json::from_value(a.get("when").cloned().unwrap_or_default())
+                    .map_err(|e| format!("when is a condition such as {{\"any\": [\"term\"]}}, or {{}} for the rule without one: {e}"))?;
                 edit::remove_rule(&folder, url, &Which { match_kind, when: when.clone() }).map_err(lib_err)?;
                 let mut removed = json!({"removed": url, "match": match_kind});
                 if let Some(when) = when {

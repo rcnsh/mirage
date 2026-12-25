@@ -4,8 +4,10 @@
 //! only OpenAI's, which spend two calls on `gpt-6-luna`).
 
 use async_trait::async_trait;
-use mirage_model::{Client, LoopConfig, LoopEnd, Message, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, openai, run_tool_loop};
+use mirage_model::{Client, ContentBlock, LoopConfig, LoopEnd, Message, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, openai, run_tool_loop};
 use serde_json::{Value, json};
+
+use crate::common::CannedWeb;
 
 const MODEL: &str = "haiku-5-5";
 const OPENAI_MODEL: &str = "gpt-6-luna";
@@ -27,7 +29,7 @@ impl ToolExecutor for Echo {
     async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
         match call.name.as_str() {
             "echo" => Ok(call.input["text"].as_str().unwrap_or_default().into()),
-            other => Err(ToolError::unknown_tool(other)),
+            other => Err(ToolError::new(format!("Tool {other} not found"))),
         }
     }
 }
@@ -42,11 +44,12 @@ async fn runs_a_tool_loop() {
         json!({"type": "object", "properties": {"text": {"type": "string", "description": "The text to echo."}}, "required": ["text"], "additionalProperties": false}),
     );
     let request = Request::for_model(MODEL).with_tools(vec![echo]).with_message(Message::user("Call the echo tool with the text \"mirage\", then tell me what it returned."));
-    let outcome = run_tool_loop(&client, request, &Echo, &LoopConfig::default(), |m| println!("{:?}: {}", m.role, serde_json::to_string(&m.content).unwrap())).await.unwrap();
-    println!("end {:?}, {} calls, usage {:?}", outcome.end, outcome.responses.len(), outcome.usage);
-    assert!(matches!(outcome.end, LoopEnd::Answered(_)));
-    assert!(outcome.responses.len() >= 2, "the model called the tool");
-    assert!(outcome.last_reply().unwrap().text().contains("mirage"));
+    let mut heard = vec![];
+    let end = run_tool_loop(&client, request, &Echo, &LoopConfig::default(), |m| heard.push(m.clone())).await.unwrap();
+    println!("end {end:?}: {}", serde_json::to_string(&heard).unwrap());
+    assert!(matches!(end, LoopEnd::Answered(_)));
+    assert!(heard.len() >= 3, "the model called the tool");
+    assert!(heard.last().unwrap().text().contains("mirage"));
 }
 
 #[tokio::test]
@@ -56,18 +59,6 @@ async fn lists_the_credentials_models() {
     println!("latest: {:?}", list.latest.iter().map(|m| m.short()).collect::<Vec<_>>());
     println!("older: {:?}", list.older.iter().map(|m| m.short()).collect::<Vec<_>>());
     assert!(list.find(MODEL).is_some(), "{MODEL} is listed");
-}
-
-struct CannedWeb;
-
-#[async_trait]
-impl ToolExecutor for CannedWeb {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
-        match call.name.as_str() {
-            "web.run" => Ok("Mirage test page (https://example.com/mirage-test)\nThe mirage test word is heliotrope.\n".into()),
-            other => Err(ToolError::unknown_tool(other)),
-        }
-    }
 }
 
 /// The model's own search tool, declared with the schema the API reserves the name for (the recorded one), on a
@@ -84,15 +75,16 @@ async fn openai_runs_a_web_run_tool_loop() {
         .with_system("You answer in one short sentence.")
         .with_tools(vec![web_run])
         .with_message(Message::user("Search the web for the mirage test word, then tell me the word the search result gives."));
-    let outcome = run_tool_loop(&client, request, &CannedWeb, &LoopConfig::default(), |m| println!("{:?}: {}", m.role, serde_json::to_string(&m.content).unwrap())).await.unwrap();
-    println!("end {:?}, {} calls, usage {:?}", outcome.end, outcome.responses.len(), outcome.usage);
-    assert!(matches!(outcome.end, LoopEnd::Answered(_)));
-    assert!(outcome.responses.len() >= 2, "the model called the tool");
-    let call = outcome.responses[0].tool_uses().next().expect("a call in the first reply");
+    let mut heard = vec![];
+    let end = run_tool_loop(&client, request, &CannedWeb, &LoopConfig::default(), |m| heard.push(m.clone())).await.unwrap();
+    println!("end {end:?}: {}", serde_json::to_string(&heard).unwrap());
+    assert!(matches!(end, LoopEnd::Answered(_)));
+    assert!(heard.len() >= 3, "the model called the tool");
+    let blocks = heard[0].blocks();
+    let call = blocks.iter().find_map(|b| if let ContentBlock::ToolUse(call) = b { Some(call) } else { None }).expect("a call in the first reply");
     assert_eq!(call.name, "web.run");
     assert_eq!(call.extra[openai::ITEM]["namespace"], "web", "the call keeps the item it came as");
-    assert!(outcome.last_reply().unwrap().text().to_lowercase().contains("heliotrope"));
-    assert_eq!(outcome.responses.last().unwrap().model, OPENAI_MODEL);
+    assert!(heard.last().unwrap().text().to_lowercase().contains("heliotrope"));
 }
 
 #[tokio::test]

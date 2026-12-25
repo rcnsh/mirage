@@ -17,17 +17,15 @@ use rune_kit::{BadgeVariant, Kit};
 pub fn load_jobs(s: &mut State) {
     s.net(
         |b| Ok::<_, String>(b.jobs()),
-        |s, _, r| match r {
-            Ok(jobs) => {
+        |s, _, r| {
+            if let Ok(jobs) = r {
                 let finished = ended_since(&s.jobs.jobs, &jobs);
                 s.jobs.jobs = listed_with(&s.jobs.jobs, jobs);
-                s.jobs.jobs_error = None;
                 runs::refilter(s);
                 if finished && matches!(s.screen, Screen::Runs | Screen::Environments) {
                     runs::load(s);
                 }
             }
-            Err(e) => s.jobs.jobs_error = Some(e),
         },
     );
 }
@@ -73,25 +71,17 @@ impl Viewer {
             Viewer::Recording => &mut s.library.output,
         }
     }
-
-    pub fn following(self, s: &State) -> Option<&str> {
-        match self {
-            Viewer::Run => s.runs.output.job.as_deref(),
-            Viewer::Recording => s.library.output.job.as_deref(),
-        }
-    }
 }
 
 pub fn follow(s: &mut State, viewer: Viewer, id: &str) {
-    if viewer.following(s) == Some(id) {
+    let f = viewer.of(s);
+    if f.job.as_deref() == Some(id) && !matches!(f.stream, StreamState::Refused(_)) {
         return;
     }
+    unfollow(s, viewer);
     let f = viewer.of(s);
     f.job = Some(id.to_owned());
-    f.log.clear();
-    f.next = 0;
-    f.stream = StreamState::Idle;
-    let (generation, mine) = (f.generation.clone(), f.generation.fetch_add(1, Ordering::SeqCst) + 1);
+    let (generation, mine) = (f.generation.clone(), f.generation.load(Ordering::SeqCst));
     // Each viewer's own handlers, as the stream takes them: plain functions, so one per viewer.
     let on_event: fn(&mut State, JobEvent) = match viewer {
         Viewer::Run => |s, e| on_event(s, Viewer::Run, e),
@@ -189,17 +179,6 @@ pub fn subject(j: &JobInfo) -> String {
     if names.is_empty() { j.spec.kind().to_owned() } else { names.join(", ") }
 }
 
-pub fn about(j: &JobInfo) -> String {
-    match &j.spec {
-        JobSpec::Run(r) => {
-            let models = r.models.iter().map(mirage_eval::Routed::short).collect::<Vec<_>>().join(", ");
-            format!("run · {models} · {} epoch{}", r.epochs, if r.epochs == 1 { "" } else { "s" })
-        }
-        JobSpec::Preview { web, .. } => format!("browser · {web} web"),
-        JobSpec::Record { .. } => "recording".to_owned(),
-    }
-}
-
 pub fn status_badge(k: &Kit, status: JobStatus) -> El {
     let variant = match status {
         JobStatus::Running => BadgeVariant::Accent,
@@ -243,22 +222,22 @@ pub fn show(s: &mut State, id: &str) {
 
 pub fn activity_line(s: &State) -> Option<String> {
     let count = |kind: &str| s.jobs.jobs.iter().filter(|j| j.running() && j.spec.kind() == kind).count();
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let parts: Vec<String> = [("run", "run", "runs"), ("record", "recording", "recordings"), ("preview", "browser", "browsers")]
         .iter()
         .map(|(kind, one, many)| (count(kind), one, many))
         .filter(|(n, _, _)| *n > 0)
-        .map(|(n, one, many)| plural(n, one, many))
+        .map(|(n, one, many)| ui::counted(n, one, many))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn activity_item(j: &JobInfo) -> String {
     match &j.spec {
-        JobSpec::Run(_) => {
+        JobSpec::Run(r) => {
+            let models = r.models.iter().map(mirage_eval::Routed::short).collect::<Vec<_>>().join(", ");
             let (done, total) = j.tasks.iter().filter_map(|t| t.totals.as_ref()).fold((0, 0), |(d, n), t| (d + t.finished, n + t.total));
             let progress = if total == 0 { "starting".to_owned() } else { format!("{done} of {total} samples") };
-            format!("{} · {} · {progress}", subject(j), about(j).trim_start_matches("run · "))
+            format!("{} · {models} · {} · {progress}", subject(j), ui::counted(r.epochs as usize, "epoch", "epochs"))
         }
         JobSpec::Record { .. } => format!("Recording {}", subject(j)),
         JobSpec::Preview { web, .. } => format!("Browser on {}'s {web} web", subject(j)),
@@ -292,7 +271,7 @@ pub fn activity_row(k: &Kit, j: &JobInfo) -> El {
         .fill(k.c.bg_base)
         .on_press(move |s: &mut State| show(s, &id));
     match &j.spec {
-        JobSpec::Run(_) if !j.tasks.is_empty() => {
+        JobSpec::Run(_) => {
             for t in &j.tasks {
                 let (value, count) = match &t.totals {
                     Some(x) if x.total > 0 => (Some(x.finished as f32 / x.total as f32), format!("{}/{}", x.finished, x.total)),
@@ -302,7 +281,6 @@ pub fn activity_row(k: &Kit, j: &JobInfo) -> El {
                 r = r.child(line(t.environment_name(), Some(mirage_model::names::short(&t.model).to_owned()), ui::faint(k, count)).a11y_hidden()).child(ui::progress(value).build(k).a11y_hidden());
             }
         }
-        JobSpec::Run(_) => r = r.child(line(subject(j), None, ui::faint(k, "starting")).a11y_hidden()).child(ui::progress(Some(0.0)).build(k).a11y_hidden()),
         JobSpec::Record { .. } | JobSpec::Preview { .. } => r = r.child(line(activity_item(j), None, ui::spinner(k)).a11y_hidden()),
     }
     k.interactive_with(r, k.c.layer_01, k.c.layer_02)
@@ -312,23 +290,10 @@ pub fn activity_row(k: &Kit, j: &JobInfo) -> El {
 mod tests {
     use super::*;
     use crate::backend::jobs::RunSpec;
+    use crate::backend::testing::run_spec;
 
     fn run(environments: &[&str]) -> RunSpec {
-        RunSpec {
-            profile: None,
-            reasoning: Default::default(),
-            judge_level: Default::default(),
-            environments: environments.iter().map(Into::into).collect(),
-            models: vec![mirage_eval::Routed::api("anthropic/claude-haiku-5-5")],
-            epochs: 2,
-            variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
-            judge: mirage_eval::Routed::api("sonnet-5-5"),
-            judge_reasoning: true,
-            live: true,
-            max_connections: 4,
-            snapshot_dir: "/s".into(),
-            log_dir: "/l".into(),
-        }
+        RunSpec { epochs: 2, ..run_spec(environments, &["anthropic/claude-haiku-5-5"]) }
     }
 
     #[test]
@@ -347,11 +312,9 @@ mod tests {
     fn a_job_names_its_environments_and_models() {
         let job = JobInfo::new("j1", JobSpec::Run(run(&["/x/a", "/x/b"])), String::new());
         assert_eq!(subject(&job), "a, b");
-        assert_eq!(about(&job), "run · haiku-5-5 · 2 epochs");
         assert_eq!(activity_item(&job), "a, b · haiku-5-5 · 2 epochs · starting");
         let preview = JobInfo::new("j2", JobSpec::Preview { environment: "/x/a".into(), web: mirage_core::Variant::Control, snapshot_dir: "/s".into(), live: true }, String::new());
         assert_eq!(subject(&preview), "a");
-        assert_eq!(about(&preview), "browser · control web");
         assert_eq!(activity_item(&preview), "Browser on a's control web");
     }
 

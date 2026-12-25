@@ -60,3 +60,19 @@ fn the_same_folders_anywhere_have_the_same_digest() {
     frozen.freeze();
     assert_eq!(frozen.digest(), a.digest());
 }
+
+#[test]
+fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    base_and_child(dir.path());
+    let (base, child) = (dir.path().join("base"), dir.path().join("child"));
+    let env = load_environment(&child).unwrap();
+    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(mirage_core::os::canonical(dir.path()).unwrap()).unwrap().to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(files, ["base/environment.yaml", "base/pages/a.html", "child/environment.yaml"]);
+    let (digest, stamp) = (env.digest(), env.stamp());
+    assert_eq!(load_environment(&child).unwrap().digest(), digest, "same files, same digest");
+
+    std::fs::write(base.join("pages/a.html"), "<p>edited</p>").unwrap();
+    assert_ne!(env.digest(), digest, "a page in the base changed");
+    assert_ne!(env.stamp(), stamp);
+}

@@ -2,8 +2,8 @@
 
 use crate::common;
 
-use common::build;
-use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log, unflushed_path, write_eval_log};
+use common::{build, rewrite};
+use mirage_inspect::{Error, EvalLogReader, EvalLogWriter, EvalStatus, SampleId, read_eval_log, unflushed_path};
 
 #[test]
 fn a_running_log_is_readable_after_each_flush_and_final_after_finish() {
@@ -102,7 +102,7 @@ fn flushes_can_be_batched_and_a_sample_that_waits_on_one_is_kept_beside_the_log(
     // A log written whole at the same path has every sample in it, and the file goes.
     let mut whole = read_eval_log(&path, false).unwrap();
     whole.status = EvalStatus::Cancelled;
-    write_eval_log(&path, &whole).unwrap();
+    rewrite(&path, &whole);
     assert!(!beside.exists());
     assert_eq!(read_eval_log(&path, false).unwrap().samples.unwrap().len(), 3);
 }
@@ -121,30 +121,6 @@ fn samples_read_back_in_inspects_order_with_typed_ids() {
     let want = vec![SampleId::Int(-5), SampleId::Int(-10), SampleId::Int(3), "10".into(), "9".into(), "b".into()];
     let read: Vec<SampleId> = read_eval_log(&path, false).unwrap().samples.unwrap().into_iter().map(|s| s.id).collect();
     assert_eq!(read, want);
-    let mut reader = EvalLogReader::open(&path).unwrap();
-    let lazily: Vec<SampleId> = reader.samples().map(|s| s.unwrap().id).collect();
-    assert_eq!(lazily, want);
-}
-
-#[test]
-fn a_failed_whole_log_rewrite_leaves_the_old_file_as_it_was() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("whole.eval");
-    let mut writer = EvalLogWriter::create(&path, build::spec(), build::plan()).unwrap();
-    for sample in &build::samples() {
-        writer.write_sample(sample).unwrap();
-    }
-    writer.finish(build::finish()).unwrap();
-    let before = std::fs::read(&path).unwrap();
-
-    let mut log = read_eval_log(&path, false).unwrap();
-    let samples = log.samples.as_mut().unwrap();
-    samples.push(samples[0].clone());
-    assert!(matches!(write_eval_log(&path, &log), Err(Error::DuplicateSample { .. })));
-
-    assert!(std::fs::read(&path).unwrap() == before, "the good log is untouched");
-    assert_eq!(read_eval_log(&path, true).unwrap().status, EvalStatus::Success);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left beside the log");
 }
 
 #[test]

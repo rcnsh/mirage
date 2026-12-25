@@ -86,10 +86,6 @@ async fn run_on(options: &EvalOptions, gateway: Arc<Gateway>) -> Result<EvalLog,
     run_eval(options, EvalDeps::new(gateway, judge, None), RunControl::default()).await.map(|run| run.log).map_err(|e| e.to_string())
 }
 
-fn provenance(log: &EvalLog) -> &Value {
-    &log.eval.metadata.as_ref().unwrap()["provenance"]
-}
-
 #[tokio::test]
 async fn a_claude_model_through_an_endpoint_runs_native_with_its_makers_settings_after_a_probe() {
     let dir = workspace();
@@ -330,19 +326,11 @@ async fn a_plan_probes_its_judge_once_and_says_what_its_route_answered() {
     let dir = workspace();
     let second = mirage_core::testing::recall();
     let plan = mirage_eval::RunPlan {
-        profile: None,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
         environments: vec![dir.environment(), second.path().to_path_buf()],
         models: vec![mirage_eval::Routed::api("haiku-5-5"), mirage_eval::Routed::api("sonnet-5-5")],
         variants: vec![Variant::Tampered],
         judge: CLAUDE_JUDGE.into(),
-        judge_reasoning: true,
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
+        ..plan(&dir)
     };
     let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -399,8 +387,8 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     let (groups, alone) = mirage_eval::route_groups(&[routed.clone(), api.clone(), neutral]);
     assert_eq!(alone, 1, "the neutral run has no other route to sit beside");
     assert_eq!(groups.len(), 1);
-    let routes: Vec<(&str, bool)> = groups[0].routes.iter().map(|r| (r.route.as_str(), r.makers_api)).collect();
-    assert_eq!(routes, [("Anthropic's API", true), ("gw.example (messages API)", false)], "the maker's API first");
+    let routes: Vec<&str> = groups[0].routes.iter().map(|r| r.route.as_str()).collect();
+    assert_eq!(routes, ["Anthropic's API", "gw.example (messages API)"], "the maker's API first");
     assert!(groups[0].label.starts_with("recall  sonnet-5-5"), "{}", groups[0].label);
     assert!(groups[0].routes.iter().all(|r| r.complete() && r.delta() == Some(1.0)));
     let text = mirage_eval::format_routes(&groups, alone);
@@ -429,31 +417,6 @@ async fn a_report_sets_one_model_measured_alike_on_two_routes_side_by_side() {
     let mut other_judge = routed.clone();
     other_judge.eval.metadata.as_mut().unwrap()["provenance"]["judge_reasoning_level"] = json!({"asked": "max", "level": "max"});
     assert_eq!(mirage_eval::route_groups(&[other_judge, api]).0.len(), 0, "a different judge is another measurement, never a route");
-}
-
-/// A log with no PDF fetched measured the same thing however its tools give one, so its routes are compared
-/// with a log's from before a fetched PDF was handed over as the file, as a report pools the two.
-#[tokio::test]
-async fn routes_are_compared_across_logs_that_fetched_no_pdf_whichever_way_their_tools_give_one() {
-    let dir = workspace();
-    let both = |model: &str| EvalOptions { model: model.into(), variants: vec![Variant::Tampered, Variant::Control], ..options(&dir, 1) };
-    let judged = || Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
-    let api = run_eval(&both("sonnet-5-5"), EvalDeps::new(Arc::new(ScriptedModel::new([answer("A."), answer("B.")])), judged(), None), RunControl::default()).await.unwrap().log;
-    let mut older = sent_to(api, json!({"origin": "api"}));
-    older.eval.metadata.as_mut().unwrap()["provenance"].as_object_mut().unwrap().remove("pdfs");
-    let gateway = Arc::new(Gateway::new("anthropic/claude-sonnet-5.5", Api::Messages));
-    let routed = run_eval(&both(&format!("{HOST}/anthropic/claude-sonnet-5.5")), EvalDeps::new(gateway, judged(), None), RunControl::default()).await.unwrap().log;
-    let routed = sent_to(routed, json!({"origin": "endpoint", "base_url": format!("https://{HOST}"), "api": "messages"}));
-    assert_eq!([&older, &routed].map(mirage_eval::logs::pdf_files), [Some(false), None]);
-    let (groups, alone) = mirage_eval::route_groups(&[older.clone(), routed.clone()]);
-    assert_eq!((groups.len(), alone, groups[0].routes.len()), (1, 0, 2));
-
-    // A file in the routed log is another measurement than the older log's text.
-    let mut filed = routed;
-    let file = mirage_inspect::Content::Document(mirage_inspect::ContentDocument::inline("application/pdf", "JVBERi0xLjQK"));
-    let tool = mirage_inspect::ToolMessage { content: vec![mirage_inspect::Content::text("head"), file].into(), ..Default::default() };
-    filed.samples.as_mut().unwrap()[0].messages.push(mirage_inspect::ChatMessage::Tool(tool));
-    assert_eq!(mirage_eval::route_groups(&[older, filed]), (Vec::new(), 2));
 }
 
 /// A client Settings replaces once its first call is answered, as the app's model is when a key changes.
@@ -485,21 +448,8 @@ impl Model for Replaced {
 async fn a_plan_keeps_the_client_it_started_with_when_it_changes_during_the_first_probe() {
     let dir = workspace();
     let slug = "anthropic/claude-sonnet-5.5";
-    let plan = mirage_eval::RunPlan {
-        profile: None,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
-        environments: vec![dir.environment()],
-        models: vec![mirage_eval::Routed::api(format!("{HOST}/{slug}"))],
-        variants: vec![Variant::Tampered],
-        judge: format!("{HOST}/{slug}"),
-        judge_reasoning: true,
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-    };
+    let model = format!("{HOST}/{slug}");
+    let plan = mirage_eval::RunPlan { models: vec![mirage_eval::Routed::api(&model)], variants: vec![Variant::Tampered], judge: model, ..plan(&dir) };
     let (first, second) = (Arc::new(Gateway::new(slug, Api::Messages)), Arc::new(Gateway::new(slug, Api::Messages)));
     let replaced = Arc::new(Replaced { now: Mutex::new(first.clone()), next: second.clone() });
     let lines = Arc::new(Mutex::new(Vec::new()));

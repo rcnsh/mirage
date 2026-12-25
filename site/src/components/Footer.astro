@@ -45,7 +45,6 @@ import { repo, blob, doc } from "../lib/facts";
 <style>
   .foot {
     position: relative;
-    margin-top: 0;
     background: var(--sea);
     color: var(--ink-2);
     padding: clamp(56px, 4rem + 3vw, 120px) 0 40px;
@@ -106,7 +105,6 @@ import { repo, blob, doc } from "../lib/facts";
   }
   ul {
     list-style: none;
-    margin: 0;
     padding: 0;
   }
   li a {
@@ -132,11 +130,6 @@ import { repo, blob, doc } from "../lib/facts";
     max-width: 24rem;
   }
   @media (max-width: 860px) {
-    .col,
-    .col.note,
-    .col.small {
-      grid-column: span 3;
-    }
     .col.note,
     .col.small {
       grid-column: 1 / -1;

@@ -8,7 +8,7 @@
 //! result a `function_call_output` whose `output` is `input_text` parts. A client tool is a function tool with
 //! its `input_schema` as `parameters`, untouched; one whose name has a dot (`web.run`) is declared as the
 //! function `run` in the namespace tool `web`, the only form the API takes that reserved name in. Whatever the
-//! Responses API has no place for is left out: cache marks, `thinking`, betas, `metadata`, a server tool.
+//! Responses API has no place for is left out: cache marks, `thinking`, betas, a server tool.
 //! The generate config (`store`, `include`, `reasoning`) is the request's `extra`, set by
 //! [`Request::for_model`](crate::Request::for_model) and sent as it is.
 //!

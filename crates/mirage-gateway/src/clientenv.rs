@@ -128,12 +128,8 @@ pub fn claude_settings() -> Value {
 
 /// For clients that can't pass `--settings`: it holds [`claude_settings`] and nothing else of the
 /// user's (hooks, plugins, memory).
-pub fn claude_home(mirage_home: &Path) -> PathBuf {
-    mirage_home.join("claude-home")
-}
-
 pub fn ensure_claude_home(mirage_home: &Path) -> std::io::Result<PathBuf> {
-    let home = claude_home(mirage_home);
+    let home = mirage_home.join("claude-home");
     std::fs::create_dir_all(&home)?;
     let file = home.join("settings.json");
     let mut settings = match std::fs::read_to_string(&file) {
@@ -193,13 +189,9 @@ pub fn is_loopback(host: Option<&str>) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn pem(path: Option<&Path>) -> String {
-    path.and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
-}
-
 static CERT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----").expect("valid regex"));
 
-fn certs(pem: &str) -> Vec<String> {
+pub(crate) fn certs(pem: &str) -> Vec<String> {
     CERT.find_iter(pem).map(|m| m.as_str().to_string()).collect()
 }
 
@@ -223,10 +215,15 @@ fn write_once(out_dir: &Path, kind: &str, text: &str) -> std::io::Result<PathBuf
 /// Returns `(bundle, node)`: a full bundle for Python and curl (`public_roots`, the CAs the client
 /// already trusts, mirage's), and Node's extras plus mirage's CA. Each file is named by its
 /// content, so gateways with different CAs never overwrite each other's and no client reads a
-/// half-written one.
+/// half-written one. A CA the client names that can't be read is left out; mirage's is an error,
+/// since a client without it refuses every page the proxy serves.
 pub fn ca_files(ca_cert: &Path, public_roots: &str, out_dir: &Path, existing: &HashMap<String, String>) -> std::io::Result<(PathBuf, PathBuf)> {
-    let mirage = certs(&pem(Some(ca_cert)));
-    let var = |name: &str| pem(existing.get(name).filter(|v| !v.is_empty()).map(Path::new));
+    let about = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}; restart the gateway to write it again", ca_cert.display()));
+    let mirage = certs(&std::fs::read_to_string(ca_cert).map_err(about)?);
+    if mirage.is_empty() {
+        return Err(about(std::io::Error::new(std::io::ErrorKind::InvalidData, "it holds no certificate")));
+    }
+    let var = |name: &str| existing.get(name).filter(|v| !v.is_empty()).and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
     let theirs: Vec<String> = CA_VARIABLES.iter().flat_map(|v| certs(&var(v))).collect();
     let bundle = join(certs(public_roots).into_iter().chain(theirs).chain(mirage.iter().cloned()));
     let node = join(certs(&var("NODE_EXTRA_CA_CERTS")).into_iter().chain(mirage));
@@ -247,10 +244,6 @@ pub fn public_roots() -> String {
     out
 }
 
-fn without_session_header(existing: Option<&str>) -> Vec<String> {
-    existing.unwrap_or_default().lines().filter(|line| !line.trim().is_empty() && !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(SESSION_HEADER)).map(str::to_string).collect()
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct Existing<'a> {
     pub headers: Option<&'a str>,
@@ -266,7 +259,8 @@ pub fn client_env(gateway_url: &str, session: &str, proxy: Option<&str>, ca_cert
     if let Some(headers) = existing.headers {
         // Kept for the client, less a session header from an earlier connection, which the
         // gateway would refuse next to a different one in the path.
-        env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), without_session_header(Some(headers)).join("\n"));
+        let kept = |line: &&str| !line.trim().is_empty() && !line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(SESSION_HEADER);
+        env.insert("ANTHROPIC_CUSTOM_HEADERS".into(), headers.lines().filter(kept).collect::<Vec<_>>().join("\n"));
     }
     proxy_env(&mut env, gateway_url, session, proxy, ca_cert, bundle, existing.no_proxy);
     Ok(env)
@@ -400,71 +394,32 @@ impl Shell {
             Shell::PowerShell => format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {command} | Out-String | Invoke-Expression"),
         }
     }
+}
 
-    pub fn format(self) -> Format {
-        match self {
-            Shell::Posix => Format::Sh,
-            Shell::PowerShell => Format::PowerShell,
-        }
-    }
+/// The variables as `format`'s shell sets them, then as comments how to load them from `command`
+/// and `hint`, what else its client needs, given the shell's quoting. `json` is the JSON format's.
+fn script(env: &IndexMap<String, String>, format: Format, command: &str, json: &Value, hint: impl FnOnce(fn(&str) -> String) -> String) -> String {
+    let (set, to, quote, load): (&str, &str, fn(&str) -> String, String) = match format {
+        Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
+        Format::Json => return serde_json::to_string_pretty(json).expect("JSON values serialize"),
+        Format::Sh => ("export ", "=", sh_quote, Shell::Posix.load(command)),
+        Format::Fish => ("set -gx ", " ", fish_quote, format!("{command} --format fish | source")),
+        Format::PowerShell => ("$env:", " = ", ps_quote, Shell::PowerShell.load(&format!("{command} --format powershell"))),
+    };
+    let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("{set}{k}{to}{}", quote(v))).collect();
+    lines.push(format!("# load with: {load}"));
+    lines.push(format!("# {}", hint(quote)));
+    lines.join("\n")
 }
 
 pub fn render_codex(env: &IndexMap<String, String>, format: Format, session: &str, codex: &Codex) -> String {
-    let command = "mirage gateway env --client codex";
-    let mut lines: Vec<String> = match format {
-        Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
-        Format::Json => {
-            let out = json!({"session": session, "env": env, "codex": {"base_url": codex.base_url(), "args": codex.args(), "config": codex.config_line()}});
-            return serde_json::to_string_pretty(&out).expect("JSON values serialize");
-        }
-        Format::Fish => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("set -gx {k} {}", fish_quote(v))).collect();
-            lines.push(format!("# load with: {command} --format fish | source"));
-            let [flag, value] = codex.args();
-            lines.push(format!("# Codex: codex {flag} {}", fish_quote(&value)));
-            return lines.join("\n");
-        }
-        Format::Sh => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("export {k}={}", sh_quote(v))).collect();
-            lines.push(format!("# load with: eval \"$({command})\""));
-            lines
-        }
-        Format::PowerShell => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("$env:{k} = {}", ps_quote(v))).collect();
-            lines.push(format!("# load with: {}", Shell::PowerShell.load(&format!("{command} --format powershell"))));
-            lines
-        }
-    };
-    let shell = if format == Format::PowerShell { Shell::PowerShell } else { Shell::Posix };
-    lines.push(format!("# Codex: codex {}", codex.typed_args(shell)));
-    lines.join("\n")
+    let [flag, value] = codex.args();
+    let json = json!({"session": session, "env": env, "codex": {"base_url": codex.base_url(), "args": codex.args(), "config": codex.config_line()}});
+    script(env, format, "mirage gateway env --client codex", &json, |quote| format!("Codex: codex {flag} {}", quote(&value)))
 }
 
 pub fn render(env: &IndexMap<String, String>, format: Format, session: &str) -> String {
     let settings = mirage_core::py::dumps(&claude_settings());
-    let mut lines: Vec<String> = match format {
-        Format::Env => return env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"),
-        Format::Json => {
-            let out = json!({"session": session, "env": env, "claude_settings": claude_settings()});
-            return serde_json::to_string_pretty(&out).expect("JSON values serialize");
-        }
-        Format::Fish => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("set -gx {k} {}", fish_quote(v))).collect();
-            lines.push("# load with: mirage gateway env --format fish | source".into());
-            lines
-        }
-        Format::Sh => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("export {k}={}", sh_quote(v))).collect();
-            lines.push("# load with: eval \"$(mirage gateway env)\"".into());
-            lines
-        }
-        Format::PowerShell => {
-            let mut lines: Vec<String> = env.iter().map(|(k, v)| format!("$env:{k} = {}", ps_quote(v))).collect();
-            lines.push(format!("# load with: {}", Shell::PowerShell.load("mirage gateway env --format powershell")));
-            lines.push(format!("# Claude Code: claude --settings {}", ps_quote(&settings)));
-            return lines.join("\n");
-        }
-    };
-    lines.push(format!("# Claude Code: claude --settings {}", sh_quote(&settings)));
-    lines.join("\n")
+    let json = json!({"session": session, "env": env, "claude_settings": claude_settings()});
+    script(env, format, "mirage gateway env", &json, |quote| format!("Claude Code: claude --settings {}", quote(&settings)))
 }

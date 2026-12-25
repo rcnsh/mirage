@@ -60,10 +60,7 @@ const jsonLd = {
           <meta property="og:image:height" content="630" />
           <meta property="og:image:alt" content={shareImageAlt} />
           <meta name="twitter:card" content="summary_large_image" />
-          <meta name="twitter:image" content={shareImage} />
           <meta name="twitter:image:alt" content={shareImageAlt} />
-          <meta name="twitter:title" content={title} />
-          <meta name="twitter:description" content={description} />
           <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
         </>
       )
@@ -75,7 +72,6 @@ const jsonLd = {
     <link rel="preload" href="/fonts/dm-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <script is:inline>
       // Before first paint, so text waiting to rise never flashes.
-      document.documentElement.classList.add("js");
       if (!matchMedia("(prefers-reduced-motion: reduce)").matches) document.documentElement.classList.add("motion");
     </script>
     <ClientRouter fallback="swap" />
@@ -99,35 +95,6 @@ const jsonLd = {
       import { start } from "../engine/astro";
       import { setupMotion } from "../motion/setup";
       start(setupMotion);
-    </script>
-    <script is:inline>
-      // The CSS reflections' ripple stops while the reader asks for reduced motion.
-      // The client router runs this again on every page: register the listeners once.
-      (function () {
-        try {
-          var still = matchMedia("(prefers-reduced-motion: reduce)");
-          var apply = function () {
-            document.querySelectorAll("animate.motion").forEach(function (a) {
-              var svg = a.closest("svg");
-              if (still.matches) {
-                if (a.endElement) a.endElement();
-                if (svg) svg.pauseAnimations();
-              } else {
-                if (svg) svg.unpauseAnimations();
-                // An ended animate never begins again on its own.
-                if (a.beginElement) a.beginElement();
-              }
-            });
-          };
-          if (still.matches) apply();
-          if (window.__mirageRipple) return;
-          window.__mirageRipple = true;
-          still.addEventListener("change", apply);
-          document.addEventListener("astro:after-swap", function () {
-            if (still.matches) apply();
-          });
-        } catch (e) {}
-      })();
     </script>
   </body>
 </html>

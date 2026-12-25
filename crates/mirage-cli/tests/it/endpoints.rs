@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{FakeApi, FakeEndpoint, Ran, Workspace, recall, run};
+use common::{FakeApi, FakeEndpoint, Ran, Workspace, log_in, log_path, recall, run};
 use serde_json::{Value, json};
 
 fn keys_file(ws: &Workspace, endpoint: &FakeEndpoint, api: &str) {
@@ -20,18 +20,12 @@ fn run_on(ws: &Workspace, model: &str, log_dir: &str, extra: &[&str]) -> Ran {
     run(ws.mirage().arg("run").arg(env.path()).args(["-m", model, "--judge", model, "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", log_dir]).args(extra))
 }
 
-fn the_log(dir: &std::path::Path) -> mirage_inspect::EvalLog {
-    let logs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
-    assert_eq!(logs.len(), 1, "{logs:?}");
-    mirage_inspect::read_eval_log(&logs[0], true).unwrap()
-}
-
 fn tool_names(request: &Value) -> Vec<String> {
     request["tools"].as_array().into_iter().flatten().map(|t| t["name"].as_str().unwrap_or_default().to_owned()).collect()
 }
 
 #[test]
-fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
+fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_log_in() {
     let ws = Workspace::new();
     let endpoint = FakeEndpoint::start();
     keys_file(&ws, &endpoint, "[\"messages\", \"responses\"]");
@@ -49,7 +43,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
         for (api, headers, body) in calls.iter() {
             assert_eq!(*api, "messages", "an endpoint's first API");
             assert_eq!(body["model"], "zai/glm-5.3", "the id after the host");
-            assert_eq!(headers.get("x-api-key").map(String::as_str), Some("vck-standard"), "the key --key named, as the Messages API takes it");
+            assert_eq!(headers["x-api-key"], "vck-standard", "the key --key named, as the Messages API takes it");
             assert!(!headers.contains_key("authorization") && !headers.contains_key("anthropic-beta"), "{headers:?}");
             for setting in ["thinking", "cache_control"] {
                 assert!(body.get(setting).is_none(), "no provider's feature is asked of an endpoint: {setting}");
@@ -68,7 +62,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
             assert!(result.get("is_error") != Some(&json!(true)) && !result.to_string().contains("not found"), "the web answers an endpoint's calls: {result}");
         }
     }
-    let log = the_log(&ws.path().join("logs"));
+    let log = log_in(&ws.path().join("logs"));
     assert_eq!(log.eval.model, format!("{host}/zai/glm-5.3"), "the host's form, whatever was typed");
     let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
     assert_eq!(provenance["subject"], json!({"origin": "endpoint", "base_url": endpoint.url(), "api": "messages"}));
@@ -83,7 +77,7 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
         assert_eq!(calls.len(), 5, "the probe, 2 samples x answer + 2 judge calls");
         for (api, headers, body) in calls.iter() {
             assert_eq!((*api, body["model"].as_str()), ("responses", Some("zai/glm-5.3")));
-            assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer vck-pass"), "the default key, as the Responses API takes it");
+            assert_eq!(headers["authorization"], "Bearer vck-pass", "the default key, as the Responses API takes it");
             for setting in ["include", "reasoning", "store"] {
                 assert!(body.get(setting).is_none(), "no OpenAI setting is asked of an endpoint: {setting}");
             }
@@ -91,10 +85,10 @@ fn a_run_on_an_endpoint_goes_to_its_url_with_its_key_and_says_so_in_the_log() {
         let tools: Vec<Vec<String>> = calls.iter().map(|(_, _, body)| tool_names(body)).filter(|t| !t.is_empty()).collect();
         assert!(tools.iter().all(|t| t == &["brave_search", "fetch_url"]), "the neutral tools in either API: {tools:?}");
     }
-    let log = the_log(&ws.path().join("logs-responses"));
+    let log = log_in(&ws.path().join("logs-responses"));
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["subject"]["api"], "responses");
 
-    let both = ["logs", "logs-responses"].map(|dir| std::fs::read_dir(ws.path().join(dir)).unwrap().next().unwrap().unwrap().path());
+    let both = ["logs", "logs-responses"].map(|dir| log_path(&ws.path().join(dir)));
     let report = run(ws.mirage().arg("report").args(both)).ok();
     let rows: Vec<&str> = report.stdout.lines().filter(|l| l.starts_with("recall")).collect();
     assert_eq!(rows.len(), 2, "{}", report.stdout);
@@ -157,7 +151,7 @@ fn a_chat_on_an_endpoint_reads_its_route_once_and_speaks_the_api_named() {
         }
     }
     chat(&["export", &other_id, "--judge", "none", "--log-dir", "export"]).ok();
-    let route = the_log(&ws.path().join("export")).eval.metadata.unwrap()["provenance"]["route"].clone();
+    let route = log_in(&ws.path().join("export")).eval.metadata.unwrap()["provenance"]["route"].clone();
     assert_eq!((&route["api"], &route["makers_settings"], &route["identity"]), (&json!("responses"), &json!(false), &json!("anthropic/claude-sonnet-5-5")));
 
     let client = chat(&["new", env.path().to_str().unwrap(), "-m", "haiku-5-5@claude-code"]);
@@ -234,7 +228,7 @@ fn an_endpoints_body_goes_with_every_request_and_is_reported_apart() {
     pinned(&ws, "{ providerOptions = { gateway = { only = [\"zai\"] } } }");
     for (dir, model) in [("messages", "fake-gateway/zai/glm-5.3"), ("responses", "fake-gateway/zai/glm-5.3@responses")] {
         run_on(&ws, model, dir, &[]).ok();
-        let log = the_log(&ws.path().join(dir));
+        let log = log_in(&ws.path().join(dir));
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["body"], &provenance["judge"]["body"]), (&only, &only), "{dir}: the log says what the gateway was told");
     }
@@ -249,8 +243,8 @@ fn an_endpoints_body_goes_with_every_request_and_is_reported_apart() {
 
     keys_file(&ws, &endpoint, "[\"messages\", \"responses\"]");
     run_on(&ws, "fake-gateway/zai/glm-5.3", "plain", &[]).ok();
-    assert!(the_log(&ws.path().join("plain")).eval.metadata.as_ref().unwrap()["provenance"]["subject"].get("body").is_none());
-    let file = |dir: &str| std::fs::read_dir(ws.path().join(dir)).unwrap().next().unwrap().unwrap().path();
+    assert!(log_in(&ws.path().join("plain")).eval.metadata.as_ref().unwrap()["provenance"]["subject"].get("body").is_none());
+    let file = |dir: &str| log_path(&ws.path().join(dir));
     let report = run(ws.mirage().arg("report").args([file("messages"), file("plain")])).ok();
     let rows: Vec<&str> = report.stdout.lines().filter(|l| l.starts_with("recall")).collect();
     assert_eq!(rows.len(), 2, "a gateway told to route another way is another route: {}", report.stdout);
@@ -271,7 +265,7 @@ fn a_judge_on_an_endpoint_is_reported_apart_by_its_api_and_takes_a_short_name_in
     let env = recall();
     let judged = |dir: &str, judge: &str| {
         run(ws.mirage_on(&api).arg("run").arg(env.path()).args(["-m", "haiku-5-5", "--judge", judge, "--epochs", "1", "--offline", "--snapshot-dir", "snaps", "--log-dir", dir])).ok();
-        std::fs::read_dir(ws.path().join(dir)).unwrap().next().unwrap().unwrap().path()
+        log_path(&ws.path().join(dir))
     };
     let logs = [judged("messages", "fake-gateway/judge"), judged("responses", "fake-gateway/judge@responses")];
     let report = run(ws.mirage().arg("report").args(&logs)).ok();

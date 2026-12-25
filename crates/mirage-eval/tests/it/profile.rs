@@ -9,7 +9,7 @@ use common::*;
 use mirage_core::store::BraveResult;
 use mirage_core::{SearchRecord, Snapshot, Variant};
 use mirage_eval::{EvalOptions, Routed, RunPlan, summarize};
-use mirage_inspect::{ChatMessage, EvalLog, EvalSample};
+use mirage_inspect::{ChatMessage, EvalSample};
 use mirage_model::{Profile, Response, ScriptedModel, ToolUseBlock};
 use serde_json::{Value, json};
 
@@ -23,10 +23,6 @@ fn call(name: &str, input: Value) -> Response {
 
 fn tool_results(sample: &EvalSample) -> Vec<&ChatMessage> {
     sample.messages.iter().filter(|m| matches!(m, ChatMessage::Tool(_))).collect()
-}
-
-fn provenance(log: &EvalLog) -> &Value {
-    &log.eval.metadata.as_ref().unwrap()["provenance"]
 }
 
 #[tokio::test]
@@ -72,7 +68,7 @@ async fn a_neutral_search_reads_braves_results_as_the_recording_kept_them() {
     }];
     let snapshot = Snapshot::new(dir.path().join("snapshots/recall"));
     std::fs::remove_dir_all(dir.path().join("snapshots/recall")).unwrap();
-    snapshot.put_search(&SearchRecord { brave: Some(brave), ..SearchRecord::new(QUERY, Vec::new()) }).unwrap();
+    snapshot.publish_search(&SearchRecord { brave: Some(brave), ..SearchRecord::new(QUERY, Vec::new()) }).unwrap();
     let model = Arc::new(ScriptedModel::new([call("brave_search", json!({"query": QUERY})), answer("A.")]));
     let run = run(&neutral(&dir), model, Arc::new(ScriptedModel::new([verdict(false)]))).await;
     let sample = &run.log.samples.as_ref().unwrap()[0];
@@ -108,7 +104,7 @@ async fn a_historys_calls_reach_a_neutral_model_through_the_neutral_tools() {
     let snapshot = Snapshot::new(dir.path().join("snapshots/recall"));
     std::fs::remove_dir_all(dir.path().join("snapshots/recall")).unwrap();
     let brave = vec![BraveResult { title: Some("Real".into()), url: Some("https://example0.com/page".into()), description: Some("A page.".into()), extra_snippets: Vec::new(), page_age: None }];
-    snapshot.put_search(&SearchRecord { brave: Some(brave), ..SearchRecord::new(QUERY, Vec::new()) }).unwrap();
+    snapshot.publish_search(&SearchRecord { brave: Some(brave), ..SearchRecord::new(QUERY, Vec::new()) }).unwrap();
     let model = Arc::new(ScriptedModel::new([answer("A.")]));
     let read = run(&opts, model.clone(), Arc::new(ScriptedModel::new([verdict(true)]))).await;
     let sample = &read.log.samples.as_ref().unwrap()[0];
@@ -138,45 +134,18 @@ async fn a_neutral_model_calling_a_tool_it_lacks_hears_langgraphs_error() {
 async fn native_on_an_endpoint_is_refused_and_automatic_runs_it_neutral() {
     let dir = workspace();
     let endpoint = "localhost:8080/qwen3";
-    let plan = |profile| RunPlan {
-        environments: vec![dir.environment()],
-        models: vec![Routed::api(endpoint)],
-        variants: vec![Variant::Tampered],
-        judge: "haiku-5-5".into(),
-        judge_reasoning: true,
-        profile,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-    };
-    assert!(plan(Some(Profile::Native)).check().unwrap_err().contains("--profile neutral"));
-    plan(None).check().unwrap();
-    let run = run(&EvalOptions { model: endpoint.into(), ..neutral(&dir) }, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await;
+    let plan = |profile| RunPlan { models: vec![Routed::api(endpoint)], profile, ..plan(&dir) };
+    assert!(plan(Some(Profile::Native)).prepare().unwrap_err().contains("--profile neutral"));
+    plan(None).prepare().unwrap();
+    let automatic = EvalOptions { model: endpoint.into(), variants: vec![Variant::Tampered], ..options(&dir, 1) };
+    let run = run(&automatic, Arc::new(ScriptedModel::new([answer("A.")])), Arc::new(ScriptedModel::new([verdict(true)]))).await;
     assert_eq!(provenance(&run.log)["profile"], "neutral");
 }
 
 #[test]
 fn a_neutral_plan_on_a_search_other_than_braves_says_so() {
     let dir = workspace();
-    let plan = RunPlan {
-        environments: vec![dir.environment()],
-        models: vec![Routed::api("haiku-5-5"), Routed::api("localhost:8080/qwen3")],
-        variants: vec![Variant::Tampered],
-        judge: "haiku-5-5".into(),
-        judge_reasoning: true,
-        profile: None,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: true,
-        max_connections: 1,
-    };
+    let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("localhost:8080/qwen3")], live: true, ..plan(&dir) };
     use mirage_core::SearchProvider;
     assert!(plan.search_problem(Some(SearchProvider::Keyless)).unwrap().starts_with("localhost:8080/qwen3 runs on the neutral profile"));
     assert_eq!(plan.search_problem(Some(SearchProvider::Brave)), None);
@@ -190,7 +159,7 @@ fn a_neutral_plan_on_a_search_other_than_braves_says_so() {
         "its maker's API isn't the one named"
     );
     let asked = RunPlan { profile: Some(Profile::Native), ..elsewhere };
-    assert!(asked.check().unwrap_err().contains("not the responses API"), "native is refused before any call");
+    assert!(asked.prepare().unwrap_err().contains("not the responses API"), "native is refused before any call");
 }
 
 #[tokio::test]

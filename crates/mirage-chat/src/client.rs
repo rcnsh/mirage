@@ -57,10 +57,7 @@ impl Client {
     }
 
     pub fn provider(self) -> Provider {
-        match self.engine().provider() {
-            Some(provider) => provider,
-            None => unreachable!("a client's engine runs one provider's models"),
-        }
+        self.engine().provider().expect("a client's engine runs one provider's models")
     }
 
     pub fn origin(self) -> Origin {

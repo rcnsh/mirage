@@ -2,16 +2,13 @@
 //! client (`render_sse`), byte for byte: streams built from the recorded API traffic in
 //! `tests/fixtures/`, and crafted streams for each block kind and each odd shape a stream can take.
 
+use crate::common::fixture;
+
 use futures::future::BoxFuture;
 use mirage_core::world::Allow;
 use mirage_gateway::messages::{UpstreamError, accumulate, render_sse, sse_events};
 use mirage_gateway::webtools::{self, WebBackend};
 use serde_json::{Value, json};
-
-fn fixture(name: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name);
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
 
 fn sse(events: &[Value]) -> Vec<u8> {
     events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap_or_default())).collect::<String>().into_bytes()
@@ -162,7 +159,7 @@ type BlockCase<'a> = (&'a str, Vec<Value>, &'a str, &'a str, Vec<&'a str>);
 
 fn check_blocks(cases: Vec<BlockCase<'_>>) {
     for (case, events, stop, content, blocks) in cases {
-        let message = rebuilt(&events).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let message = rebuilt(&events).unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(message.to_string(), rebuilt_message(content, stop), "{case}");
         assert_eq!(written(&render_sse(&message)), written_message(&blocks, stop), "{case}");
     }
@@ -455,7 +452,7 @@ fn the_message_keeps_the_fields_and_order_the_api_sent() {
         ),
     ];
     for (case, events, message, lines) in cases {
-        let rebuilt = rebuilt(&events).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let rebuilt = rebuilt(&events).unwrap_or_else(|e| panic!("{case}: {e:?}"));
         assert_eq!(rebuilt.to_string(), message, "{case}");
         let lines: Vec<String> = lines.into_iter().map(str::to_owned).chain([r#"{"type":"message_stop"}"#.to_owned()]).collect();
         assert_eq!(written(&render_sse(&rebuilt)), lines, "{case}");
@@ -614,7 +611,7 @@ async fn served_turn() -> Value {
         let body = replies.lock().unwrap().pop().unwrap();
         Box::pin(async move { accumulate(sse_events(&body).unwrap()) })
     };
-    webtools::serve(&rec["request"], &Web, &upstream).await.unwrap()
+    webtools::serve(&rec["request"], &Web, &upstream, webtools::MAX_ITERATIONS).await.unwrap()
 }
 
 #[tokio::test]

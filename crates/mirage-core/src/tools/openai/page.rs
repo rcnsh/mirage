@@ -77,7 +77,6 @@ impl Page {
     /// service notes as the view's first line unless the page redirected.
     pub(super) fn of(document: &Document, asked: &str, respelled: bool) -> Page {
         let redirected = document.final_url.as_deref().filter(|to| !to.is_empty() && !same_page(to, asked)).map(str::to_string);
-        let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
         // XHTML included, not `text/html` alone.
         let html = is_html(&document.media_type);
         // No title before a PDF's address, a line a passage (`open_pdf` in the recordings).
@@ -90,8 +89,9 @@ impl Page {
             }
             None => {
                 let base = document.final_url.as_deref().filter(|to| !to.is_empty()).unwrap_or(asked);
-                let (text, links) =
-                    if html { html_lines(&in_page_links_resolved(&document.text, base), &host) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
+                let host = urlsplit(redirected.as_deref().unwrap_or(asked), "").map(|u| u.netloc.to_lowercase()).unwrap_or_default();
+                let home = Home { url: base.split('#').next().unwrap_or(base), host: &host };
+                let (text, links) = if html { html_lines(&document.text, home) } else { (document.text.lines().map(|line| line.trim_end().to_string()).collect(), Vec::new()) };
                 let title = header_title(&document.text).filter(|_| html).or(document.title.as_deref()).unwrap_or_default().to_string();
                 let (lines, passages) = chunks(text);
                 (lines, passages, title, links, None)
@@ -180,18 +180,13 @@ impl Page {
         (first..=last).collect()
     }
 
-    pub(super) fn has(&self, pattern: &str) -> bool {
-        let pattern = pattern.to_lowercase();
-        !pattern.is_empty() && self.lines.iter().any(|line| line.to_lowercase().contains(&pattern))
-    }
-
     /// The matching passages, then their neighbours nearest first, in page order.
     pub(super) fn matching(&self, pattern: &str, budget: usize) -> Option<Vec<usize>> {
-        if !self.has(pattern) {
-            return None;
-        }
         let pattern = pattern.to_lowercase();
         let hits: Vec<usize> = (0..self.passages.len()).filter(|&i| self.passage(i).any(|n| self.lines[n].to_lowercase().contains(&pattern))).collect();
+        if pattern.is_empty() || hits.is_empty() {
+            return None;
+        }
         let mut shown = vec![false; self.passages.len()];
         let mut used = 0;
         let mut take = |i: usize, shown: &mut Vec<bool>, must: bool| {
@@ -318,11 +313,24 @@ fn sentences(paragraph: &str) -> Vec<String> {
 
 static FRONT_MATTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A---\n(?s:(.*?\n))?---\n").expect("valid regex"));
 
-/// The renderer keeps an in-page link as the page wrote it (`#top`), as Claude's fetch does; the service numbers it as
-/// a link to the page itself.
-fn in_page_links_resolved(document: &str, base: &str) -> String {
-    let page = base.split('#').next().unwrap_or(base);
-    document.replace("](#)", &format!("]({page})")).replace("](#", &format!("]({page}#"))
+/// The page a link is on.
+#[derive(Clone, Copy)]
+struct Home<'a> {
+    /// With no fragment.
+    url: &'a str,
+    host: &'a str,
+}
+
+impl Home<'_> {
+    /// The renderer keeps an in-page link as the page wrote it (`#top`), as Claude's fetch does; the service numbers it
+    /// as a link to the page itself.
+    fn resolved(self, target: String) -> String {
+        match target.strip_prefix('#') {
+            Some("") => self.url.to_string(),
+            Some(_) => format!("{}{target}", self.url),
+            None => target,
+        }
+    }
 }
 
 fn header_title(document: &str) -> Option<&str> {
@@ -334,13 +342,13 @@ fn header_title(document: &str) -> Option<&str> {
 /// a page: no header, links numbered by URL in page order, pictures as `Image: <alt>` links,
 /// emphasis plain, list items under `*`, table cells between ` | `, rules as `* * *`, code
 /// blocks indented in backticks.
-fn html_lines(document: &str, host: &str) -> (Vec<String>, Vec<String>) {
+fn html_lines(document: &str, home: Home<'_>) -> (Vec<String>, Vec<String>) {
     let body = FRONT_MATTER.replace(document, "");
     let (mut lines, mut links): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // Text between code blocks is respelled a stretch at a time, since a link's text can run over lines.
     let (mut prose, mut code): (String, Option<Vec<&str>>) = (String::new(), None);
     let mut respell = |prose: &mut String, lines: &mut Vec<String>| {
-        lines.extend(inline(prose, &mut links, host).lines().map(block_line));
+        lines.extend(inline(prose, &mut links, home).lines().map(block_line));
         prose.clear();
     };
     for line in body.lines() {
@@ -392,12 +400,12 @@ fn block_line(line: &str) -> String {
 }
 
 /// The renderer writes a literal `*` or `_` with a backslash, so a bare `*` is always emphasis.
-fn inline(text: &str, links: &mut Vec<String>, host: &str) -> String {
-    respelled(text, links, host, false)
+fn inline(text: &str, links: &mut Vec<String>, home: Home<'_>) -> String {
+    respelled(text, links, home, false)
 }
 
 /// A picture inside a link (`in_link`) is the link's text, since a link holds no other link.
-fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> String {
+fn respelled(text: &str, links: &mut Vec<String>, home: Home<'_>, in_link: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     let (mut out, mut i) = (String::with_capacity(text.len()), 0);
     while i < chars.len() {
@@ -407,21 +415,22 @@ fn respelled(text: &str, links: &mut Vec<String>, host: &str, in_link: bool) -> 
         if chars[open] == '['
             && let Some((label, target, end)) = link_at(&chars, open)
         {
+            let target = home.resolved(target);
             // A link around whole blocks (a card with a heading) reads as one run of words.
             let label = label.lines().map(|line| line.trim_start().trim_start_matches('#')).collect::<Vec<_>>().join("\n");
-            let label = respelled(&label, links, host, true).split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = respelled(&label, links, home, true).split_whitespace().collect::<Vec<_>>().join(" ");
             let named = if label.is_empty() { "Image" } else { &label };
             out.push_str(&match (image, is_web_url(&target)) {
-                (true, true) if !in_link => numbered(links, host, target, &if label.is_empty() { "Image".to_string() } else { format!("Image: {label}") }),
+                (true, true) if !in_link => numbered(links, home.host, target, &if label.is_empty() { "Image".to_string() } else { format!("Image: {label}") }),
                 (true, _) | (false, false) => label.clone(),
-                (false, true) => numbered(links, host, target, named),
+                (false, true) => numbered(links, home.host, target, named),
             });
             i = end;
         } else if c == '<'
             && let Some(target) = autolink(&chars[i..])
         {
             i += target.chars().count() + 2;
-            out.push_str(&numbered(links, host, target.clone(), &target));
+            out.push_str(&numbered(links, home.host, target.clone(), &target));
         } else if c == '`' {
             let run = chars[i..].iter().take_while(|&&c| c == '`').count();
             let closes = |j: usize| chars[j - 1] != '`' && chars[j..].iter().take_while(|&&c| c == '`').count() == run;
@@ -554,20 +563,22 @@ fn title_end(chars: &[char], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    const DOCS: Home = Home { url: "https://docs.example/", host: "docs.example" };
+
     #[test]
     fn links_are_numbered_by_url_and_say_where_they_leave_to() {
         let mut links = Vec::new();
         let line = inline(
             "See [the guide](https://docs.example/guide), [Rust (game)](https://en.wikipedia.org/wiki/Rust_(video_game) \"Rust\"), ![logo](https://docs.example/l.png), [![badge](https://x.example/b.svg)](https://x.example/), [mail](mailto:a@docs.example), [again](https://docs.example/guide), <https://y.example/a_b> and [not a link] (x).",
             &mut links,
-            "docs.example",
+            DOCS,
         );
         assert_eq!(
             line,
             "See 【0†the guide】, 【1†Rust (game)†en.wikipedia.org】, 【2†Image: logo】, 【3†badge†x.example】, mail, 【0†again】, 【4†https://y.example/a_b†y.example】 and [not a link] (x)."
         );
         assert_eq!(links, ["https://docs.example/guide", "https://en.wikipedia.org/wiki/Rust_(video_game)", "https://docs.example/l.png", "https://x.example/", "https://y.example/a_b"]);
-        let picture = |markdown: &str| inline(markdown, &mut Vec::new(), "docs.example");
+        let picture = |markdown: &str| inline(markdown, &mut Vec::new(), DOCS);
         assert_eq!(picture("![](https://cdn.example/a.png) ![Visa](https://docs.example/visa.svg)"), "【0†Image†cdn.example】 【1†Image: Visa】");
         assert_eq!(picture("[![](https://docs.example/cover.jpg)](https://docs.example/read)"), "【0†Image】");
         assert_eq!(picture("![chart](data:image/png;base64,AAAA)"), "chart");
@@ -575,11 +586,11 @@ mod tests {
             inline(
                 "[EPUB3\n★ Recommended](https://docs.example/e \"Download\")\n\n[### Trademark guide\n\nHow the #1 policy works.](https://docs.example/x)[### Next\nMore.](https://y.example/a_b)",
                 &mut links,
-                "docs.example"
+                DOCS
             ),
             "【5†EPUB3 ★ Recommended】\n\n【6†Trademark guide How the #1 policy works.】【4†Next More.†y.example】"
         );
-        assert_eq!(inline("a [ stray\n\n[b](https://docs.example/guide) and ] (c)", &mut links, "docs.example"), "a [ stray\n\n【0†b】 and ] (c)");
+        assert_eq!(inline("a [ stray\n\n[b](https://docs.example/guide) and ] (c)", &mut links, DOCS), "a [ stray\n\n【0†b】 and ] (c)");
     }
 
     #[test]
@@ -612,7 +623,7 @@ mod tests {
     fn a_links_target_is_read_back_as_the_renderer_wrote_it() {
         let read = |markdown: &str| {
             let mut links = Vec::new();
-            (inline(markdown, &mut links, "docs.example"), links)
+            (inline(markdown, &mut links, DOCS), links)
         };
         assert_eq!(
             read("Get [the report](https://docs.example/annual report.html) now (it is long)."),
@@ -639,7 +650,7 @@ mod tests {
     #[test]
     fn emphasis_reads_as_plain_text_and_code_as_it_is() {
         let mut links = Vec::new();
-        let said = inline(r"**Easiest:** read *online*, in snake\_case, 2 \* 3, with `a * b` and ``x ` *y*``, 5 < 6 > 4.", &mut links, "");
+        let said = inline(r"**Easiest:** read *online*, in snake\_case, 2 \* 3, with `a * b` and ``x ` *y*``, 5 < 6 > 4.", &mut links, DOCS);
         assert_eq!(said, "Easiest: read online, in snake_case, 2 * 3, with `a * b` and ``x ` *y*``, 5 < 6 > 4.");
         assert!(links.is_empty());
     }
@@ -648,11 +659,11 @@ mod tests {
     fn a_documents_markdown_is_respelled_as_the_service_shows_pages() {
         let document =
             "---\ntitle: T\n---\n\n# Head\n\n- one\n  - *two*\n1. first\n\n---\n\n| a | b |\n| --- | --- |\n| [c](https://x.example/c) |  |\n\n```\nlet x = [1](2) * 3;\nlet y = 2;\n```\n\n> quote\n";
-        let (lines, links) = html_lines(document, "x.example");
+        let (lines, links) = html_lines(document, Home { url: "https://x.example/", host: "x.example" });
         assert_eq!(lines, ["# Head", "", "  * one", "    * two", "  1. first", "", "* * *", "", "a  | b", "--- | ---", "【0†c】  |", "", "    `let x = [1](2) * 3;", "    let y = 2;`", "", "> quote"]);
         assert_eq!(links, ["https://x.example/c"]);
         assert_eq!((header_title(document), header_title("---\ncanonical: https://x.example/\n---\n\ntitle: no\n"), header_title("# Page\n")), (Some("T"), None, None));
-        assert_eq!(html_lines("---\n\nnot a header\n", "").0, ["* * *", "", "not a header"]);
+        assert_eq!(html_lines("---\n\nnot a header\n", DOCS).0, ["* * *", "", "not a header"]);
     }
 
     #[test]

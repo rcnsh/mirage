@@ -563,7 +563,7 @@ mod tests {
         let mut sample = EvalSample { id: "a".into(), epoch: 1, ..Default::default() };
         sample.metadata.insert("big".into(), Value::Array(vec![Value::String("x".repeat(2000))]));
         sample.metadata.insert("n".into(), 3.into());
-        sample.input = Input::Messages(vec![ChatMessage::user(vec![Content::text("hi"), Content::Image(Default::default())])]);
+        sample.input = Input::Messages(vec![ChatMessage::user(vec![Content::text("hi"), Content::Other(Map::from_iter([("type".into(), "image".into())]))])]);
         let summary = sample.summary();
         assert_eq!(summary.metadata["big"], REMOVED);
         assert_eq!(summary.metadata["n"], 3);

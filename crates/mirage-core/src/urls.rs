@@ -85,10 +85,7 @@ impl SplitUrl {
         if !port.bytes().all(|b| b.is_ascii_digit()) {
             return Err(UrlError(format!("Port could not be cast to integer value as {}", crate::py::repr(port))));
         }
-        match port.parse::<u32>() {
-            Ok(p) if p <= 65535 => Ok(Some(p as u16)),
-            _ => Err(UrlError("Port out of range 0-65535".into())),
-        }
+        port.parse().map(Some).map_err(|_| UrlError("Port out of range 0-65535".into()))
     }
 }
 
@@ -103,13 +100,7 @@ fn split_netloc(url: &str, start: usize) -> (&str, &str) {
 
 fn check_bracketed_host(host: &str) -> Result<(), UrlError> {
     if host.starts_with(['v', 'V']) {
-        let ok = host.len() > 1 && {
-            let rest = &host[1..];
-            match rest.split_once('.') {
-                Some((hex, tail)) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) && !tail.is_empty() && !tail.contains('\n'),
-                None => false,
-            }
-        };
+        let ok = host[1..].split_once('.').is_some_and(|(hex, tail)| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) && !tail.is_empty());
         return if ok { Ok(()) } else { Err(UrlError("IPvFuture address is invalid".into())) };
     }
     let bare = host.split_once('%').map_or(host, |(h, _)| h);
@@ -202,17 +193,10 @@ struct ParsedUrl {
 
 fn urlparse(url: &str, default_scheme: &str) -> Result<ParsedUrl, UrlError> {
     let s = urlsplit(url, default_scheme)?;
-    let (path, params) = if USES_PARAMS.contains(&s.scheme.as_str()) && s.path.contains(';') {
-        let i = match s.path.rfind('/') {
-            Some(slash) => s.path[slash..].find(';').map(|i| i + slash),
-            None => s.path.find(';'),
-        };
-        match i {
-            Some(i) => (s.path[..i].to_string(), s.path[i + 1..].to_string()),
-            None => (s.path.clone(), String::new()),
-        }
-    } else {
-        (s.path.clone(), String::new())
+    let last = s.path.rfind('/').unwrap_or(0);
+    let (path, params) = match s.path[last..].find(';').filter(|_| USES_PARAMS.contains(&s.scheme.as_str())) {
+        Some(i) => (s.path[..last + i].to_string(), s.path[last + i + 1..].to_string()),
+        None => (s.path, String::new()),
     };
     Ok(ParsedUrl { scheme: s.scheme, netloc: s.netloc, path, params, query: s.query, fragment: s.fragment })
 }
@@ -259,17 +243,8 @@ pub fn urljoin(base: &str, url: &str) -> Result<String, UrlError> {
         let mut all: Vec<&str> = base_parts;
         all.extend(u.path.split('/'));
         // Drop empty middle segments, as Python does, so re-joining doesn't double slashes.
-        let n = all.len();
-        if n > 2 {
-            let first = all[0];
-            let last = all[n - 1];
-            let mut kept = vec![first];
-            kept.extend(all[1..n - 1].iter().copied().filter(|s| !s.is_empty()));
-            kept.push(last);
-            kept
-        } else {
-            all
-        }
+        let last = all.len() - 1;
+        all.into_iter().enumerate().filter(|&(i, s)| i == 0 || i == last || !s.is_empty()).map(|(_, s)| s).collect()
     };
     let mut resolved: Vec<&str> = Vec::new();
     for seg in &segments {
@@ -337,19 +312,17 @@ fn idna_label(label: &str) -> Option<String> {
 fn without_dot_segments(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let segments: Vec<&str> = path.split('/').collect();
-    for (i, segment) in segments.iter().enumerate() {
+    for segment in &segments {
         match *segment {
-            "." => {}
-            ".." => {
-                if out.len() > 1 {
-                    out.pop();
-                }
+            ".." if out.len() > 1 => {
+                out.pop();
             }
+            "." | ".." => {}
             s => out.push(s),
         }
-        if matches!(*segment, "." | "..") && i == segments.len() - 1 {
-            out.push("");
-        }
+    }
+    if matches!(segments.last(), Some(&"." | &"..")) {
+        out.push("");
     }
     let joined = out.join("/");
     if path.starts_with('/') && !joined.starts_with('/') { format!("/{joined}") } else { joined }
@@ -467,6 +440,9 @@ mod tests {
     #[test]
     fn urlsplit_rejects_what_python_rejects() {
         assert!(urlsplit("http://[::1/x", "").is_err());
+        for (host, valid) in [("v1.x", true), ("VaF.a:b", true), ("v", false), ("v1", false), ("v.x", false), ("v1.", false), ("vg.x", false)] {
+            assert_eq!(urlsplit(&format!("http://[{host}]/"), "").is_ok(), valid, "{host}");
+        }
         assert!(urlsplit("https://example.com:99999/", "").unwrap().port().is_err());
         assert_eq!(urlsplit("https://www.Example.com:8080/a", "").unwrap().hostname().as_deref(), Some("www.example.com"));
     }

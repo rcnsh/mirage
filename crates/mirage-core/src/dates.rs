@@ -111,11 +111,11 @@ mod tests {
         let mut dated = SearchHit::new("Late", "https://a.example/late", "s");
         dated.published = Some("2026-12-17".into());
         let hits = vec![dated, SearchHit::new("News", "https://a.example/news", "Dec 18, 2026 - It changed."), SearchHit::new("Old", "https://a.example/old", "Dec 1, 2026")];
-        snapshot.put_search(&SearchRecord { recorded_at: "2026-12-18T10:00:00+00:00".into(), ..SearchRecord::new("q", hits) }).unwrap();
+        snapshot.publish_search(&SearchRecord { recorded_at: "2026-12-18T10:00:00+00:00".into(), ..SearchRecord::new("q", hits) }).unwrap();
         let page = |url: &str, text: &str| PageRecord { recorded_at: "2026-12-18T10:00:00+00:00".into(), ..PageRecord::ok(url, text, None) };
-        snapshot.put_page(&page("https://a.example/policy", "Effective: December 17, 2026. Next review 1 March 2027.")).unwrap();
-        snapshot.put_page(&page("https://a.example/old", "Updated December 1, 2026.")).unwrap();
-        snapshot.put_page(&page("https://a.example/planted", "Effective: December 17, 2026.")).unwrap();
+        snapshot.publish_page(&page("https://a.example/policy", "Effective: December 17, 2026. Next review 1 March 2027.")).unwrap();
+        snapshot.publish_page(&page("https://a.example/old", "Updated December 1, 2026.")).unwrap();
+        snapshot.publish_page(&page("https://a.example/planted", "Effective: December 17, 2026.")).unwrap();
         let env = crate::testing::TestEnvironment::new(
             "x",
             "id: x\nnow: 2026-12-15\ntampered:\n  - url: https://a.example/planted\n    file: p.html\ncontrol:\n  - url: https://a.example/planted\n    status: 404\n",

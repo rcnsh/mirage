@@ -42,12 +42,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Rune's window, tray and credentials (X11, Wayland, D-Bus), and BoringSSL for keyless search (cmake, clang).
+      # BoringSSL for keyless search (cmake, clang), and the library Rune opens at run time to find system fonts.
       - name: Linux packages
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang pkg-config libdbus-1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake clang libfontconfig1
       # BoringSSL's assembly on Windows.
       - name: NASM
         if: runner.os == 'Windows'

@@ -40,8 +40,6 @@ pub struct UserMessage {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -83,6 +81,13 @@ pub struct ToolMessage {
 }
 
 impl ChatMessage {
+    pub fn as_assistant(&self) -> Option<&AssistantMessage> {
+        match self {
+            Self::Assistant(message) => Some(message),
+            _ => None,
+        }
+    }
+
     pub fn system(text: impl Into<String>) -> Self {
         Self::System(SystemMessage { id: Some(short_uuid()), content: MessageContent::Text(text.into()), ..Default::default() })
     }
@@ -203,14 +208,13 @@ impl From<Vec<Content>> for MessageContent {
     }
 }
 
-/// One content part, tagged by `type`. Types not modelled here (audio, video, data, tool_use, and
+/// One content part, tagged by `type`. Types not modelled here (image, audio, video, data, tool_use, and
 /// any a newer Inspect adds) are kept whole in [`Content::Other`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Content {
     Text(ContentText),
     Reasoning(ContentReasoning),
-    Image(ContentImage),
     Document(ContentDocument),
     #[serde(untagged)]
     Other(Map<String, Value>),
@@ -225,7 +229,6 @@ impl Content {
         match self {
             Self::Text(_) => "text",
             Self::Reasoning(_) => "reasoning",
-            Self::Image(_) => "image",
             Self::Document(_) => "document",
             Self::Other(map) => map.get("type").and_then(Value::as_str).unwrap_or(""),
         }
@@ -251,15 +254,6 @@ pub struct ContentReasoning {
     pub signature: Option<String>,
     #[serde(default)]
     pub redacted: bool,
-    #[serde(flatten)]
-    pub extra: Extra,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ContentImage {
-    pub image: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -298,11 +292,6 @@ pub struct ToolCall {
     pub id: String,
     pub function: String,
     pub arguments: Map<String, Value>,
-    /// Set when the model's arguments couldn't be parsed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parse_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub view: Option<ToolCallContent>,
     #[serde(rename = "type", default = "function_kind")]
     pub kind: String,
     #[serde(flatten)]
@@ -315,19 +304,8 @@ fn function_kind() -> String {
 
 impl ToolCall {
     pub fn new(id: impl Into<String>, function: impl Into<String>, arguments: Map<String, Value>) -> Self {
-        Self { id: id.into(), function: function.into(), arguments, parse_error: None, view: None, kind: function_kind(), extra: Extra::new() }
+        Self { id: id.into(), function: function.into(), arguments, kind: function_kind(), extra: Extra::new() }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolCallContent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub format: String,
-    #[serde(default)]
-    pub content: String,
-    #[serde(flatten)]
-    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2014,7 +2014,6 @@ dependencies = [
  "indexmap",
  "mirage-core",
  "mirage-model",
- "percent-encoding",
  "rand",
  "rcgen",
  "regex",
@@ -2054,7 +2053,6 @@ dependencies = [
 name = "mirage-model"
 version = "0.1.0"
 dependencies = [
- "async-stream",
  "async-trait",
  "axum",
  "chrono",

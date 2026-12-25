@@ -2,10 +2,9 @@
 //! provenance with the endpoint and the API it was spoken to in.
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{Auth, Client, ClientConfig, LIST_TIMEOUT};
+use crate::client::{Auth, Client, ClientConfig};
 use crate::error::Error;
 use crate::models::{ModelInfo, ModelList};
 use crate::openai;
@@ -42,9 +41,7 @@ pub struct Endpoint {
     host: String,
     url: String,
     api: Api,
-    auth: Auth,
     inner: Inner,
-    http: reqwest::Client,
     body: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -63,39 +60,25 @@ pub(crate) fn add_fields(body: &mut serde_json::Value, fields: &serde_json::Map<
 impl Endpoint {
     /// A client for the endpoint at `host`, whose requests go to `url` in `api`. `auth` is the key as the
     /// endpoint takes it; a bearer token sent to the Messages API goes without the OAuth beta, which only
-    /// Anthropic's sign-in needs.
-    pub fn new(host: &str, url: &str, api: Api, auth: Auth) -> Result<Endpoint, Error> {
-        Endpoint::adding(host, url, api, auth, serde_json::Map::new())
-    }
-
-    /// [`Endpoint::new`] for an endpoint whose table adds `body`'s fields to every request (a gateway's own
-    /// routing options, such as the providers it may send a model to).
-    pub fn adding(host: &str, url: &str, api: Api, auth: Auth, body: serde_json::Map<String, serde_json::Value>) -> Result<Endpoint, Error> {
+    /// Anthropic's sign-in needs. `body`'s fields go in every request (a gateway's own routing options, such as
+    /// the providers it may send a model to).
+    pub fn new(host: &str, url: &str, api: Api, auth: Auth, body: serde_json::Map<String, serde_json::Value>) -> Result<Endpoint, Error> {
         let inner = match api {
             Api::Messages => {
                 // The Messages client adds `/v1` itself, and one `url` serves both APIs.
                 let trimmed = url.trim().trim_end_matches('/');
-                let mut config = ClientConfig::new(trimmed.strip_suffix("/v1").unwrap_or(trimmed), auth.clone());
+                let mut config = ClientConfig::new(trimmed.strip_suffix("/v1").unwrap_or(trimmed), auth);
                 config.betas.clear();
                 config.body = body.clone();
                 Inner::Messages(Client::new(config)?)
             }
-            Api::Responses => Inner::Responses(openai::Client::new(openai::ClientConfig { body: body.clone(), ..openai::ClientConfig::new(url, auth.clone()) })?),
+            Api::Responses => Inner::Responses(openai::Client::new(openai::ClientConfig { body: body.clone(), ..openai::ClientConfig::new(url, auth) })?),
         };
         let url = match &inner {
             Inner::Messages(client) => client.config().base_url.clone(),
             Inner::Responses(client) => client.config().base_url.clone(),
         };
-        let http = reqwest::Client::builder().redirect(crate::client::same_host_redirects()).build().map_err(|e| Error::Config(e.to_string()))?;
-        Ok(Endpoint { host: host.to_ascii_lowercase(), url, api, auth, inner, http, body })
-    }
-
-    pub fn api(&self) -> Api {
-        self.api
-    }
-
-    pub fn host(&self) -> &str {
-        &self.host
+        Ok(Endpoint { host: host.to_ascii_lowercase(), url, api, inner, body })
     }
 
     /// Every model the endpoint lists (`GET /v1/models`, read in either API's shape), as its ids, which a
@@ -104,73 +87,20 @@ impl Endpoint {
         #[derive(Deserialize)]
         struct Listed {
             id: String,
-            #[serde(default)]
             display_name: Option<String>,
-            #[serde(default)]
             name: Option<String>,
-            #[serde(default)]
             created_at: Option<String>,
             /// Unix seconds, as OpenAI's list has it.
-            #[serde(default)]
             created: Option<i64>,
-            #[serde(default)]
             owned_by: Option<String>,
             /// An aggregator's word on the levels the model takes (Vercel's `{"type": "effort", "values": [...]}`).
             #[serde(default)]
             reasoning_options: Vec<serde_json::Value>,
         }
-        #[derive(Deserialize)]
-        struct Page {
-            data: Vec<Listed>,
-            /// The Messages API's paging; an OpenAI-shaped list has neither.
-            #[serde(default)]
-            has_more: bool,
-            #[serde(default)]
-            last_id: Option<String>,
-        }
-        let mut headers = HeaderMap::new();
-        let mut put = |name: &'static str, value: String| {
-            if let Ok(value) = HeaderValue::from_str(&value) {
-                headers.insert(name, value);
-            }
+        let listed: Vec<Listed> = match &self.inner {
+            Inner::Messages(client) => client.listed().await?,
+            Inner::Responses(client) => client.listed().await?,
         };
-        match &self.auth {
-            Auth::ApiKey(key) => put("x-api-key", key.clone()),
-            Auth::Bearer(token) => put("authorization", format!("Bearer {token}")),
-            Auth::None => {}
-        }
-        if self.api == Api::Messages {
-            put("anthropic-version", crate::API_VERSION.to_owned());
-        }
-        let mut listed = Vec::new();
-        let mut after: Option<String> = None;
-        // As the Anthropic client pages, with the same guard against a `has_more` that never ends.
-        for _ in 0..20 {
-            let mut url = match self.api {
-                Api::Messages => url::Url::parse(&format!("{}/v1/models", self.url)),
-                Api::Responses => url::Url::parse(&format!("{}/models", self.url)),
-            }
-            .map_err(|e| Error::Config(e.to_string()))?;
-            if self.api == Api::Messages {
-                url.query_pairs_mut().append_pair("limit", "1000");
-                if let Some(after) = &after {
-                    url.query_pairs_mut().append_pair("after_id", after);
-                }
-            }
-            let response = self.http.get(url).headers(headers.clone()).timeout(LIST_TIMEOUT).send().await?;
-            let status = response.status();
-            if !status.is_success() {
-                let headers = response.headers().clone();
-                return Err(Error::from_response(status.as_u16(), &headers, response.text().await.unwrap_or_default()));
-            }
-            let page: Page = serde_json::from_slice(&response.bytes().await?)?;
-            let next = page.last_id.clone().or_else(|| page.data.last().map(|m| m.id.clone()));
-            listed.extend(page.data);
-            match next {
-                Some(next) if self.api == Api::Messages && page.has_more && after.as_deref() != Some(next.as_str()) => after = Some(next),
-                _ => break,
-            }
-        }
         let models = listed
             .into_iter()
             .map(|m| {

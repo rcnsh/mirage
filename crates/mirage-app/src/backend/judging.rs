@@ -43,7 +43,6 @@ impl Backend {
         Ok((chosen, model))
     }
 
-    /// `client` judging on its sign-in.
     pub(super) fn client_judge(&self, client: Client) -> Arc<dyn Model> {
         (self.0.client_judge)(client, self.home(), &self.env())
     }

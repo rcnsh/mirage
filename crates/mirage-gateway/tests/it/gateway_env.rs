@@ -7,6 +7,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use mirage_core::os::resolve;
+use mirage_core::testing::vars as env;
 use mirage_core::urls::urlsplit;
 use mirage_gateway::clientenv::{Existing, Format, ca_files, claude_settings, client_env, connection_in_url, connection_url, is_loopback, new_session, render};
 use mirage_gateway::home::{default_upstream, load_token, mirage_home, token_path};
@@ -17,10 +18,6 @@ use serde_json::{Value, json};
 
 const GW: &str = "http://127.0.0.1:8790";
 const PROXY: &str = "http://127.0.0.1:8791";
-
-fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-}
 
 #[test]
 fn the_env_names_one_session_to_the_gateway_and_the_proxy() {
@@ -48,12 +45,6 @@ fn without_a_proxy_only_the_api_is_set() {
     let mut names: Vec<&str> = e.keys().map(String::as_str).collect();
     names.sort();
     assert_eq!(names, ["ANTHROPIC_BASE_URL"]);
-}
-
-#[test]
-fn a_gateway_on_another_host_skips_the_proxy_for_it() {
-    let e = client_env("http://gw.lan:8790", "s", Some(PROXY), None, None, Existing::default()).unwrap();
-    assert_eq!(e["NO_PROXY"].split(',').next(), Some("gw.lan"));
 }
 
 #[test]
@@ -117,7 +108,6 @@ fn the_output_hints_how_to_load_it_and_claude_codes_settings() {
     let out: Value = serde_json::from_str(&render(&e, Format::Json, "t1")).unwrap();
     assert_eq!(out["session"], "t1");
     assert_eq!(out["claude_settings"], json!({"skipWebFetchPreflight": true}));
-    assert_eq!(out["claude_settings"], claude_settings());
     assert_eq!(out["env"]["ANTHROPIC_BASE_URL"], format!("{GW}/c/t1"));
 }
 
@@ -296,4 +286,26 @@ fn an_empty_token_is_never_used() {
 fn a_blank_token_variable_is_ignored() {
     let tmp = tempfile::tempdir().unwrap();
     assert_eq!(load_token(tmp.path(), &env(&[("MIRAGE_TOKEN", "  ")]), false).unwrap(), None);
+}
+
+#[test]
+fn a_token_file_that_cant_be_read_is_an_error_not_a_missing_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(mirage_gateway::home::token_path(tmp.path()), b"\xff\xfe").unwrap(); // read by no one, whoever runs the test
+    for create in [false, true] {
+        assert_eq!(load_token(tmp.path(), &env(&[]), create).unwrap_err().kind(), std::io::ErrorKind::InvalidData, "create: {create}");
+    }
+}
+
+#[test]
+fn mirages_own_ca_is_never_left_out_of_a_clients_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (gone, empty, out) = (tmp.path().join("gone.pem"), tmp.path().join("empty.pem"), tmp.path().join("out"));
+    std::fs::write(&empty, "no certificate here").unwrap();
+    for (ca, kind) in [(&gone, std::io::ErrorKind::NotFound), (&empty, std::io::ErrorKind::InvalidData)] {
+        let refused = ca_files(ca, "", &out, &HashMap::new()).unwrap_err();
+        assert_eq!(refused.kind(), kind);
+        assert!(refused.to_string().contains(&ca.display().to_string()), "{refused}");
+    }
+    assert!(!out.exists(), "and no file is written without it");
 }

@@ -41,8 +41,7 @@ def main():
     only = sys.argv[sys.argv.index("--split") + 1] if "--split" in sys.argv else "climb"
     index = json.loads((root / "search-pairs.json").read_text())
     stats = collections.defaultdict(lambda: collections.Counter())
-    diffs = collections.Counter()
-    examples = {}
+    examples = collections.defaultdict(list)
     for pair in index["pairs"]:
         s = stats[pair["split"]]
         native, mirage = pair["native"], pair["mirage"]
@@ -68,8 +67,7 @@ def main():
                         k = (field, "none" if r.get(field) is None else "set", "none" if m.get(field) is None else "set")
                     else:
                         k = (field, "", "")
-                    diffs[k] += 1
-                    examples.setdefault(k, []).append((r.get(field), m.get(field)))
+                    examples[k].append((r.get(field), m.get(field)))
         for r in native:
             s["native title " + shape(r["title"])] += 1
         for r in mirage:
@@ -82,9 +80,9 @@ def main():
         marks = sorted({k.split(" ", 2)[2] for k in s if k.startswith(("native title", "mirage title"))})
         print("  title habits (native / mirage): " + ", ".join(f"{m} {s['native title ' + m]}/{s['mirage title ' + m]}" for m in marks))
     print(f"\nDifferences on shared {only} results:")
-    for k, n in diffs.most_common(show):
-        print(f"\n{n}: {k}")
-        for a, b in examples[k][:3]:
+    for k, seen in sorted(examples.items(), key=lambda kv: -len(kv[1]))[:show]:
+        print(f"\n{len(seen)}: {k}")
+        for a, b in seen[:3]:
             print(f"  N: {a!r}\n  M: {b!r}")
 
 

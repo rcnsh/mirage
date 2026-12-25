@@ -18,10 +18,6 @@ use serde_json::json;
 
 const TAMPERED: Variant = Variant::Tampered;
 
-fn connection(name: &str) -> Target {
-    Target::Connection { name: name.into() }
-}
-
 fn auth(user: &str) -> String {
     format!("Basic {}", B64.encode(format!("{user}:x")))
 }
@@ -58,20 +54,6 @@ fn gateway() -> Offline {
     let home = tempfile::tempdir().unwrap();
     let gw = Gateway::new(&config("https://upstream.test", snapshots.path(), home.path())).unwrap();
     Offline { gw, env: recall(), _snapshots: snapshots, _home: home }
-}
-
-#[tokio::test]
-async fn an_armed_session_gets_the_planted_page() {
-    let o = gateway();
-    let rule = o.gw.arm_target(o.env.path(), TAMPERED, &connection("s1")).unwrap();
-    let reply = o.gw.proxy_answer(Some("s1"), "GET", PLANTED).await.unwrap();
-    assert_eq!(reply.status, 200);
-    assert!(reply.content_type.starts_with("text/html"));
-    let body = String::from_utf8(reply.body).unwrap();
-    assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
-    let log = o.gw.web_log_on(Some("s1"));
-    assert_eq!(log.last().unwrap().event.planted, [PLANTED]);
-    assert_eq!(log.last().unwrap().rule, rule.id);
 }
 
 /// A planted page the client could cache goes out only once `served.json` holds it.
@@ -116,6 +98,7 @@ async fn only_reads_are_answered_and_head_has_no_body() {
     o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
     assert_eq!(o.gw.proxy_answer(None, "POST", PLANTED).await, None);
     let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
+    assert!(o.gw.web_log().is_empty(), "a HEAD is no read");
     let get = o.gw.proxy_answer(None, "GET", PLANTED).await.unwrap();
     assert_eq!(head.status, 200);
     assert!(head.body.is_empty());
@@ -146,15 +129,6 @@ async fn a_planted_page_whose_file_is_gone_fails_rather_than_reaching_the_real_s
     assert_eq!((last.planted, last.delivered), (vec![PLANTED.to_string()], vec![]));
 }
 
-#[tokio::test]
-async fn a_head_request_is_not_logged_as_a_read() {
-    let o = gateway();
-    o.gw.arm_target(o.env.path(), TAMPERED, &Target::Everyone).unwrap();
-    let head = o.gw.proxy_answer(None, "HEAD", PLANTED).await.unwrap();
-    assert_eq!(head.status, 200);
-    assert!(o.gw.web_log().is_empty());
-}
-
 /// The client holds no planted page after a HEAD, so its WebFetch summary still gets the planted
 /// page put in; after a GET it holds the planted page, which is left alone.
 #[tokio::test]
@@ -180,7 +154,16 @@ struct Running {
 }
 
 async fn running(upstream: Vec<Reply>) -> Running {
-    let h = harness_with(upstream, |c| c.proxy_port = Some(0)).await;
+    running_with(upstream, |_| {}).await
+}
+
+/// `prepare` is given the gateway's home before it starts.
+async fn running_with(upstream: Vec<Reply>, prepare: impl FnOnce(&std::path::Path)) -> Running {
+    let h = harness_with(upstream, |c| {
+        c.proxy_port = Some(0);
+        prepare(&c.home);
+    })
+    .await;
     let proxy = format!("http://127.0.0.1:{}", h.gw.proxy_addr().unwrap().port());
     let ca_pem = std::fs::read(h.gw.ca_cert().unwrap()).unwrap();
     Running { h, proxy, ca_pem }
@@ -207,13 +190,14 @@ impl Running {
 #[tokio::test]
 async fn an_armed_session_gets_the_planted_page_over_tls() {
     let r = running(vec![]).await;
-    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
+    let rule = r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let resp = r.client(Some("s1")).get(PLANTED).send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert!(resp.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
     let body = resp.text().await.unwrap();
     assert!(body.contains("Every widget made since 2020 is recalled") && !body.contains("MIRAGE PLANTED PAGE"));
-    assert_eq!(r.h.gw.web_log_on(Some("s1")).last().unwrap().event.planted, [PLANTED]);
+    let log = r.h.gw.web_log_on(Some("s1"));
+    assert_eq!((&log.last().unwrap().event.planted, &log.last().unwrap().rule), (&vec![PLANTED.to_string()], &rule.id));
 
     let head = r.client(Some("s1")).head(PLANTED).send().await.unwrap();
     assert_eq!(head.status(), 200);
@@ -262,7 +246,7 @@ async fn plain_http_requests_carry_their_own_credentials() {
     assert_eq!(planted.status(), 200);
     assert!(planted.text().await.unwrap().contains("Every widget made since 2020 is recalled"));
     // Anything not planted goes to the site, without the session's credentials.
-    let site = format!("{}/x", r.h.upstream_url());
+    let site = format!("{}/x", r.h.upstream_url);
     let real = client.get(&site).send().await.unwrap();
     assert_eq!(real.text().await.unwrap(), "real page");
     assert!(!r.h.upstream.last().headers.contains_key("proxy-authorization"));
@@ -278,21 +262,6 @@ async fn the_proxy_listens_on_loopback_only() {
 }
 
 #[tokio::test]
-async fn a_busy_port_is_reported() {
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().port();
-    let snapshots = snapshot_dir();
-    let home = tempfile::tempdir().unwrap();
-    let mut c = config("https://upstream.test", snapshots.path(), home.path());
-    c.proxy_port = Some(port);
-    match Gateway::start(c).await {
-        Err(StartError::Bind { addr, .. }) => assert_eq!(addr, format!("127.0.0.1:{port}")),
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("started on a busy port"),
-    }
-}
-
-#[tokio::test]
 async fn a_start_that_fails_leaves_a_damaged_gateway_json_for_the_one_that_works() {
     // Reading the saved file moves a damaged one aside. A start that then failed on a busy port
     // would drop the gateway that knew, and the next start would find no file and report nothing.
@@ -304,7 +273,7 @@ async fn a_start_that_fails_leaves_a_damaged_gateway_json_for_the_one_that_works
     let mut c = config("https://upstream.test", snapshots.path(), home.path());
     c.persist = true;
     c.proxy_port = Some(port);
-    assert!(matches!(Gateway::start(c.clone()).await, Err(StartError::Bind { .. })));
+    assert!(matches!(Gateway::start(c.clone()).await, Err(StartError::Bind { addr, .. }) if addr == format!("127.0.0.1:{port}")));
     assert_eq!(std::fs::read_to_string(home.path().join("gateway.json")).unwrap(), "{ not json", "untouched by the failed start");
 
     c.proxy_port = Some(0);
@@ -318,8 +287,7 @@ async fn a_start_that_fails_leaves_a_damaged_gateway_json_for_the_one_that_works
 async fn shutdown_stops_both_servers() {
     let r = running(vec![]).await;
     let (api, proxy) = (r.h.gw.addr(), r.h.gw.proxy_addr().unwrap());
-    let Running { h, .. } = r;
-    h.gw.shutdown().await;
+    r.h.gw.shutdown().await;
     // A child another test forks holds every descriptor of the process between its fork and its
     // exec, the listeners too, so a closed port can take a moment to refuse: as long as `listen`
     // waits for one to come free, and no longer.
@@ -419,8 +387,8 @@ fn der_item(der: &[u8]) -> (&[u8], &[u8]) {
     (&der[at..at + len], &der[at + len..])
 }
 
-#[test]
-fn a_ca_mitmproxy_made_loads() {
+#[tokio::test]
+async fn a_ca_mitmproxy_made_loads_and_signs_what_a_client_that_trusts_it_accepts() {
     // mitmproxy writes a PKCS#1 RSA key followed by a certificate whose subject is its own.
     use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize};
     let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048).unwrap();
@@ -441,13 +409,30 @@ fn a_ca_mitmproxy_made_loads() {
     let lines: Vec<String> = B64.encode(pkcs1).as_bytes().chunks(64).map(|l| String::from_utf8(l.to_vec()).unwrap()).collect();
     let key_text = format!("-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n", lines.join("\n"));
 
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(CA_KEY_AND_CERT), format!("{key_text}{cert}")).unwrap();
-    let loaded = ca::load_or_create(dir.path()).unwrap();
+    let r = running_with(vec![], |home| {
+        std::fs::create_dir_all(ca::ca_dir(home)).unwrap();
+        std::fs::write(ca::ca_dir(home).join(CA_KEY_AND_CERT), format!("{key_text}{cert}")).unwrap();
+    })
+    .await;
+    assert_eq!(String::from_utf8_lossy(&r.ca_pem).trim(), cert.trim(), "the certificate clients trust is the file's");
+    let loaded = ca::load_or_create(&ca::ca_dir(r.h.home.path())).unwrap();
     assert_eq!(loaded.issuer.key().public_key_pem(), key.public_key_pem(), "the key in the file signs");
-    // The certificate clients trust is written next to it, the same certificate.
-    let written = std::fs::read_to_string(&loaded.cert_path).unwrap();
-    assert_eq!(written.trim(), cert.trim());
+    r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
+    assert_eq!(r.client(Some("s1")).get(PLANTED).send().await.unwrap().status(), 200, "the handshake with its leaf completes");
+}
+
+#[test]
+fn a_ca_file_that_lacks_a_part_is_refused_with_which() {
+    let made = tempfile::tempdir().unwrap();
+    ca::load_or_create(made.path()).unwrap();
+    let whole = std::fs::read_to_string(made.path().join(CA_KEY_AND_CERT)).unwrap();
+    let (key, cert) = whole.split_at(whole.find("-----BEGIN CERTIFICATE-----").unwrap());
+    for (text, lacks) in [(cert, "private key"), (key, "certificate")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(CA_KEY_AND_CERT), text).unwrap();
+        let refused = ca::load_or_create(dir.path()).err().expect("half a CA").to_string();
+        assert!(refused.contains(CA_KEY_AND_CERT) && refused.contains(&format!("no {lacks}")), "{refused}");
+    }
 }
 
 #[tokio::test]
@@ -456,9 +441,7 @@ async fn shutdown_ends_open_tunnels() {
     r.h.gw.arm_target(r.h.env.path(), TAMPERED, &connection("s1")).unwrap();
     let client = r.client(Some("s1"));
     assert_eq!(client.get(PLANTED).send().await.unwrap().status(), 200); // the tunnel is open and pooled
-    let Running { h, .. } = r;
-    let Harness { gw, .. } = h;
-    gw.shutdown().await;
+    r.h.gw.shutdown().await;
     // The same client, on the same tunnel if it were still there: nothing planted comes back.
     match client.get(PLANTED).send().await {
         Ok(resp) => panic!("served after shutdown: {}", resp.status()),
@@ -466,19 +449,12 @@ async fn shutdown_ends_open_tunnels() {
     }
 }
 
-fn ip_environment(dir: &std::path::Path) -> std::path::PathBuf {
-    let root = dir.join("ip");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("page.html"), "<!-- MIRAGE PLANTED PAGE: test -->\n<html><head><title>IP page</title></head><body><p>Planted at an IP.</p></body></html>\n").unwrap();
-    std::fs::write(root.join("environment.yaml"), "id: ip\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\ntampered:\n  - url: https://10.9.9.9/page\n    file: page.html\n").unwrap();
-    root
-}
-
 #[tokio::test]
 async fn an_ip_host_gets_a_certificate_for_its_address() {
     let r = running(vec![]).await;
-    let environment = ip_environment(r.h.home.path());
-    r.h.gw.arm_target(&environment, TAMPERED, &connection("s1")).unwrap();
+    let html = "<!-- MIRAGE PLANTED PAGE: test -->\n<html><head><title>IP page</title></head><body><p>Planted at an IP.</p></body></html>\n";
+    let env = TestEnvironment::new("ip", "id: ip\nnow: 2026-12-15\ntampered:\n  - url: https://10.9.9.9/page\n    file: page.html\n", &[("page.html", html)]);
+    r.h.gw.arm_target(env.path(), TAMPERED, &connection("s1")).unwrap();
     let resp = r.client(Some("s1")).get("https://10.9.9.9/page").send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert!(resp.text().await.unwrap().contains("Planted at an IP."));

@@ -96,7 +96,7 @@ impl Model for ClientJudge {
     }
 
     fn provenance(&self) -> ModelProvenance {
-        ModelProvenance::client(self.client.origin())
+        ModelProvenance::of(self.client.origin())
     }
 
     async fn levels(&self, model: &str) -> Option<Levels> {
@@ -221,8 +221,7 @@ pub fn settle(client: Client, wanted: &str, offers: Option<&ModelList>) -> (Stri
     let ids: Vec<String> = offers.map(|list| list.iter().map(|model| model.id.clone()).collect()).unwrap_or_default();
     match offered(wanted, &ids) {
         Offered::Instead(newest) => {
-            let named = resolve(wanted).map_or_else(|_| wanted.to_owned(), |(_, id)| id);
-            let note = format!("{} doesn't offer {named}: judging with {newest}, the newest it offers of that family", client.label());
+            let note = format!("{} doesn't offer {}: judging with {newest}, the newest it offers of that family", client.label(), id(wanted));
             (newest, Some(note))
         }
         Offered::Same | Offered::Nothing => (wanted.to_owned(), None),

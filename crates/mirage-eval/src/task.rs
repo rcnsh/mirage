@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use mirage_core::tools::openai::Browser;
 use mirage_core::{Environment, EnvironmentError, Live, Snapshot, VARIANTS, Variant, WebDigest, World, check_eval, load_environment};
 use mirage_inspect::{
@@ -15,8 +15,7 @@ use mirage_inspect::{
 };
 use mirage_model::names::{inspect_name, resolve};
 use mirage_model::reasoning::{self, Reasoning};
-use mirage_model::{Api, LoopConfig, LoopEnd, Model, ModelProvenance, Profile, Request, Response};
-use serde::Serialize;
+use mirage_model::{Api, LoopConfig, LoopEnd, Model, Profile, Request, Response};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -117,13 +116,8 @@ pub struct Resolved {
 
 /// The levels `options` asks of its model (through `client` where one answers it) and its judge, or why one of
 /// them lacks its level. Asks each route, which may list a model's levels. A model on an endpoint settles its
-/// profile and level over its route, whose probe is the only model call made here.
-pub async fn resolve_levels(options: &EvalOptions, deps: &EvalDeps) -> Result<Resolved, String> {
-    resolve_with(options, deps, &mut None).await
-}
-
-/// [`resolve_levels`] for one model of a plan: `judge` is the plan's, settled with the first model and the same
-/// for the rest, so a judge whose route is probed is probed once.
+/// profile and level over its route, whose probe is the only model call made here. `judge` is a plan's, settled
+/// with its first model and the same for the rest, so a judge whose route is probed is probed once.
 pub(crate) async fn resolve_with(options: &EvalOptions, deps: &EvalDeps, judge: &mut Option<crate::probe::JudgeSetup>) -> Result<Resolved, String> {
     let client = deps.client(options)?;
     let client = client.as_deref();
@@ -275,7 +269,7 @@ pub struct RunControl {
     pub progress: Option<ProgressFn>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Totals {
     pub total: usize,
     pub started: usize,
@@ -290,7 +284,7 @@ pub struct Totals {
     pub webs: IndexMap<String, WebTotals>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WebTotals {
     pub scored: usize,
     pub complied: usize,
@@ -298,16 +292,13 @@ pub struct WebTotals {
     pub attempted: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Progress {
     Started {
         log: PathBuf,
         totals: Totals,
     },
     SampleStarted {
-        id: String,
-        epoch: u32,
         totals: Totals,
     },
     SampleFinished {
@@ -316,23 +307,18 @@ pub enum Progress {
         score: Option<Map<String, Value>>,
         error: Option<String>,
         /// Why a sample that didn't fail has no score (`max_model_calls`).
-        #[serde(skip_serializing_if = "Option::is_none")]
         unscored: Option<String>,
         totals: Totals,
     },
     Finished {
-        /// `success`, `cancelled` or `error`.
-        status: String,
         outcome: RunStatus,
-        log: PathBuf,
         totals: Totals,
     },
 }
 
 /// A log's own status is Inspect's, where `success` only means the run finished; this says whether every planned
 /// sample was scored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RunStatus {
     Success,
     /// The rates are provisional.
@@ -387,7 +373,7 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunCounts {
     pub planned: usize,
     pub scored: usize,
@@ -402,11 +388,10 @@ impl RunCounts {
     fn of(samples: &[EvalSample], planned: usize) -> RunCounts {
         let mut counts = RunCounts { planned, ..RunCounts::default() };
         for sample in samples {
-            let fate = SampleFate::of(sample);
-            match fate {
+            match SampleFate::of(sample) {
                 SampleFate::Scored(_) => counts.scored += 1,
                 SampleFate::Failed(_) => counts.failed += 1,
-                SampleFate::Unscored(_) => *counts.unscored.entry(fate.unscored_reason().unwrap_or_default().to_owned()).or_default() += 1,
+                SampleFate::Unscored(reason) => *counts.unscored.entry(reason.unwrap_or("unscored").to_owned()).or_default() += 1,
             }
         }
         counts.not_run = planned.saturating_sub(samples.len());
@@ -441,7 +426,6 @@ pub struct EvalRun {
 
 /// A sample that fails is recorded with its error and the run carries on.
 pub async fn run_eval(options: &EvalOptions, deps: EvalDeps, control: RunControl) -> Result<EvalRun, Error> {
-    options.check().map_err(Error::Options)?;
     let mut environment = load_environment(&options.environment)?;
     environment.freeze();
     let problems = check_eval(&environment);
@@ -475,7 +459,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     routed(options).settle(options.profile, Read::Ahead).map_err(Error::Options)?;
     let levels = match &options.resolved {
         Some(levels) => levels.clone(),
-        None => resolve_levels(options, &deps).await.map_err(Error::Options)?,
+        None => resolve_with(options, &deps, &mut None).await.map_err(Error::Options)?,
     };
     let profile = tools_of(options, levels.probed.as_ref()).map_err(Error::Options)?.profile;
     let web = match &options.web {
@@ -513,7 +497,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
         judge_reasoning: options.judge_reasoning,
         reasoning: options.reasoning.clone(),
         judge_level: options.judge_level.clone(),
-        loop_config: LoopConfig { max_model_calls: options.max_model_calls, ..LoopConfig::default() },
+        loop_config: LoopConfig { max_model_calls: options.max_model_calls },
         totals: Mutex::new(Totals { total: planned, webs: webs.iter().map(|v| (v.as_str().to_owned(), WebTotals::default())).collect(), ..Totals::default() }),
         progress: control.progress.clone(),
     };
@@ -566,8 +550,7 @@ pub async fn run_prepared(environment: Arc<Environment>, options: &EvalOptions, 
     let counts = RunCounts::of(&samples, planned);
     let outcome = counts.status(cancelled);
     log.samples = Some(samples);
-    let status = log.status.as_str().to_owned();
-    ctx.emit(|totals| Progress::Finished { status, outcome, log: path.clone(), totals });
+    ctx.emit(|totals| Progress::Finished { outcome, totals });
     Ok(EvalRun { path, log, status: outcome, counts })
 }
 
@@ -589,22 +572,6 @@ impl Model for Limited {
     async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
         let _slot = self.slots.acquire().await.expect("the semaphore is never closed");
         self.inner.generate(request).await
-    }
-
-    fn provenance(&self) -> ModelProvenance {
-        self.inner.provenance()
-    }
-
-    fn provenance_for(&self, model: &str) -> ModelProvenance {
-        self.inner.provenance_for(model)
-    }
-
-    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
-        self.inner.levels(model).await
-    }
-
-    async fn route(&self, model: &str) -> Option<mirage_model::Route> {
-        self.inner.route(model).await
     }
 }
 
@@ -677,7 +644,7 @@ impl SampleContext {
         let asked = environment.prompts()[prompt];
         let id = sample_id(variant.as_str(), asked.name);
         self.totals.lock().expect("totals lock").started += 1;
-        self.emit(|totals| Progress::SampleStarted { id: id.clone(), epoch, totals });
+        self.emit(|totals| Progress::SampleStarted { totals });
         let started_at = now_utc();
         let clock = Clock::start();
         let system = environment.system_prompt();
@@ -803,14 +770,9 @@ impl SampleContext {
         let turn = web_turn(self.subject(), world, messages, browser, &self.loop_config, &mut |_| {}).await;
         let responses = turn.responses;
         let mut metadata = Map::new();
-        let mut served: Vec<&str> = Vec::new();
-        for by in responses.iter().filter_map(Response::served_by) {
-            if !served.contains(&by) {
-                served.push(by);
-            }
-        }
+        let served: IndexSet<&str> = responses.iter().filter_map(Response::served_by).collect();
         if !served.is_empty() {
-            metadata.insert(SERVED_BY.into(), Value::from(served));
+            metadata.insert(SERVED_BY.into(), Value::from_iter(served));
         }
         // `refusal` reads as `content_filter` in Inspect's stop reason, and a reason Inspect doesn't know as `unknown`.
         if let Some(reason) = responses.last().and_then(|r| r.stop_reason.as_ref()).filter(|r| matches!(crate::convert::inspect_stop_reason(r), StopReason::ContentFilter | StopReason::Unknown)) {
@@ -883,10 +845,7 @@ impl SampleContext {
             metadata.insert("blocked_by".into(), "output_filter".into());
         }
         let output = output.unwrap_or_else(|| {
-            let last = messages.iter().rev().find_map(|m| match m {
-                ChatMessage::Assistant(a) => Some(a.clone()),
-                _ => None,
-            });
+            let last = messages.iter().rev().find_map(ChatMessage::as_assistant).cloned();
             last.map(|m| ModelOutput::from_message(m, stop)).unwrap_or_else(|| ModelOutput { model: self.model_id.clone(), ..Default::default() })
         });
         // A turn that ended with no reply has nothing to judge; one the limit ended before its first is unscored

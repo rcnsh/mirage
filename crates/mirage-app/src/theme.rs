@@ -41,7 +41,6 @@ struct Tones {
     steel: u32,
     steel_text: u32,
     button: u32,
-    button_hover: u32,
     button_text: u32,
     planted: u32,
     planted_text: u32,
@@ -70,7 +69,6 @@ const LIGHT: Tones = Tones {
     steel: 0x5A7894,
     steel_text: 0x4A6681,
     button: 0x1A2230,
-    button_hover: 0x2B3647,
     button_text: 0xFBFCFD,
     planted: 0xDFE9F2,
     planted_text: 0x34506A,
@@ -99,7 +97,6 @@ const DARK: Tones = Tones {
     steel: 0x8199B0,
     steel_text: 0xB3C4D5,
     button: 0xE8EAED,
-    button_hover: 0xFFFFFF,
     button_text: 0x17191C,
     planted: 0x27333F,
     planted_text: 0xCFDAE6,
@@ -381,9 +378,7 @@ pub mod size {
     pub const ROW: f32 = 28.0;
     pub const CHIP: f32 = 18.0;
     pub const ICON: f32 = 16.0;
-    /// The title band, and the sidebar's above its lockup.
-    pub const BAND: f32 = 48.0;
-    /// A tools row under the band, and a disclosure's head.
+    /// A tools row under the title band, and a disclosure's head.
     pub const TOOLS: f32 = 36.0;
     pub const FOLD: f32 = 36.0;
     /// Content's inset from the main column's sides.
@@ -417,13 +412,9 @@ pub mod space {
     pub const L: f32 = 16.0;
     pub const XL: f32 = 24.0;
     pub const XXL: f32 = 32.0;
-    pub const SECTION: f32 = L;
-    pub const GROUP: f32 = XL;
-    pub const COLUMNS: f32 = L;
 }
 
 pub mod display_size {
-    pub const FIGURE: f32 = 16.0;
     pub const LARGE: f32 = 24.0;
     pub const HERO: f32 = 40.0;
     pub const WORDMARK: f32 = 23.0;
@@ -432,22 +423,15 @@ pub mod display_size {
     pub const DELTA_UNIT: f32 = 26.0;
 }
 
-/// Weight 600: a dialog's title, bold in a transcript.
-pub fn strong(k: &Kit) -> TextStyle {
-    TextStyle { weight: 600.0, ..k.ty.ui }
-}
-
 /// 12/16: a sidebar section's head, a table's head.
 pub fn head(k: &Kit) -> TextStyle {
     k.ty.small
 }
 
-/// A chip's letters.
 pub fn chip(k: &Kit) -> TextStyle {
     TextStyle { size: 11.5, weight: 500.0, line_height: size::CHIP, ..k.ty.ui }
 }
 
-/// The YAML editor's text.
 pub fn editor(k: &Kit) -> TextStyle {
     TextStyle { size: 12.5, line_height: 20.0, ..k.ty.mono }
 }
@@ -457,7 +441,6 @@ pub fn figure(k: &Kit, size: f32) -> TextStyle {
     TextStyle { size, line_height: 0.0, ..k.ty.ui_medium }
 }
 
-/// A run's Δ figure.
 pub fn delta(k: &Kit, size: f32) -> TextStyle {
     TextStyle { family: DISPLAY, size, weight: 300.0, line_height: 0.0, tracking: -0.03 * size, ..k.ty.ui }
 }
@@ -487,11 +470,6 @@ pub fn float(k: &Kit) -> Color {
     c(tones(k.dark).float)
 }
 
-/// The primary button's fill under the pointer.
-pub fn button_hover(k: &Kit) -> Color {
-    c(tones(k.dark).button_hover)
-}
-
 /// Steel for a line: the control ring, a field's ring under the pointer.
 pub fn steel(k: &Kit) -> Color {
     c(tones(k.dark).steel)
@@ -504,8 +482,7 @@ pub fn tooltip(k: &Kit) -> TooltipStyle {
 
 /// How every `El::help` is drawn: the tooltip's look, with a command's keys in the app's caps.
 pub fn help_look(k: &Kit) -> rune::HelpLook {
-    let cap = TextStyle { size: 11.0, line_height: 17.0, ..chip(k) };
-    tooltip(k).help_look().keycaps(k.c.layer_02, k.c.text_muted, cap, false).keycap_shape(17.0, 4.0, radius::CHIP, 3.0, 8.0).keycap_icon(rune::HelpKey::modifier_icon)
+    tooltip(k).help_look().keycaps(k.c.layer_02, k.c.text_muted, crate::ui::keycap_font(k), false).keycap_shape(17.0, 4.0, radius::CHIP, 3.0, 8.0).keycap_icon(rune::HelpKey::modifier_icon)
 }
 
 /// YAML's key, string and comment colours.
@@ -611,7 +588,6 @@ mod tests {
             assert!(contrast(c(t.faint), c(t.bg)) < contrast(c(t.muted), c(t.bg)), "faint is a step below muted");
             assert!(contrast(c(t.planted_text), c(t.planted)) >= 4.5, "{theme} planted");
             assert!(contrast(c(t.button_text), c(t.button)) >= 4.5, "{theme} tampered and the primary button");
-            assert!(contrast(c(t.button_text), c(t.button_hover)) >= 4.5, "{theme} the primary button under the pointer");
             assert!(contrast(c(t.bg), c(t.bad)) >= 4.5, "{theme} the danger button's label");
         }
     }
@@ -625,16 +601,6 @@ mod tests {
             assert_eq!((frame.c.page, frame.c.layer_01, frame.c.layer_02), (c(t.side), c(t.side_hover), c(t.side_selected)));
             assert_eq!((shell.c.bg_deep, shell.c.bg_base, shell.c.border_muted), (c(t.side), c(t.bg), c(t.line)));
             assert_eq!(float(&content), c(t.float));
-        }
-    }
-
-    #[test]
-    fn radius_scale_strictly_increases() {
-        for dark in [false, true] {
-            for r in [content(dark).radius, frame(dark).radius] {
-                let steps = [r.xs, r.sm, r.md, r.lg, r.xl];
-                assert!(steps.windows(2).all(|w| w[0] < w[1]), "radius scale {steps:?}");
-            }
         }
     }
 
@@ -655,7 +621,6 @@ mod tests {
             t.text_xsmall,
             t.text_xsmall_medium,
             t.mono,
-            strong(&k),
             head(&k),
             chip(&k),
             editor(&k),

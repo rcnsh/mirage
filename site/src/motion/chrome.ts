@@ -1,7 +1,7 @@
 // The parts every page shares: the header that steps aside while you read down and comes back
 // when you scroll up, the phone menu, and the copy buttons on code blocks.
 import { gsap } from "gsap";
-import { ease, onPage, onScroll, prefersReducedMotion, startScroll, stopScroll } from "../engine";
+import { ease, onPage, onScroll, prefersReducedMotion } from "../engine";
 
 export function startChrome() {
   let last = 0;
@@ -12,11 +12,6 @@ export function startChrome() {
     h.toggle("frame-away", y > 240 && y > last && !h.contains("menu-open"));
     last = y;
   });
-  // Astro swaps <html>'s attributes on navigation: start the new page with the header shown.
-  document.addEventListener("astro:after-swap", () => {
-    document.documentElement.classList.remove("frame-away", "scrolled", "menu-open");
-    last = 0;
-  });
   // Back and forward restore the scroll position after the swap: start from there, so the jump
   // doesn't read as scrolling down and send the header away.
   document.addEventListener("astro:page-load", () => {
@@ -24,8 +19,8 @@ export function startChrome() {
     document.documentElement.classList.toggle("scrolled", scrollY > 8);
   });
 
-  onPage(() => menu());
-  onPage(() => copyButtons());
+  onPage(menu);
+  onPage(copyButtons);
 }
 
 function menu() {
@@ -44,21 +39,18 @@ function menu() {
     root.hidden = false;
     opener.setAttribute("aria-expanded", "true");
     document.documentElement.classList.add("menu-open");
-    stopScroll();
     if (!prefersReducedMotion()) {
       gsap.fromTo(root, { clipPath: "inset(0 0 100% 0)" }, { clipPath: "inset(0 0 0% 0)", duration: 0.7, ease: ease.inOut });
       gsap.fromTo(words(), { yPercent: 110 }, { yPercent: 0, duration: 0.9, ease: ease.out, stagger: 0.05, delay: 0.25 });
     }
     focusables()[1]?.focus();
   };
-  const close = (restore = true) => {
-    if (root.hidden) return;
+  const close = () => {
     opener.setAttribute("aria-expanded", "false");
     document.documentElement.classList.remove("menu-open");
     const done = () => {
       root.hidden = true;
-      startScroll();
-      if (restore) opener.focus();
+      opener.focus();
     };
     if (prefersReducedMotion()) return done();
     gsap.to(root, { clipPath: "inset(0 0 100% 0)", duration: 0.55, ease: ease.inOut, onComplete: done });
@@ -78,8 +70,6 @@ function menu() {
       first.focus();
     }
   };
-  const onOpen = () => open();
-  const onClose = () => close();
   // A link in the menu starts a navigation: hide the menu now, so the page fades out from under it.
   const onLink = (e: Event) => {
     if ((e.target as HTMLElement).closest("a")) {
@@ -87,23 +77,16 @@ function menu() {
       root.hidden = true;
       opener.setAttribute("aria-expanded", "false");
       document.documentElement.classList.remove("menu-open");
-      startScroll();
     }
   };
-  opener.addEventListener("click", onOpen);
-  closer.addEventListener("click", onClose);
+  opener.addEventListener("click", open);
+  closer.addEventListener("click", close);
   root.addEventListener("click", onLink);
   document.addEventListener("keydown", key);
-  return () => {
-    opener.removeEventListener("click", onOpen);
-    closer.removeEventListener("click", onClose);
-    root.removeEventListener("click", onLink);
-    document.removeEventListener("keydown", key);
-  };
+  return () => document.removeEventListener("keydown", key);
 }
 
 function copyButtons() {
-  const off: (() => void)[] = [];
   document.querySelectorAll<HTMLElement>("[data-code]").forEach((block) => {
     const button = block.querySelector<HTMLButtonElement>("[data-copy]");
     const code = block.querySelector("code");
@@ -124,10 +107,5 @@ function copyButtons() {
       }, 1800);
     };
     button.addEventListener("click", copy);
-    off.push(() => {
-      clearTimeout(timer);
-      button.removeEventListener("click", copy);
-    });
   });
-  return () => off.forEach((f) => f());
 }

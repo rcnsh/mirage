@@ -2,13 +2,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
+use mirage_gateway::GatewayHandle;
 use mirage_gateway::clientenv::{Existing, client_env};
-use mirage_gateway::{Gateway, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelUsage, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
 use mirage_model::{Error, Levels, LoopEnd, ModelInfo, ModelList, Response};
@@ -16,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::client::{Client, Launch};
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Run, Setup, SignIn};
+use crate::harness::{self, Run, Setup, SignIn, path_var, str_of, user_folder};
 use crate::judge::{Unread, count, reply, said};
 use crate::tree::ClientPrompt;
 
@@ -39,10 +38,6 @@ pub struct ClaudeCodeEngine {
 }
 
 impl ClaudeCodeEngine {
-    pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
-        ClaudeCodeEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: PROGRAM.into(), env: None } }
-    }
-
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
         ClaudeCodeEngine { setup: Setup::for_gateway(handle, home, FOLDER, PROGRAM) }
     }
@@ -200,7 +195,6 @@ fn effort_levels(model: &Value) -> Option<Levels> {
     (!levels.is_empty()).then(|| Levels { levels, default: None, source: "Claude Code's model list".into() })
 }
 
-/// Every engine that stands in for this one answers `Engine::check_model` with this.
 pub fn check_model(model: &str) -> Option<String> {
     let claudes = matches!(resolve(model), Ok((Provider::Anthropic, _)));
     (!claudes).then(|| format!("the Claude Code engine runs Claude models only, not '{model}'"))
@@ -272,9 +266,7 @@ fn own(session: &IndexMap<String, ModelUsage>, parent: &Map<String, Value>) -> I
 /// keeping one, since the next turn resumes it. The file is found by its name under any project, so Claude Code's
 /// spelling of the folder isn't copied here.
 pub fn forget_sessions<'a>(env: &HashMap<String, String>, sessions: impl IntoIterator<Item = &'a str>) {
-    let set = |name: &str| env.get(name).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let users = if cfg!(windows) { set("USERPROFILE").or_else(|| set("HOME")) } else { set("HOME") };
-    let Some(home) = set("CLAUDE_CONFIG_DIR").or_else(|| Some(users.or_else(std::env::home_dir)?.join(".claude"))) else { return };
+    let Some(home) = path_var(env, "CLAUDE_CONFIG_DIR").or_else(|| Some(user_folder(env)?.join(".claude"))) else { return };
     let projects: Vec<PathBuf> = std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
     for session in sessions.into_iter().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
         for project in &projects {
@@ -331,7 +323,7 @@ impl Engine for ClaudeCodeEngine {
             return Err(TurnError { usage, ..failed });
         }
         let Some(claude_session) = reader.session.clone() else { return Err(error("claude reported no session id")) };
-        let mut ids = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        let mut ids = Map::from_iter([("claude_session".to_owned(), Value::from(claude_session))]);
         ids.append(&mut meta);
         if !reader.usage.is_empty() {
             ids.insert(harness::SESSION_USAGE.to_owned(), json!(reader.usage));
@@ -371,10 +363,6 @@ fn blocks(content: Option<&Value>) -> VecDeque<Map<String, Value>> {
 
 fn text_of(content: Option<&Value>) -> String {
     blocks(content).iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text")).map(|b| b.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()).collect()
-}
-
-fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
-    map.get(key).and_then(Value::as_str)
 }
 
 fn truthy<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {

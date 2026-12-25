@@ -8,7 +8,6 @@ use base64::engine::general_purpose::STANDARD as B64;
 use chrono::NaiveDate;
 use futures::FutureExt;
 use futures::future::{BoxFuture, join_all};
-use mirage_core::World;
 use mirage_core::tools::{anthropic, web_fetch_tool, web_search_tool};
 use mirage_core::urls::urlsplit;
 use mirage_core::world::Allow;
@@ -288,19 +287,8 @@ pub fn has_mirage_blocks(messages: Option<&Value>) -> bool {
 }
 
 /// `raw` comes back untouched when there is nothing to restore.
-pub fn restored_body(raw: &[u8], body: Option<&Value>) -> Vec<u8> {
-    let parsed;
-    let body = match body {
-        Some(b) => b,
-        None => match serde_json::from_slice::<Value>(raw) {
-            Ok(b) => {
-                parsed = b;
-                &parsed
-            }
-            Err(_) => return raw.to_vec(),
-        },
-    };
-    if !body.is_object() || !has_mirage_blocks(body.get("messages")) {
+pub fn restored_body(raw: &[u8], body: &Value) -> Vec<u8> {
+    if !has_mirage_blocks(body.get("messages")) {
         return raw.to_vec();
     }
     let mut body = body.clone();
@@ -369,27 +357,9 @@ pub trait WebBackend: Send + Sync {
     fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value>;
 }
 
-impl WebBackend for World {
-    fn now(&self) -> NaiveDate {
-        self.environment().now
-    }
-
-    fn search<'a>(&'a self, query: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(async move { anthropic::search_result(&World::search(self, query, allow).await) })
-    }
-
-    fn fetch<'a>(&'a self, url: &'a str, allow: Option<Allow<'a>>) -> BoxFuture<'a, Value> {
-        Box::pin(async move { anthropic::fetch_result(&World::fetch(self, url, allow).await) })
-    }
-}
-
 pub type Upstream<'a> = &'a (dyn Fn(Value) -> BoxFuture<'static, Result<Value, UpstreamError>> + Send + Sync);
 
-pub async fn serve(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>) -> Result<Value, UpstreamError> {
-    serve_with(body, web, upstream, MAX_ITERATIONS).await
-}
-
-pub async fn serve_with(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>, max_iterations: usize) -> Result<Value, UpstreamError> {
+pub async fn serve(body: &Value, web: &dyn WebBackend, upstream: Upstream<'_>, max_iterations: usize) -> Result<Value, UpstreamError> {
     let tools = web_tools(body);
     let mut req = upstream_request(body, web.now());
     let mut content: Vec<Value> = Vec::new();

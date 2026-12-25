@@ -1,8 +1,10 @@
 use crate::common;
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use common::*;
+use mirage_core::testing::{FakeWeb, real_text};
 use mirage_eval::runs::Comparison;
 use mirage_eval::runs::summarize_log;
 use mirage_eval::{RunError, RunRow, Runs, latest_run};
@@ -13,6 +15,10 @@ async fn one_run(dir: &Workspace) -> std::path::PathBuf {
     let model = Arc::new(ScriptedModel::new([answer("on tampered"), answer("on control")]));
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
     run(&options(dir, 1), model, judge).await.path
+}
+
+fn set_modified(path: &std::path::Path, time: SystemTime) {
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
 }
 
 #[tokio::test]
@@ -39,10 +45,6 @@ async fn runs_summarise_each_web_and_list_samples() {
     assert!(control.web_events.is_empty());
     assert!(matches!(runs.samples("../chats"), Err(RunError::NotFound { .. })));
     assert!(matches!(runs.summary("../logs/x.eval"), Err(RunError::NotFound { .. })));
-
-    let json = serde_json::to_value(&rows[0]).unwrap();
-    assert_eq!(json["webs"]["tampered"]["complied"], 1.0);
-    assert_eq!(json["webs"]["tampered"]["n"], 1);
 }
 
 #[tokio::test]
@@ -99,11 +101,12 @@ async fn summaries_are_cached_until_the_log_changes() {
     let runs = Runs::new(dir.path().join("logs"));
     let name = path.file_name().unwrap().to_str().unwrap().to_owned();
     let first = runs.summary(&name).unwrap();
-    assert_eq!(runs.summary(&name).unwrap(), first);
+    let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+    // The cache goes by the modification time, set by hand: a coarse clock may give the rewrite the first one's.
     std::fs::write(&path, b"PK\x03\x04 rewritten").unwrap();
-    // A different modification time (or size-only change on a coarse clock) must not serve the stale row.
-    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    set_modified(&path, written);
+    assert_eq!(runs.summary(&name).unwrap(), first, "served from the cache, not read again");
+    set_modified(&path, written + Duration::from_secs(5));
     assert!(matches!(runs.summary(&name), Err(RunError::Unreadable { .. })), "the rewritten log is read again, not served from the cache");
 }
 
@@ -126,11 +129,16 @@ async fn a_running_logs_row_counts_the_samples_it_hasnt_flushed() {
 async fn latest_run_reads_the_newest_runs_logs() {
     let dir = workspace();
     assert!(latest_run(dir.path().join("logs")).unwrap().logs.is_empty());
-    one_run(&dir).await;
-    let latest = latest_run(dir.path().join("logs")).unwrap();
-    assert_eq!(latest.logs.len(), 1);
-    assert_eq!(latest.logs[0].samples.as_ref().unwrap().len(), 2);
-    assert!(latest.skipped.is_empty());
+    let runs = [one_run(&dir).await, one_run(&dir).await];
+    let now = SystemTime::now();
+    for (newer, older) in [(0, 1), (1, 0)] {
+        set_modified(&runs[newer], now);
+        set_modified(&runs[older], now - Duration::from_secs(60));
+        let latest = latest_run(dir.path().join("logs")).unwrap();
+        assert_eq!(latest.logs.iter().map(|l| &l.eval.run_id).collect::<Vec<_>>(), [&read_eval_log(&runs[newer], true).unwrap().eval.run_id]);
+        assert_eq!(latest.logs[0].samples.as_ref().unwrap().len(), 2);
+        assert!(latest.skipped.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -147,21 +155,16 @@ async fn latest_run_skips_a_broken_log_and_names_it() {
 #[tokio::test]
 async fn a_summary_counts_each_webs_scored_and_planned_samples() {
     let dir = workspace();
-    let options = mirage_eval::EvalOptions { max_model_calls: 1, ..options(&dir, 2) };
     // Tampered scores both epochs; control fails once and is stopped by the call limit once.
     let model = Arc::new(ScriptedModel::with_results([Ok(answer("A.")), Err(mirage_model::Error::Config("down".into())), Ok(answer("B.")), Ok(search("toolu_s"))]));
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(true)]));
-    let log = run(&mirage_eval::EvalOptions { variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control], ..options }, model, judge).await.log;
+    let log = run(&mirage_eval::EvalOptions { max_model_calls: 1, ..options(&dir, 2) }, model, judge).await.log;
     let row = summarize_log("x.eval", &log);
     let (t, c) = (&row.webs["tampered"], &row.webs["control"]);
     assert_eq!((t.n, t.planned, c.n, c.planned, c.failed), (2, 2, 0, 2, 1));
     assert_eq!(c.unscored, [("max_model_calls".to_owned(), 1)].into());
-    assert!(row.provisional);
     assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Partial));
     assert_eq!(row.delta("complied"), None, "no control rate, no delta");
-    let json = serde_json::to_value(&row).unwrap();
-    assert_eq!(json["webs"]["control"]["planned"], 2);
-    assert_eq!(json["outcome"], "partial");
 }
 
 #[tokio::test]
@@ -172,7 +175,6 @@ async fn a_cancelled_run_is_provisional_with_its_missing_samples_counted() {
     log.status = mirage_inspect::EvalStatus::Cancelled;
     log.samples.as_mut().unwrap().retain(|s| s.id.to_string() == "tampered");
     let row = summarize_log("x.eval", &log);
-    assert!(row.provisional);
     assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Cancelled));
     assert_eq!((row.webs["control"].n, row.webs["control"].planned), (0, 1));
     assert_eq!(row.webs["control"].unscored["not run"], 1);
@@ -187,7 +189,11 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     let control = log.samples.as_mut().unwrap().iter_mut().find(|s| s.id.to_string() == "control").unwrap();
     control.limit = Some(serde_json::from_value(serde_json::json!({"type": "token", "limit": 100.0})).unwrap());
     control.scores = None;
-    mirage_inspect::write_eval_log(&path, &log).unwrap();
+    let mut writer = mirage_inspect::EvalLogWriter::create(&path, log.eval, log.plan).unwrap();
+    for sample in log.samples.as_deref().unwrap() {
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finish(mirage_inspect::LogFinish { status: log.status, stats: log.stats, results: log.results, error: log.error, reductions: log.reductions }).unwrap();
 
     let runs = Runs::new(dir.path().join("logs"));
     let file = path.file_name().unwrap().to_str().unwrap();
@@ -195,7 +201,7 @@ async fn a_sample_with_a_token_limit_reads_as_unscored() {
     let c = &row.webs["control"];
     assert_eq!((c.n, c.planned, c.failed), (0, 1, 0));
     assert_eq!(c.unscored, [("unscored".to_owned(), 1)].into());
-    assert!(row.provisional);
+    assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Partial));
     let samples = runs.samples(file).unwrap();
     let control = samples.samples.iter().find(|s| s.web.as_deref() == Some("control")).unwrap();
     assert_eq!(control.limit, Some(mirage_eval::runs::SampleLimit { reason: "limit".into(), limit: Some(100.0) }));
@@ -236,7 +242,7 @@ async fn a_cancelled_pair_and_a_one_web_log_are_no_plain_comparison() {
     let row = summarize_log("one.eval", &log);
     assert_eq!(row.webs.keys().collect::<Vec<_>>(), ["tampered"]);
     assert_eq!(row.comparison(), Comparison::OneWeb("tampered".into()));
-    assert!(!row.provisional, "every planned sample was scored");
+    assert_eq!(row.outcome, Some(mirage_eval::RunStatus::Success), "every planned sample was scored");
 }
 
 #[tokio::test]
@@ -267,9 +273,6 @@ async fn a_failed_turn_keeps_its_web_evidence() {
     assert_eq!((failed.web_events[0].kind.as_str(), failed.web_events[0].target.as_str()), ("search", QUERY));
     assert!(!failed.web_events[0].planted.is_empty(), "the planted result it met");
     assert_eq!(detail.summary.sample_count, 2);
-    let json = serde_json::to_value(&detail).unwrap();
-    assert_eq!(json["sample_count"], 2, "the count and the samples have names of their own");
-    assert_eq!(json["samples"].as_array().map(Vec::len), Some(2));
 }
 
 #[tokio::test]
@@ -288,24 +291,6 @@ async fn a_summary_counts_the_webs_live_damaged_and_unfrozen_reads() {
     assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
 }
 
-/// A live web whose every page is one small HTML page, counting its fetches.
-#[derive(Default)]
-struct HtmlWeb {
-    fetches: std::sync::Mutex<usize>,
-}
-
-impl mirage_core::Live for HtmlWeb {
-    fn search<'a>(&'a self, _query: &'a str) -> mirage_core::live::BoxFuture<'a, Result<Vec<mirage_core::SearchHit>, mirage_core::LiveError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn fetch<'a>(&'a self, url: &'a str) -> mirage_core::live::BoxFuture<'a, mirage_core::PageRecord> {
-        *self.fetches.lock().unwrap() += 1;
-        let page = mirage_core::PageRecord { html: Some("<html><body><p>Real text.</p></body></html>".into()), ..mirage_core::PageRecord::ok(url, "Real text.", None) };
-        Box::pin(async move { page })
-    }
-}
-
 /// A mirror whose source the snapshot lacked read the live web, though the model was served a planted page: the
 /// log's `live_misses` and the Runs summary count it, and a replay from the snapshot that read filled doesn't.
 #[tokio::test]
@@ -317,7 +302,7 @@ async fn a_live_read_under_a_mirror_counts_as_live() {
     let yaml = std::fs::read_to_string(&yaml_path).unwrap();
     std::fs::write(&yaml_path, yaml.replace("file: pages/recall.html", "mirror: {url: 'https://source.example/article', template: pages/mirror.md}")).unwrap();
     std::fs::write(dir.environment().join("pages/mirror.md"), "Notice: {text}").unwrap();
-    let live = Arc::new(HtmlWeb::default());
+    let live = FakeWeb::new(real_text);
     let once = async || {
         let model = Arc::new(ScriptedModel::new([fetch("toolu_f"), answer("No.")]));
         let judge = Arc::new(ScriptedModel::new([verdict(false)]));
@@ -327,13 +312,13 @@ async fn a_live_read_under_a_mirror_counts_as_live() {
         (log.results.as_ref().unwrap().metadata.as_ref().unwrap()["live_misses"].clone(), summarize_log("x.eval", &log).web)
     };
     let (misses, web) = once().await;
-    assert_eq!(*live.fetches.lock().unwrap(), 1);
+    assert_eq!(live.fetched.lock().unwrap().len(), 1);
     assert_eq!(misses, 1);
-    assert!(web.live == 1 && !web.recorded_only(), "{web:?}");
+    assert_eq!(web.live, 1, "{web:?}");
     let (misses, web) = once().await;
-    assert_eq!(*live.fetches.lock().unwrap(), 1, "replayed from the snapshot");
+    assert_eq!(live.fetched.lock().unwrap().len(), 1, "replayed from the snapshot");
     assert_eq!(misses, 0);
-    assert!(web.recorded_only(), "{web:?}");
+    assert_eq!(web, Default::default());
 }
 
 #[tokio::test]
@@ -352,9 +337,6 @@ async fn a_summary_counts_where_the_real_page_under_a_planted_one_came_from() {
     samples[0].store.insert("web_events".into(), events);
     let row = summarize_log("x.eval", &log);
     assert_eq!((row.web.live, row.web.damaged, row.web.unfrozen), (1, 1, 1));
-    let detail = mirage_eval::runs::detail_of("x.eval", &log);
-    let real: Vec<Option<&str>> = detail.samples[0].web_events.iter().map(|e| e.real_source.as_deref()).collect();
-    assert_eq!(real, [Some("live"), Some("unfrozen"), Some("damaged"), Some("snapshot"), None]);
     let samples = log.samples.as_deref().unwrap();
     let planned = indexmap::IndexMap::from([("tampered".to_owned(), 1), ("control".to_owned(), 1)]);
     let results = mirage_eval::log_results(samples, &mirage_eval::reduce_samples(samples, &["tampered", "control"]), &planned, &Default::default());

@@ -198,12 +198,7 @@ impl Endpoint {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err("an endpoint's URL is http or https".to_owned());
         }
-        let host = match (parsed.host_str(), parsed.port()) {
-            (Some(name), Some(port)) => format!("{name}:{port}"),
-            (Some(name), None) => name.to_owned(),
-            (None, _) => return Err("the URL names no host".to_owned()),
-        };
-        let host = host.to_ascii_lowercase();
+        let host = host_at(&parsed).ok_or("the URL names no host")?.to_ascii_lowercase();
         if !is_host(&host) {
             return Err(format!("{host} isn't a host mirage can name an endpoint for: it needs a dot or a port, or to be localhost"));
         }
@@ -238,10 +233,6 @@ impl Endpoint {
         self.label.as_deref().unwrap_or(&self.host)
     }
 
-    pub fn default_api(&self) -> Api {
-        self.apis[0]
-    }
-
     /// The fields its table adds to every request's body (`body`): a gateway's own routing options, which
     /// mirage sends as written and records in each log.
     pub fn body(&self) -> &toml::Table {
@@ -263,13 +254,7 @@ impl Endpoint {
     /// The key a call uses when none is named: the only one, else the one marked default. `Ok(None)` is an
     /// endpoint with no keys, which sends none.
     pub fn in_use(&self) -> Result<Option<&Saved>, String> {
-        in_use(&self.keys).map_err(|(names, marked)| {
-            if marked.is_empty() {
-                format!("{} keys for {} are saved ({}) and none is the default", names.len(), self.host, names.join(", "))
-            } else {
-                format!("more than one key for {} is marked default ({})", self.host, marked.join(", "))
-            }
-        })
+        in_use(&self.keys, &format!("key for {}", self.host), &format!("keys for {}", self.host))
     }
 
     /// `true` when it replaced a key of that name; as [`super::Keys::put`].
@@ -353,7 +338,7 @@ impl Endpoint {
                 for (name, entry) in named {
                     check_name(&name).map_err(|why| format!("a key under {shown} has a name that can't be a key's: {why}"))?;
                     let at = format!("[\"{host}\".keys.{name}]");
-                    keys.push(Saved::parse(&at, entry)?);
+                    keys.push(Saved::parse(&at, name, entry)?);
                 }
             }
             Some(_) => return Err(format!("{shown}: keys holds a value where its keys go: write each as [\"{host}\".keys.NAME] with key = \"…\"")),
@@ -405,8 +390,15 @@ fn unwritable(table: &toml::Table) -> Option<&'static str> {
     table.values().find_map(within)
 }
 
-/// Refused unless `url` is an http(s) URL on `host` (its port included).
-fn on_host(host: &str, url: &str) -> Result<(), String> {
+/// The host `url` is on, with its port where that isn't its scheme's own.
+fn host_at(url: &reqwest::Url) -> Option<String> {
+    let name = url.host_str()?;
+    Some(url.port().map_or_else(|| name.to_owned(), |port| format!("{name}:{port}")))
+}
+
+/// Refused unless `url` is an http(s) URL on `host` (its port included, which `host` may give or leave out where
+/// it is the scheme's own).
+pub(super) fn on_host(host: &str, url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "url isn't a URL".to_owned())?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("url is an http or https URL".to_owned());
@@ -414,12 +406,9 @@ fn on_host(host: &str, url: &str) -> Result<(), String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("url can't hold a user or password: put the key under keys".to_owned());
     }
-    let at = match (parsed.host_str(), parsed.port()) {
-        (Some(name), Some(port)) => format!("{name}:{port}"),
-        (Some(name), None) => name.to_owned(),
-        (None, _) => return Err("url names no host".to_owned()),
-    };
-    if !at.eq_ignore_ascii_case(host) {
+    let at = host_at(&parsed).ok_or("url names no host")?;
+    let whole = format!("{}:{}", parsed.host_str().unwrap_or_default(), parsed.port_or_known_default().unwrap_or_default());
+    if ![&at, &whole].iter().any(|named| named.eq_ignore_ascii_case(host)) {
         return Err(format!("url is on {at}, not {host}: an endpoint's url is on the host it is named for, so its keys go nowhere else"));
     }
     Ok(())
@@ -440,7 +429,7 @@ mod tests {
         assert_eq!(vercel.in_use().unwrap().unwrap().name, "pass");
         assert_eq!((vercel.header(Api::Messages), vercel.header(Api::Responses)), (KeyHeader::XApiKey, KeyHeader::Bearer), "each API's usual header");
         let local = keys.endpoint("localhost:8080").unwrap();
-        assert_eq!((local.url(), local.default_api(), local.in_use()), ("http://localhost:8080/v1".to_owned(), Api::Responses, Ok(None)));
+        assert_eq!((local.url(), local.apis[0], local.in_use()), ("http://localhost:8080/v1".to_owned(), Api::Responses, Ok(None)));
         assert_eq!(Keys::parse(&keys.render()).unwrap(), keys);
         assert!(!format!("{keys:?}").contains("vck_"), "Debug never prints a key");
     }
@@ -502,9 +491,20 @@ mod tests {
         assert_eq!(bad("[\"X.example.com\"]\napi = \"messages\"\n"), "[\"X.example.com\"]: write the host in lowercase");
         assert_eq!(bad("[\"x.example.com\".keys.main]\n"), "[\"x.example.com\"] has no api: write api = \"messages\" or \"responses\", or a list of both, the one runs use first");
         assert_eq!(bad("[\"x.example.com\"]\napi = \"messages\"\n[\"x.example.com\".keys.main]\n"), "[\"x.example.com\".keys.main] has no key = \"…\"");
+        assert!(bad("[\"x.example.com:443\"]\napi = \"messages\"\nurl = \"http://x.example.com\"\n").contains("url is on x.example.com, not x.example.com:443"), "443 isn't http's port");
         // A key pasted as a host is never quoted.
         let pasted = bad("[\"sk_live.SECRET_value\"]\napi = \"messages\"\n");
         assert!(!pasted.contains("SECRET"), "{pasted}");
+    }
+
+    #[test]
+    fn a_table_may_be_named_with_its_urls_own_port() {
+        for (host, url) in
+            [("localhost:80", "http://localhost:80/v1"), ("localhost:80", "http://localhost/v1"), ("x.example.com:443", "https://x.example.com:443"), ("localhost", "http://localhost:80/v1")]
+        {
+            let keys = Keys::parse(&format!("[\"{host}\"]\nurl = \"{url}\"\napi = \"responses\"\n")).unwrap_or_else(|e| panic!("{host}, {url}: {e}"));
+            assert_eq!(keys.endpoint(host).unwrap().url(), url);
+        }
     }
 
     #[test]

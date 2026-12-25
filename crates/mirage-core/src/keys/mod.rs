@@ -63,10 +63,6 @@ impl Kind {
         }
     }
 
-    pub fn for_search(search: SearchProvider) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|kind| kind.search() == Some(search))
-    }
-
     /// A search's only. A model provider's credentials in an environment are a key or a token and
     /// a base URL, which its client reads whole (`mirage_model`).
     pub fn env_var(self) -> Option<&'static str> {
@@ -96,8 +92,7 @@ impl std::fmt::Debug for Saved {
 
 impl Saved {
     /// A key's section, `at` its heading as errors show it.
-    fn parse(at: &str, entry: toml::Value) -> Result<Saved, String> {
-        let name = at.rsplit_once('.').map_or(at, |(_, name)| name).trim_end_matches(']').to_owned();
+    fn parse(at: &str, name: String, entry: toml::Value) -> Result<Saved, String> {
         let toml::Value::Table(mut fields) = entry else {
             return Err(format!("{} holds a value where a key's section goes: write {at} with key = \"…\" under it", at.trim_start_matches('[').trim_end_matches(']')));
         };
@@ -125,22 +120,20 @@ impl Saved {
     }
 }
 
-/// The key in use among `saved`: the only one, else the one marked default. The error is every name and the
-/// names marked.
-fn in_use(saved: &[Saved]) -> Result<Option<&Saved>, (Vec<String>, Vec<String>)> {
-    if let [only] = saved {
-        return Ok(Some(only));
-    }
+/// The key in use among `saved`: the only one, else the one marked default. `one` and `several` are what an
+/// error calls them.
+fn in_use<'a>(saved: &'a [Saved], one: &str, several: &str) -> Result<Option<&'a Saved>, String> {
+    let names = |saved: &[&Saved]| saved.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+    let all: Vec<&Saved> = saved.iter().collect();
     let marked: Vec<&Saved> = saved.iter().filter(|s| s.default).collect();
-    match marked.as_slice() {
-        [] if saved.is_empty() => Ok(None),
-        [one] => Ok(Some(one)),
-        _ => Err((saved.iter().map(|s| s.name.clone()).collect(), marked.iter().map(|s| s.name.clone()).collect())),
+    match (all.as_slice(), marked.as_slice()) {
+        ([], _) => Ok(None),
+        ([only], _) | (_, [only]) => Ok(Some(only)),
+        (all, []) => Err(format!("{} {several} are saved ({}) and none is the default", all.len(), names(all))),
+        (_, marked) => Err(format!("more than one {one} is marked default ({})", names(marked))),
     }
 }
 
-/// `true` when it replaced a key of that name. An only key, its default unmarked, is marked as a second
-/// arrives, so the default stays where it was.
 fn put(saved: &mut Vec<Saved>, name: &str, key: &str, title: &str) -> Result<bool, String> {
     let (name, key) = (name.trim(), key.trim());
     check_name(name)?;
@@ -157,24 +150,6 @@ fn put(saved: &mut Vec<Saved>, name: &str, key: &str, title: &str) -> Result<boo
     saved.push(Saved { name: name.to_owned(), key: key.to_owned(), default: false, extra: toml::Table::new() });
     saved.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(false)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unclear {
-    pub kind: Kind,
-    pub names: Vec<String>,
-    pub marked: Vec<String>,
-}
-
-impl std::fmt::Display for Unclear {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let title = self.kind.title();
-        if self.marked.is_empty() {
-            write!(f, "{} {title}s are saved ({}) and none is the default", self.names.len(), self.names.join(", "))
-        } else {
-            write!(f, "more than one {title} is marked default ({})", self.marked.join(", "))
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -214,21 +189,21 @@ const HEADED: &str = "# Mirage's API keys";
 const HEADER: &str = "# Mirage's API keys, one section per key: [provider.name] with key = \"…\", and default = true on the\n# one in use when a provider has several. Providers: anthropic, openai, brave, serper.\n# A custom endpoint is a section named for its host, [\"host\"] with api = \"messages\" or \"responses\"\n# (and label, url, auth), its keys under it as [\"host\".keys.name].\n# Settings › Accounts writes this file too, around what you write in it. Keep it readable by you alone.\n";
 
 /// The host an unquoted `[ai-gateway.vercel.sh]` was meant to name: TOML reads it as nested tables, each
-/// holding only the next, down to the table with the endpoint's fields or its `keys`.
+/// holding only the next, down to the table with the endpoint's fields.
 fn unquoted_host(first: &str, section: &toml::Value) -> Option<String> {
     let mut path = first.to_owned();
     let mut at = section;
     while let toml::Value::Table(table) = at {
         let mut entries = table.iter();
         let (Some((name, next @ toml::Value::Table(_))), None) = (entries.next(), entries.next()) else { break };
-        if name == "keys" {
+        if name == "keys" || name == "body" {
             break;
         }
         path = format!("{path}.{name}");
         at = next;
     }
     // An endpoint's fields, never a provider's key under a misspelt name (`[antropic.work]`).
-    let fields = at.as_table().is_some_and(|t| !t.contains_key("key") && ["url", "label", "api", "header", "keys"].iter().any(|f| t.contains_key(*f)));
+    let fields = at.as_table().is_some_and(|t| !t.contains_key("key") && ["label", "url", "auth", "api", "body", "keys"].iter().any(|f| t.contains_key(*f)));
     (path != first && fields && endpoint::check_host(&path).is_ok()).then_some(path)
 }
 
@@ -262,7 +237,7 @@ impl Keys {
             };
             for (name, entry) in named {
                 check_name(&name).map_err(|why| format!("a section under [{provider}] has a name that can't be a key's: {why}"))?;
-                keys.saved[kind.index()].push(Saved::parse(&format!("[{provider}.{name}]"), entry)?);
+                keys.saved[kind.index()].push(Saved::parse(&format!("[{provider}.{name}]"), name, entry)?);
             }
         }
         keys.endpoints.sort_by(|a, b| a.host.cmp(&b.host));
@@ -323,8 +298,8 @@ impl Keys {
         self.of(kind).iter().find(|saved| saved.name == name)
     }
 
-    pub fn in_use(&self, kind: Kind) -> Result<Option<&Saved>, Unclear> {
-        in_use(self.of(kind)).map_err(|(names, marked)| Unclear { kind, names, marked })
+    pub fn in_use(&self, kind: Kind) -> Result<Option<&Saved>, String> {
+        in_use(self.of(kind), kind.title(), &format!("{}s", kind.title()))
     }
 
     /// `true` when it replaced a key of that name. A provider's only key, its default unmarked, is
@@ -340,7 +315,6 @@ impl Keys {
         saved.len() != before
     }
 
-    /// In host order.
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
     }
@@ -376,7 +350,14 @@ impl Keys {
     /// (left unwritten when it is `https://HOST`), in `apis`, the first the default, shown as `label` where one
     /// is given. Its host is the answer.
     pub fn set_endpoint(&mut self, url: &str, label: Option<&str>, apis: &[Api]) -> Result<String, String> {
-        let host = Endpoint::host_of(url)?;
+        let url = url.trim().trim_end_matches('/');
+        let mut host = Endpoint::host_of(url)?;
+        // A table written by hand may be headed with its scheme's own port, which `host_of` leaves out.
+        if self.endpoint(&host).is_none()
+            && let Some(there) = self.endpoints.iter().find(|e| endpoint::on_host(&e.host, url).is_ok())
+        {
+            host.clone_from(&there.host);
+        }
         let first = *apis.first().ok_or("pick the API the endpoint serves")?;
         let mut endpoint = self.endpoint(&host).cloned().unwrap_or(Endpoint::new(&host, first)?);
         endpoint.apis = Vec::new();
@@ -388,7 +369,6 @@ impl Keys {
         if endpoint.apis.contains(&Api::Responses) && endpoint.header(Api::Responses) != KeyHeader::Bearer {
             return Err("the Responses API takes its key as a bearer token, and this endpoint sends it as x-api-key".to_owned());
         }
-        let url = url.trim().trim_end_matches('/');
         endpoint.set_url((url != format!("https://{host}")).then_some(url))?;
         endpoint.label = label.map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
         self.put_endpoint(endpoint)?;
@@ -427,11 +407,6 @@ pub fn tighten(path: &Path) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
         crate::os::owners_alone(path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Ok(false)
     }
 }
 
@@ -684,9 +659,9 @@ mod tests {
     fn several_keys_need_exactly_one_marked_default() {
         let none = Keys::parse("[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap();
         let unclear = none.in_use(Kind::OpenAi).unwrap_err();
-        assert_eq!(unclear.to_string(), "2 OpenAI API keys are saved (a, b) and none is the default");
+        assert_eq!(unclear, "2 OpenAI API keys are saved (a, b) and none is the default");
         let two = Keys::parse("[openai.a]\nkey = \"1\"\ndefault = true\n[openai.b]\nkey = \"2\"\ndefault = true\n").unwrap();
-        assert_eq!(two.in_use(Kind::OpenAi).unwrap_err().to_string(), "more than one OpenAI API key is marked default (a, b)");
+        assert_eq!(two.in_use(Kind::OpenAi).unwrap_err(), "more than one OpenAI API key is marked default (a, b)");
         let mixed = Keys::parse("[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n[serper.main]\nkey = \"s\"\n").unwrap();
         assert_eq!(mixed.in_use(Kind::Serper).unwrap().unwrap().key, "s");
     }
@@ -698,6 +673,8 @@ mod tests {
         let quote = "[ai-gateway.vercel.sh] names an endpoint only in quotes, as TOML reads its dots as tables: write [\"ai-gateway.vercel.sh\"]";
         assert_eq!(bad("[ai-gateway.vercel.sh]\napi = \"messages\"\n"), quote);
         assert_eq!(bad("[ai-gateway.vercel.sh.keys.pass]\nkey = \"vck\"\n"), quote, "a key's section under it too");
+        assert_eq!(bad("[ai-gateway.vercel.sh]\nauth = \"bearer\"\n"), quote, "whichever of its fields it holds");
+        assert_eq!(bad("[ai-gateway.vercel.sh.body]\nprovider = 1\n"), quote, "its body is no part of the host");
         assert_eq!(bad("[anthropic.Work]\nkey = \"k\"\n"), "a section under [anthropic] has a name that can't be a key's: a key's name is lowercase letters, digits and hyphens");
         // A key pasted where a name or a provider goes is as much a key: neither heading is quoted.
         for pasted in ["[anthropic.sk-ant-api03-AbC_SECRET]\nkey = \"k\"\n", "[\"sk-ant-api03-AbC_SECRET\".work]\nkey = \"k\"\n", "[serper.0123456789abcdef0123456789abcdef01234567]\nkey = \"k\"\n"] {
@@ -821,6 +798,13 @@ mod tests {
         let without = |name: &'static str| move |keys: &mut Keys| assert!(keys.remove(Kind::Anthropic, name));
         assert_eq!(saved(filed, &without("old")), filed.replace("# old one\n[anthropic.old]\nkey = \"o\"\n\n", ""), "a note on the file stays when the section below it goes");
         assert_eq!(saved(filed, &|keys| assert!(keys.remove_endpoint("h.example.com"))), filed.replace("[\"h.example.com\"]\napi = \"messages\"\n", ""), "at the end where nothing follows");
+
+        let parted = "# note A\n\n[\"h.example.com\"]\napi = \"messages\"\n\n# note B\n\n[\"h.example.com\".keys.k]\nkey = \"k\"\n";
+        for after in ["\n# z\n[\"z.example.com\"]\napi = \"messages\"\n", "\n# the end\n"] {
+            let written = saved(&format!("{parted}{after}"), &|keys| assert!(keys.remove_endpoint("h.example.com")));
+            let comments: Vec<&str> = written.lines().filter(|line| line.starts_with('#')).collect();
+            assert_eq!(comments, ["# note A", "# note B", after.trim_start().lines().next().unwrap()], "in the order they were written: {written}");
+        }
     }
 
     #[test]
@@ -979,6 +963,10 @@ mod tests {
         assert!(keys.set_endpoint("https://vercel/v1", None, &[Api::Messages]).unwrap_err().contains("needs a dot or a port"));
         assert_eq!(keys.set_endpoint("ai-gateway.vercel.sh", None, &[Api::Messages]).unwrap_err(), "give the endpoint's URL, such as https://ai-gateway.vercel.sh");
         assert_eq!(keys.set_endpoint("https://x.example.com", None, &[]).unwrap_err(), "pick the API the endpoint serves");
+
+        let mut keys = Keys::parse("[\"x.example.com:443\"]\napi = \"messages\"\n[\"x.example.com:443\".keys.main]\nkey = \"k\"\n").unwrap();
+        assert_eq!(keys.set_endpoint("https://x.example.com/v1", None, &[Api::Responses]), Ok("x.example.com:443".to_owned()));
+        assert_eq!((keys.endpoints().len(), keys.endpoints()[0].keys().len()), (1, 1), "the table there is changed, not joined by another for the same host");
     }
 
     #[test]
@@ -989,7 +977,7 @@ mod tests {
             assert_eq!(kind.search().is_some(), kind.env_var().is_some(), "{kind:?}: only a search's key is one variable");
         }
         for search in SearchProvider::ALL {
-            assert_eq!(Kind::for_search(search), search.key(), "{search:?}");
+            assert_eq!(Kind::ALL.into_iter().find(|kind| kind.search() == Some(search)), search.key(), "{search:?}");
         }
     }
 }

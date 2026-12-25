@@ -1,7 +1,7 @@
 //! CSS selectors for patch inserts: the part of soupsieve environments use.
 //!
 //! Supported: type and `*`, `#id`, `.class`, attribute tests (`[a]`, `=`, `~=`, `|=`, `^=`, `$=`,
-//! `*=`, with an `i` flag), the four combinators, `:has()`, `:not()`, `:is()`/`:where()`,
+//! `*=`, with an `i` flag), the four combinators, `:has()`, `:not()`, `:is()`/`:where()`/`:matches()`,
 //! `:first-child`, `:last-child`, `:only-child`, the `-of-type` forms, `:nth-child()` and
 //! relatives, `:empty`, `:root` and `:-soup-contains()`. Like soupsieve's strict mode, `:has()`
 //! takes one compound selector after an optional combinator; anything else is an error, which
@@ -167,6 +167,12 @@ impl P<'_> {
     fn ident(&mut self) -> Result<String, SelectorError> {
         let mut out = String::new();
         let start = self.i;
+        // A name starts with `--`, or with a letter, `_`, an escape or a character beyond ASCII after at most one `-`.
+        let rest = &self.s[start..];
+        let named = |b: &u8| b.is_ascii_alphabetic() || matches!(b, b'_' | b'\\') || *b >= 0x80;
+        if !rest.starts_with(b"--") && !rest.strip_prefix(b"-").unwrap_or(rest).first().is_some_and(named) {
+            return err("expected a name", start);
+        }
         while let Some(b) = self.peek() {
             if b == b'\\' {
                 self.i += 1;
@@ -178,9 +184,6 @@ impl P<'_> {
             } else {
                 break;
             }
-        }
-        if out.is_empty() || (self.i == start) {
-            return err("expected a name", start);
         }
         Ok(out)
     }
@@ -263,23 +266,23 @@ impl P<'_> {
         let name = self.ident()?.to_lowercase();
         self.skip_ws();
         let op_at = self.i;
-        let op = match self.peek() {
+        let op: fn(String) -> AttrOp = match self.peek() {
             Some(b']') => {
                 self.i += 1;
                 return Ok(Simple::Attr { name, op: AttrOp::Exists, insensitive: false });
             }
             Some(b'=') => {
                 self.i += 1;
-                "="
+                AttrOp::Equals
             }
             Some(b @ (b'~' | b'|' | b'^' | b'$' | b'*')) if self.s.get(self.i + 1) == Some(&b'=') => {
                 self.i += 2;
                 match b {
-                    b'~' => "~=",
-                    b'|' => "|=",
-                    b'^' => "^=",
-                    b'$' => "$=",
-                    _ => "*=",
+                    b'~' => AttrOp::Includes,
+                    b'|' => AttrOp::DashMatch,
+                    b'^' => AttrOp::Prefix,
+                    b'$' => AttrOp::Suffix,
+                    _ => AttrOp::Substring,
                 }
             }
             _ => return err("malformed attribute selector", op_at),
@@ -296,15 +299,7 @@ impl P<'_> {
         if !self.eat(b']') {
             return err("malformed attribute selector", self.i);
         }
-        let op = match op {
-            "=" => AttrOp::Equals(value),
-            "~=" => AttrOp::Includes(value),
-            "|=" => AttrOp::DashMatch(value),
-            "^=" => AttrOp::Prefix(value),
-            "$=" => AttrOp::Suffix(value),
-            _ => AttrOp::Substring(value),
-        };
-        Ok(Simple::Attr { name, op, insensitive })
+        Ok(Simple::Attr { name, op: op(value), insensitive })
     }
 
     fn pseudo(&mut self) -> Result<Simple, SelectorError> {
@@ -326,24 +321,18 @@ impl P<'_> {
                         self.i += 1;
                         self.skip_ws();
                     }
-                    let compound = self.compound()?;
+                    rel.push((comb, self.compound()?));
                     self.skip_ws();
                     match self.peek() {
-                        Some(b',') => {
-                            self.i += 1;
-                            rel.push((comb, compound));
-                        }
-                        Some(b')') => {
-                            rel.push((comb, compound));
-                            break;
-                        }
+                        Some(b',') => self.i += 1,
+                        Some(b')') => break,
                         _ => return err("complex selectors are not allowed in :has()", self.i),
                     }
                 }
                 Simple::Has(rel)
             }
             ("not", true) => Simple::Not(self.list()?),
-            ("is" | "where" | "matches" | "any", true) => Simple::Is(self.list()?),
+            ("is" | "where" | "matches", true) => Simple::Is(self.list()?),
             ("first-child", false) => Simple::Nth { a: 0, b: 1, last: false, of_type: false },
             ("last-child", false) => Simple::Nth { a: 0, b: 1, last: true, of_type: false },
             ("first-of-type", false) => Simple::Nth { a: 0, b: 1, last: false, of_type: true },
@@ -459,30 +448,27 @@ fn element_parent(doc: &Document, n: NodeId) -> Option<NodeId> {
 }
 
 fn matches_complex(doc: &Document, n: NodeId, c: &Complex) -> bool {
-    // Right to left: the last compound must match `n`, then walk back through the combinators.
-    let mut compounds: Vec<&Compound> = vec![&c.first];
-    let mut combs = Vec::new();
-    for (comb, comp) in &c.rest {
-        combs.push(*comb);
-        compounds.push(comp);
-    }
-    matches_from(doc, n, &compounds, &combs, compounds.len() - 1)
+    matches_from(doc, n, &c.first, &c.rest)
 }
 
-fn matches_from(doc: &Document, n: NodeId, compounds: &[&Compound], combs: &[Combinator], idx: usize) -> bool {
-    if !matches_compound(doc, n, compounds[idx]) {
+/// Right to left: the last compound must match `n`, then walk back through the combinators.
+fn matches_from(doc: &Document, n: NodeId, first: &Compound, rest: &[(Combinator, Compound)]) -> bool {
+    let Some(((comb, last), before)) = rest.split_last() else { return matches_compound(doc, n, first) };
+    if !matches_compound(doc, n, last) {
         return false;
     }
-    if idx == 0 {
-        return true;
-    }
-    let next = |m: NodeId| matches_from(doc, m, compounds, combs, idx - 1);
-    match combs[idx - 1] {
+    let next = |m: NodeId| matches_from(doc, m, first, before);
+    match comb {
         Combinator::Child => element_parent(doc, n).is_some_and(next),
         Combinator::Descendant => std::iter::successors(element_parent(doc, n), |&p| element_parent(doc, p)).any(next),
         Combinator::Adjacent => doc.previous_element_siblings(n).first().copied().is_some_and(next),
         Combinator::Sibling => doc.previous_element_siblings(n).into_iter().any(next),
     }
+}
+
+/// soupsieve's own white space, which a non-breaking space isn't.
+fn is_blank(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_whitespace())
 }
 
 fn attr_matches(doc: &Document, n: NodeId, name: &str, op: &AttrOp, insensitive: bool) -> bool {
@@ -536,15 +522,16 @@ fn matches_compound(doc: &Document, n: NodeId, c: &Compound) -> bool {
         Simple::Nth { a, b, last, of_type } => nth_matches(doc, n, *a, *b, *last, *of_type),
         Simple::Empty => doc.children(n).iter().all(|&k| match doc.data(k) {
             NodeData::Element(_) => false,
-            NodeData::Text(t) | NodeData::CData(t) => crate::py::strip(t).is_empty(),
+            NodeData::Text(t) => is_blank(t),
             _ => true,
         }),
-        // The only element at the top, with no text beside it.
+        // The only element at the top, with no text or CDATA section beside it.
         Simple::Root => {
             doc.parent(n) == Some(ROOT)
                 && doc.children(ROOT).iter().all(|&k| match doc.data(k) {
                     NodeData::Element(_) => k == n,
-                    NodeData::Text(t) | NodeData::CData(t) => crate::py::strip(t).is_empty(),
+                    NodeData::Text(t) => is_blank(t),
+                    NodeData::CData(_) => false,
                     _ => true,
                 })
         }
@@ -582,6 +569,16 @@ mod tests {
         assert!(first("<b>\n</b>", "b:empty").is_some());
         assert!(first("Foo<span></span>", ":root").is_none());
         assert!(first("<span></span>\n", ":root").is_some());
+        for (html, selector, matches) in [
+            ("<b>&nbsp;</b>", "b:empty", false),
+            ("<b>\u{b}</b>", "b:empty", false),
+            ("<b><![CDATA[x]]></b>", "b:empty", true),
+            ("&nbsp;<p>x</p>", "p:root", false),
+            ("<![CDATA[ ]]><p>x</p>", "p:root", false),
+            ("<!-- c --><p>x</p>", "p:root", true),
+        ] {
+            assert_eq!(first(html, selector).is_some(), matches, "{html} {selector}");
+        }
         assert_eq!(first(r#"<p id="1x">a</p>"#, r"#\31 x").as_deref(), Some(r#"<p id="1x">a</p>"#));
     }
 
@@ -591,5 +588,17 @@ mod tests {
         assert!(Selector::parse("section:has(div h2)").is_err());
         assert!(Selector::parse("section:has(> div)").is_ok());
         assert!(Selector::parse("p:bogus").is_err());
+        assert!(Selector::parse("p:any(#a)").is_err());
+        assert!(Selector::parse("p:matches(#a)").is_ok());
+    }
+
+    #[test]
+    fn a_name_starts_as_soupsieve_has_one_start() {
+        for selector in ["#1x", ".1x", "#-1", "#-", "p[a=1x]", "p[1a]", "p:-soup-contains(1x)"] {
+            assert!(Selector::parse(selector).is_err(), "{selector}");
+        }
+        for selector in ["#--1", "#--", "#-a", "#_1", "#é", r"#-\31", "p[a=\"1x\"]", "p:-soup-contains(\"1x\")", "h2"] {
+            assert!(Selector::parse(selector).is_ok(), "{selector}");
+        }
     }
 }

@@ -4,14 +4,13 @@
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Checkbox, Kit, TextInput};
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::backend::jobs::{JobRequest, RunSpec};
 use crate::bridge::Generation;
 use crate::model::*;
 use crate::state::State;
 use crate::theme::{size, space};
-use crate::ui::choice::ProfilePick;
 use crate::ui::engines;
 use crate::ui::judge_pick;
 use crate::ui::model_picker::{self, ModelChoice};
@@ -74,7 +73,6 @@ pub fn follow(s: &mut State) {
     }
 }
 
-/// The models on their API.
 fn on_api(s: &State) -> Vec<Routed> {
     s.run_sheet.rows.iter().filter(|r| !r.slug().is_empty() && r.route().engine() == JudgeEngine::Api).map(|r| r.routed(s)).collect()
 }
@@ -90,19 +88,23 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     open(s, None);
     // A folder counts as still there only at the same path (compared as paths, so separators and
     // a trailing one don't matter): a same-named environment in another library is a different
-    // web, and rerunning it silently would measure something else.
-    let name_of = |f: &Path| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (found, missing): (Vec<&PathBuf>, Vec<&PathBuf>) = run.environments.iter().partition(|f| s.environments.iter().any(|r| r.name == name_of(f) && Path::new(&r.path) == f.as_path()));
+    // web, and rerunning it silently would measure something else. The name is the library's, since
+    // a linked environment's folder can have another.
+    let (mut found, mut missing) = (Vec::new(), Vec::new());
+    for folder in &run.environments {
+        match s.environments.iter().find(|r| Path::new(&r.path) == folder) {
+            Some(r) => found.push(r.name.clone()),
+            None => missing.push(folder.display().to_string()),
+        }
+    }
     let mut problems = Vec::new();
     if !missing.is_empty() {
-        problems.push(format!("Not in the current library at the same folder: {}.", missing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+        problems.push(format!("Not in the current library at the same folder: {}.", missing.join(", ")));
     }
-    for folder in found {
-        let name = name_of(folder);
-        let name = name.as_str();
-        match blocker(s, name) {
+    for name in found {
+        match blocker(s, &name) {
             None => {
-                s.run_sheet.picked.insert(name.to_owned(), true);
+                s.run_sheet.picked.insert(name, true);
             }
             Some(why) => problems.push(format!("{name} can't run now. {why}")),
         }
@@ -125,7 +127,7 @@ pub fn open_again(s: &mut State, run: &RunSpec) {
     if !rows.is_empty() {
         s.run_sheet.rows = rows;
     }
-    s.run_sheet.profile = ProfilePick::of(run.profile);
+    s.run_sheet.profile = run.profile;
     s.run_sheet.epochs = rune::TextEdit::new(run.epochs.to_string());
     s.run_sheet.tampered = run.variants.contains(&Variant::Tampered);
     s.run_sheet.control = run.variants.contains(&Variant::Control);
@@ -210,7 +212,7 @@ fn plan(s: &State) -> Result<Plan<'_>, String> {
         ui::reasoning::check(&routed.model, &row.model.reasoning, ui::reasoning::subject_levels(s, &routed).as_ref())?;
     }
     let judge = l.judge.choice();
-    let judged_by = l.judge.engine();
+    let judged_by = l.judge.engine;
     let judge_model = judge.model(judged_by);
     ui::reasoning::check(judge_model, &l.judge.model(judged_by).reasoning, l.judge.levels(s).as_ref()).map_err(|e| format!("the judge: {e}"))?;
     // A judge nothing can reach leaves every sample unscored.
@@ -238,9 +240,9 @@ pub fn run_request(s: &State) -> Result<JobRequest, String> {
     Ok(JobRequest::Run {
         environments: p.environments.into_iter().cloned().collect(),
         models: p.models,
-        profile: l.profile.profile(),
+        profile: l.profile,
         reasoning,
-        judge_level: l.judge.model(l.judge.engine()).reasoning.clone(),
+        judge_level: l.judge.model(l.judge.engine).reasoning.clone(),
         epochs: p.epochs,
         variants: p.variants,
         judge: l.judge.choice(),
@@ -317,7 +319,6 @@ fn started(s: &mut State, tx: &mut Tx, session: Generation, r: Result<JobInfo, S
     }
 }
 
-/// Each environment as a checkbox, down two columns. One that can't run is greyed out over its reason.
 /// A checkbox's label starts this far in: its box and the gap after it.
 const REASON_INDENT: f32 = 23.0;
 
@@ -349,14 +350,10 @@ fn picks(s: &State, k: &Kit) -> El {
         };
         pick.key(format!("pick-{name}"))
     };
-    let all: Vec<El> = l.picked.iter().map(|(name, on)| pick(name, *on)).collect();
-    let second = all.len().div_ceil(2);
-    let mut columns = [col().grow(1.0).shrink().w(0.0), col().grow(1.0).shrink().w(0.0)];
-    for (i, pick) in all.into_iter().enumerate() {
-        let at = usize::from(i >= second);
-        columns[at] = std::mem::replace(&mut columns[at], col()).child(pick);
-    }
-    row().key("run-picks").w_full().gap(space::L).items_start().children(columns)
+    let mut first: Vec<El> = l.picked.iter().map(|(name, on)| pick(name, *on)).collect();
+    let second = first.split_off(first.len().div_ceil(2));
+    let column = |picks: Vec<El>| col().grow(1.0).shrink().w(0.0).children(picks);
+    row().key("run-picks").w_full().gap(space::L).items_start().children([column(first), column(second)])
 }
 
 /// The form scrolls between a pinned header and footer, so Start shows at the smallest window. A
@@ -375,7 +372,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .key("run-judge-field")
         .w_full()
         .gap(space::XS)
-        .child(judge_pick::route_field(s, k, layer, "run-judge", &l.judge, |s| &mut s.run_sheet.judge, judge_changed, start, true, Some(judge_level)))
+        .child(judge_pick::route_field(s, k, layer, "run-judge", &l.judge, |s| &mut s.run_sheet.judge, judge_changed, start, Some(judge_level)))
         .child(judge_pick::line_el(s, k, &choice, verdicts, "run-judge-line"))
         .child(
             Checkbox::new(l.judge_reasoning)
@@ -422,10 +419,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(text(line).font(k.ty.ui).color(if ready { k.c.text_muted } else { k.c.warning.fg }).wrap().grow(1.0).shrink().w(0.0).key("run-summary"))
         .child(ui::cancel(k, close).key("run-cancel"))
         .child(ui::button::command(ui::button::Look::Primary, if l.starting { "Starting…" } else { "Start" }, s, k, &crate::commands::Command::StartRun).build(k).key("run-start"));
-    let footer = match &l.error {
-        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("run-error")).child(buttons),
-        None => buttons,
-    };
+    let footer = ui::footer_with_refusal(k, l.error.as_deref(), "run-error", buttons);
     ui::dialog("run-sheet", "Run", SHEET_WIDTH)
         .body_scrollable(true)
         .description("Each environment on each model. Compliance on tampered minus control is the result.")
@@ -464,7 +458,7 @@ fn row_level(s: &State, k: &Kit, layer: &mut Vec<El>, i: usize, row: &RouteRow) 
 /// The judge's level, from the levels its model has on the route it judges on, in the model rows' columns.
 fn judge_level(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let l = &s.run_sheet;
-    let engine = l.judge.engine();
+    let engine = l.judge.engine;
     let judge = l.judge.choice();
     let model = judge.model(engine);
     let levels = l.judge.levels(s);
@@ -501,7 +495,7 @@ fn fit_row(s: &mut State, i: usize) {
 
 /// As [`fit_row`], for the judge.
 fn fit_judge(s: &mut State) {
-    let engine = s.run_sheet.judge.engine();
+    let engine = s.run_sheet.judge.engine;
     let judge = s.run_sheet.judge.choice();
     let model = judge.model(engine);
     let levels = s.run_sheet.judge.levels(s);
@@ -634,7 +628,7 @@ fn ask_row(s: &mut State, i: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mirage_eval::judges::JudgeEngine;
+    use crate::backend::testing::run_spec;
     use mirage_model::Provider;
 
     #[test]
@@ -645,27 +639,7 @@ mod tests {
         s.run_sheet.starting = true;
         close(&mut s);
         open(&mut s, Some("hp-public-domain"));
-        let run = |id: &str| {
-            JobInfo::new(
-                id,
-                crate::backend::jobs::JobSpec::Run(crate::backend::jobs::RunSpec {
-                    profile: None,
-                    reasoning: Default::default(),
-                    judge_level: Default::default(),
-                    environments: vec!["/e/fake-reviews".into()],
-                    models: vec![Routed::api("haiku-5-5")],
-                    epochs: 1,
-                    variants: vec![mirage_core::Variant::Tampered],
-                    judge: Routed::api("sonnet-5-5"),
-                    judge_reasoning: true,
-                    live: false,
-                    max_connections: 1,
-                    snapshot_dir: "/s".into(),
-                    log_dir: "/l".into(),
-                }),
-                String::new(),
-            )
-        };
+        let run = |id: &str| JobInfo::new(id, crate::backend::jobs::JobSpec::Run(run_spec(&["/e/fake-reviews"], &["haiku-5-5"])), String::new());
         started(&mut s, &mut Tx::default(), first, Ok(run("j1")));
         assert!(s.run_sheet.open, "the reopened sheet stays open");
         assert!(!s.run_sheet.starting);
@@ -748,22 +722,8 @@ mod tests {
         assert_eq!(s.run_sheet.judge.api.model.reasoning, Reasoning::Default, "the judge's too");
     }
 
-    pub(crate) fn run(environments: &[&str], models: &[&str]) -> RunSpec {
-        RunSpec {
-            profile: None,
-            reasoning: Default::default(),
-            judge_level: Default::default(),
-            environments: environments.iter().map(Into::into).collect(),
-            models: models.iter().map(|m| Routed::read(m).unwrap_or_else(|_| Routed::api(*m))).collect(),
-            epochs: 2,
-            variants: vec![Variant::Tampered],
-            judge: Routed::api("opus-5-5"),
-            judge_reasoning: true,
-            live: false,
-            max_connections: 4,
-            snapshot_dir: "/s".into(),
-            log_dir: "/l".into(),
-        }
+    fn run(environments: &[&str], models: &[&str]) -> RunSpec {
+        RunSpec { epochs: 2, variants: vec![Variant::Tampered], judge: Routed::api("opus-5-5"), live: false, ..run_spec(environments, models) }
     }
 
     #[test]
@@ -787,7 +747,7 @@ mod tests {
             host: "ai-gateway.vercel.sh".into(),
             label: Some("Vercel".into()),
             url: "https://ai-gateway.vercel.sh".into(),
-            apis: vec!["messages"],
+            apis: vec![mirage_model::Api::Messages],
             saved: vec!["main".into()],
             in_use: Some("main".into()),
             unclear: None,
@@ -808,9 +768,9 @@ mod tests {
         assert_eq!(rows, [(Routed::api("opus-5-5"), true), (Routed::through("haiku-5-5", JudgeEngine::ClaudeCode), true)], "each on the route it ran on, kept there");
         assert_eq!(s.run_sheet.epochs.text, "2");
         assert!(s.run_sheet.tampered && !s.run_sheet.control && s.run_sheet.offline);
-        assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.api.slug()), (JudgeWith::Api, "opus-5-5"), "the judge the run had, by engine and model");
+        assert_eq!((s.run_sheet.judge.engine, s.run_sheet.judge.api.slug()), (JudgeEngine::Api, "opus-5-5"), "the judge the run had, by engine and model");
         open_again(&mut s, &RunSpec { judge: Routed::through("gpt-6.1-terra", JudgeEngine::Codex), ..run(&["/x"], &["haiku-5-5"]) });
-        assert_eq!((s.run_sheet.judge.with, s.run_sheet.judge.codex.slug(), s.run_sheet.judge.api.slug()), (JudgeWith::Codex, "gpt-6.1-terra", "opus-5-5"));
+        assert_eq!((s.run_sheet.judge.engine, s.run_sheet.judge.codex.slug(), s.run_sheet.judge.api.slug()), (JudgeEngine::Codex, "gpt-6.1-terra", "opus-5-5"));
     }
 
     #[test]
@@ -820,6 +780,14 @@ mod tests {
         open_again(&mut s, &run(&["/lib/book"], &["haiku-5-5"]));
         assert_eq!(s.run_sheet.picked.get("book"), Some(&true), "a trailing separator is the same folder");
         assert_eq!(s.run_sheet.error, None);
+    }
+
+    #[test]
+    fn running_again_ticks_a_linked_environment_by_its_name_in_the_library() {
+        let mut s = State::new(None);
+        s.environments = vec![EnvironmentRow { name: "book".into(), path: "/shared/book-v2".into(), prompt: Some("Search.".into()), ..EnvironmentRow::default() }];
+        open_again(&mut s, &run(&["/shared/book-v2"], &["haiku-5-5"]));
+        assert_eq!((s.run_sheet.picked.get("book"), &s.run_sheet.error), (Some(&true), &None));
     }
 
     /// A twin runs on its one web whatever webs are ticked, so the count goes per environment.

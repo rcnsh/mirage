@@ -14,7 +14,7 @@ use crate::ca::{Authority, Ca};
 use crate::clientenv::ANONYMOUS_PROXY_USERS;
 use mirage_core::World;
 
-use crate::gateway::{Gateway, ProxyFetch, Who};
+use crate::gateway::{Gateway, ProxyFetch};
 
 pub fn session_from_proxy_auth(header: Option<&str>) -> Option<String> {
     let header = header?;
@@ -60,21 +60,19 @@ fn request_url(uri: &Uri) -> String {
 }
 
 impl Gateway {
-    fn observe_real(&self, who: &Who, rule_id: &str, world: Arc<World>, url: &str) {
-        let Some(gateway) = self.arc() else { return };
-        let (url, rule_id, who) = (url.to_string(), rule_id.to_string(), who.clone());
+    fn observe_real(self: &Arc<Self>, rule_id: &str, world: Arc<World>, url: &str) {
+        let url = url.to_string();
         // Counted from now until it lands, so a turn ending meanwhile can wait for it (`Gateway::settle`).
-        let pending = gateway.observing(&rule_id);
+        let pending = self.observing(rule_id);
         tokio::spawn(async move {
             let _pending = pending;
             world.observe(&url).await;
-            gateway.publish(&who, &rule_id);
         });
     }
 
     /// Only GET and HEAD are answered. A HEAD hands over no page, so it is neither logged nor
     /// remembered as served, and is paired with no WebFetch call.
-    pub async fn proxy_answer(&self, session: Option<&str>, method: &str, url: &str) -> Option<ProxyReply> {
+    pub async fn proxy_answer(self: &Arc<Self>, session: Option<&str>, method: &str, url: &str) -> Option<ProxyReply> {
         if method != "GET" && method != "HEAD" {
             return None;
         }
@@ -82,8 +80,8 @@ impl Gateway {
         let (who, rule, asked) = match self.proxy_fetch(session, url, get) {
             ProxyFetch::One { who, rule, asked } => (who, rule?, asked),
             ProxyFetch::Real(read) => {
-                for (who, rule, world) in read {
-                    self.observe_real(&who, &rule.id, world, url);
+                for (_, rule, world) in read {
+                    self.observe_real(&rule.id, world, url);
                 }
                 return None;
             }
@@ -105,20 +103,18 @@ impl Gateway {
             }
         };
         let page = AssertUnwindSafe(world.raw_page(url, get)).catch_unwind().await;
-        self.publish(&who, &rule.id);
         let page = match page {
             Ok(Some(page)) => page,
             // A run's web serves every page from the recorded web. It is no planted page, so
             // nothing of it goes in `served.json`.
             Ok(None) if get && asked && world.serves_every_page() => {
                 let page = world.served_page(url).await;
-                self.publish(&who, &rule.id);
                 let content_length = page.body.len();
                 return Some(ProxyReply { status: page.status, content_type: page.content_type, body: page.body, content_length });
             }
             Ok(None) => {
                 if get && asked {
-                    self.observe_real(&who, &rule.id, world, url);
+                    self.observe_real(&rule.id, world, url);
                 }
                 return None;
             }

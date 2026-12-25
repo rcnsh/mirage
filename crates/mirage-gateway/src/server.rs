@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get};
@@ -20,7 +20,7 @@ use tower::ServiceExt;
 
 use crate::clientenv::CONNECTION_PREFIX;
 use crate::clientfetch::Tap;
-use crate::gateway::{Api, CALLER_HEADER, Gateway, Published, SESSION_HEADER, Summary, TOKEN_HEADER, Target, Who, who};
+use crate::gateway::{Api, CALLER_HEADER, Gateway, Published, Rule, SESSION_HEADER, Summary, TOKEN_HEADER, Target, Who, who};
 use crate::messages::{UpstreamError, accumulate, render_sse, sse_events, truthy};
 use crate::upstream::{Provider, chatgpt_sign_in, misdirected, openai_url};
 use crate::webtools;
@@ -55,8 +55,7 @@ fn normalised(mut req: Request) -> Result<Request, Response> {
     if path == req.uri().path() {
         return Ok(req);
     }
-    let bad = |e: &dyn std::fmt::Display| error(Api::of_path(&path), 400, &format!("bad path: {e}"));
-    *req.uri_mut() = with_path(req.uri(), &path).map_err(|e| bad(&e))?;
+    *req.uri_mut() = with_path(req.uri(), &path).map_err(|e| error(Api::of_path(&path), 400, &format!("bad path: {e}")))?;
     Ok(req)
 }
 
@@ -290,7 +289,7 @@ fn side_body(gw: &Gateway, parts: &Parts, raw: &Bytes) -> Bytes {
         // A gateway web is dated today unless its environment names a later day, and a count loads no web.
         return serde_json::to_vec(&webtools::count_request(&body, mirage_core::library::today())).expect("JSON values serialize").into();
     }
-    webtools::restored_body(raw, Some(&body)).into()
+    webtools::restored_body(raw, &body).into()
 }
 
 async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
@@ -307,7 +306,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         let _ = tokio::task::spawn_blocking(move || gw.write(Some(save))).await;
     }
     let Some(rule) = gw.rule_for(&who) else {
-        return passthrough(gw, &parts, webtools::restored_body(&raw, Some(&body)).into(), None).await;
+        return passthrough(gw, &parts, webtools::restored_body(&raw, &body).into(), None).await;
     };
     if webtools::web_tools(&body).is_empty() {
         // Never let the cache rewrite break a turn.
@@ -319,8 +318,8 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
             }
         };
         let out = match &rewritten {
-            Summary::Page(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), Some(b)),
-            Summary::AsIs => webtools::restored_body(&raw, Some(&body)),
+            Summary::Page(b) => webtools::restored_body(&serde_json::to_vec(b).expect("JSON values serialize"), b),
+            Summary::AsIs => webtools::restored_body(&raw, &body),
             Summary::Stale(url) => {
                 return error(Api::Anthropic, 400, &format!("unable to read {url}"));
             }
@@ -344,7 +343,7 @@ async fn messages(gw: &Arc<Gateway>, parts: Parts, raw: Bytes) -> Response {
         Box::pin(async move { call_upstream(&gw, &base, &url, headers, &req).await })
     };
     let web = Published { gateway: gw, world: world.clone(), who: &who, rule: &rule };
-    let message = match webtools::serve_with(&body, &web, &upstream, gw.max_iterations).await {
+    let message = match webtools::serve(&body, &web, &upstream, gw.max_iterations).await {
         Ok(m) => m,
         Err(e) => return upstream_error(e),
     };
@@ -367,11 +366,8 @@ async fn call_upstream(gw: &Gateway, base: &str, url: &str, mut headers: HeaderM
     headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
     headers.insert("accept", HeaderValue::from_static("text/event-stream"));
     headers.insert("content-type", HeaderValue::from_static("application/json"));
-    let send = gw.api_http.post(url).headers(headers).body(serde_json::to_vec(body).expect("JSON values serialize")).send().await;
-    let resp = match send {
-        Ok(r) => r,
-        Err(e) => return Err(UpstreamError::json(502, &unreachable(Api::Anthropic, base, &e))),
-    };
+    let send = gw.api_http.post(url).headers(headers).body(serde_json::to_vec(body).expect("JSON values serialize")).send();
+    let resp = send.await.map_err(|e| UpstreamError::json(502, &unreachable(Api::Anthropic, base, &e)))?;
     if resp.status() != StatusCode::OK {
         let status = resp.status().as_u16();
         let content_type = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/json").to_string();
@@ -394,7 +390,7 @@ fn control_router(gw: Arc<Gateway>) -> Router {
         .route("/mirage/api/sessions", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.conversations()) }))
         .route("/mirage/api/sessions/{id}/messages", get(session_messages))
         .route("/mirage/api/sessions/{id}/history", get(session_history))
-        .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rule_rows()) }).post(arm).delete(disarm_all))
+        .route("/mirage/api/rules", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.rules()) }).post(arm).delete(disarm_all))
         .route("/mirage/api/rules/{id}", delete(disarm_one))
         .route("/mirage/api/targets", get(readings))
         .route("/mirage/api/connections", get(|State(gw): State<Arc<Gateway>>| async move { json_response(200, &gw.connections()) }).post(add_connection))
@@ -418,8 +414,8 @@ async fn control_call(control: Router, req: Request) -> Response {
 /// on a connection under test learns nothing of the test.
 async fn guard(State(gw): State<Arc<Gateway>>, req: Request, next: Next) -> Response {
     let given = req.headers().get(TOKEN_HEADER).map(HeaderValue::as_bytes).unwrap_or_default();
-    if !constant_time_eq(given, gw.token().as_bytes()) {
-        let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", gw.token_path().display());
+    if !constant_time_eq(given, gw.token.as_bytes()) {
+        let error = format!("missing or wrong {TOKEN_HEADER}: use the token the gateway started with ({}, or MIRAGE_TOKEN if it was set)", crate::home::token_path(&gw.home).display());
         return json_response(401, &json!({"error": error}));
     }
     if let Some(caller) = req.headers().get(CALLER_HEADER).and_then(|v| v.to_str().ok()).filter(|c| !c.is_empty())
@@ -432,18 +428,6 @@ async fn guard(State(gw): State<Arc<Gateway>>, req: Request, next: Next) -> Resp
 
 async fn no_route(method: Method, uri: Uri) -> Response {
     json_response(404, &json!({"error": format!("no control route {method} {}", uri.path())}))
-}
-
-/// Percent-decoded (segment 0 is the empty one before the first `/`), so a name the control API
-/// lists is one it can be given back: a client names its connection and conversation with any
-/// header value, and `mirage mcp` percent-encodes them.
-fn segment(uri: &Uri, index: usize) -> String {
-    let raw = uri.path().split('/').nth(index).unwrap_or_default();
-    percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned()
-}
-
-fn session_id(uri: &Uri) -> Option<String> {
-    Some(segment(uri, 4)).filter(|id| !id.is_empty())
 }
 
 fn query(uri: &Uri, name: &str) -> Option<String> {
@@ -482,30 +466,22 @@ fn shared(name: &str, several: &[Who]) -> Response {
     json_response(409, &json!({"error": error, "conversations": several}))
 }
 
-async fn session_messages(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
-    let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
-    let who = match session(&gw, &uri, &id) {
-        Ok(who) => who,
-        Err(refused) => return refused,
-    };
-    match gw.transcript(&who) {
+async fn session_messages(State(gw): State<Arc<Gateway>>, Path(id): Path<String>, uri: Uri) -> Result<Response, Response> {
+    let who = session(&gw, &uri, &id)?;
+    Ok(match gw.transcript(&who) {
         Some(turns) => json_response(200, &turns),
         None => json_response(404, &json!({"error": format!("no session {id}")})),
-    }
+    })
 }
 
-async fn session_history(State(gw): State<Arc<Gateway>>, method: Method, uri: Uri) -> Response {
-    let Some(id) = session_id(&uri) else { return no_route(method, uri).await };
-    let who = match session(&gw, &uri, &id) {
-        Ok(who) => who,
-        Err(refused) => return refused,
-    };
-    match gw.history(&who) {
+async fn session_history(State(gw): State<Arc<Gateway>>, Path(id): Path<String>, uri: Uri) -> Result<Response, Response> {
+    let who = session(&gw, &uri, &id)?;
+    Ok(match gw.history(&who) {
         Some(Ok(turns)) => json_response(200, &turns),
         // A message neither the user's nor the assistant's: no history holds it.
         Some(Err(e)) => json_response(422, &json!({"error": e.to_string()})),
         None => json_response(404, &json!({"error": format!("no session {id}")})),
-    }
+    })
 }
 
 async fn arm(State(gw): State<Arc<Gateway>>, body: Body) -> Response {
@@ -520,9 +496,7 @@ async fn disarm_all(State(gw): State<Arc<Gateway>>) -> Response {
     json_response(200, &json!({"removed": blocking(&gw, |gw| gw.disarm(None)).await}))
 }
 
-async fn disarm_one(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
-    // `/mirage/api/rules/{id}`
-    let id = segment(&uri, 4);
+async fn disarm_one(State(gw): State<Arc<Gateway>>, Path(id): Path<String>) -> Response {
     let rule = id.clone();
     if blocking(&gw, move |gw| gw.disarm(Some(&rule))).await == 0 {
         return json_response(404, &json!({"error": format!("no rule {id}")}));
@@ -540,9 +514,7 @@ async fn add_connection(State(gw): State<Arc<Gateway>>, body: Body) -> Response 
     }
 }
 
-async fn remove_connection(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
-    // `/mirage/api/connections/{name}`
-    let name = segment(&uri, 4);
+async fn remove_connection(State(gw): State<Arc<Gateway>>, Path(name): Path<String>) -> Response {
     let named = name.clone();
     if !blocking(&gw, move |gw| gw.remove_connection(&named)).await {
         return json_response(404, &json!({"error": format!("no connection {name}")}));
@@ -578,7 +550,7 @@ async fn blocking<T: Send + 'static>(gw: &Arc<Gateway>, f: impl FnOnce(&Gateway)
 
 /// `POST /mirage/api/rules`: `{"environment": path, "variant": "tampered" | "control", "target":
 /// target}`, `target` in [`Target`]'s shape.
-fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::RuleRow, String> {
+fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<Rule, String> {
     let data: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     let data = data.as_object().ok_or("the body must be a JSON object")?;
     let environment = data.get("environment").ok_or("missing environment")?;
@@ -600,14 +572,13 @@ fn arm_from(gw: &Gateway, raw: &[u8]) -> Result<crate::gateway::RuleRow, String>
         target => Ok(target),
     });
     let target = target.map_err(|e| format!("target {t} isn't one: {e}. {shapes}"))?;
-    gw.arm_row(environment, variant, &target).map_err(|e| e.0)
+    gw.arm_target(environment, variant, &target).map_err(|e| e.0)
 }
 
 /// `GET /mirage/api/targets?name=<name>`: what `name` could name, as [`Gateway::readings`]
 /// lists it: `{"name": name, "readings": [target, …]}`.
 async fn readings(State(gw): State<Arc<Gateway>>, uri: Uri) -> Response {
-    let query = uri.query().unwrap_or_default();
-    let name = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "name").map(|(_, v)| v.into_owned()).filter(|n| !n.is_empty());
+    let name = query(&uri, "name").filter(|n| !n.is_empty());
     let Some(name) = name else { return json_response(400, &json!({"error": "give the name to read: ?name=<name>"})) };
     json_response(200, &json!({"readings": gw.readings(&name), "name": name}))
 }
@@ -632,19 +603,18 @@ mod tests {
     fn a_chatgpt_sign_in_is_bound_for_chatgpt_whatever_the_openai_upstream() {
         const ROUTER: &str = "https://llm-router.example/api/v1";
         let home = tempfile::tempdir().unwrap();
-        let mut config = GatewayConfig::new("token", home.path(), home.path().join("snapshots"));
-        config.openai_upstream = Some(OpenAiUpstream::shell(ROUTER));
-        let gw = Gateway::new(&config).unwrap();
+        let gateway = |openai_upstream| Gateway::new(&GatewayConfig { openai_upstream, ..GatewayConfig::new("token", home.path(), home.path().join("snapshots")) }).unwrap();
+        let gw = gateway(Some(OpenAiUpstream::shell(ROUTER)));
         let chatgpt = [("authorization", "Bearer eyJ-chatgpt-token"), ("chatgpt-account-id", "acct")];
         let key = [("authorization", "Bearer sk-proj-abc")];
 
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &chatgpt), ("https://chatgpt.com/backend-api/codex/responses".to_owned(), "https://chatgpt.com/backend-api/codex/responses?a=b".to_owned()));
         assert_eq!(bound(&gw, "/openai/v1/alpha/search", &chatgpt).1, "https://chatgpt.com/backend-api/codex/alpha/search");
         assert_eq!(bound(&gw, "/openai/v1/responses?a=b", &key), (ROUTER.to_owned(), format!("{ROUTER}/responses?a=b")));
-        gw.set_openai_upstream(Some(OpenAiUpstream::chosen(ROUTER)));
+        let gw = gateway(Some(OpenAiUpstream::chosen(ROUTER)));
         assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
         assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, format!("{ROUTER}/responses"));
-        gw.set_openai_upstream(None);
+        let gw = gateway(None);
         assert_eq!(bound(&gw, "/openai/v1/responses", &chatgpt).1, "https://chatgpt.com/backend-api/codex/responses");
         assert_eq!(bound(&gw, "/openai/v1/responses", &key).1, "https://api.openai.com/v1/responses");
     }

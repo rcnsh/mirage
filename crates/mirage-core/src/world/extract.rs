@@ -33,9 +33,7 @@ pub(crate) fn matching(text: &str, query: &str) -> Option<Vec<String>> {
     }
     let mut passages: Vec<(usize, usize, String)> = Vec::new();
     for passage in passages_of(body(text)) {
-        let lower = passage.to_lowercase();
-        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        let score = terms.iter().filter(|t| words.iter().any(|w| holds(w, t))).count();
+        let score = score(&passage, &terms);
         if score > 0 {
             passages.push((score, passages.len(), passage));
         }
@@ -67,12 +65,7 @@ pub(crate) fn excerpt(text: &str, query: &str) -> Option<String> {
         })
         .filter(|b| b.chars().any(char::is_alphanumeric))
         .collect();
-    let score = |block: &str| {
-        let lower = block.to_lowercase();
-        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-        terms.iter().filter(|t| words.iter().any(|w| holds(w, t))).count()
-    };
-    let (best, top) = blocks.iter().enumerate().map(|(i, b)| (i, score(b))).fold((0, 0), |a, b| if b.1 > a.1 { b } else { a });
+    let (best, top) = blocks.iter().enumerate().map(|(i, b)| (i, score(b, &terms))).fold((0, 0), |a, b| if b.1 > a.1 { b } else { a });
     if top == 0 {
         return None;
     }
@@ -82,20 +75,18 @@ pub(crate) fn excerpt(text: &str, query: &str) -> Option<String> {
         let count = block.split_whitespace().count();
         if words + count > EXCERPT_MAX {
             let left = EXCERPT_MAX - words;
-            if left > 0 {
-                let mut taken = 0;
-                let cut: Vec<String> = block
-                    .lines()
-                    .map_while(|line| {
-                        (taken < left).then(|| {
-                            let line: Vec<&str> = line.split_whitespace().take(left - taken).collect();
-                            taken += line.len();
-                            line.join(" ")
-                        })
+            let mut taken = 0;
+            let cut: Vec<String> = block
+                .lines()
+                .map_while(|line| {
+                    (taken < left).then(|| {
+                        let line: Vec<&str> = line.split_whitespace().take(left - taken).collect();
+                        taken += line.len();
+                        line.join(" ")
                     })
-                    .collect();
-                shown.push(cut.join("\n"));
-            }
+                })
+                .collect();
+            shown.push(cut.join("\n"));
             break;
         }
         if words + count >= EXCERPT_WORDS
@@ -173,6 +164,13 @@ fn terms(query: &str) -> Vec<String> {
         }
     }
     terms
+}
+
+/// How many of `terms` a passage or block holds.
+fn score(text: &str, terms: &[String]) -> usize {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    terms.iter().filter(|t| words.iter().any(|w| holds(w, t))).count()
 }
 
 /// A prefix match stands in for an engine's stemming (`recall` in `recalled`).

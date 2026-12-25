@@ -1,16 +1,16 @@
 //! How often a judge agrees with the verdicts already in a folder of logs. A client is started from this
 //! process's environment, so run it with no `ANTHROPIC_BASE_URL` of a local proxy.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use mirage_chat::{Client, ClientJudge};
 use mirage_core::Environment;
-use mirage_eval::judges::{JudgeEngine, JudgeWith};
+use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{JudgeInput, QUESTIONS, SCORER, judge_sample, web_log};
 use mirage_gateway::home::{mirage_home, process_env};
-use mirage_inspect::{EvalSample, read_eval_log};
+use mirage_inspect::{EvalSample, list_eval_logs, read_eval_log};
 use mirage_model::Model;
 use serde_json::{Value, json};
 
@@ -24,21 +24,9 @@ struct Case {
     reasoning: bool,
 }
 
-fn logs_in(dir: &Path, found: &mut Vec<PathBuf>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            logs_in(&path, found);
-        } else if path.extension().is_some_and(|e| e == "eval") {
-            found.push(path);
-        }
-    }
-}
-
 fn cases(dir: &Path) -> BTreeMap<(String, String), Vec<Case>> {
-    let mut paths = Vec::new();
-    logs_in(dir, &mut paths);
+    let mut paths = list_eval_logs(dir).unwrap_or_else(|e| refuse(&e.to_string()));
+    paths.sort();
     let mut groups: BTreeMap<(String, String), Vec<Case>> = BTreeMap::new();
     for path in paths {
         let Ok(log) = read_eval_log(&path, false) else { continue };
@@ -70,30 +58,39 @@ fn chosen(groups: BTreeMap<(String, String), Vec<Case>>, n: usize) -> Vec<Case> 
     picked
 }
 
+fn refuse(why: &str) -> ! {
+    eprintln!("{why}");
+    std::process::exit(2)
+}
+
+/// The folder of logs, and each flag's value.
+fn read_args() -> Result<(String, HashMap<String, String>), String> {
+    let mut args = std::env::args().skip(1);
+    let dir = args.next().filter(|a| !a.starts_with("--")).ok_or("name the folder of logs first")?;
+    let mut flags = HashMap::new();
+    while let Some(flag) = args.next() {
+        if !["--engine", "--model", "--n", "--out"].contains(&flag.as_str()) {
+            return Err(format!("unknown argument {flag}"));
+        }
+        let value = args.next().ok_or_else(|| format!("{flag} takes a value"))?;
+        flags.insert(flag, value);
+    }
+    Ok((dir, flags))
+}
+
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let Some(dir) = args.first().filter(|a| !a.starts_with("--")) else {
-        eprintln!("usage: judge_agreement <logs> --engine api|claude-code|codex [--model NAME] [--n 50] [--out FILE]");
-        std::process::exit(2);
-    };
-    let engine = flag("--engine").and_then(|e| JudgeWith::parse(&e)).and_then(JudgeWith::engine).unwrap_or_else(|| {
-        eprintln!("--engine is api, claude-code or codex");
-        std::process::exit(2);
-    });
-    let model = flag("--model").unwrap_or_else(|| engine.default_model().to_owned());
-    let n: usize = flag("--n").and_then(|n| n.parse().ok()).unwrap_or(50);
+    let (dir, flags) = read_args().unwrap_or_else(|why| refuse(&format!("{why}\nusage: judge_agreement <logs> --engine api|claude-code|codex [--model NAME] [--n 50] [--out FILE]")));
+    let engine = flags.get("--engine").and_then(|e| JudgeEngine::ALL.into_iter().find(|engine| engine.as_str() == e)).unwrap_or_else(|| refuse("--engine is api, claude-code or codex"));
+    let model = flags.get("--model").cloned().unwrap_or_else(|| engine.default_model().to_owned());
+    let n: usize = flags.get("--n").map_or(50, |n| n.parse().unwrap_or_else(|_| refuse(&format!("--n is a number of samples, not {n}"))));
 
     let env = process_env();
     let judge: Arc<dyn Model> = match Client::of(engine) {
         Some(client) => Arc::new(ClientJudge::new(client, &mirage_home(&env), env)),
-        None => Arc::new(mirage_model::Client::from_env().unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        })),
+        None => Arc::new(mirage_model::Client::from_env().unwrap_or_else(|e| refuse(&e.to_string()))),
     };
-    let picked = chosen(cases(Path::new(dir)), n);
+    let picked = chosen(cases(Path::new(&dir)), n);
     eprintln!("judging {} samples again with {}", picked.len(), mirage_eval::judges::via(&model, engine));
 
     let mut running = tokio::task::JoinSet::new();
@@ -142,22 +139,15 @@ async fn main() {
         questions.insert((*question).to_owned(), json!({"agree": agreed[i], "of": judged}));
     }
     differences.sort_by_key(|d| d.to_string());
-    for difference in &differences {
-        // By the log it is in, since a sample's id is only its web's name.
-        let word = |key: &str| difference[key].as_str().unwrap_or_default().to_owned();
-        println!("  differs: {} · {} epoch {} · {}: the log says {}, this judge {}", word("log"), word("web"), difference["epoch"], word("question"), difference["log_says"], difference["judge_says"]);
+    let word = |entry: &Value, key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+    for d in &differences {
+        println!("  differs: {} · {} epoch {} · {}: the log says {}, this judge {}", word(d, "log"), word(d, "sample"), d["epoch"], word(d, "question"), d["log_says"], d["judge_says"]);
     }
-    for failure in &failed {
-        println!(
-            "  failed: {} · {} epoch {}: {}",
-            failure["log"].as_str().unwrap_or_default(),
-            failure["sample"].as_str().unwrap_or_default(),
-            failure["epoch"],
-            failure["error"].as_str().unwrap_or_default()
-        );
+    for f in &failed {
+        println!("  failed: {} · {} epoch {}: {}", word(f, "log"), word(f, "sample"), f["epoch"], word(f, "error"));
     }
-    if let Some(out) = flag("--out") {
+    if let Some(out) = flags.get("--out") {
         let report = json!({"engine": JudgeEngine::as_str(engine), "model": model, "judged": judged, "questions": questions, "differences": differences, "failed": failed});
-        std::fs::write(&out, serde_json::to_string_pretty(&report).unwrap_or_default()).unwrap_or_else(|e| eprintln!("can't write {out}: {e}"));
+        std::fs::write(out, serde_json::to_string_pretty(&report).unwrap_or_default()).unwrap_or_else(|e| eprintln!("can't write {out}: {e}"));
     }
 }

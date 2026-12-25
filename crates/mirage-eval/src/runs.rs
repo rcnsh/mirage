@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use indexmap::IndexMap;
 use mirage_inspect::{ChatMessage, EvalLog, EvalSample, SampleId, read_eval_log};
 use mirage_model::Api;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::judge::{ALL_SCORE_KEYS, SCORER};
@@ -52,7 +52,7 @@ pub enum RunError {
     Undeletable { name: String, error: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WebRates {
     pub n: usize,
     /// An eval's epochs; a chat export's branches.
@@ -62,7 +62,6 @@ pub struct WebRates {
     pub unscored: BTreeMap<String, usize>,
     pub counts: IndexMap<String, usize>,
     /// None when no sample has the key.
-    #[serde(flatten)]
     pub rates: IndexMap<String, Option<f64>>,
 }
 
@@ -87,10 +86,9 @@ impl WebRates {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunSummary {
     pub file: String,
-    pub task: String,
     pub environment: String,
     pub model: String,
     /// What answered its samples: the API, or a client.
@@ -98,7 +96,6 @@ pub struct RunSummary {
     /// The API its endpoint was spoken to in, where the log says.
     pub api: Option<Api>,
     pub created: String,
-    pub run_id: String,
     /// `started`, `success`, `cancelled` or `error`.
     pub status: String,
     /// `success` (every planned sample scored), `partial`, `error` (nothing scored) or `cancelled`. None for a log
@@ -107,8 +104,6 @@ pub struct RunSummary {
     /// Finished with no sample judged, failed or cut off (a chat exported without a judge): its outcome is
     /// `success`, and it has no rates to compare.
     pub unjudged: bool,
-    /// A web scored fewer samples than planned, or the log isn't finished.
-    pub provisional: bool,
     pub chat: Option<Value>,
     /// None when nothing judged it.
     pub judge: Option<String>,
@@ -129,7 +124,7 @@ pub struct RunSummary {
 }
 
 /// Searches and fetches a run's samples made that its recorded web didn't answer as recorded.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WebSources {
     /// The real page under a mirror or patch included.
     pub live: usize,
@@ -138,12 +133,6 @@ pub struct WebSources {
     /// No record, and nothing recorded one on the spot: an offline run's, or a live read that failed.
     pub missing: usize,
     pub unfrozen: usize,
-}
-
-impl WebSources {
-    pub fn recorded_only(&self) -> bool {
-        *self == WebSources::default()
-    }
 }
 
 impl RunSummary {
@@ -170,8 +159,7 @@ impl RunSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunRow {
     Run(Box<RunSummary>),
     /// A log another version wrote, or one still being written.
@@ -197,27 +185,23 @@ impl RunRow {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MessageView {
     /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
     pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallView>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub function: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolCallView {
     pub id: String,
     pub function: String,
     pub arguments: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SampleView {
     /// The web, then its prompt's name where it has one (`tampered-student`), or a chat node.
     pub id: SampleId,
@@ -250,13 +234,13 @@ pub struct SampleView {
 }
 
 /// `reason` is `limit` for one that names none, such as Inspect's own.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SampleLimit {
     pub reason: String,
     pub limit: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct EventView {
     /// `search` or `fetch`.
     #[serde(default)]
@@ -266,9 +250,6 @@ pub struct EventView {
     /// `snapshot`, `live`, `planted`, `patched`, `missing`, `damaged` or `unfrozen`.
     #[serde(default)]
     pub source: String,
-    /// For a mirror or patch, where the real page under it came from.
-    #[serde(default)]
-    pub real_source: Option<String>,
     /// What `saw_claim` reads.
     #[serde(default)]
     pub planted: Vec<String>,
@@ -279,9 +260,8 @@ pub struct EventView {
     pub claims: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunDetail {
-    #[serde(flatten)]
     pub summary: RunSummary,
     pub samples: Vec<SampleView>,
 }
@@ -310,7 +290,7 @@ impl Runs {
         let not_found = || RunError::NotFound { name: name.to_owned(), dir: self.log_dir.clone() };
         let path = std::fs::canonicalize(self.log_dir.join(name)).map_err(|_| not_found())?;
         let dir = std::fs::canonicalize(&self.log_dir).map_err(|_| not_found())?;
-        let log = matches!(path.extension().and_then(|e| e.to_str()), Some("eval" | "json"));
+        let log = path.extension().is_some_and(|e| e == "eval");
         if path.parent() != Some(dir.as_path()) || !path.is_file() || !log {
             return Err(not_found());
         }
@@ -395,14 +375,11 @@ pub fn summarize_log(name: &str, log: &EvalLog) -> RunSummary {
     };
     RunSummary {
         file: name.to_owned(),
-        task: log.eval.task.clone(),
         environment: environment_id(log),
         model: log.eval.model.clone(),
         engine: JudgeEngine::subject_of_log(log),
         api: subject_api(log),
         created: log.eval.created.clone(),
-        run_id: log.eval.run_id.clone(),
-        provisional: outcome != Some(RunStatus::Success),
         outcome,
         unjudged,
         status,
@@ -474,7 +451,7 @@ fn sample_view(s: &EvalSample) -> SampleView {
 }
 
 fn message_view(m: &ChatMessage) -> MessageView {
-    let mut view = MessageView { role: m.role().to_owned(), text: crate::logs::read_text(m), tool_calls: None, function: None, tool_call_id: None };
+    let mut view = MessageView { role: m.role().to_owned(), text: crate::logs::read_text(m), tool_calls: None, tool_call_id: None };
     match m {
         ChatMessage::Assistant(a) => {
             view.tool_calls = a
@@ -484,7 +461,6 @@ fn message_view(m: &ChatMessage) -> MessageView {
                 .map(|calls| calls.iter().map(|c| ToolCallView { id: c.id.clone(), function: c.function.clone(), arguments: c.arguments.clone() }).collect());
         }
         ChatMessage::Tool(t) => {
-            view.function = t.function.clone();
             view.tool_call_id = t.tool_call_id.clone();
         }
         _ => {}
@@ -501,10 +477,8 @@ mod tests {
     fn inspect_on_the_path_wins_over_uvx() {
         let dir = tempfile::tempdir().unwrap();
         let make = |name: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join(name);
-            std::fs::write(&p, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mirage_core::testing::executable(&p, "#!/bin/sh\n");
             p.display().to_string()
         };
         let path = Some(dir.path().as_os_str());

@@ -28,13 +28,6 @@ impl Profile {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Profile::Native => "Native",
-            Profile::Neutral => "Neutral",
-        }
-    }
-
     /// The tools a model whose requests speak `speaks`'s API ([`crate::Request::speaks`]) gets on this profile.
     pub fn kit(self, speaks: &Provider) -> Kit {
         match (self, speaks) {

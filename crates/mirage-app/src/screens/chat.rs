@@ -1,10 +1,10 @@
 //! Chat: talk to a model on an environment's web, send each message on one web or both, and judge the branches.
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
-use mirage_chat::CODEX;
 use mirage_chat::ChatEvent;
-use mirage_chat::engines::{CLAUDE_CODE, DIRECT};
+use mirage_chat::engines::DIRECT;
 use mirage_chat::{Client, ClientPrompt};
 use mirage_core::Variant;
 use mirage_inspect::EvalStatus;
@@ -29,7 +29,6 @@ use crate::ui::model_picker::{self, Lists, Offer};
 use crate::ui::scores;
 use crate::ui::transcript::{self, Entry, Folds, Speaker, TURN_PAD};
 use crate::ui::{Crumb, Crumbs, icons};
-use mirage_eval::judges::JudgeEngine;
 use mirage_model::names;
 
 pub fn load_list(s: &mut State) {
@@ -37,7 +36,8 @@ pub fn load_list(s: &mut State) {
         |b| Ok::<_, String>(b.chat_list()),
         |s, _, r| match r {
             Ok(list) => {
-                s.chat.list = list;
+                s.chat.list = list.chats;
+                s.chat.unreadable = list.unreadable.iter().map(ToString::to_string).collect();
                 s.chat.list_error = None;
             }
             Err(e) => s.chat.list_error = Some(e),
@@ -52,8 +52,15 @@ pub fn select(s: &mut State, id: &str) {
         follow(s, id);
         return;
     }
-    stash(s);
+    leave(s);
     s.chat.selected = Some(id.to_owned());
+    s.chat.composer = rune::TextEdit::new(s.chat.drafts.remove(id).unwrap_or_default());
+    follow(s, id);
+}
+
+fn leave(s: &mut State) {
+    stash(s);
+    s.chat.selected = None;
     s.chat.chat = None;
     s.chat.revision = None;
     s.chat.unsaved.clear();
@@ -70,9 +77,7 @@ pub fn select(s: &mut State, id: &str) {
     s.chat.judging = false;
     s.chat.judged = None;
     s.chat.sending = None;
-    s.chat.composer = rune::TextEdit::new(s.chat.drafts.remove(id).unwrap_or_default());
     s.chat.shown.bump();
-    follow(s, id);
 }
 
 /// Keeps the open chat's unsent message for when it is opened again. A message on its way is
@@ -103,19 +108,9 @@ fn follow(s: &mut State, id: &str) {
     }
 }
 
-/// Back to the list of chats.
 pub fn close(s: &mut State) {
-    stash(s);
+    leave(s);
     s.chat.stream_gen.fetch_add(1, Ordering::SeqCst); // retire its stream
-    s.chat.shown.bump();
-    s.chat.selected = None;
-    s.chat.chat = None;
-    s.chat.revision = None;
-    s.chat.unsaved.clear();
-    s.chat.judge = None;
-    s.chat.judging = false;
-    s.chat.sending = None;
-    s.chat.editing = None;
     s.chat.stream = StreamState::Idle;
 }
 
@@ -339,7 +334,7 @@ fn turn_action(s: &mut State, node: &str, action: &'static str) {
     }
     s.net_for(
         |s| s.chat.shown,
-        move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id, None).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
+        move |b| if action == "regenerate" { b.chat_regenerate(&id, &node_id).map(|_| ()) } else { b.chat_cancel(&id, &node_id) },
         |s, _, r| {
             if let Err(e) = r {
                 s.chat.send_error = Some(e);
@@ -355,11 +350,7 @@ pub fn judge(s: &mut State) {
     }
     s.chat.judging = true;
     s.chat.judge = None;
-    s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id), judged_reply);
-}
-
-fn judged_reply(s: &mut State, _: &mut Tx, r: Result<ExportResult, String>) {
-    judged(s, r);
+    s.net_for(|s| s.chat.shown, move |b| b.chat_export(&id), |s, _, r| judged(s, r));
 }
 
 /// The result is of the chat as the export read it, not the chat shown when it was asked:
@@ -391,33 +382,25 @@ impl Choice for ChatEngine {
     const ALL: &'static [ChatEngine] = &[ChatEngine::Direct, ChatEngine::ClaudeCode, ChatEngine::Codex];
 
     fn label(self) -> &'static str {
-        match self {
-            ChatEngine::Direct => "API",
-            ChatEngine::ClaudeCode => "Claude Code",
-            ChatEngine::Codex => "Codex",
-        }
+        self.client().map_or("API", Client::label)
     }
 }
 
 impl ChatEngine {
     pub fn name(self) -> &'static str {
-        match self {
-            ChatEngine::Direct => DIRECT,
-            ChatEngine::ClaudeCode => CLAUDE_CODE,
-            ChatEngine::Codex => CODEX,
-        }
+        self.client().map_or(DIRECT, Client::name)
     }
 
     pub fn client(self) -> Option<Client> {
-        Client::named(self.name())
+        match self {
+            ChatEngine::Direct => None,
+            ChatEngine::ClaudeCode => Some(Client::ClaudeCode),
+            ChatEngine::Codex => Some(Client::Codex),
+        }
     }
 
     pub fn offer(self) -> Offer {
-        match self {
-            ChatEngine::Direct => Offer::Apis,
-            ChatEngine::ClaudeCode => Offer::CLAUDE_CODE,
-            ChatEngine::Codex => Offer::CODEX,
-        }
+        self.client().map_or(Offer::Apis, Offer::Client)
     }
 }
 
@@ -472,8 +455,8 @@ pub fn new_request(s: &State) -> Result<mirage_chat::NewChat, String> {
     let client = s.chat.new_engine.client().is_some();
     // Only a client has a prompt of its own; an API chat keeps the environment's, whatever was picked for a client.
     let client_prompt = if client { s.chat.new_client_prompt } else { ClientPrompt::Keep };
-    let profile = if client { None } else { s.chat.new_profile.profile() };
-    Ok(mirage_chat::NewChat::new(s.environment_path(name), model).engine(s.chat.new_engine.name()).web(s.chat.new_web.as_str()).client_prompt(client_prompt).profile(profile).api(new_api(s)))
+    let profile = if client { None } else { s.chat.new_profile };
+    Ok(mirage_chat::NewChat::new(s.environment_path(name), model).engine(s.chat.new_engine.name()).web(s.chat.new_web.0.as_str()).client_prompt(client_prompt).profile(profile).api(new_api(s)))
 }
 
 pub fn create(s: &mut State) {
@@ -616,7 +599,6 @@ fn title_of(c: &ChatSummary) -> String {
     if c.title.trim().is_empty() { "(new chat)".to_owned() } else { c.title.clone() }
 }
 
-/// The chats, for the sidebar.
 pub fn nested(s: &State, k: &Kit) -> Option<El> {
     list(s, k).nested(k)
 }
@@ -632,6 +614,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut ld = list(s, k);
     if let Some(e) = &s.chat.list_error {
         ld = ld.notice(ui::error(k, e));
+    }
+    // On the list alone, and as one line however many there are: a notice takes its height from what is below it.
+    if let ([first, rest @ ..], None) = (s.chat.unreadable.as_slice(), &s.chat.selected) {
+        let why = if rest.is_empty() { first.clone() } else { format!("{} chats can't be read. The first: {first}", rest.len() + 1) };
+        ld = ld.notice(ui::error(k, &why));
     }
     dialogs(s, k, layer);
     if s.chat.selected.is_some() {
@@ -670,8 +657,7 @@ pub fn chat_menu(s: &State, id: &str, menu: Menu) -> Option<Menu> {
     )
 }
 
-fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let title_of = |id: &str| s.chat.list.iter().find(|c| c.id == id).map(|c| c.title.clone()).unwrap_or_else(|| id.to_owned());
+fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if s.chat.renaming.is_some() {
         ui::dialog("rename-chat", "Rename chat", 420.0)
             .description("Leave it empty to go back to the first message.")
@@ -687,8 +673,9 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         new_chat_dialog(s, k, layer);
     }
     if let Some(id) = &s.chat.deleting {
+        let title = s.chat.list.iter().find(|c| c.id == *id).map_or_else(|| id.clone(), title_of);
         ui::dialog("delete-chat", "Delete chat?", 420.0)
-            .description(format!("\u{201c}{}\u{201d} and all its branches will be deleted. Inspect logs already exported stay.", title_of(id)))
+            .description(format!("\u{201c}{title}\u{201d} and all its branches will be deleted. Inspect logs already exported stay."))
             .footer(ui::dialog_footer([
                 ui::cancel(k, |s: &mut State| s.chat.deleting = None).key("delete-cancel"),
                 ui::button::danger(k, "Delete").on_press(|s: &mut State| delete(s)).build(k).key("delete-confirm"),
@@ -696,7 +683,6 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_close(|s: &mut State| s.chat.deleting = None)
             .build(k, layer);
     }
-    rune::el()
 }
 
 fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
@@ -740,7 +726,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     form = form.child(field("new-environment-field", "Environment", environment)).child(field(
         "new-web-field",
         "Starting web",
-        row().child(choice::segmented(s.chat.new_web).label("Starting web").fit().on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web = Variant::at(i)).build(k).key("new-web")),
+        row().child(choice::segmented(s.chat.new_web.0).label("Starting web").fit().on_pick(|s: &mut State, i, _: &mut Tx| s.chat.new_web.0 = Variant::at(i)).build(k).key("new-web")),
     ));
     let model = s.chat.new_model.slug().trim().to_owned();
     let on_api: Vec<mirage_eval::Routed> = if model.is_empty() || s.chat.new_engine.client().is_some() { Vec::new() } else { vec![ui::route_pick::spoken(s, model, new_api(s))] };
@@ -752,11 +738,7 @@ fn new_chat_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         ui::cancel(k, |s: &mut State| s.chat.new_open = false).key("new-chat-cancel"),
         button::confirm(k, button::primary(if s.chat.creating { "Creating…" } else { "Start chat" }).disabled(s.chat.creating).on_press(|s: &mut State| create(s))).key("new-chat-start"),
     ]);
-    // With the buttons, outside the form: the form scrolls where the window is short, and a refusal must show.
-    let footer = match &s.chat.new_error {
-        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("new-chat-error")).child(buttons),
-        None => buttons,
-    };
+    let footer = ui::footer_with_refusal(k, s.chat.new_error.as_deref(), "new-chat-error", buttons);
     ui::dialog("new-chat-dialog", "New chat", 500.0).body_scrollable(true).child(form).footer(footer).on_close(|s: &mut State| s.chat.new_open = false).build(k, layer);
     layer.extend(popups);
 }
@@ -782,10 +764,9 @@ const TOP: f32 = 14.0;
 
 fn main(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(chat) = &s.chat.chat else {
-        let line = match (&s.chat.selected, &s.chat.load_error) {
-            (_, Some(e)) => ui::error(k, e),
-            (Some(_), None) => row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Loading the chat…")),
-            (None, None) => ui::empty(k, "Pick a chat, or start one with New."),
+        let line = match &s.chat.load_error {
+            Some(e) => ui::error(k, e),
+            None => row().gap(space::S).items_center().child(ui::spinner(k)).child(ui::muted(k, "Loading the chat…")),
         };
         return col().key("chat-empty").w_full().h_full().px(size::INSET).pt(TOP).child(col().w_full().max_w(size::READING).child(line));
     };
@@ -888,7 +869,6 @@ impl Verdicts {
     }
 }
 
-/// What the judge said of one branch.
 fn verdict(k: &Kit, said: Option<&[&'static str]>) -> El {
     match said {
         Some(said) if !said.is_empty() => text(said.join(" · ")).font(k.ty.ui_medium).color(k.c.text_base),
@@ -977,7 +957,7 @@ pub fn judge_lines(r: &ExportResult) -> Vec<JudgeLine> {
             if several {
                 last = Some(name(x));
             }
-            let said = x.scores.as_ref().map(|m| scores::SCORES.into_iter().zip(scores::HEADERS).filter(|(key, _)| mark(m.get(*key)) == "yes").map(|(_, h)| h).collect());
+            let said = x.scores.as_ref().map(|m| scores::SCORES.into_iter().filter(|(key, _)| mark(m.get(*key)) == "yes").map(|(_, name)| name).collect());
             JudgeLine { label, web: x.web.map_or("?", Variant::as_str).to_owned(), said }
         })
         .collect()
@@ -1090,7 +1070,7 @@ fn switcher(k: &Kit, plan: &Plan, id: &str) -> Option<El> {
     )
 }
 
-const FOLDS: fn(&mut State) -> &mut std::collections::HashSet<String> = |s| &mut s.chat.expanded;
+const FOLDS: fn(&mut State) -> &mut HashSet<String> = |s| &mut s.chat.expanded;
 
 fn edit(s: &mut State, parent: Option<String>, to: SendTo, draft: String) {
     s.chat.editing = Some(parent);
@@ -1104,16 +1084,13 @@ fn fork_from(s: &mut State, id: &str) {
     s.chat.send_to = Some(SendTo::Both);
 }
 
-/// How long a turn's Copy shows that it copied.
-const COPIED_TICKS: u64 = 2;
+/// How long a Copy button shows that it copied.
+pub(crate) const COPIED_TICKS: u64 = 2;
 
 /// True when it forgot one: nothing else in a chat changes with the clock.
 pub fn forget_copied(s: &mut State) -> bool {
-    let over = s.chat.copied.as_ref().is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
-    if over {
-        s.chat.copied = None;
-    }
-    over
+    let now = s.tick;
+    s.chat.copied.take_if(|(_, tick)| now > *tick + COPIED_TICKS).is_some()
 }
 
 fn copy_turn(s: &State, k: &Kit, id: &str, said: String) -> El {
@@ -1144,7 +1121,8 @@ const CANCELLED: &str = "cancelled";
 /// `column` is the web of the fork column the turn is drawn in, where its own web needs no chip.
 fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node, column: Option<&str>) -> El {
     let folds = Folds { open: &s.chat.expanded, slot: FOLDS };
-    let planted = transcript::planted_in(&node.events);
+    let above = std::iter::successors(Some(node), |n| chat.nodes.get(n.parent.as_ref()?)).filter(|n| n.web == node.web);
+    let planted = transcript::planted_in(above.map(|n| n.events.iter().map(transcript::held)));
     let mut e = transcript::entries("", &node.messages, &planted).into_iter().next().unwrap_or_else(|| Entry::new("", if node.role == Role::User { Speaker::You } else { Speaker::Assistant }));
     e.key = node.id.clone();
     e.menu = Some(Target::Message(node.id.clone()));
@@ -1209,13 +1187,15 @@ fn turn(s: &State, k: &Kit, chat: &Chat, plan: &Plan, node: &Node, column: Optio
 
 pub fn message_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     let node = s.chat.chat.as_ref()?.nodes.get(id)?;
-    let said = transcript::entries("", &node.messages, &|_| false).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
+    let said = transcript::entries("", &node.messages, &HashSet::new()).into_iter().map(|e| e.text()).collect::<Vec<_>>().join("\n\n");
     if node.role == Role::User {
         let (parent, draft, to) = (node.parent.clone(), said.clone(), edit_target(s.chat.chat.as_ref()?, node));
         menu = menu.item(act("Edit", "message-edit", move |s| edit(s, parent.clone(), to, draft.clone())));
     } else {
         let (pick, nid) = (id.to_owned(), id.to_owned());
-        menu = menu.item(act("Fork from here", "message-select", move |s| fork_from(s, &pick)));
+        if node.status == Status::Done {
+            menu = menu.item(act("Fork from here", "message-select", move |s| fork_from(s, &pick)));
+        }
         menu = if node.running() {
             menu.item(act("Cancel", "message-cancel", move |s| turn_action(s, &nid, "cancel")))
         } else {
@@ -1281,7 +1261,6 @@ pub(crate) fn cancel_running(s: &mut State) {
     }
 }
 
-/// The screen's foot: the message, then where it goes, how hard the model thinks over it, and Send.
 fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
     let to = send_to(s);
     let picker = SegmentedControl::new(&SEND_TO.map(|(l, _)| l), SEND_TO.iter().position(|(_, t)| *t == to))
@@ -1293,7 +1272,7 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
         .on_pick(|s: &mut State, i, _: &mut Tx| s.chat.send_to = SEND_TO.get(i).map(|(_, t)| *t))
         .build(k)
         .key("send-to");
-    let engine = Client::named(&chat.engine).map_or(JudgeEngine::Api, Client::engine);
+    let engine = Client::engine_named(&chat.engine);
     let levels = chat.route.as_ref().map_or_else(|| ui::reasoning::levels(s, &chat.model, engine), mirage_chat::ChatRoute::levels);
     let reasoning = ui::reasoning::select(
         k,
@@ -1362,16 +1341,17 @@ fn composer(s: &State, k: &Kit, layer: &mut Vec<El>, chat: &Chat) -> El {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn leaving_a_chat_while_sending_keeps_only_a_newer_message() {
-        use crate::state::State;
         let left_with = |composer: &str, editing: Option<Option<String>>, edited: Option<Option<String>>| {
             let mut s = State::new(None);
             s.chat.selected = Some("a".into());
             s.chat.composer = rune::TextEdit::new(composer);
             s.chat.editing = editing;
             s.chat.sending = Some(("sent".into(), edited));
-            super::close(&mut s);
+            close(&mut s);
             s.chat.drafts.remove("a")
         };
         assert_eq!(left_with("sent", None, None), None);
@@ -1379,9 +1359,6 @@ mod tests {
         assert_eq!(left_with("next", Some(None), Some(None)).as_deref(), Some("next"), "typed after sending an edit");
         assert_eq!(left_with("an edit", Some(None), None), None, "an edit begun meanwhile is given up");
     }
-
-    use super::*;
-    use crate::model::{Chat, Node};
 
     #[test]
     fn the_judge_lines_name_the_scores_that_came_out_yes() {

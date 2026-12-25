@@ -87,10 +87,9 @@ pub trait Engine: Send + Sync {
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError>;
 
-    /// `model`'s reasoning levels as this engine's model source lists them, or None where it can't say.
-    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
-        None
-    }
+    /// `model`'s reasoning levels as this engine's model source lists them, or None where it can't say. It has no
+    /// default, so an engine that wraps another can't forget to pass the question on.
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels>;
 
     /// Where the key `model`'s calls send right now came from, under the provider or endpoint holding it:
     /// None for an engine that sends none of mirage's.

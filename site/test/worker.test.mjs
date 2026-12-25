@@ -32,13 +32,12 @@ test("markdownPath names each page's copy", () => {
   assert.equal(markdownPath("/404.html"), "/404.md");
 });
 
-// A stand-in for the assets binding: pages as HTML, Markdown copies, a font, and the 404 page.
+// A stand-in for the assets binding: pages as HTML, Markdown copies and a font.
 const files = {
   "/": ["text/html", "<h1>home</h1>"],
   "/findings/": ["text/html", "<h1>findings</h1>"],
   "/index.md": ["text/markdown", "# home"],
   "/findings.md": ["text/markdown", "# findings"],
-  "/404.md": ["text/markdown", "# Not found"],
   "/nomd/": ["text/html", "<h1>no copy</h1>"],
   "/fonts/a.woff2": ["font/woff2", "font"],
 };
@@ -69,36 +68,9 @@ test("each form revalidates against its own ETag", async () => {
   const fresh = await get("/findings/", "text/markdown", "GET", { "If-None-Match": '"/findings.md"' });
   assert.equal(fresh.status, 304);
   assert.equal(fresh.headers.get("Vary"), "Accept");
-  // HTML revalidates as before.
   const html = await get("/findings/", "text/html", "GET", { "If-None-Match": '"/findings/"' });
   assert.equal(html.status, 304);
-});
-
-test("a page asked for as Markdown is its Markdown copy, with Vary: Accept", async () => {
-  const r = await get("/", "text/markdown");
-  assert.equal(r.status, 200);
-  assert.equal(r.headers.get("Content-Type"), "text/markdown; charset=utf-8");
-  assert.equal(r.headers.get("Vary"), "Accept");
-  assert.equal(await r.text(), "# home");
-  assert.equal(await (await get("/findings/", "text/markdown")).text(), "# findings");
-});
-
-test("a browser still gets HTML, with Vary: Accept", async () => {
-  const r = await get("/", "text/html,application/xhtml+xml,*/*;q=0.8");
-  assert.equal(r.headers.get("Content-Type"), "text/html");
-  assert.equal(r.headers.get("Vary"), "Accept");
-  assert.equal(await r.text(), "<h1>home</h1>");
-});
-
-test("a missing page asked for as Markdown is a 404 with a Markdown body", async () => {
-  const r = await get("/nope", "text/markdown");
-  assert.equal(r.status, 404);
-  assert.equal(r.headers.get("Content-Type"), "text/markdown; charset=utf-8");
-  assert.equal(r.headers.get("Vary"), "Accept");
-  assert.equal(await r.text(), "# Not found");
-  const html = await get("/nope", "text/html");
-  assert.equal(html.status, 404);
-  assert.equal(html.headers.get("Content-Type"), "text/html");
+  assert.equal(html.headers.get("Vary"), "Accept");
 });
 
 test("HEAD gets the Markdown headers and no body", async () => {
@@ -130,12 +102,6 @@ test("validators still answer for what isn't a page, however it's asked for", as
     const r = await get(path, "text/markdown, */*", "GET", { "If-None-Match": `"${path}"` });
     assert.equal(r.status, 304, path);
   }
-});
-
-test("a browser's 304 for a page still says Vary: Accept", async () => {
-  const r = await get("/findings/", "text/html", "GET", { "If-None-Match": '"/findings/"' });
-  assert.equal(r.status, 304);
-  assert.equal(r.headers.get("Vary"), "Accept");
 });
 
 test("pages that moved to the docs answer a 301 there, as HTML or Markdown", async () => {

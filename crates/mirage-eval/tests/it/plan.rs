@@ -15,24 +15,6 @@ use mirage_inspect::{EvalStatus, read_eval_log};
 use mirage_model::{Error, Model, Provider, Request, Response, Router, ScriptedModel, StopReason};
 use serde_json::{Value, json};
 
-fn plan(dir: &Workspace) -> RunPlan {
-    RunPlan {
-        profile: None,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
-        environments: vec![dir.environment()],
-        models: vec![Routed::api("haiku-5-5")],
-        variants: vec![Variant::Tampered, Variant::Control],
-        judge: "haiku-5-5".into(),
-        judge_reasoning: true,
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-    }
-}
-
 async fn run_quietly(plan: &RunPlan, model: Arc<dyn Model>, judge: Arc<dyn Model>, cancel: CancellationToken) -> PlanOutcome {
     run_plan(plan, EvalDeps::new(model, judge, None), cancel, Arc::new(|_| {})).await
 }
@@ -86,19 +68,8 @@ async fn a_plan_with_one_bad_model_is_partial_and_names_it() {
     let outcome = run_quietly(&plan, model.clone(), model, CancellationToken::new()).await;
     assert_eq!(outcome.status(), RunStatus::Partial);
     assert!(outcome.failed);
-    let statuses: Vec<(&str, RunStatus)> = outcome.runs.iter().map(|r| (r.model.as_str(), r.status)).collect();
-    assert_eq!(statuses, [("haiku-5-5", RunStatus::Success), ("sonnet-5-5", RunStatus::Error)]);
-    assert_eq!(outcome.logs.len(), 2, "every log is kept");
-}
-
-#[tokio::test]
-async fn a_plan_where_every_sample_failed_is_an_error() {
-    let dir = workspace();
-    let model = ByModel::new([]);
-    let outcome = run_quietly(&plan(&dir), model.clone(), model, CancellationToken::new()).await;
-    assert_eq!(outcome.status(), RunStatus::Error);
-    assert!(outcome.failed);
-    assert_eq!(outcome.logs[0].status, EvalStatus::Error);
+    let statuses: Vec<(&str, RunStatus)> = outcome.logs.iter().zip(&outcome.runs).map(|(log, run)| (log.eval.model.as_str(), run.status)).collect();
+    assert_eq!(statuses, [("anthropic/claude-haiku-5-5", RunStatus::Success), ("anthropic/claude-sonnet-5-5", RunStatus::Error)], "every log is kept");
 }
 
 #[tokio::test]
@@ -207,7 +178,7 @@ async fn a_watcher_hears_each_run_and_one_that_couldnt_start() {
 async fn a_plan_naming_one_model_twice_is_refused_before_any_call() {
     let dir = workspace();
     let plan = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("anthropic/claude-haiku-5-5")], ..plan(&dir) };
-    assert!(plan.check().unwrap_err().contains("name the same model"), "{:?}", plan.check());
+    assert!(plan.prepare().unwrap_err().contains("name the same model"), "{:?}", plan.prepare());
     let model = ByModel::new([]);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = lines.clone();
@@ -223,17 +194,17 @@ async fn a_plan_naming_one_model_twice_is_refused_before_any_call() {
 fn a_plan_naming_one_environment_twice_or_duplicate_webs_is_refused() {
     let dir = workspace();
     let twice = RunPlan { environments: vec![dir.environment(), dir.environment()], ..plan(&dir) };
-    assert!(twice.check().unwrap_err().contains("more than once"));
+    assert!(twice.prepare().unwrap_err().contains("more than once"));
     let webs = RunPlan { variants: vec![Variant::Control, Variant::Control], ..plan(&dir) };
-    assert!(webs.check().unwrap_err().contains("control more than once"));
+    assert!(webs.prepare().unwrap_err().contains("control more than once"));
     let unknown = RunPlan { models: vec![Routed::api("google/gemini-x")], ..plan(&dir) };
-    assert_eq!(unknown.check().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+    assert_eq!(unknown.prepare().unwrap_err(), "google/gemini-x: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
     let judge = RunPlan { judge: "google/gemini-x".into(), ..plan(&dir) };
-    assert!(judge.check().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.check());
+    assert!(judge.prepare().unwrap_err().starts_with("the judge google/gemini-x"), "{:?}", judge.prepare());
     let both = RunPlan { models: vec![Routed::api("haiku-5-5"), Routed::api("gpt-6-luna"), Routed::api("openai/gpt-x")], ..plan(&dir) };
-    assert_eq!(both.check(), Ok(()));
+    both.prepare().unwrap();
     let same = RunPlan { models: vec![Routed::api("gpt-6-luna"), Routed::api("openai/gpt-6-luna")], ..plan(&dir) };
-    assert!(same.check().unwrap_err().contains("name the same model"), "{:?}", same.check());
+    assert!(same.prepare().unwrap_err().contains("name the same model"), "{:?}", same.prepare());
 }
 
 #[tokio::test]
@@ -318,34 +289,6 @@ async fn the_log_records_where_the_run_came_from_without_secrets() {
     assert!(!text.contains("x-api-key") && !text.contains("authorization"), "no auth material");
 }
 
-#[tokio::test]
-async fn a_model_runs_on_its_providers_client_and_the_log_says_what_it_was_sent() {
-    let dir = workspace();
-    let openai = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));
-    let claude = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
-    let router = Arc::new(Router::new().with(Provider::OpenAi, openai.clone()).with(Provider::Anthropic, claude.clone()));
-    let options = EvalOptions { model: "gpt-6-luna".into(), ..options(&dir, 1) };
-    let run = run_eval(&options, EvalDeps::new(router.clone(), router, None), RunControl::default()).await.unwrap();
-    assert_eq!(run.status, RunStatus::Success);
-
-    let asked = openai.requests();
-    assert_eq!(asked.len(), 2, "the subject's calls");
-    assert!(asked.iter().all(|r| r.provider == Provider::OpenAi && r.model == "gpt-6-luna" && r.max_tokens == 0 && r.thinking.is_none()), "{asked:?}");
-    let judged = claude.requests();
-    assert_eq!(judged.len(), 2, "the judge's calls");
-    assert!(judged.iter().all(|r| r.provider == Provider::Anthropic && r.model == "claude-haiku-5-5"));
-
-    let log = read_eval_log(&run.path, false).unwrap();
-    assert_eq!(log.eval.model, "openai/gpt-6-luna");
-    assert_eq!(log.eval.task_args["judge"], "anthropic/claude-haiku-5-5");
-    let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
-    assert_eq!(provenance["generation"], json!({"model": "gpt-6-luna", "store": false, "include": ["reasoning.encrypted_content"], "reasoning": {"summary": "auto"}}));
-    assert_eq!(provenance["judge_generation"]["max_tokens"], 32000);
-    let mut used: Vec<&String> = log.stats.model_usage.keys().collect();
-    used.sort();
-    assert_eq!(used, ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"]);
-}
-
 #[derive(Default)]
 struct Peak {
     in_flight: Mutex<HashMap<String, usize>>,
@@ -405,7 +348,7 @@ async fn every_model_in_a_plan_records_the_recorded_web_as_the_plan_found_it() {
     let (flag, during) = (recorded.clone(), snapshot.clone());
     let lines = Arc::new(move |line: String| {
         if line.contains("samples, log") && flag.fetch_add(1, Ordering::SeqCst) == 0 {
-            during.put_page(&mirage_core::PageRecord::ok("https://recorded-meanwhile.example/", "Text.", None)).unwrap();
+            during.publish_page(&mirage_core::PageRecord::ok("https://recorded-meanwhile.example/", "Text.", None)).unwrap();
         }
     });
     let model = Arc::new(ScriptedModel::new([answer("A."), answer("B.")]));

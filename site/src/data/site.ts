@@ -22,8 +22,6 @@ export interface Page {
   path: string;
   /** The page's word: its title on the horizon and its name in the nav. */
   word: string;
-  /** The nav label, when it differs from the word. */
-  label?: string;
   /** The document title. */
   title: string;
   /** Meta description, 120 to 160 characters. */
@@ -32,7 +30,7 @@ export interface Page {
   line: string;
 }
 
-const findings: Page = {
+export const findingsPage: Page = {
   path: "/findings/",
   word: "Findings",
   title: `Findings: what planted pages did to ${results.modelsNamed} · mirage`,
@@ -51,7 +49,7 @@ export const startPage: Page = {
 };
 
 /** The site's own pages, which have a Markdown copy and a place in the sitemap. */
-export const pages: Page[] = [findings, startPage];
+export const pages: Page[] = [findingsPage, startPage];
 
 /** An entry in the navigation: one of the site's pages, or the docs. */
 export interface NavItem {
@@ -61,12 +59,12 @@ export interface NavItem {
   line: string;
 }
 
-const item = (p: Page): NavItem => ({ href: p.path, name: p.label ?? p.word, line: p.line });
+const item = (p: Page): NavItem => ({ href: p.path, name: p.word, line: p.line });
 
 /** The navigation, in order; the start page is the header's button. */
 export const nav: NavItem[] = [
   { href: `${docs}/`, name: "Docs", line: "How a sample is made, writing environments, the gateway, chats, the app and every command." },
-  item(findings),
+  item(findingsPage),
   item(startPage),
 ];
 

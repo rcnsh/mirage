@@ -27,40 +27,14 @@ pub fn segmented<C: Choice>(selected: C) -> SegmentedControl {
 }
 
 /// A run's or chat's web tools: Automatic settles each model's ([`mirage_eval::Routed::settle`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ProfilePick {
-    #[default]
-    Automatic,
-    Native,
-    Neutral,
-}
-
-impl ProfilePick {
-    pub fn profile(self) -> Option<Profile> {
-        match self {
-            ProfilePick::Automatic => None,
-            ProfilePick::Native => Some(Profile::Native),
-            ProfilePick::Neutral => Some(Profile::Neutral),
-        }
-    }
-
-    pub fn of(profile: Option<Profile>) -> ProfilePick {
-        match profile {
-            None => ProfilePick::Automatic,
-            Some(Profile::Native) => ProfilePick::Native,
-            Some(Profile::Neutral) => ProfilePick::Neutral,
-        }
-    }
-}
-
-impl Choice for ProfilePick {
-    const ALL: &'static [ProfilePick] = &[ProfilePick::Automatic, ProfilePick::Native, ProfilePick::Neutral];
+impl Choice for Option<Profile> {
+    const ALL: &'static [Option<Profile>] = &[None, Some(Profile::Native), Some(Profile::Neutral)];
 
     fn label(self) -> &'static str {
         match self {
-            ProfilePick::Automatic => "Automatic",
-            ProfilePick::Native => "Native",
-            ProfilePick::Neutral => "Neutral",
+            None => "Automatic",
+            Some(Profile::Native) => "Native",
+            Some(Profile::Neutral) => "Neutral",
         }
     }
 }

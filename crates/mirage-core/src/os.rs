@@ -122,8 +122,6 @@ fn temp_beside(path: &Path, private: bool, bytes: &[u8]) -> std::io::Result<temp
     if private && let Err(e) = owners_alone(tmp.path()) {
         tracing::warn!("{} is in a folder whose permissions it keeps, since its own couldn't be set: {e}", path.display());
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = private;
     tmp.write_all(bytes)?;
     Ok(tmp)
 }
@@ -261,20 +259,12 @@ pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
 ///
 /// The group is not the terminal's, so Ctrl-C no longer reaches the child: a caller that can be
 /// interrupted must drop the group when it is.
-pub fn spawn_group(command: std::process::Command) -> std::io::Result<(tokio::process::Child, Group)> {
+pub fn spawn_group(mut command: std::process::Command) -> std::io::Result<(tokio::process::Child, Group)> {
     #[cfg(unix)]
-    let command = {
-        let mut command = command;
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command
-    };
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     // Started suspended, so it is in its job before it runs and can start nothing outside it.
     #[cfg(windows)]
-    let command = {
-        let mut command = command;
-        std::os::windows::process::CommandExt::creation_flags(&mut command, windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
-        command
-    };
+    std::os::windows::process::CommandExt::creation_flags(&mut command, windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let child = tokio::process::Command::from(command).kill_on_drop(true).spawn()?;
     let group = Group::of(&child);
     #[cfg(windows)]
@@ -313,11 +303,6 @@ impl Group {
             None
         });
         Group { _job: job }
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn of(_: &tokio::process::Child) -> Group {
-        Group {}
     }
 }
 
@@ -465,12 +450,7 @@ mod tests {
 
     fn program(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name);
-        std::fs::write(&p, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::testing::executable(&p, "#!/bin/sh\n");
         p
     }
 

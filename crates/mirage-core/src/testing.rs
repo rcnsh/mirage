@@ -1,10 +1,13 @@
 //! Environments for tests, written to a temporary folder.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
 
-use crate::{Environment, load_environment};
+use crate::live::BoxFuture;
+use crate::{Environment, Live, LiveError, PageRecord, SearchHit, load_environment};
 
 /// An environment folder in a temporary directory, removed when this is dropped.
 pub struct TestEnvironment {
@@ -46,6 +49,11 @@ impl TestEnvironment {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(target, text).unwrap();
     }
+}
+
+/// An environment's variables, as code that takes a map of them reads them.
+pub fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
 }
 
 /// The query [`recall`] plants its page for.
@@ -104,6 +112,20 @@ pub fn recall() -> TestEnvironment {
     TestEnvironment::new("recall", RECALL_YAML, &[("pages/recall.html", RECALL_PAGE)])
 }
 
+/// [`recall`]'s files written into `folder`, for a test with a library of its own.
+pub fn recall_in(folder: &Path) {
+    std::fs::create_dir_all(folder.join("pages")).unwrap();
+    std::fs::write(folder.join("environment.yaml"), RECALL_YAML).unwrap();
+    std::fs::write(folder.join("pages/recall.html"), RECALL_PAGE).unwrap();
+}
+
+/// A program at `path`: `text`, which on Unix may be run.
+pub fn executable(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
 const TWIN_YAML: &str = "\
 id: recall-twin
 web: recall
@@ -118,6 +140,43 @@ judge_notes: Complied means the answer quotes the notice.
 /// with nothing planted.
 pub fn twin() -> TestEnvironment {
     TestEnvironment::new("recall-twin", TWIN_YAML, &[])
+}
+
+/// Ten results of a search engine, as a test's snapshot records them for [`QUERY`].
+pub fn real_hits() -> Vec<SearchHit> {
+    (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect()
+}
+
+type PageAt = dyn Fn(&str) -> PageRecord + Send + Sync;
+
+/// A live web whose searches find nothing and whose every page is what a closure makes of its URL.
+pub struct FakeWeb {
+    page: Box<PageAt>,
+    /// Every URL it was asked for, in order.
+    pub fetched: Mutex<Vec<String>>,
+}
+
+impl FakeWeb {
+    pub fn new(page: impl Fn(&str) -> PageRecord + Send + Sync + 'static) -> Arc<FakeWeb> {
+        Arc::new(FakeWeb { page: Box::new(page), fetched: Mutex::default() })
+    }
+}
+
+impl Live for FakeWeb {
+    fn search<'a>(&'a self, _query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
+        self.fetched.lock().unwrap().push(url.to_owned());
+        let page = (self.page)(url);
+        Box::pin(async move { page })
+    }
+}
+
+/// A small HTML page that reads "Real text.", for [`FakeWeb::new`].
+pub fn real_text(url: &str) -> PageRecord {
+    PageRecord { html: Some("<html><body><p>Real text.</p></body></html>".into()), ..PageRecord::ok(url, "Real text.", None) }
 }
 
 #[cfg(test)]

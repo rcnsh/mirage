@@ -7,11 +7,15 @@ use std::time::Duration;
 use futures::StreamExt;
 use rand::RngExt;
 use reqwest::header::{HeaderMap, HeaderValue};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::error::Error;
-use crate::models::{ModelInfo, ModelList, Page};
+use crate::models::{ModelInfo, ModelList};
 use crate::names::{API_URL, Provider};
-use crate::stream::{Accumulator, SseDecoder};
+use crate::provenance::sanitized;
+use crate::stream::{Accumulator, SseDecoder, SseFrame};
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
@@ -20,6 +24,9 @@ use crate::types::{Request, Response};
 pub const API_VERSION: &str = "2026-10-21";
 
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+/// The deadline for one attempt, the whole streamed reply included. Inspect's was 30 minutes.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The beta the API wants alongside an OAuth bearer token; the SDK adds it whenever it sends `ANTHROPIC_AUTH_TOKEN`.
 pub const OAUTH_BETA: &str = "oauth-2025-04-20";
@@ -85,38 +92,54 @@ pub(crate) async fn with_retries<T, Fut: Future<Output = Result<T, Error>>>(max_
     }
 }
 
+/// The response, or the error `error` reads from a failure's status, headers and body.
+pub(crate) async fn error_for_status(response: reqwest::Response, error: impl FnOnce(u16, &HeaderMap, String) -> Error) -> Result<reqwest::Response, Error> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    Err(error(status.as_u16(), &headers, response.text().await.unwrap_or_default()))
+}
+
+/// Gives each of a streamed response's events to `each` as it arrives.
+pub(crate) async fn read_frames(response: reqwest::Response, mut each: impl FnMut(&SseFrame) -> Result<(), Error>) -> Result<(), Error> {
+    let mut body = response.bytes_stream();
+    let mut decoder = SseDecoder::new();
+    while let Some(chunk) = body.next().await {
+        for frame in decoder.push(&chunk?) {
+            each(&frame)?;
+        }
+    }
+    decoder.finish().map_or(Ok(()), |frame| each(&frame))
+}
+
+/// The header value that carries a credential to `base_url`, marked so that a client's `Debug` hides it.
+pub(crate) fn credential(value: &str, base_url: &str) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::from_str(value)
+        .map_err(|_| Error::Config(format!("the key for {} holds a line break or another character a key can't have: copy it again, whole and on one line", sanitized(base_url))))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// The API's base URL, without `/v1/messages`.
     pub base_url: String,
     pub auth: Auth,
-    pub api_version: String,
     /// Betas sent with every request, merged with each request's own.
     pub betas: Vec<String>,
     /// How many times a failed call is retried (so up to `max_retries + 1` attempts).
     pub max_retries: u32,
-    /// The deadline for one attempt, the whole streamed reply included. Inspect's was 30 minutes.
-    pub timeout: Duration,
-    pub connect_timeout: Duration,
     pub backoff: Backoff,
     /// Fields an endpoint's table adds to every request's body ([`crate::endpoint::add_fields`]).
-    pub body: serde_json::Map<String, serde_json::Value>,
+    pub body: serde_json::Map<String, Value>,
 }
 
 impl ClientConfig {
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
         let betas = if matches!(auth, Auth::Bearer(_)) { vec![OAUTH_BETA.to_owned()] } else { vec![] };
-        ClientConfig {
-            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
-            auth,
-            api_version: API_VERSION.to_owned(),
-            betas,
-            max_retries: 10,
-            timeout: Duration::from_secs(30 * 60),
-            connect_timeout: Duration::from_secs(30),
-            backoff: Backoff::default(),
-            body: serde_json::Map::new(),
-        }
+        ClientConfig { base_url: base_url.into().trim().trim_end_matches('/').to_owned(), auth, betas, max_retries: 10, backoff: Backoff::default(), body: serde_json::Map::new() }
     }
 
     pub fn from_env() -> Result<Self, Error> {
@@ -143,6 +166,8 @@ impl ClientConfig {
 pub struct Client {
     http: reqwest::Client,
     config: Arc<ClientConfig>,
+    /// What every request carries: the content type, the API's version and the credential.
+    headers: HeaderMap,
 }
 
 impl Client {
@@ -152,32 +177,24 @@ impl Client {
 
     pub fn new(config: ClientConfig) -> Result<Client, Error> {
         url::Url::parse(&config.base_url).map_err(|e| Error::Config(format!("bad base URL {:?}: {e}", config.base_url)))?;
-        let http = reqwest::Client::builder().connect_timeout(config.connect_timeout).redirect(same_host_redirects()).build()?;
-        Ok(Client { http, config: Arc::new(config) })
+        let http = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT).redirect(same_host_redirects()).build()?;
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert("anthropic-version", HeaderValue::from_static(API_VERSION));
+        match &config.auth {
+            Auth::ApiKey(key) => headers.insert("x-api-key", credential(key, &config.base_url)?),
+            Auth::Bearer(token) => headers.insert("authorization", credential(&format!("Bearer {token}"), &config.base_url)?),
+            Auth::None => None,
+        };
+        Ok(Client { http, config: Arc::new(config), headers })
     }
 
     pub fn config(&self) -> &ClientConfig {
         &self.config
     }
 
-    pub fn headers(&self, request: &Request) -> HeaderMap {
-        self.headers_with(&request.betas)
-    }
-
-    fn headers_with(&self, request_betas: &[String]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        let mut put = |name: &'static str, value: &str| {
-            if let Ok(v) = HeaderValue::from_str(value) {
-                headers.insert(name, v);
-            }
-        };
-        put("content-type", "application/json");
-        put("anthropic-version", &self.config.api_version);
-        match &self.config.auth {
-            Auth::ApiKey(key) => put("x-api-key", key),
-            Auth::Bearer(token) => put("authorization", &format!("Bearer {token}")),
-            Auth::None => {}
-        }
+    fn headers_with(&self, request_betas: &[String]) -> Result<HeaderMap, Error> {
+        let mut headers = self.headers.clone();
         let mut betas: Vec<&str> = Vec::new();
         for beta in self.config.betas.iter().chain(request_betas) {
             if !betas.contains(&beta.as_str()) {
@@ -185,66 +202,56 @@ impl Client {
             }
         }
         if !betas.is_empty() {
-            put("anthropic-beta", &betas.join(","));
+            let betas = betas.join(",");
+            headers.insert("anthropic-beta", HeaderValue::from_str(&betas).map_err(|_| Error::Config(format!("a header can't carry the betas {betas:?}")))?);
         }
-        headers
+        Ok(headers)
     }
 
     async fn send(&self, request: &Request) -> Result<reqwest::Response, Error> {
-        let mut body = request.clone();
-        body.stream = Some(true);
-        let mut headers = self.headers(request);
+        let mut body = serde_json::to_value(request)?;
+        body["stream"] = true.into();
+        crate::endpoint::add_fields(&mut body, &self.config.body)?;
+        let mut headers = self.headers_with(&request.betas)?;
         headers.insert("accept", HeaderValue::from_static("text/event-stream"));
-        let post = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(self.config.timeout);
-        let response = match self.config.body.is_empty() {
-            true => post.json(&body),
-            false => {
-                let mut body = serde_json::to_value(&body)?;
-                crate::endpoint::add_fields(&mut body, &self.config.body)?;
-                post.json(&body)
-            }
-        }
-        .send()
-        .await?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        let headers = response.headers().clone();
-        let text = response.text().await.unwrap_or_default();
-        Err(Error::from_response(status.as_u16(), &headers, text))
+        let response = self.http.post(format!("{}/v1/messages", self.config.base_url)).headers(headers).timeout(CALL_TIMEOUT).json(&body).send().await?;
+        error_for_status(response, Error::from_response).await
     }
 
-    /// Every model these credentials can use, following the pages (`GET /v1/models`). Tried once, with
-    /// a short deadline: a picker waits on it, and its caller decides when to ask again.
+    /// Every model these credentials can use. Tried once, with a short deadline: a picker waits on it, and its
+    /// caller decides when to ask again.
     pub async fn list_models(&self) -> Result<ModelList, Error> {
-        let mut models = Vec::new();
+        Ok(ModelList::new(self.listed().await?.into_iter().map(ModelInfo::with_listed_levels).collect()))
+    }
+
+    /// The model list's items (`GET /v1/models`), following the pages.
+    pub(crate) async fn listed<T: DeserializeOwned>(&self) -> Result<Vec<T>, Error> {
+        #[derive(Deserialize)]
+        struct Page {
+            data: Vec<Value>,
+            #[serde(default)]
+            has_more: bool,
+            last_id: Option<String>,
+        }
+        let mut items = Vec::new();
         let mut after: Option<String> = None;
         // A guard against a server whose `has_more` never ends; the API lists a few dozen.
         for _ in 0..20 {
-            let page: Page = async {
-                let mut url = url::Url::parse(&format!("{}/v1/models", self.config.base_url)).map_err(|e| Error::Config(e.to_string()))?;
-                url.query_pairs_mut().append_pair("limit", "1000");
-                if let Some(after) = &after {
-                    url.query_pairs_mut().append_pair("after_id", after);
-                }
-                let response = self.http.get(url).headers(self.headers_with(&[])).timeout(LIST_TIMEOUT).send().await?;
-                let status = response.status();
-                if !status.is_success() {
-                    let headers = response.headers().clone();
-                    return Err(Error::from_response(status.as_u16(), &headers, response.text().await.unwrap_or_default()));
-                }
-                Ok::<_, Error>(serde_json::from_slice(&response.bytes().await?)?)
+            let mut url = url::Url::parse(&format!("{}/v1/models", self.config.base_url)).map_err(|e| Error::Config(e.to_string()))?;
+            url.query_pairs_mut().append_pair("limit", "1000");
+            if let Some(after) = &after {
+                url.query_pairs_mut().append_pair("after_id", after);
             }
-            .await?;
-            let next = page.last_id.clone().or_else(|| page.data.last().map(|m| m.id.clone()));
-            models.extend(page.data.into_iter().map(ModelInfo::with_listed_levels));
+            let response = self.http.get(url).headers(self.headers_with(&[])?).timeout(LIST_TIMEOUT).send().await?;
+            let page: Page = serde_json::from_slice(&error_for_status(response, Error::from_response).await?.bytes().await?)?;
+            let next = page.last_id.or_else(|| Some(page.data.last()?["id"].as_str()?.to_owned()));
+            items.extend(page.data);
             match next {
                 Some(next) if page.has_more && after.as_deref() != Some(next.as_str()) => after = Some(next),
                 _ => break,
             }
         }
-        Ok(ModelList::new(models))
+        Ok(serde_json::from_value(Value::Array(items))?)
     }
 
     /// One reply, streamed and put back together. Inspect streamed every mirage call (it streams from
@@ -252,17 +259,8 @@ impl Client {
     pub async fn create_streamed(&self, request: &Request) -> Result<Response, Error> {
         with_retries(self.config.max_retries, &self.config.backoff, || async {
             let response = self.send(request).await?;
-            let mut body = response.bytes_stream();
-            let mut decoder = SseDecoder::new();
             let mut acc = Accumulator::new();
-            while let Some(chunk) = body.next().await {
-                for frame in decoder.push(&chunk?) {
-                    acc.push(&frame.parse()?)?;
-                }
-            }
-            if let Some(frame) = decoder.finish() {
-                acc.push(&frame.parse()?)?;
-            }
+            read_frames(response, |frame| acc.push(&frame.parse()?)).await?;
             acc.finish()
         })
         .await
@@ -286,8 +284,7 @@ fn may_follow(from: &url::Url, to: &url::Url) -> bool {
 }
 
 /// Refuses a request for another provider's model: a client speaks one API, and a model sent to the wrong one
-/// would be answered by whatever that API makes of the name. A [`Router`](crate::Router) never sends one; this
-/// is for a caller holding a single client (the app, until it has one per provider).
+/// would be answered by whatever that API makes of the name.
 pub(crate) fn only(provider: Provider, request: &Request) -> Result<(), Error> {
     if request.provider == provider {
         return Ok(());
@@ -311,7 +308,7 @@ impl Model for Client {
     async fn levels(&self, model: &str) -> Option<crate::Levels> {
         let (_, id) = crate::names::resolve(model).ok()?;
         let url = format!("{}/v1/models/{id}", self.config.base_url);
-        let response = self.http.get(url).headers(self.headers_with(&[])).timeout(LIST_TIMEOUT).send().await.ok()?;
+        let response = self.http.get(url).headers(self.headers_with(&[]).ok()?).timeout(LIST_TIMEOUT).send().await.ok()?;
         if !response.status().is_success() {
             return None;
         }
@@ -365,7 +362,7 @@ mod tests {
     fn headers_carry_auth_and_merged_betas() {
         let client = Client::new(ClientConfig::new(API_URL, Auth::ApiKey("key".into()))).unwrap();
         let mut req = Request::for_model("haiku-5-5");
-        let h = client.headers(&req);
+        let h = client.headers_with(&req.betas).unwrap();
         assert_eq!(h["x-api-key"], "key");
         assert!(h.get("authorization").is_none());
         assert_eq!(h["anthropic-version"], API_VERSION);
@@ -373,13 +370,13 @@ mod tests {
 
         let client = Client::new(ClientConfig::new(API_URL, Auth::Bearer("tok".into()))).unwrap();
         req.betas.push(OAUTH_BETA.into());
-        let h = client.headers(&req);
+        let h = client.headers_with(&req.betas).unwrap();
         assert_eq!(h["authorization"], "Bearer tok");
         assert!(h.get("x-api-key").is_none());
         assert_eq!(h["anthropic-beta"], "oauth-2025-04-20,thinking-binding-controls-2026-08-01");
 
         let client = Client::new(ClientConfig::new(API_URL, Auth::None)).unwrap();
-        let h = client.headers(&Request::for_model("claude-sonnet-4-5"));
+        let h = client.headers_with(&Request::for_model("claude-sonnet-4-5").betas).unwrap();
         assert!(h.get("authorization").is_none() && h.get("x-api-key").is_none() && h.get("anthropic-beta").is_none());
     }
 

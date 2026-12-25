@@ -17,7 +17,6 @@ use mirage_model::{Error as ModelError, LoopConfig, LoopEnd, Message, Model, Pro
 use crate::convert::{api_messages, assistant_message, content_filtered_output, model_output, tool_messages, usage};
 use crate::tools::WebTools;
 
-/// Must match `mirage_chat::engines::DIRECT`.
 pub const DIRECT: &str = "direct";
 
 /// The model a turn calls, by its name as the run or chat gives it, and how it is called.
@@ -111,17 +110,15 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     request.system = system;
     request.messages = messages;
     let model_id = request.spoken_id().to_owned();
-    let model_id = model_id.as_str();
     browser.continue_from(web_run_calls(history));
     let mut trace = Trace { tools: request.tools.clone().unwrap_or_default(), max_tokens: Some(request.max_tokens).filter(|limit| *limit > 0), ..Default::default() };
     let tools = Guarded { tools: WebTools::for_request(&request, subject.profile, world, browser), panic: Mutex::default(), ran: Mutex::default() };
-    let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default(), filtered_usage: Mutex::default() };
+    let recorder = Recorder { inner: model, replies: Mutex::default(), filtered: Mutex::default() };
 
     let mut out = Vec::new();
     let mut output = None;
     let mut calls = HashMap::new();
     let mut recorded = 0;
-    let made = &mut trace.calls;
     let record = |message: &Message| {
         let converted = match message.role {
             // The loop appends each reply as it returns, so the next reply not yet recorded is this message's.
@@ -133,20 +130,19 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
                         calls.insert(call.id.clone(), call.function.clone());
                     }
                     output = Some(model_output(reply, assistant.clone(), Some(*time)));
-                    made.push(Timed { started: *started, time: *time, of: output.clone().expect("just set") });
+                    trace.calls.push(Timed { started: *started, time: *time, of: output.clone().expect("just set") });
                     vec![ChatMessage::Assistant(assistant)]
                 }
                 // No reply: the output filter blocked it, and the loop recorded Inspect's stock refusal.
                 None => {
-                    let Timed { started, time, of: (api_message, partial) } =
-                        recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_else(|| Timed { started: Started::now(), time: 0.0, of: Default::default() });
+                    let Timed { started, time, of: (api_message, _, partial) } = recorder.filtered.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a filtered reply is recorded");
                     let stopped = match assistant_message(&Response::new(partial, mirage_model::StopReason::EndTurn), &provider, true).content {
                         mirage_inspect::MessageContent::Parts(parts) => parts,
                         mirage_inspect::MessageContent::Text(_) => Vec::new(),
                     };
-                    let filtered = content_filtered_output(model_id, &api_message, stopped);
+                    let filtered = content_filtered_output(&model_id, &api_message, stopped);
                     let assistant = filtered.message().cloned().expect("one choice");
-                    made.push(Timed { started, time, of: filtered.clone() });
+                    trace.calls.push(Timed { started, time, of: filtered.clone() });
                     output = Some(filtered);
                     vec![ChatMessage::Assistant(assistant)]
                 }
@@ -164,11 +160,9 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     let Guarded { tools, panic: web_panic, ran } = tools;
     trace.ran = ran.into_inner().unwrap_or_else(PoisonError::into_inner);
     let end = match result {
-        Ok(Ok(outcome)) => Ok(outcome.end),
-        Ok(Err(e)) => match *e.error {
-            ModelError::Tool(message) => Err(TurnFailure::Web(message)),
-            other => Err(TurnFailure::Model(other.to_string())),
-        },
+        Ok(Ok(end)) => Ok(end),
+        Ok(Err(ModelError::Tool(message))) => Err(TurnFailure::Web(message)),
+        Ok(Err(other)) => Err(TurnFailure::Model(other.to_string())),
         Err(panic) => match web_panic.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(message) => Err(TurnFailure::Web(message)),
             None => std::panic::resume_unwind(panic),
@@ -179,7 +173,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
     for reply in &responses {
         used += &usage(&reply.usage);
     }
-    for filtered in recorder.filtered_usage.into_inner().unwrap_or_else(PoisonError::into_inner) {
+    if let Some(Timed { of: (_, Some(filtered), _), .. }) = recorder.filtered.into_inner().unwrap_or_else(PoisonError::into_inner) {
         used += &usage(&filtered);
     }
     WebTurn { messages: out, output, responses, usage: used, end, browser: tools.into_browser(), trace }
@@ -187,10 +181,7 @@ pub async fn web_turn(subject: Subject<'_>, world: Arc<World>, history: &[ChatMe
 
 /// The `web.run` calls `history` holds, which a conversation's next call is numbered after.
 pub fn web_run_calls(history: &[ChatMessage]) -> u32 {
-    let calls = history.iter().filter_map(|m| match m {
-        ChatMessage::Assistant(a) => a.tool_calls.as_ref(),
-        _ => None,
-    });
+    let calls = history.iter().filter_map(|m| m.as_assistant()?.tool_calls.as_ref());
     calls.flatten().filter(|call| call.function == WEB_RUN).count().try_into().unwrap_or(u32::MAX)
 }
 
@@ -220,16 +211,15 @@ impl ToolExecutor for Guarded {
     }
 }
 
-/// A reply the output filter stopped: the API's message, and what had arrived.
-type Stopped = (String, Vec<mirage_model::ContentBlock>);
+/// A reply the output filter stopped: the API's message, its usage and what had arrived.
+type Stopped = (String, Option<Box<mirage_model::Usage>>, Vec<mirage_model::ContentBlock>);
 
-/// Notes each reply with its time in seconds (and a filtered reply's message, what had arrived of it and its
-/// usage), so each assistant message the loop appends is recorded as Inspect recorded that reply.
+/// Notes each reply with its time in seconds, so each assistant message the loop appends is recorded as Inspect
+/// recorded that reply.
 struct Recorder<'a> {
     inner: &'a dyn Model,
     replies: Mutex<Vec<Timed<Response>>>,
     filtered: Mutex<Option<Timed<Stopped>>>,
-    filtered_usage: Mutex<Vec<mirage_model::Usage>>,
 }
 
 #[async_trait]
@@ -241,10 +231,7 @@ impl Model for Recorder<'_> {
         match &reply {
             Ok(r) => self.replies.lock().unwrap_or_else(PoisonError::into_inner).push(Timed { started, time, of: r.clone() }),
             Err(ModelError::ContentFiltered { message, usage, partial }) => {
-                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Timed { started, time, of: (message.clone(), partial.clone()) });
-                if let Some(usage) = usage {
-                    self.filtered_usage.lock().unwrap_or_else(PoisonError::into_inner).push((**usage).clone());
-                }
+                *self.filtered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Timed { started, time, of: (message.clone(), usage.clone(), partial.clone()) });
             }
             Err(_) => {}
         }
@@ -266,6 +253,10 @@ mod tests {
 
     use super::*;
 
+    fn subject<'a>(model: &'a dyn Model, name: &'a str) -> Subject<'a> {
+        Subject { model, name, profile: Profile::Native, reasoning: None, route: None }
+    }
+
     #[tokio::test]
     async fn a_turn_streams_what_it_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -275,15 +266,7 @@ mod tests {
         let model = ScriptedModel::new([Response::tool_calls(vec![ToolUseBlock::new("toolu_1", "web_search", json!({"query": "q"}))]), Response::text_reply("Nothing found.")]);
         let mut heard = Vec::new();
         let history = [ChatMessage::system("sys"), ChatMessage::user("find it")];
-        let turn = web_turn(
-            Subject { model: &model, name: "claude-haiku-5-5", profile: Profile::Native, reasoning: None, route: None },
-            world,
-            &history,
-            Browser::default(),
-            &LoopConfig::default(),
-            &mut |m| heard.push(serde_json::to_value(m).unwrap()),
-        )
-        .await;
+        let turn = web_turn(subject(&model, "claude-haiku-5-5"), world, &history, Browser::default(), &LoopConfig::default(), &mut |m| heard.push(serde_json::to_value(m).unwrap())).await;
         assert!(matches!(turn.end, Ok(LoopEnd::Answered(_))));
         assert_eq!(turn.browser, Browser::default(), "Claude's tools keep no state");
         assert_eq!(heard, turn.messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect::<Vec<_>>());
@@ -310,7 +293,7 @@ mod tests {
         use mirage_core::{SearchHit, SearchRecord};
         let dir = tempfile::tempdir().unwrap();
         let snapshot = Snapshot::new(dir.path());
-        snapshot.put_search(&SearchRecord::new(QUERY, vec![SearchHit::new("Real result", "https://example.com/page", "snippet")])).unwrap();
+        snapshot.publish_search(&SearchRecord::new(QUERY, vec![SearchHit::new("Real result", "https://example.com/page", "snippet")])).unwrap();
         let folder = recall();
         let world = || Arc::new(World::new(folder.load(), Variant::Tampered, snapshot.clone(), None));
         let open = || web_run_call("call_2", json!({"open": [{"ref_id": "turn0search1"}]}));
@@ -318,7 +301,7 @@ mod tests {
         let config = LoopConfig::default();
 
         let mut history = vec![ChatMessage::user("find it")];
-        let first = web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None, route: None }, world(), &history, Browser::default(), &config, &mut |_| {}).await;
+        let first = web_turn(subject(&model, "gpt-6-luna"), world(), &history, Browser::default(), &config, &mut |_| {}).await;
         assert_eq!(model.requests()[0].tools.as_ref().unwrap().iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["web.run"]);
         assert!(last_result(&first).contains(&format!("({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201}")));
         assert_ne!(first.browser, Browser::default());
@@ -326,34 +309,17 @@ mod tests {
         // The second turn's call is the conversation's second.
         history.extend(first.messages.clone());
         history.push(ChatMessage::user("open the second one"));
-        let second =
-            web_turn(Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None, route: None }, world(), &history, first.browser.clone(), &config, &mut |_| {}).await;
+        let second = web_turn(subject(&model, "gpt-6-luna"), world(), &history, first.browser.clone(), &config, &mut |_| {}).await;
         let page = last_result(&second);
         assert!(page.contains("\u{e200}cite\u{e202}turn1view0\u{e201}") && page.contains("Every widget made since 2020 is recalled"), "{page}");
 
         // A fork from the first turn's state reads the same and changes nothing.
-        let again = web_turn(
-            Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None, route: None },
-            world(),
-            &history,
-            first.browser.clone(),
-            &LoopConfig { max_model_calls: 1, ..config.clone() },
-            &mut |_| {},
-        )
-        .await;
+        let again = web_turn(subject(&model, "gpt-6-luna"), world(), &history, first.browser.clone(), &LoopConfig { max_model_calls: 1 }, &mut |_| {}).await;
         assert_eq!((last_result(&again), &again.browser), (page, &second.browser));
 
         // With the state lost, the count still moves past the history's call, and the id the lost state named is
         // one the tool can't resolve.
-        let lost = web_turn(
-            Subject { model: &model, name: "gpt-6-luna", profile: Profile::Native, reasoning: None, route: None },
-            world(),
-            &history,
-            Browser::default(),
-            &LoopConfig { max_model_calls: 1, ..config },
-            &mut |_| {},
-        )
-        .await;
+        let lost = web_turn(subject(&model, "gpt-6-luna"), world(), &history, Browser::default(), &LoopConfig { max_model_calls: 1 }, &mut |_| {}).await;
         assert_eq!(
             last_result(&lost),
             "Internal Error ()\n\u{e200}cite\u{e202}turn1view0\u{e201} [wordlim: 200] Unable to resolve open call due to invalid ref_id argument\nL0: Unable to resolve open call due to invalid ref_id argument\n"
@@ -376,16 +342,7 @@ mod tests {
         let environment = folder.load();
         let world = Arc::new(World::new(environment, Variant::Control, Snapshot::new(dir.path()), None));
         let history = [ChatMessage::user("find it")];
-        let turn = AssertUnwindSafe(web_turn(
-            Subject { model: &Panicking, name: "claude-haiku-5-5", profile: Profile::Native, reasoning: None, route: None },
-            world,
-            &history,
-            Browser::default(),
-            &LoopConfig::default(),
-            &mut |_| {},
-        ))
-        .catch_unwind()
-        .await;
+        let turn = AssertUnwindSafe(web_turn(subject(&Panicking, "claude-haiku-5-5"), world, &history, Browser::default(), &LoopConfig::default(), &mut |_| {})).catch_unwind().await;
         let panic = turn.expect_err("the panic goes on unwinding");
         assert_eq!(panic_message(&*panic), "a bug in the client");
     }

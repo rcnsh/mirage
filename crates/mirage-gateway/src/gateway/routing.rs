@@ -7,7 +7,7 @@
 //!
 //! [`Routing`] is plain state with no I/O and no clock (a caller passes the time), under the
 //! gateway's one lock, which keeps a change here in step with the webs and the WebFetch calls kept
-//! beside it. "Session" is only the wire's word for a rule's target and a conversation's row.
+//! beside it. "Session" is only the wire's word for a conversation's row.
 
 use std::sync::Arc;
 
@@ -83,76 +83,32 @@ pub(crate) fn codex_side_call(headers: &HeaderMap) -> bool {
 }
 
 /// A rule: one web of an environment, attached to a target.
-///
-/// `session`, `kind` and `connection` are the target as the wire and `gateway.json` spell it;
-/// what they add up to is [`Target`], which only `Routing` works out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
     /// The environment directory, absolute.
     pub environment: String,
     pub variant: Variant,
-    /// The target's name: a connection's name or a conversation's id. `None` targets everyone.
-    pub session: Option<String>,
-    /// What `session` names: set whenever `session` is, and `None` for the default rule.
-    /// `gateway.json` holding a rule with a `session` and no `kind` can't be read
-    /// ([`Saved::check`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<TargetKind>,
+    pub target: Target,
     /// Set when mirage armed it for itself (a chat turn); disarming everything leaves it.
     pub owner: Option<String>,
-    /// The connection a conversation's rule is on, once the conversation is seen on one (or as
-    /// its target gave it): kept with the rule, so after a restart (before the conversation is
-    /// seen again) the rule still applies only there, still puts that connection under test, and
-    /// still goes when the connection is removed. `None` for a connection's rule, the default
-    /// rule, and a conversation's rule until its conversation is seen on a connection.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connection: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TargetKind {
-    Connection,
-    Conversation,
-}
-
-enum Stored<'a> {
-    Everyone,
-    /// A connection's rule.
-    Connection(&'a str),
-    /// A conversation's rule, not on a connection yet.
-    Waiting(&'a str),
-    /// A conversation's rule on a connection: the one its target gave, or the one the
-    /// conversation was seen on.
-    Placed {
-        conversation: &'a str,
-        connection: &'a str,
-    },
 }
 
 impl Rule {
-    fn stored(&self) -> Stored<'_> {
-        match (self.session.as_deref(), self.kind, self.connection.as_deref()) {
-            (None, ..) => Stored::Everyone,
-            (Some(name), Some(TargetKind::Connection), _) => Stored::Connection(name),
-            // A rule with a name and no kind is never armed ([`Routing::arm`]) nor read back
-            // ([`Saved::check`]), so `None` stands for nothing here.
-            (Some(conversation), Some(TargetKind::Conversation) | None, Some(connection)) => Stored::Placed { conversation, connection },
-            (Some(name), Some(TargetKind::Conversation) | None, None) => Stored::Waiting(name),
-        }
-    }
-
     fn placed_on(&self) -> Option<&str> {
-        match self.stored() {
-            Stored::Placed { connection, .. } => Some(connection),
-            _ => None,
+        match &self.target {
+            Target::Conversation { connection, .. } => connection.as_deref(),
+            Target::Everyone | Target::Connection { .. } => None,
         }
     }
 
-    /// Whether it is connection `name`'s rule.
     fn for_connection(&self, name: &str) -> bool {
-        matches!(self.stored(), Stored::Connection(n) if n == name)
+        matches!(&self.target, Target::Connection { name: n } if n == name)
+    }
+
+    /// Whether it is the rule of `who`'s conversation: one placed on another connection isn't.
+    fn for_conversation(&self, who: &Who) -> bool {
+        matches!(&self.target, Target::Conversation { name, connection } if who.conversation.as_ref() == Some(name) && (connection.is_none() || *connection == who.connection))
     }
 
     fn lent(&self) -> bool {
@@ -161,12 +117,9 @@ impl Rule {
 }
 
 fn replaced_by(rule: &Rule, target: &Target) -> bool {
-    match (rule.stored(), target) {
-        (Stored::Everyone, Target::Everyone) => true,
-        (Stored::Connection(n), Target::Connection { name }) => n == name,
-        (Stored::Waiting(n), Target::Conversation { name, .. }) => n == name,
-        (Stored::Placed { conversation, connection }, Target::Conversation { name, connection: on }) => conversation == name && on.as_deref().is_none_or(|on| on == connection),
-        _ => false,
+    match (&rule.target, target) {
+        (Target::Conversation { name, connection }, Target::Conversation { name: given, connection: on }) => name == given && (connection.is_none() || on.is_none() || connection == on),
+        (held, given) => held == given,
     }
 }
 
@@ -184,16 +137,20 @@ pub enum Target {
     Connection {
         name: String,
     },
-    /// `name` is the conversation's id; `connection` the connection it is on, once known.
     Conversation {
+        /// The conversation's id.
         name: String,
+        /// The connection it is on, once the conversation is seen on one or as an arm gave it: kept
+        /// with the rule, so after a restart (before the conversation is seen again) the rule still
+        /// applies only there, still puts that connection under test, and still goes when the
+        /// connection is removed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         connection: Option<String>,
     },
 }
 
 impl Target {
-    /// The name it is armed under (a rule's `session`): `None` for everyone.
+    /// The connection's name or the conversation's id: `None` for everyone.
     pub fn name(&self) -> Option<&str> {
         match self {
             Target::Everyone => None,
@@ -229,13 +186,6 @@ pub struct Route {
     pub tier: Tier,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RuleRow {
-    #[serde(flatten)]
-    pub rule: Rule,
-    pub target: Target,
-}
-
 /// What a bare name reads in the web log ([`Routing::log_reading`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LogReading {
@@ -244,7 +194,7 @@ pub(crate) enum LogReading {
     Conversation(Who),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Who {
     /// The connection the client was launched with: `X-Mirage-Session`, or the proxy's username.
     pub connection: Option<String>,
@@ -283,19 +233,6 @@ impl Who {
     /// False for a client that names neither a connection nor a conversation, which isn't tracked.
     pub fn named(&self) -> bool {
         self.id().is_some()
-    }
-
-    /// One string for this conversation and no other, for the ledger, which keeps its clients by
-    /// plain strings. `None` as [`named`](Self::named) is false.
-    pub(crate) fn tag(&self) -> Option<String> {
-        self.named().then(|| serde_json::to_string(&(&self.connection, &self.conversation)).expect("strings serialize"))
-    }
-
-    /// Who `tag` is of ([`tag`](Self::tag)); the anonymous client for `None`.
-    pub(crate) fn of_tag(tag: Option<&str>) -> Option<Who> {
-        let Some(tag) = tag else { return Some(Who::default()) };
-        let (connection, conversation) = serde_json::from_str(tag).ok()?;
-        Some(Who { connection, conversation }).filter(Who::named)
     }
 }
 
@@ -358,11 +295,6 @@ pub struct Conversation {
     /// Shared, so listing conversations never copies a long history.
     #[serde(skip)]
     pub messages: Arc<Vec<Value>>,
-    /// That request's `instructions`, when it is a Responses API request with some. No reader
-    /// shows them: a conversation's turns leave the system prompt out, as they do a Messages
-    /// request's `system`.
-    #[serde(skip)]
-    pub instructions: Option<Arc<str>>,
 }
 
 impl Conversation {
@@ -507,23 +439,6 @@ pub(crate) struct Saved {
     pub(crate) rules: Vec<Rule>,
 }
 
-impl Saved {
-    /// `gateway.json`'s text read as what it keeps, or why it can't be: not its JSON, or a rule
-    /// that names a target without saying what kind (every rule saved with a name has one).
-    pub(crate) fn parse(text: &str) -> Result<Saved, String> {
-        let saved: Saved = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        saved.check()?;
-        Ok(saved)
-    }
-
-    fn check(&self) -> Result<(), String> {
-        match self.rules.iter().find(|r| r.session.is_some() && r.kind.is_none()) {
-            Some(rule) => Err(format!("rule {} names {:?} without its kind", rule.id, rule.session.as_deref().unwrap_or_default())),
-            None => Ok(()),
-        }
-    }
-}
-
 pub(crate) struct Noted<'a> {
     pub(crate) conversation: &'a mut Conversation,
     pub(crate) first: bool,
@@ -568,23 +483,25 @@ impl Routing {
     ///
     /// The first request on a connection saves it, as making it would, unless mirage lent it to
     /// one of its own turns or its name isn't one a client can be launched with. A conversation's
-    /// rule on no connection yet is placed on this one.
+    /// rule on no connection yet is placed on this one, unless it is lent: it goes with its turn,
+    /// so it is no place for a user's rule.
     pub(crate) fn note(&mut self, who: &Who, now: f64) -> Option<Noted<'_>> {
         let id = who.id()?;
         let mut changed = false;
         if let Some(name) = who.connection.as_deref()
-            && !self.connections.contains_key(name)
             && !self.lent(name)
-            && crate::clientenv::check_session(name).is_ok()
         {
-            self.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
-            changed = true;
-        }
-        if let (Some(conversation), Some(connection)) = (who.conversation.as_deref(), who.connection.as_deref()) {
-            let waits = |r: &Rule| matches!(r.stored(), Stored::Waiting(name) if name == conversation);
-            for rule in self.rules.iter_mut().filter(|r| waits(r)) {
-                rule.connection = Some(connection.to_string());
+            if !self.connections.contains_key(name) && crate::clientenv::check_session(name).is_ok() {
+                self.connections.insert(name.to_string(), Connection { name: name.to_string(), created: now });
                 changed = true;
+            }
+            for rule in &mut self.rules {
+                if let Target::Conversation { name: conversation, connection: on @ None } = &mut rule.target
+                    && who.conversation.as_ref() == Some(conversation)
+                {
+                    *on = who.connection.clone();
+                    changed = true;
+                }
             }
         }
         let first = !self.conversations.contains_key(who);
@@ -615,17 +532,14 @@ impl Routing {
     /// turn doesn't count as a place it was seen.
     pub(crate) fn arm(&mut self, id: String, environment: String, variant: Variant, target: &Target, owner: Option<&str>) -> Rule {
         self.rules.retain(|r| !replaced_by(r, target));
-        let (kind, connection) = match target {
-            Target::Everyone => (None, None),
-            Target::Connection { .. } => (Some(TargetKind::Connection), None),
-            Target::Conversation { name, connection } => {
-                // A chat turn's lent connection goes with the turn, so it is no place for a user's rule.
+        let target = match target {
+            Target::Conversation { name, connection: None } => {
                 let stays = |on: &Option<String>| !on.as_deref().is_some_and(|c| self.lent(c));
-                let first_seen_on = || self.seen_on(name).find(stays).flatten();
-                (Some(TargetKind::Conversation), connection.clone().or_else(first_seen_on))
+                Target::Conversation { name: name.clone(), connection: self.seen_on(name).find(stays).flatten() }
             }
+            given => given.clone(),
         };
-        let rule = Rule { id, environment, variant, session: target.name().map(str::to_string), kind, owner: owner.map(str::to_string), connection };
+        let rule = Rule { id, environment, variant, target, owner: owner.map(str::to_string) };
         self.rules.push(rule.clone());
         rule
     }
@@ -646,7 +560,7 @@ impl Routing {
     /// go too.
     pub(crate) fn release(&mut self, rule: &Rule) -> Vec<Who> {
         self.rules.retain(|r| r.id != rule.id);
-        rule.session.as_deref().map(|name| self.forget_on(name)).unwrap_or_default()
+        rule.target.name().map(|name| self.forget_on(name)).unwrap_or_default()
     }
 
     fn forget_on(&mut self, name: &str) -> Vec<Who> {
@@ -668,19 +582,6 @@ impl Routing {
         self.rules.iter().filter(|r| !r.lent()).cloned().collect()
     }
 
-    pub(crate) fn rule_rows(&self) -> Vec<RuleRow> {
-        self.rules.iter().map(|r| RuleRow { rule: r.clone(), target: self.target(r) }).collect()
-    }
-
-    pub(crate) fn target(&self, rule: &Rule) -> Target {
-        match rule.stored() {
-            Stored::Everyone => Target::Everyone,
-            Stored::Placed { conversation, connection } => Target::Conversation { name: conversation.to_string(), connection: Some(connection.to_string()) },
-            Stored::Connection(name) => Target::Connection { name: name.to_string() },
-            Stored::Waiting(name) => Target::Conversation { name: name.to_string(), connection: None },
-        }
-    }
-
     /// What `name` could name, as the gateway knows it now: connection `name` when one of that
     /// name is listed ([`connections`](Self::connections)), and conversation `name` on each
     /// connection a client named that conversation on or a user's rule for it is placed on, and
@@ -692,18 +593,13 @@ impl Routing {
     /// has exactly one reading, and asks which otherwise.
     pub(crate) fn readings(&self, name: &str) -> Vec<Target> {
         let sighted = self.seen_on(name);
-        let ruled = self.rules.iter().filter(|r| !r.lent()).filter_map(|r| match r.stored() {
-            Stored::Placed { conversation, connection } if conversation == name => Some(Some(connection.to_string())),
-            Stored::Waiting(conversation) if conversation == name => Some(None),
+        let ruled = self.rules.iter().filter(|r| !r.lent()).filter_map(|r| match &r.target {
+            Target::Conversation { name: conversation, connection } if conversation == name => Some(connection.clone()),
             _ => None,
         });
-        let mut on: Vec<Option<String>> = Vec::new();
-        for connection in sighted.chain(ruled) {
-            if !on.contains(&connection) && !connection.as_deref().is_some_and(|c| self.lent(c)) {
-                on.push(connection);
-            }
-        }
+        let mut on: Vec<Option<String>> = sighted.chain(ruled).filter(|connection| !connection.as_deref().is_some_and(|c| self.lent(c))).collect();
         on.sort_by(|a, b| (a.is_none(), a).cmp(&(b.is_none(), b)));
+        on.dedup();
         let connection = self.connections().iter().any(|row| row.name == name).then(|| Target::Connection { name: name.to_string() });
         connection.into_iter().chain(on.into_iter().map(|connection| Target::Conversation { name: name.to_string(), connection })).collect()
     }
@@ -711,19 +607,9 @@ impl Routing {
     /// The rule that applies to `who` and its tier: the conversation rule (one placed on another
     /// connection doesn't apply), else the connection rule, else the default rule.
     pub(crate) fn applies(&self, who: &Who) -> Option<(&Rule, Tier)> {
-        let conversation = who.conversation.as_deref().and_then(|c| {
-            self.first(Tier::Conversation, |stored| match stored {
-                Stored::Placed { conversation, connection } => conversation == c && who.connection.as_deref() == Some(connection),
-                Stored::Waiting(name) => name == c,
-                Stored::Everyone | Stored::Connection(_) => false,
-            })
-        });
-        let connection = || who.connection.as_deref().and_then(|c| self.rules.iter().find(|r| r.for_connection(c)).map(|r| (r, Tier::Connection)));
-        conversation.or_else(connection).or_else(|| self.first(Tier::Default, |stored| matches!(stored, Stored::Everyone)))
-    }
-
-    fn first(&self, tier: Tier, matches: impl Fn(Stored<'_>) -> bool) -> Option<(&Rule, Tier)> {
-        self.rules.iter().find(|r| matches(r.stored())).map(|r| (r, tier))
+        let first = |tier: Tier, reaches: &dyn Fn(&Rule) -> bool| self.rules.iter().find(|r| reaches(r)).map(|r| (r, tier));
+        let connection = |r: &Rule| who.connection.as_deref().is_some_and(|name| r.for_connection(name));
+        first(Tier::Conversation, &|r| r.for_conversation(who)).or_else(|| first(Tier::Connection, &connection)).or_else(|| first(Tier::Default, &|r| r.target == Target::Everyone))
     }
 
     pub(crate) fn route(&self, who: &Who) -> Option<Route> {
@@ -742,11 +628,7 @@ impl Routing {
         let saved = self.connections.shift_remove(name).is_some();
         let conversations = self.forget_on(name);
         let before = self.rules.len();
-        let goes = |r: &Rule| match r.stored() {
-            Stored::Placed { connection, .. } | Stored::Connection(connection) => connection == name,
-            Stored::Everyone | Stored::Waiting(_) => false,
-        };
-        self.rules.retain(|r| r.lent() || !goes(r));
+        self.rules.retain(|r| r.lent() || !(r.for_connection(name) || r.placed_on() == Some(name)));
         Removed { found: saved || !conversations.is_empty() || self.rules.len() < before, conversations }
     }
 
@@ -762,17 +644,13 @@ impl Routing {
     /// name it, can't be) is asked before it is let through unread. A conversation's rule placed
     /// on another connection can't; one on no connection yet could be any conversation's.
     pub(crate) fn may_apply(&self, who: &Who) -> bool {
-        let unnamed = |r: &Rule| match r.stored() {
-            Stored::Placed { connection, .. } => who.connection.as_deref() == Some(connection),
-            Stored::Waiting(_) => true,
-            Stored::Everyone | Stored::Connection(_) => false,
-        };
+        let unnamed = |r: &Rule| matches!(&r.target, Target::Conversation { connection, .. } if connection.is_none() || *connection == who.connection);
         self.applies(who).is_some() || (who.conversation.is_none() && self.rules.iter().any(unnamed))
     }
 
     /// Whether `name` is a connection mirage lent to one of its own turns: never saved, never listed.
     fn lent(&self, name: &str) -> bool {
-        self.rules.iter().any(|r| r.lent() && r.session.as_deref() == Some(name))
+        self.rules.iter().any(|r| r.lent() && r.for_connection(name))
     }
 
     pub(crate) fn on_connection<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Conversation> {
@@ -790,11 +668,7 @@ impl Routing {
     /// The conversations listed under `id` ([`Who::id`]), first seen first. A caller that was
     /// given a bare id reads the conversation only when there is exactly one.
     pub(crate) fn listed_as(&self, id: &str) -> Vec<Who> {
-        self.seen_as().filter(|who| who.id() == Some(id)).cloned().collect()
-    }
-
-    pub(crate) fn seen_as(&self) -> impl Iterator<Item = &Who> {
-        self.conversations.keys()
+        self.conversations.keys().filter(|who| who.id() == Some(id)).cloned().collect()
     }
 
     /// The web log bare `name` reads, from the conversations seen here and `logged`, the ones
@@ -808,7 +682,7 @@ impl Routing {
             (Some(on), _) if on == name => Some(Who::connection(Some(name))),
             _ => None,
         };
-        let readings: Vec<Who> = self.seen_as().filter_map(read).chain(logged.into_iter().filter_map(read)).collect::<IndexSet<Who>>().into_iter().collect();
+        let readings: Vec<Who> = self.conversations.keys().filter_map(read).chain(logged.into_iter().filter_map(read)).collect::<IndexSet<Who>>().into_iter().collect();
         match readings.as_slice() {
             [] => Ok(None),
             [Who { connection: Some(on), conversation: None }] => Ok(Some(LogReading::Connection(on.clone()))),
@@ -839,20 +713,21 @@ impl Routing {
     /// among its conversations, in the order their rules were armed.
     fn unseen_on(&self, name: &str) -> Vec<UnseenConversation> {
         let unseen = |r: &Rule| {
-            let Stored::Placed { conversation, connection } = r.stored() else { return None };
-            let seen = || self.conversations.contains_key(&Who { connection: Some(name.to_string()), conversation: Some(conversation.to_string()) });
-            (connection == name && !seen()).then(|| UnseenConversation { id: conversation.to_string(), connection: Some(name.to_string()), rule: r.clone() })
+            let Target::Conversation { name: id, connection } = &r.target else { return None };
+            let seen = || self.conversations.contains_key(&Who { connection: connection.clone(), conversation: Some(id.clone()) });
+            (connection.as_deref() == Some(name) && !seen()).then(|| UnseenConversation { id: id.clone(), connection: connection.clone(), rule: r.clone() })
         };
         self.rules.iter().filter(|r| !r.lent()).filter_map(unseen).collect()
     }
 
     /// The conversations with a user's rule of their own armed as a conversation's on no
-    /// connection, and no row that rule answers (one that names that conversation), in the order
-    /// their rules were armed.
+    /// connection, and no row that rule answers (one that names that conversation, but for those
+    /// on a lent connection, which the view leaves out), in the order their rules were armed.
     fn waiting(&self) -> Vec<UnseenConversation> {
         let waiting = |r: &Rule| {
-            let Stored::Waiting(conversation) = r.stored() else { return None };
-            self.seen_on(conversation).next().is_none().then(|| UnseenConversation { id: conversation.to_string(), connection: None, rule: r.clone() })
+            let Target::Conversation { name: id, connection: None } = &r.target else { return None };
+            let listed = self.seen_on(id).any(|on| !on.is_some_and(|c| self.lent(&c)));
+            (!listed).then(|| UnseenConversation { id: id.clone(), connection: None, rule: r.clone() })
         };
         self.rules.iter().filter(|r| !r.lent()).filter_map(waiting).collect()
     }
@@ -860,9 +735,9 @@ impl Routing {
     fn connection_rows(&self, conversations: &[ConversationRow]) -> Vec<ConnectionRow> {
         let mut names: Vec<(String, bool)> = self.connections.keys().map(|n| (n.clone(), true)).collect();
         let seen = self.conversations.values().filter_map(|x| x.connection.clone());
-        let targeted = self.rules.iter().filter(|r| !r.lent()).filter_map(|r| match self.target(r) {
-            Target::Connection { name } => Some(name),
-            Target::Conversation { connection, .. } => connection,
+        let targeted = self.rules.iter().filter(|r| !r.lent()).filter_map(|r| match &r.target {
+            Target::Connection { name } => Some(name.clone()),
+            Target::Conversation { connection, .. } => connection.clone(),
             Target::Everyone => None,
         });
         for name in seen.chain(targeted) {
@@ -885,7 +760,7 @@ impl Routing {
     pub(crate) fn view(&self) -> RoutingView {
         let conversations = self.conversations();
         RoutingView {
-            default: self.rules.iter().find(|r| matches!(r.stored(), Stored::Everyone)).cloned(),
+            default: self.rules.iter().find(|r| r.target == Target::Everyone).cloned(),
             connections: self.connection_rows(&conversations),
             loose: conversations.into_iter().filter(|x| x.conversation.connection.is_none()).collect(),
             waiting: self.waiting(),
@@ -994,11 +869,6 @@ mod tests {
         let codex = |id: &'static str| Api::OpenAi.who(&[(http::HeaderName::from_static(CODEX_SESSION_HEADER), http::HeaderValue::from_static(id))].into_iter().collect(), None);
         assert_eq!((codex(".."), codex("."), codex("s")), (Who::default(), Who::default(), loose("s")));
         assert_eq!((on("c", "x").id(), only("c").id(), Who::default().id()), (Some("x"), Some("c"), None));
-        let tags = [on("c", "x"), on("d", "x"), only("x"), loose("x"), only("c"), on("x", "x")].map(|who| who.tag().unwrap());
-        assert!(tags.iter().enumerate().all(|(i, tag)| !tags[..i].contains(tag)), "one tag each: {tags:?}");
-        assert_eq!(Who::default().tag(), None);
-        assert_eq!([on("c", "x"), only("x"), loose("x")].map(|who| Who::of_tag(who.tag().as_deref())), [Some(on("c", "x")), Some(only("x")), Some(loose("x"))]);
-        assert_eq!((Who::of_tag(None), Who::of_tag(Some("s")), Who::of_tag(Some("[null,null]"))), (Some(Who::default()), None, None));
     }
 
     #[test]
@@ -1029,18 +899,16 @@ mod tests {
     fn a_rule_armed_before_its_conversation_is_seen_binds_to_the_first_connection_it_is_seen_on() {
         let mut rig = Rig::default();
         let armed = rig.aim("early", &conversation_target("x", None));
-        assert_eq!(armed.connection, None);
+        assert_eq!(armed.target, conversation_target("x", None));
         // Until x is seen: it answers x on any connection, and puts neither under test.
         assert_eq!(rig.applies(&on("c", "x")), Some(("early", Tier::Conversation)));
         assert_eq!(rig.applies(&on("d", "x")), Some(("early", Tier::Conversation)));
         assert_eq!(rig.applies(&on("c", "y")), None);
         assert_eq!((rig.routing.under_test("c"), rig.routing.under_test("d")), (false, false));
-        assert_eq!(rig.routing.target(rig.rule("early")), conversation_target("x", None));
         assert_eq!(rig.listed(), listed(&[]), "on no connection until then");
 
         assert!(rig.see(&on("c", "x")), "placing the rule changes what is saved");
-        assert_eq!(rig.rule("early"), &Rule { connection: Some("c".into()), ..armed.clone() }, "the same rule, placed on c");
-        assert_eq!(rig.routing.target(rig.rule("early")), Target::Conversation { name: "x".into(), connection: Some("c".into()) });
+        assert_eq!(rig.rule("early"), &Rule { target: conversation_target("x", Some("c")), ..armed.clone() }, "the same rule, placed on c");
         assert_eq!(rig.applies(&on("c", "x")), Some(("early", Tier::Conversation)));
         assert_eq!(rig.applies(&on("d", "x")), None, "only on its own connection");
         assert_eq!((rig.routing.under_test("c"), rig.routing.under_test("d")), (true, false));
@@ -1048,7 +916,7 @@ mod tests {
 
         // For good: a later request of that name from another connection doesn't move it.
         rig.see(&on("d", "x"));
-        assert_eq!(rig.rule("early").connection.as_deref(), Some("c"));
+        assert_eq!(rig.rule("early").target, conversation_target("x", Some("c")));
         assert_eq!(rig.applies(&on("d", "x")), None);
         assert!(!rig.see(&on("c", "x")), "nothing more to save");
     }
@@ -1061,11 +929,10 @@ mod tests {
         // A later request names a conversation called like the connection: still its connection's.
         rig.see(&on("c", "c"));
         rig.see(&on("c", "y"));
-        assert_eq!(rig.rule("for-c").connection, None);
         assert_eq!(rig.applies(&only("c")), Some(("for-c", Tier::Connection)));
         assert_eq!(rig.applies(&on("c", "c")), Some(("for-c", Tier::Connection)));
         assert_eq!(rig.applies(&on("c", "y")), Some(("for-c", Tier::Connection)));
-        assert_eq!(rig.routing.target(rig.rule("for-c")), Target::Connection { name: "c".into() });
+        assert_eq!(rig.rule("for-c").target, Target::Connection { name: "c".into() });
         assert!(rig.routing.conversations().iter().all(|x| !x.own_rule()), "no row has a rule of its own to detach");
         assert_eq!(rig.routing.view().connection("c").and_then(|c| c.rule.as_ref()).map(|r| r.id.as_str()), Some("for-c"));
     }
@@ -1142,7 +1009,7 @@ mod tests {
         let mut rig = Rig::default();
         rig.see(&on("c", "x"));
         let rule = rig.aim("for-x", &conversation_target("x", None));
-        assert_eq!(rule.connection.as_deref(), Some("c"));
+        assert_eq!(rule.target, conversation_target("x", Some("c")));
         let listed = |rig: &Rig| rig.routing.view().connection("c").map(|c| (c.conversations.len(), c.unseen.clone()));
         let unseen = vec![UnseenConversation { id: "x".into(), connection: Some("c".into()), rule: rule.clone() }];
 
@@ -1159,12 +1026,12 @@ mod tests {
             assert_eq!((requests(&on("c", "x")), requests(&other)), (Some(2), Some(1)), "{other:?}: each counts its own");
             assert_eq!(again.routing.listed_as("x"), [other.clone(), on("c", "x")], "{other:?}: a bare id names both");
             again.routing.remove_connection("c");
-            assert_eq!(requests_of(&again, &other), Some(1), "{other:?}: removing one connection leaves the other's");
+            assert_eq!(again.routing.conversation(&other).map(|x| x.requests), Some(1), "{other:?}: removing one connection leaves the other's");
         }
 
         // A saved rule placed on the connection it is named after: that connection's own client
         // names no conversation, so the rule's conversation is still unseen.
-        let saved = json!({"rules": [{"id": "r1", "environment": "/environments/recall", "variant": "tampered", "session": "c", "kind": "conversation", "owner": null, "connection": "c"}]});
+        let saved = json!({"rules": [{"id": "r1", "environment": "/environments/recall", "variant": "tampered", "target": {"kind": "conversation", "name": "c", "connection": "c"}, "owner": null}]});
         let mut odd = Rig { routing: Routing::restored(serde_json::from_value(saved).unwrap()), now: 0.0 };
         odd.see(&only("c"));
         let view = odd.routing.view();
@@ -1172,10 +1039,6 @@ mod tests {
         assert_eq!((c.conversations.len(), c.unseen.iter().map(|u| u.id.as_str()).collect::<Vec<_>>()), (1, vec!["c"]));
         let named_like = Target::Conversation { name: "c".into(), connection: Some("c".into()) };
         assert!(named_like.check().unwrap_err().contains("target connection c"), "and no new rule can target one");
-    }
-
-    fn requests_of(rig: &Rig, who: &Who) -> Option<u64> {
-        rig.routing.conversation(who).map(|x| x.requests)
     }
 
     /// A chat turn's rule is mirage's own, armed as its connection's: a client that names its
@@ -1186,8 +1049,7 @@ mod tests {
         rig.see(&on("d", "turn"));
         let lent = rig.lend("turn-rule", "turn");
         rig.see(&on("e", "turn"));
-        assert_eq!((lent.connection.as_deref(), rig.rule("turn-rule").connection.as_deref()), (None, None), "never placed");
-        assert_eq!(rig.routing.target(&lent), connection_target("turn"));
+        assert_eq!((&lent.target, rig.rule("turn-rule")), (&connection_target("turn"), &lent), "never placed");
         assert_eq!(rig.applies(&on("turn", "claude-session")), Some(("turn-rule", Tier::Connection)));
         assert_eq!((rig.applies(&on("d", "turn")), rig.applies(&on("e", "turn"))), (None, None));
         rig.routing.remove_connection("d");
@@ -1205,7 +1067,7 @@ mod tests {
         rig.aim("default", &Target::Everyone);
         rig.aim("for-c", &connection_target("c"));
         let own = rig.aim("for-x", &conversation_target("x", None));
-        assert_eq!(own.connection.as_deref(), Some("c"));
+        assert_eq!(own.target, conversation_target("x", Some("c")));
         rig.lend("turn-rule", "turn");
         rig.see(&only("turn"));
 
@@ -1214,7 +1076,6 @@ mod tests {
         assert_eq!(again.rule_ids(), ["default", "for-c", "for-x"]);
         assert_eq!(again.rule("for-x"), &own);
         assert_eq!(again.routing.seen(), 0);
-        assert_eq!(again.routing.target(&own), Target::Conversation { name: "x".into(), connection: Some("c".into()) });
         assert_eq!(again.listed(), listed(&[("c", true)]), "x is c's conversation, not a connection");
         assert_eq!(again.applies(&on("c", "x")), Some(("for-x", Tier::Conversation)));
         assert_eq!(again.applies(&on("d", "x")), Some(("default", Tier::Default)), "x's rule applies only on c");
@@ -1234,13 +1095,13 @@ mod tests {
     fn a_rule_saved_waiting_for_its_conversation_is_placed_when_the_conversation_is_seen() {
         let waiting = json!({
             "connections": [{"name": "c", "created": 1.0}],
-            "rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "kind": "conversation", "owner": null}],
+            "rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "target": {"kind": "conversation", "name": "x"}, "owner": null}],
         });
-        let mut rig = Rig { routing: Routing::restored(Saved::parse(&waiting.to_string()).unwrap()), now: 1.0 };
-        assert_eq!((rig.rule("r1").variant, rig.rule("r1").connection.as_deref()), (Variant::Control, None));
+        let mut rig = Rig { routing: Routing::restored(serde_json::from_value(waiting).unwrap()), now: 1.0 };
+        assert_eq!((rig.rule("r1").variant, &rig.rule("r1").target), (Variant::Control, &conversation_target("x", None)));
         assert!(rig.see(&on("c", "x")), "placing it is saved");
-        assert_eq!(rig.rule("r1").connection.as_deref(), Some("c"));
-        assert_eq!(serde_json::to_value(rig.routing.saved()).unwrap()["rules"][0]["connection"], "c");
+        assert_eq!(rig.rule("r1").target, conversation_target("x", Some("c")));
+        assert_eq!(serde_json::to_value(rig.routing.saved()).unwrap()["rules"][0]["target"]["connection"], "c");
         assert_eq!(rig.listed(), listed(&[("c", true)]));
     }
 
@@ -1482,7 +1343,7 @@ mod tests {
                 for rig in [&rig, &rig.restarted()] {
                     let case = format!("{target:?} after {before:?}, then {after:?}");
                     assert_eq!(rig.rule_ids(), ["r"], "{case}: nothing a client sends takes it away");
-                    assert_eq!((rig.rule("r"), rig.routing.target(rig.rule("r"))), (&armed, target.clone()), "{case}");
+                    assert_eq!((rig.rule("r"), &armed.target), (&armed, target), "{case}");
                     let answered: Vec<Option<Tier>> = probes().iter().map(|who| rig.applies(who).map(|(_, tier)| tier)).collect();
                     assert_eq!(answered, tiers, "{case}");
                     assert_eq!(["alpha", "c", "d"].map(|name| rig.routing.under_test(name)), *tested, "{case}");
@@ -1507,8 +1368,7 @@ mod tests {
             let placed = first_seen_on.or_else(|| after.iter().filter(named).find_map(|who| who.connection.clone()));
             for rig in [&rig, &rig.restarted()] {
                 let case = format!("after {before:?}, then {after:?}");
-                assert_eq!(rig.rule("r"), &Rule { connection: placed.clone(), ..armed.clone() }, "{case}");
-                assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", placed.as_deref()), "{case}");
+                assert_eq!(rig.rule("r"), &Rule { target: conversation_target("alpha", placed.as_deref()), ..armed.clone() }, "{case}");
                 let answers = |who: &Who| match &placed {
                     _ if who.conversation.as_deref() != Some("alpha") => false,
                     Some(on) => who.connection.as_ref() == Some(on),
@@ -1524,7 +1384,7 @@ mod tests {
         let mut rig = Rig::default();
         rig.aim("r", &conversation_target("x", None));
         rig.see(&on("x", "x"));
-        assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("x", Some("x")));
+        assert_eq!(rig.rule("r").target, conversation_target("x", Some("x")));
         assert_eq!((rig.applies(&on("x", "x")), rig.applies(&on("x", "other"))), (Some(("r", Tier::Conversation)), None));
         // Seen on a connection before the attach, it is that connection's from the start: a
         // client on another connection that sends the id next doesn't take it.
@@ -1533,7 +1393,7 @@ mod tests {
         rig.aim("r", &conversation_target("alpha", None));
         assert!(rig.routing.under_test("good"));
         rig.see(&on("evil", "alpha"));
-        assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", Some("good")));
+        assert_eq!(rig.rule("r").target, conversation_target("alpha", Some("good")));
         assert_eq!((rig.applies(&on("good", "alpha")), rig.applies(&on("evil", "alpha"))), (Some(("r", Tier::Conversation)), None));
         assert_eq!((rig.routing.under_test("good"), rig.routing.under_test("evil")), (true, false));
         // A connection lent to a chat turn is no place for it: it goes with the turn.
@@ -1542,9 +1402,27 @@ mod tests {
         rig.see(&on("chat-1-n", "alpha"));
         rig.see(&on("good", "alpha"));
         rig.aim("r", &conversation_target("alpha", None));
-        assert_eq!(rig.routing.target(rig.rule("r")), conversation_target("alpha", Some("good")));
+        assert_eq!(rig.rule("r").target, conversation_target("alpha", Some("good")));
         rig.routing.release(&lease);
         assert_eq!((rig.applies(&on("good", "alpha")), rig.routing.under_test("good")), (Some(("r", Tier::Conversation)), true));
+    }
+
+    /// Nor is a request on a lent connection: the rule waits, and is listed waiting, through the
+    /// turn, and is placed on the first connection of its own the conversation is seen on.
+    #[test]
+    fn a_rule_waiting_for_a_conversation_is_never_placed_on_a_lent_connection() {
+        let mut rig = Rig::default();
+        let lease = rig.lend("lease", "turn");
+        rig.see(&on("turn", "s"));
+        rig.aim("r", &conversation_target("s", None));
+        let waiting = |rig: &Rig| rig.routing.view().waiting.iter().map(|u| u.rule.id.clone()).collect::<Vec<_>>();
+        assert!(!rig.see(&on("turn", "s")), "nothing to save");
+        assert_eq!((&rig.rule("r").target, waiting(&rig)), (&conversation_target("s", None), vec!["r".to_string()]));
+        rig.routing.release(&lease);
+        assert_eq!((rig.listed(), waiting(&rig)), (listed(&[]), vec!["r".to_string()]), "the turn's connection leaves nothing behind");
+        assert!(rig.see(&on("good", "s")));
+        assert_eq!(rig.rule("r").target, conversation_target("s", Some("good")));
+        assert_eq!((rig.applies(&on("good", "s")), waiting(&rig)), (Some(("r", Tier::Conversation)), vec![]));
     }
 
     #[test]
@@ -1565,7 +1443,6 @@ mod tests {
         rig.aim("default", &Target::Everyone);
         rig.aim("default-2", &Target::Everyone);
         assert_eq!(rig.rule_ids(), ["conn-2", "on-c-3", "default-2"]);
-        assert_eq!(rig.rule("default-2").kind, None, "the default rule needs no kind");
     }
 
     /// Removing a connection takes a target's rule only when it is that connection's or placed on
@@ -1610,29 +1487,18 @@ mod tests {
         rig.aim("placed", &conversation_target("x", Some("c")));
         rig.aim("anywhere", &conversation_target("w", None));
         rig.aim("default", &Target::Everyone);
-        let rule = |id: &str, session: Value, kind: Option<&str>, connection: Option<&str>| {
-            let mut rule = json!({"id": id, "environment": "/environments/recall", "variant": "tampered", "session": session, "owner": null});
-            if let Some(kind) = kind {
-                rule["kind"] = json!(kind);
-            }
-            if let Some(connection) = connection {
-                rule["connection"] = json!(connection);
-            }
-            rule
-        };
+        let rule = |id: &str, target: Value| json!({"id": id, "environment": "/environments/recall", "variant": "tampered", "target": target, "owner": null});
         let shape = json!({"connections": [{"name": "c", "created": 1.0}], "rules": [
-            rule("conn", json!("alpha"), Some("connection"), None),
-            rule("placed", json!("x"), Some("conversation"), Some("c")),
-            rule("anywhere", json!("w"), Some("conversation"), None),
-            rule("default", Value::Null, None, None),
+            rule("conn", json!({"kind": "connection", "name": "alpha"})),
+            rule("placed", json!({"kind": "conversation", "name": "x", "connection": "c"})),
+            rule("anywhere", json!({"kind": "conversation", "name": "w"})),
+            rule("default", json!({"kind": "everyone"})),
         ]});
         assert_eq!(serde_json::to_value(rig.routing.saved()).unwrap(), shape);
-        let rows = serde_json::to_value(rig.routing.rule_rows()).unwrap();
-        assert_eq!((&rows[1]["kind"], &rows[1]["target"]), (&json!("connection"), &json!({"kind": "connection", "name": "alpha"})), "the control API lists the kind too");
 
         let mut again = rig.restarted();
         assert_eq!(again.routing.rules(), rig.routing.user_rules());
-        let targets = |rig: &Rig| rig.routing.rule_rows().into_iter().map(|row| row.target).collect::<Vec<_>>();
+        let targets = |rig: &Rig| rig.routing.rules().iter().map(|r| r.target.clone()).collect::<Vec<_>>();
         let expected = [connection_target("alpha"), conversation_target("x", Some("c")), conversation_target("w", None), Target::Everyone];
         assert_eq!(targets(&again), expected);
         for who in [on("c", "alpha"), only("w"), on("d", "x")] {
@@ -1642,9 +1508,10 @@ mod tests {
         assert_eq!(again.applies(&only("w")), Some(("default", Tier::Default)), "conversation w's rule isn't connection w's");
 
         // A file with neither key loads empty, and a chat turn's rule in one is never restored.
-        assert!(Routing::restored(Saved::parse("{}").unwrap()).rules().is_empty());
-        let lent = json!({"rules": [{"id": "r4", "environment": "/e", "variant": "control", "session": "turn", "kind": "connection", "owner": "chat 1"}]});
-        assert!(Routing::restored(Saved::parse(&lent.to_string()).unwrap()).rules().is_empty());
+        let restored = |saved: Value| Routing::restored(serde_json::from_value(saved).unwrap());
+        assert!(restored(json!({})).rules().is_empty());
+        let lent = json!({"rules": [{"id": "r4", "environment": "/e", "variant": "control", "target": {"kind": "connection", "name": "turn"}, "owner": "chat 1"}]});
+        assert!(restored(lent).rules().is_empty());
     }
 
     #[test]
@@ -1695,7 +1562,6 @@ mod tests {
         assert_eq!(rig.routing.log_reading("x", [&loose("x")]), Err(vec![on("c", "x"), on("d", "x"), only("x"), loose("x")]));
     }
 
-    /// A conversation's rule on no connection is in the view until its conversation is seen.
     #[test]
     fn a_conversation_rule_on_no_connection_waits_in_the_view() {
         let mut rig = Rig::default();
@@ -1726,15 +1592,14 @@ mod tests {
         rig.aim("r2", &connection_target("c"));
         rig.aim("r3", &conversation_target("x", None));
         rig.routing.conversation_mut(&on("c", "x")).unwrap().stale.push("https://example.org/gone".into());
-        let rule = |id: &str, session: Value, target: Value| json!({"id": id, "environment": "/environments/recall", "variant": "tampered", "session": session, "owner": null, "target": target});
-        let mut connection = rule("r2", json!("c"), json!({"kind": "connection", "name": "c"}));
-        connection["kind"] = json!("connection");
-        let mut placed = rule("r3", json!("x"), json!({"kind": "conversation", "name": "x", "connection": "c"}));
-        (placed["kind"], placed["connection"]) = (json!("conversation"), json!("c"));
-        assert_eq!(serde_json::to_value(rig.routing.rule_rows()).unwrap(), json!([rule("r1", Value::Null, json!({"kind": "everyone"})), connection, placed]));
+        let rule = |id: &str, target: Value| json!({"id": id, "environment": "/environments/recall", "variant": "tampered", "target": target, "owner": null});
+        assert_eq!(
+            serde_json::to_value(rig.routing.rules()).unwrap(),
+            json!([rule("r1", json!({"kind": "everyone"})), rule("r2", json!({"kind": "connection", "name": "c"})), rule("r3", json!({"kind": "conversation", "name": "x", "connection": "c"}))])
+        );
         rig.see(&loose("m"));
         rig.aim("r4", &conversation_target("m", None));
-        assert_eq!(serde_json::to_value(rig.routing.target(rig.rule("r4"))).unwrap(), json!({"kind": "conversation", "name": "m"}));
+        assert_eq!(serde_json::to_value(&rig.rule("r4").target).unwrap(), json!({"kind": "conversation", "name": "m"}));
 
         let conversation = |id: &str, connection: Value, at: f64, rule: &str, tier: &str| json!({"id": id, "connection": connection, "conversation": id, "client": "", "first_prompt": "", "first_seen": at, "last_seen": at, "requests": 1, "served": 0, "rule": rule, "tier": tier});
         let mut x = conversation("x", json!("c"), 1.0, "r3", "conversation");

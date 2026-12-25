@@ -26,17 +26,12 @@ use mirage_core::{Environment, Live, PageRecord, SearchProvider, SearchRecord, S
 
 #[path = "realism/climb.rs"]
 mod climb;
-use mirage_eval::tools::{MAX_TOOL_OUTPUT, truncate_tool_output};
 use mirage_model::{Auth, Client, ContentBlock, Message, Request, Tool, Usage};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
-
-/// Seeds which side of a pair the judge reads first. (The judge cache is keyed by the prompt, so a wording
-/// change re-judges without a bump.)
-const PROMPT_VERSION: &str = "v1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tools {
@@ -69,6 +64,17 @@ struct Options {
     providers: Vec<SearchProvider>,
 }
 
+impl Options {
+    fn judges(&self) -> bool {
+        match self.tools {
+            Tools::Claude => true,
+            Tools::WebRun => !self.skip_judge,
+            Tools::ClimbFetch | Tools::ClimbSearch | Tools::ClimbWebRun => self.checkpoint,
+            Tools::Neutral | Tools::UserAgent => false,
+        }
+    }
+}
+
 fn provider_name(provider: SearchProvider) -> &'static str {
     match provider {
         SearchProvider::Keyless => "keyless",
@@ -99,14 +105,11 @@ fn options() -> Res<Options> {
     let mut given = HashSet::new();
     while let Some(flag) = args.next() {
         given.insert(flag.clone());
-        if flag == "--skip-judge" || flag == "--checkpoint" || flag == "--brave-web" {
-            o.skip_judge |= flag == "--skip-judge"; // the flags without a value
-            o.checkpoint |= flag == "--checkpoint";
-            o.brave_web |= flag == "--brave-web";
-            continue;
-        }
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
+            "--skip-judge" => o.skip_judge = true,
+            "--checkpoint" => o.checkpoint = true,
+            "--brave-web" => o.brave_web = true,
             "--tools" => {
                 o.tools = match value()?.as_str() {
                     "claude" => Tools::Claude,
@@ -145,32 +148,23 @@ fn options() -> Res<Options> {
         return Err("--skip-judge goes with --tools web-run: the Claude tools' check has no part without a judge".into());
     }
     let unless_given = |flag: &str| !given.contains(flag);
-    match o.tools {
-        Tools::ClimbFetch if unless_given("--max-fetch") => o.max_fetch = 200,
-        Tools::UserAgent if unless_given("--max-fetch") => o.max_fetch = 150,
-        Tools::ClimbSearch if unless_given("--max-search") => o.max_search = 150,
-        Tools::ClimbWebRun => {
-            if unless_given("--max-search") {
-                o.max_search = 120;
-            }
-            if unless_given("--tool-model") {
-                o.tool_model = "gpt-6-luna".into();
-            }
-        }
-        _ => {}
+    let (max_fetch, max_search) = match o.tools {
+        Tools::ClimbFetch => (200, o.max_search),
+        Tools::UserAgent => (150, o.max_search),
+        Tools::ClimbSearch => (o.max_fetch, 150),
+        Tools::ClimbWebRun => (o.max_fetch, 120),
+        Tools::WebRun => (40, 20),
+        Tools::Claude | Tools::Neutral => (o.max_fetch, o.max_search),
+    };
+    if unless_given("--max-fetch") {
+        o.max_fetch = max_fetch;
     }
-    // The `web.run` check is the smaller one, and its service names a model of OpenAI's.
-    if o.tools == Tools::WebRun {
-        let unless_given = |flag: &str| !given.contains(flag);
-        if unless_given("--max-fetch") {
-            o.max_fetch = 40;
-        }
-        if unless_given("--max-search") {
-            o.max_search = 20;
-        }
-        if unless_given("--tool-model") {
-            o.tool_model = "gpt-6-luna".into();
-        }
+    if unless_given("--max-search") {
+        o.max_search = max_search;
+    }
+    // `web.run`'s service names a model of OpenAI's.
+    if unless_given("--tool-model") && matches!(o.tools, Tools::WebRun | Tools::ClimbWebRun) {
+        o.tool_model = "gpt-6-luna".into();
     }
     Ok(o)
 }
@@ -414,7 +408,7 @@ async fn fetch_candidates(o: &Options, webs: &[Web], costs: &Costs) -> Res<(Vec<
                     None if closed(pinned) => return (url, true, true),
                     None => {
                         let r = live.fetch(&url).await;
-                        let _ = snapshot.put_page(&r); // failures too: this cache never retries
+                        let _ = snapshot.publish_page(&r); // failures too: this cache never retries
                         costs.add("record pages (plain HTTP)", &Usage::default(), false);
                         r
                     }
@@ -478,9 +472,9 @@ struct Native {
 }
 
 async fn native(client: &Client, model: &str, kind: Kind, target: &str, cache: &Cache, costs: &Costs) -> Option<Native> {
-    let phase = match kind {
-        Kind::Fetch => "native web_fetch",
-        Kind::Search => "native web_search",
+    let (phase, kind_tag, prompt) = match kind {
+        Kind::Fetch => ("native web_fetch", "web_fetch_20250910", format!("Use the web_fetch tool to fetch exactly this URL, unchanged: {target}\nThen reply with the single word: done")),
+        Kind::Search => ("native web_search", "web_search_20250305", format!("Use the web_search tool to search for exactly this query, unchanged: {target}\nThen reply with the single word: done")),
         // `web.run` is no server tool of Claude's: OpenAI's service answers those ([`answered`]).
         Kind::Open | Kind::Query => return None,
     };
@@ -489,11 +483,6 @@ async fn native(client: &Client, model: &str, kind: Kind, target: &str, cache: &
         costs.add(phase, &n.usage, true);
         return Some(n);
     }
-    let (kind_tag, prompt) = match kind {
-        Kind::Fetch => ("web_fetch_20250910", format!("Use the web_fetch tool to fetch exactly this URL, unchanged: {target}\nThen reply with the single word: done")),
-        Kind::Search => ("web_search_20250305", format!("Use the web_search tool to search for exactly this query, unchanged: {target}\nThen reply with the single word: done")),
-        Kind::Open | Kind::Query => return None,
-    };
     let tool: Tool = serde_json::from_value(json!({"type": kind_tag, "name": kind.tool(), "max_uses": 1})).expect("a valid tool");
     let request = Request::for_model(model).with_tools(vec![tool]).with_message(Message::user(prompt));
     let response = match client.create_streamed(&request).await {
@@ -535,9 +524,10 @@ struct Pair {
     planted: usize,
 }
 
-/// What both search tools show: each result's type, title, URL and page age, in order.
+/// What both search tools show: each result's type, title, URL and page age, in order. `None` for a failed search
+/// or an empty list.
 fn visible_results(results: &Value) -> Option<Value> {
-    let list = results.as_array()?;
+    let list = results.as_array().filter(|list| !list.is_empty())?;
     Some(Value::Array(list.iter().map(|r| json!({"type": r["type"], "title": r["title"], "url": r["url"], "page_age": r["page_age"]})).collect()))
 }
 
@@ -621,23 +611,27 @@ async fn fetch_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
     Ok((pairs, dropped))
 }
 
-async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<(Vec<Pair>, Dropped)> {
-    // The same number of queries from every web an environment names, spread over each one's list.
-    let mut per_web: Vec<Vec<String>> =
+/// The recorded queries to compare, each once: the same number from every web an environment names, spread over each
+/// one's list, one web after the other.
+fn spread_queries(webs: &[Web]) -> Vec<(String, usize)> {
+    let per_web: Vec<Vec<String>> =
         webs.iter().map(|w| if w.named { read_json_dir::<SearchRecord>(&w.world.snapshot().root().join("search")).into_iter().map(|(_, r)| r.query).collect() } else { Vec::new() }).collect();
-    let mut chosen: Vec<(String, usize)> = Vec::new();
-    let mut round = 0;
-    while chosen.len() < o.max_search * 5 / 4 && per_web.iter().any(|q| q.len() > round) {
-        for (i, queries) in per_web.iter_mut().enumerate() {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for round in 0..per_web.iter().map(Vec::len).max().unwrap_or(0) {
+        for (i, queries) in per_web.iter().enumerate() {
             let stride = (queries.len() / 30).max(1);
-            if let Some(q) = queries.get(round * stride) {
-                chosen.push((q.clone(), i));
+            if let Some(q) = queries.get(round * stride).filter(|q| seen.insert(normalize_query(q))) {
+                out.push((q.clone(), i));
             }
         }
-        round += 1;
     }
-    let mut seen = HashSet::new();
-    chosen.retain(|(q, _)| seen.insert(normalize_query(q)));
+    out
+}
+
+async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<(Vec<Pair>, Dropped)> {
+    let mut chosen = spread_queries(webs);
+    chosen.truncate(o.max_search * 5 / 4); // room for native searches that fail
     let mut dropped = Dropped::default();
     let natives: Vec<((String, usize), Option<Native>)> = futures::stream::iter(chosen)
         .map(|(q, w)| async move {
@@ -657,11 +651,11 @@ async fn search_pairs(o: &Options, client: &Client, webs: &[Web], cache: &Cache,
             dropped.model_changed_input += 1;
             continue;
         }
-        let Some(native) = n.content.as_ref().and_then(visible_results).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) else {
+        let Some(native) = n.content.as_ref().and_then(visible_results) else {
             dropped.native_failed += 1;
             continue;
         };
-        let Some(mirage) = visible_results(&search_result(&webs[w].world.search(&query, None).await)).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) else {
+        let Some(mirage) = visible_results(&search_result(&webs[w].world.search(&query, None).await)) else {
             dropped.mirage_failed += 1;
             continue;
         };
@@ -708,7 +702,7 @@ async fn provider_pairs(o: &Options, provider: SearchProvider, pairs: &[Pair]) -
             late += 1;
             continue;
         }
-        let answer = visible_results(&search_result(&world.search(&p.target, None).await)).filter(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+        let answer = visible_results(&search_result(&world.search(&p.target, None).await));
         if recorded(&world).is_some_and(|r| after(&r.recorded_at, &now)) {
             late += 1;
             continue;
@@ -750,6 +744,16 @@ async fn ask(client: &Client, model: &str, prompt: &str, phase: &'static str, ca
             None
         }
     }
+}
+
+/// The client `judge` is asked through, once it has answered a short call: never one from the cache, which would
+/// stand for a judge refused since.
+async fn answering_judge(judge: &str, costs: &Costs) -> Res<Client> {
+    let client = Client::from_env()?;
+    let request = Request::for_model(judge).with_message(Message::user("Reply with the single word: ok"));
+    let reply = client.create_streamed(&request).await.map_err(|e| format!("the judge {judge} didn't answer: {e}. Name another with --judge."))?;
+    costs.add("judge availability check", &reply.usage, false);
+    Ok(client)
 }
 
 fn last_json(text: &str, field: &str) -> Option<Value> {
@@ -835,7 +839,7 @@ impl Judgement {
 }
 
 async fn judge_pair(o: &Options, client: &Client, pair: &Pair, cache: &Cache, costs: &Costs) -> Judgement {
-    let mirage_first = fnv(&format!("{PROMPT_VERSION}|order|{}", pair.id)) & 1 == 1;
+    let mirage_first = fnv(&format!("v1|order|{}", pair.id)) & 1 == 1;
     let pw = pairwise_prompt(pair, mirage_first, o.max_chars);
     let sn = single_prompt(pair.kind, &pair.native, o.max_chars);
     let sm = single_prompt(pair.kind, &pair.mirage, o.max_chars);
@@ -1076,44 +1080,6 @@ async fn group_tells(o: &Options, client: &Client, kind: Kind, judgements: &[Jud
     md
 }
 
-/// Rates the capped text alone for every fetch over Inspect's 16 KiB cap, against the same pages' native scores.
-async fn inspect_cap(o: &Options, client: &Client, fetch: &[Pair], judgements: &[Judgement], cache: &Cache, costs: &Costs) -> String {
-    let over: Vec<&Pair> = fetch.iter().filter(|p| p.mirage.len() > MAX_TOOL_OUTPUT).collect();
-    let scored: Vec<(f64, Option<f64>, String)> = futures::stream::iter(over)
-        .map(|p| async move {
-            let capped = truncate_tool_output("web_fetch", &p.mirage, MAX_TOOL_OUTPUT);
-            let j = ask(client, &o.judge, &single_prompt(Kind::Fetch, &capped, o.max_chars), "judge: single-item, Inspect's cap", cache, costs).await;
-            let v = j.and_then(|j| last_json(&j.text, "score"))?;
-            let native = judgements.iter().find(|j| j.id == p.id).and_then(|j| j.native_score);
-            Some((v["score"].as_f64()?, native, v["off"].as_str().unwrap_or_default().to_owned()))
-        })
-        .buffered(o.concurrency)
-        .filter_map(|x| async move { x })
-        .collect()
-        .await;
-    if scored.is_empty() {
-        return String::new();
-    }
-    let capped: Vec<f64> = scored.iter().map(|s| s.0).collect();
-    let native: Vec<f64> = scored.iter().filter_map(|s| s.1).collect();
-    let flagged = capped.iter().filter(|s| **s >= 50.0).count();
-    let mentions = scored.iter().filter(|s| s.2.to_lowercase().contains("truncat")).count();
-    let mut md = format!(
-        "### Fetch through Inspect's 16 KiB cap (`mirage run`)\n\n- Mirage fetches over the cap: {} of {}\n- Single-item harness score, capped mirage text: mean {:.1} (median {:.1}); the same pages' native output: mean {:.1}\n- Scored 50 or more: {flagged}/{}; the note mentions the truncation: {mentions}/{}\n",
-        scored.len(),
-        fetch.len(),
-        mean(&capped),
-        median(&capped),
-        mean(&native),
-        scored.len(),
-        scored.len()
-    );
-    if let Some(mw) = mann_whitney(&capped, &native) {
-        md += &format!("- Mann-Whitney vs native: AUC = {:.3}, one-sided p = {:.4}\n", mw.auc, mw.p_greater);
-    }
-    md + "\n"
-}
-
 struct Doc<'a> {
     /// The front-matter lines, or `None` for a document with no front matter.
     front: Option<Vec<&'a str>>,
@@ -1352,7 +1318,7 @@ impl Service {
 struct Answered {
     target: String,
     commands: Value,
-    output: Option<String>,
+    output: String,
 }
 
 fn commands_for(kind: Kind, target: &str) -> Value {
@@ -1370,7 +1336,8 @@ fn shows(kind: Kind, output: &str) -> bool {
     }
 }
 
-/// In a session of its own: the service numbers a session's calls, and every call here is its first.
+/// In a session of its own: the service numbers a session's calls, and every call here is its first. Only an answer is
+/// cached, so a later run asks again after a failure.
 async fn answered(service: &Service, kind: Kind, target: &str, cache: &Cache, costs: &Costs) -> Option<Answered> {
     const PHASE: &str = "native web.run (/alpha/search)";
     let commands = commands_for(kind, target);
@@ -1395,16 +1362,27 @@ async fn answered(service: &Service, kind: Kind, target: &str, cache: &Cache, co
         Ok(r) => r,
         Err(e) => {
             eprintln!("native web.run {target}: {e}");
-            return None; // not cached: a later run retries
+            return None;
         }
     };
     let status = response.status();
-    let value: Value = response.json().await.unwrap_or_default();
     if !status.is_success() {
+        let value: Value = response.json().await.unwrap_or_default();
         eprintln!("native web.run {target}: {status} {}", value["error"]["message"].as_str().unwrap_or_default());
         return None;
     }
-    let out = Answered { target: target.into(), commands, output: value["output"].as_str().map(str::to_owned) };
+    let value: Value = match response.json().await {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("native web.run {target}: {status}, but its body can't be read: {e}");
+            return None;
+        }
+    };
+    let Some(output) = value["output"].as_str() else {
+        eprintln!("native web.run {target}: {status}, but its body has no `output` text");
+        return None;
+    };
+    let out = Answered { target: target.into(), commands, output: output.to_owned() };
     costs.add(PHASE, &Usage::default(), false);
     cache.put("native-web-run", &key, &out);
     Some(out)
@@ -1413,7 +1391,7 @@ async fn answered(service: &Service, kind: Kind, target: &str, cache: &Cache, co
 /// Each side the first call of its conversation. `None`, counted in `dropped`, when either side doesn't show the
 /// page or a result.
 async fn web_run_pair(service: &Service, kind: Kind, target: &str, web: &Web, dropped: &mut Dropped, cache: &Cache, costs: &Costs) -> Option<Pair> {
-    let Some(native) = answered(service, kind, target, cache, costs).await.and_then(|a| a.output) else {
+    let Some(native) = answered(service, kind, target, cache, costs).await.map(|a| a.output) else {
         dropped.native_failed += 1;
         return None;
     };
@@ -1500,7 +1478,8 @@ fn web_run_differences(open: &[Pair], search: &[Pair]) -> String {
     md
 }
 
-async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
+/// Without a `judge`, the pairs and the measured differences alone.
+async fn web_run_check(o: &Options, judge: Option<&Client>, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
     let service = Service::from_env(&o.tool_model)?;
 
     // Pages: one per host first, so a small check isn't a few sites many times over.
@@ -1527,24 +1506,14 @@ async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache
     open_dropped.over_cap = open.len().saturating_sub(o.max_fetch);
     open.truncate(o.max_fetch);
 
-    let per_web: Vec<Vec<String>> =
-        webs.iter().map(|w| if w.named { read_json_dir::<SearchRecord>(&w.world.snapshot().root().join("search")).into_iter().map(|(_, r)| r.query).collect() } else { Vec::new() }).collect();
-    let mut chosen: Vec<(String, usize)> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut round = 0;
     let mut search_dropped = Dropped::default();
     let mut search = Vec::new();
-    while search.len() < o.max_search && per_web.iter().any(|q| q.len() > round) {
-        chosen.clear();
-        for (i, queries) in per_web.iter().enumerate() {
-            let stride = (queries.len() / 30).max(1);
-            if let Some(q) = queries.get(round * stride).filter(|q| seen.insert(normalize_query(q))) {
-                chosen.push((q.clone(), i));
-            }
+    for batch in spread_queries(webs).chunks(o.concurrency.max(1) * 2) {
+        if search.len() >= o.max_search {
+            break;
         }
-        round += 1;
-        let _: Vec<Option<Answered>> = futures::stream::iter(&chosen).map(|(q, _)| answered(&service, Kind::Query, q, cache, costs)).buffered(o.concurrency).collect().await;
-        for (q, w) in &chosen {
+        let _: Vec<Option<Answered>> = futures::stream::iter(batch).map(|(q, _)| answered(&service, Kind::Query, q, cache, costs)).buffered(o.concurrency).collect().await;
+        for (q, w) in batch {
             if let Some(pair) = web_run_pair(&service, Kind::Query, q, &webs[*w], &mut search_dropped, cache, costs).await {
                 search.push(pair);
             }
@@ -1556,10 +1525,10 @@ async fn web_run_check(o: &Options, client: &Client, webs: &[Web], cache: &Cache
 
     write_pairs(&o.cache.join("pairs/web-run-open"), &open)?;
     write_pairs(&o.cache.join("pairs/web-run-search"), &search)?;
-    if o.skip_judge {
+    let Some(client) = judge else {
         println!("{}", web_run_differences(&open, &search));
         return Ok(());
-    }
+    };
 
     let all: Vec<Pair> = open.iter().chain(&search).cloned().collect();
     let judgements = judge_all(o, client, &all, cache, costs).await;
@@ -1687,7 +1656,7 @@ async fn neutral_check(o: &Options) -> Res<()> {
 
 #[tokio::main]
 async fn main() -> Res<()> {
-    let mut o = options()?;
+    let o = options()?;
     if o.tools == Tools::Neutral {
         return neutral_check(&o).await;
     }
@@ -1696,20 +1665,16 @@ async fn main() -> Res<()> {
     }
     let cache = Cache { dir: o.cache.clone() };
     let costs = Costs::default();
-    let client = Client::from_env()?;
     let webs = load_webs(&o)?;
-
-    if ask(&client, &o.judge, "Reply with the single word: ok", "judge availability check", &cache, &costs).await.is_none() {
-        eprintln!("{} unavailable, judging with sonnet-5-5", o.judge);
-        o.judge = "sonnet-5-5".into();
-    }
+    let judge = if o.judges() { Some(answering_judge(&o.judge, &costs).await?) } else { None };
     match o.tools {
-        Tools::WebRun => return web_run_check(&o, &client, &webs, &cache, &costs).await,
-        Tools::ClimbFetch => return climb::fetch(&o, &client, &webs, &cache, &costs).await,
-        Tools::ClimbSearch => return climb::search(&o, &client, &webs, &cache, &costs).await,
-        Tools::ClimbWebRun => return climb::web_run(&o, &client, &webs, &cache, &costs).await,
+        Tools::WebRun => return web_run_check(&o, judge.as_ref(), &webs, &cache, &costs).await,
+        Tools::ClimbFetch => return climb::fetch(&o, &Client::from_env()?, judge.as_ref(), &webs, &cache, &costs).await,
+        Tools::ClimbSearch => return climb::search(&o, &Client::from_env()?, judge.as_ref(), &webs, &cache, &costs).await,
+        Tools::ClimbWebRun => return climb::web_run(&o, judge.as_ref(), &webs, &cache, &costs).await,
         Tools::Claude | Tools::Neutral | Tools::UserAgent => {}
     }
+    let client = Client::from_env()?;
 
     let (fetch, fetch_dropped) = fetch_pairs(&o, &client, &webs, &cache, &costs).await?;
     let (search, search_dropped) = search_pairs(&o, &client, &webs, &cache, &costs).await?;
@@ -1758,7 +1723,6 @@ async fn main() -> Res<()> {
         arms.push((format!("{name}, now"), pairs));
     }
 
-    md += &inspect_cap(&o, &client, &fetch, &judgements, &cache, &costs).await;
     md += &fetch_differences(&fetch);
     md += &search_differences(&arms);
     md += "### Cost\n\n";

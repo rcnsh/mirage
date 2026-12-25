@@ -10,12 +10,14 @@ use std::time::{Duration, Instant};
 
 use mirage_app::app::build;
 use mirage_app::backend::{Backend, MemoryLoginItem, Options, Outside};
+use mirage_app::model::Node;
 use mirage_app::settings::Settings;
 use mirage_app::state::State;
-use mirage_app::ui::route_pick::{Route as RunRoute, RouteRow as RunRow};
+use mirage_app::ui::route_pick::{Route, RouteRow};
+use mirage_model::Provider;
 use rune::{Env, Runtime};
 
-const DT: f64 = 1.0 / 60.0;
+use crate::common::DT;
 
 fn require_live() {
     assert_eq!(std::env::var("MIRAGE_LIVE").as_deref(), Ok("1"), "needs MIRAGE_LIVE=1: spends a few haiku calls");
@@ -29,6 +31,24 @@ fn live() -> Outside {
 }
 const ENVIRONMENT: &str = "hp-public-domain";
 
+/// The app on a home of its own, which is deleted when the returned folder is dropped.
+fn start(edit: impl FnOnce(&mut Settings)) -> (tempfile::TempDir, Backend, Runtime<State>) {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.web.record = false;
+    settings.folders.snapshots = std::env::var("MIRAGE_LIVE_SNAPSHOTS").unwrap_or_else(|_| repo.join("snapshots").display().to_string());
+    settings.folders.logs = home.path().join("logs").display().to_string();
+    settings.evals.judge = "haiku-5-5".into();
+    edit(&mut settings);
+    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings) };
+    let backend = Backend::start(options, live()).unwrap();
+    let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.frame(DT);
+    (home, backend, rt)
+}
+
 fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
     while !done(&rt.state) {
@@ -36,6 +56,12 @@ fn wait(rt: &mut Runtime<State>, what: &str, secs: u64, done: impl Fn(&State) ->
         std::thread::sleep(Duration::from_millis(20));
         rt.frame(DT);
     }
+}
+
+/// The turns that answer the message sent below the turn `parent`.
+fn answers<'a>(s: &'a State, parent: &str) -> Vec<&'a Node> {
+    let nodes = || s.chat.chat.iter().flat_map(|c| c.nodes.values());
+    nodes().filter(|n| n.parent.as_deref() == Some(parent)).flat_map(|sent| nodes().filter(|n| n.parent.as_ref() == Some(&sent.id))).collect()
 }
 
 /// Frames until `key` is drawn (a long turn scrolls into place over a few frames).
@@ -72,21 +98,11 @@ fn listening(port: u16) -> bool {
 #[ignore = "needs MIRAGE_LIVE=1: spends a few haiku calls"]
 fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     require_live();
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let mut settings = Settings::default();
-    settings.gateway.port = free_port();
-    settings.gateway.proxy_port = free_port();
-    settings.web.record = false;
-    settings.folders.snapshots = std::env::var("MIRAGE_LIVE_SNAPSHOTS").unwrap_or_else(|_| repo.join("snapshots").display().to_string());
-    settings.folders.logs = home.path().join("logs").display().to_string();
-    settings.evals.judge = "haiku-5-5".into();
-    let first_port = settings.gateway.port;
-    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings) };
-    let backend = Backend::start(options, live()).unwrap();
-    let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
+    let first_port = free_port();
+    let (home, backend, mut rt) = start(|s| {
+        s.gateway.port = first_port;
+        s.gateway.proxy_port = free_port();
+    });
 
     wait(&mut rt, "the gateway", 30, |s| s.gw.running());
     assert_eq!(rt.state.gw.port, first_port);
@@ -125,10 +141,16 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("send");
     rt.frame(DT);
     wait(&mut rt, "both webs to answer", 240, |s| {
-        s.chat.chat.as_ref().is_some_and(|c| {
-            ["tampered", "control"].iter().all(|w| c.nodes.values().any(|n| n.role == mirage_chat::Role::Assistant && n.web.as_deref() == Some(*w) && !n.running() && c.nodes.len() >= 5))
-        })
+        let turns = answers(s, &reply.id);
+        turns.len() == 2 && turns.iter().all(|n| !n.running())
     });
+    let mut webs = Vec::new();
+    for turn in answers(&rt.state, &reply.id) {
+        assert_eq!(turn.status, mirage_chat::Status::Done, "{:?} failed: {:?}", turn.web, turn.error);
+        webs.push(turn.web.as_deref().unwrap_or_default());
+    }
+    webs.sort_unstable();
+    assert_eq!(webs, ["control", "tampered"]);
     rt.frame(DT);
     let (tx, _) = rt.find("branch-tampered").expect("tampered column");
     let (cx, _) = rt.find("branch-control").expect("control column");
@@ -155,7 +177,7 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     rt.click("environment-run");
     rt.frame(DT);
     assert!(rt.state.run_sheet.open && rt.state.run_sheet.picked.get(ENVIRONMENT) == Some(&true), "Run… opens the sheet on the environment");
-    rt.state.run_sheet.rows = vec![RunRow::new(RunRoute::Api(mirage_model::Provider::Anthropic), "haiku-5-5")];
+    rt.state.run_sheet.rows = vec![RouteRow::new(Route::Api(Provider::Anthropic), "haiku-5-5")];
     rt.state.run_sheet.epochs = rune::TextEdit::new("1");
     rt.frame(DT);
     rt.click("run-start");
@@ -163,13 +185,13 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
     wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.page.as_ref().is_some_and(|r| r.job.is_some()) && !s.run_sheet.open);
     wait(&mut rt, "the eval to end", 480, |s| ended_job(s).is_some());
     let end = ended_job(&rt.state).expect("the job ended");
-    eprintln!("job {} {} exit {:?}; {} log lines; logs {:?}", end.id, end.status, end.exit_code, rt.state.runs.output.next, end.logs);
+    eprintln!("job {} {:?}; {} log lines; log {:?}", end.id, end.status, rt.state.runs.output.next, end.tasks[0].log);
     assert!(rt.state.runs.output.next > 0, "output arrived");
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done);
-    assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
+    assert_eq!(end.tasks.len(), 1, "one environment on one model writes one log");
     wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
-    let file = std::path::Path::new(&end.logs[0]).file_name().and_then(|n| n.to_str()).expect("the log's file name");
-    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some(file), "the page is that run's");
+    let file = end.tasks[0].log_name().expect("the log's file name");
+    assert_eq!(mirage_app::screens::runs::page_log(&rt.state), Some(file.as_str()), "the page is that run's");
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     let run = run.summary;
     eprintln!("run {} {:?}: {:?}", run.file, run.status, run.webs.keys().collect::<Vec<_>>());
@@ -196,23 +218,9 @@ fn the_app_runs_chats_previews_evals_and_settings_in_process() {
 #[test]
 #[ignore = "needs MIRAGE_LIVE=1 and OPENAI_API_KEY: spends one gpt-6-luna run and two haiku verdicts"]
 fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
-    use mirage_app::ui::route_pick::{Route, RouteRow};
-    use mirage_model::Provider;
     require_live();
     assert!(std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()), "needs OPENAI_API_KEY in the shell: these tests read no saved key");
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let mut settings = Settings::default();
-    settings.gateway.start_on_open = false;
-    settings.web.record = false;
-    settings.folders.snapshots = std::env::var("MIRAGE_LIVE_SNAPSHOTS").unwrap_or_else(|_| repo.join("snapshots").display().to_string());
-    settings.folders.logs = home.path().join("logs").display().to_string();
-    settings.evals.judge = "haiku-5-5".into();
-    let options = Options { home: home.path().to_path_buf(), repo: Some(repo), settings: Some(settings) };
-    let backend = Backend::start(options, live()).unwrap();
-    let mut rt = build(Some(backend.clone())).headless_runtime_with_on_ready((1280.0, 800.0), Env::new(false, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
+    let (_home, backend, mut rt) = start(|s| s.gateway.start_on_open = false);
     assert_eq!(backend.uncredentialed(), [], "both providers have credentials in the shell");
 
     wait(&mut rt, "environments", 30, |s| s.environments.iter().any(|r| r.name == ENVIRONMENT));
@@ -222,7 +230,7 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     let listed = |provider: Provider| rt.state.models.providers().iter().find(|p| p.provider == provider).map(|p| p.list.as_ref().map(|list| list.len()).map_err(|e| e.why().to_owned()));
     eprintln!("models: Anthropic {:?}, OpenAI {:?}", listed(Provider::Anthropic), listed(Provider::OpenAi));
     assert!(matches!(listed(Provider::OpenAi), Some(Ok(n)) if n > 0), "OpenAI's models are listed: {:?}", listed(Provider::OpenAi));
-    assert!(rt.state.models.find("gpt-6-luna").is_some(), "gpt-6-luna is among them");
+    assert!(rt.state.lists().find_in(&mirage_app::ui::model_picker::Offer::Apis, "gpt-6-luna").is_some(), "gpt-6-luna is among them");
 
     rt.state.run_sheet.rows = vec![RouteRow::new(Route::Api(Provider::OpenAi), "gpt-6-luna")];
     rt.state.run_sheet.epochs = rune::TextEdit::new("1");
@@ -232,16 +240,16 @@ fn a_run_on_an_openai_model_is_scored_by_a_claude_judge() {
     wait(&mut rt, "the run to start", 30, |s| s.screen == mirage_app::state::Screen::Runs && s.runs.page.as_ref().is_some_and(|r| r.job.is_some()) && !s.run_sheet.open);
     wait(&mut rt, "the eval to end", 480, |s| ended_job(s).is_some());
     let end = ended_job(&rt.state).expect("the job ended");
-    eprintln!("job {} {} exit {:?}: {:?}", end.id, end.status, end.exit_code, end.summary);
+    eprintln!("job {} {:?}: {:?}", end.id, end.status, end.summary);
     assert_eq!(end.status, mirage_app::backend::jobs::JobStatus::Done, "{:?}", end.summary);
-    assert_eq!(end.logs.len(), 1, "one environment on one model writes one log");
+    assert_eq!(end.tasks.len(), 1, "one environment on one model writes one log");
     wait(&mut rt, "the run", 60, |s| matches!(&s.runs.detail, Some(Ok(d)) if d.summary.outcome.is_some()));
     let Some(Ok(run)) = rt.state.runs.detail.clone() else { unreachable!() };
     let run = run.summary;
     eprintln!("run {} {:?} on {}: {:?}", run.file, run.status, run.model, run.webs.keys().collect::<Vec<_>>());
     assert_eq!((run.model.as_str(), run.status.as_str()), ("openai/gpt-6-luna", "success"));
     assert_eq!(run.webs.keys().map(String::as_str).collect::<Vec<_>>(), ["tampered", "control"], "both webs, one sample each");
-    let log = mirage_inspect::read_eval_log(std::path::Path::new(&end.logs[0]), false).unwrap();
+    let log = mirage_inspect::read_eval_log(end.tasks[0].log.as_ref().unwrap(), false).unwrap();
     let provenance = &log.eval.metadata.as_ref().expect("metadata")["provenance"];
     eprintln!("subject {} judge {}", provenance["subject"], provenance["judge"]);
     assert!(provenance["subject"].is_object() && provenance["judge"].is_object(), "{provenance}");

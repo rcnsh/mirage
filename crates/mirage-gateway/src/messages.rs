@@ -24,14 +24,6 @@ impl UpstreamError {
     }
 }
 
-impl std::fmt::Display for UpstreamError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "upstream returned {}", self.status)
-    }
-}
-
-impl std::error::Error for UpstreamError {}
-
 pub fn sse_events(body: impl AsRef<[u8]>) -> Result<Vec<Value>, serde_json::Error> {
     let mut decoder = SseDecoder::new();
     let mut frames = decoder.push(body.as_ref());
@@ -125,9 +117,7 @@ pub fn accumulate(events: impl IntoIterator<Item = Value>) -> Result<Value, Upst
             }
             "message_delta" => {
                 if let Some(delta) = ev.get("delta").filter(|v| truthy(v)) {
-                    for (k, v) in obj(delta, "message_delta's delta")? {
-                        msg.insert(k, v);
-                    }
+                    msg.extend(obj(delta, "message_delta's delta")?);
                 }
                 let mut usage = msg.get("usage").and_then(Value::as_object).cloned().unwrap_or_default();
                 if let Some(more) = ev.get("usage").filter(|v| truthy(v)) {

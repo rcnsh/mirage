@@ -30,7 +30,6 @@ pub(crate) use conversation::leave_conversation;
 pub use conversation::{ConversationTab, conversation_menu, select_conversation, select_unseen, unseen_menu};
 use conversation::{conversation_level, conversation_title, conversations, leave_conversation_state, unseen_level};
 pub use eval::EvalHistory;
-use eval::run_new_eval;
 pub use setup::ClientKind;
 use setup::{Pick, copy, copy_setup, follow_gateway, just_copied, load_setup, setup};
 
@@ -46,7 +45,7 @@ pub fn refresh(s: &mut State) {
     let asked = (selected.clone(), conversation.clone());
     // A conversation the gateway has no row for has no transcript to ask for.
     let transcript = s.connections.unseen.is_none() && s.connections.tab == ConversationTab::Transcript;
-    let used_before = selected.as_deref().map(|n| conversation_count(s, n));
+    let used_before = selected.as_deref().map(|n| conversations_on(s, n).len());
     let on = selected.clone().filter(|name| name != EVERY_CLIENT);
     s.net(
         move |b| {
@@ -87,7 +86,7 @@ pub fn refresh(s: &mut State) {
                     }
                     c.error = None;
                     if let (Some(name), Some(0)) = (s.connections.selected.clone(), used_before)
-                        && conversation_count(s, &name) > 0
+                        && !conversations_on(s, &name).is_empty()
                     {
                         s.connections.setup_folded = true;
                     }
@@ -123,12 +122,8 @@ fn unseen_on<'a>(s: &'a State, name: &str) -> &'a [UnseenConversation] {
     if name == EVERY_CLIENT { &routing.waiting } else { routing.connection(name).map_or(&[], |x| &x.unseen) }
 }
 
-fn conversation_count(s: &State, name: &str) -> usize {
-    conversations_on(s, name).len()
-}
-
 fn has_conversations(s: &State, name: &str) -> bool {
-    conversation_count(s, name) > 0 || !unseen_on(s, name).is_empty()
+    !conversations_on(s, name).is_empty() || !unseen_on(s, name).is_empty()
 }
 
 pub fn select(s: &mut State, name: &str) {
@@ -160,7 +155,7 @@ fn seed_attach(s: &mut State) {
     let (environment, web) = seed_from(rule.as_ref(), s.chat.new_environment.clone());
     let c = &mut s.connections;
     c.attach_environment = environment;
-    c.attach_web = web;
+    c.attach_web.0 = web;
     c.attach_editing = false;
     c.attach_pick = Default::default();
 }
@@ -168,10 +163,6 @@ fn seed_attach(s: &mut State) {
 fn rule_on<'a>(s: &'a State, name: &str) -> Option<&'a Rule> {
     let routing = &s.connections.routing;
     if name == EVERY_CLIENT { routing.default.as_ref() } else { routing.connection(name)?.rule.as_ref() }
-}
-
-fn selected_rule(s: &State) -> Option<&Rule> {
-    rule_on(s, s.connections.selected.as_deref()?)
 }
 
 fn selected_inherits(s: &State) -> Option<Route> {
@@ -282,11 +273,7 @@ fn remove(s: &mut State, name: String) {
         // shows next.
         |s, tx, r| {
             match r {
-                Ok(name) if s.connections.selected.as_deref() == Some(name.as_str()) => {
-                    s.connections.selected = None;
-                    s.connections.message = None;
-                    leave_conversation_state(s);
-                }
+                Ok(name) if s.connections.selected.as_deref() == Some(name.as_str()) => close(s),
                 Ok(_) => {}
                 Err(e) => s.show_notice(tx, format!("Couldn't remove the connection: {e}")),
             }
@@ -352,12 +339,10 @@ fn list(s: &State, k: &Kit) -> ListDetail {
     ld.item(entry("connection-every-client".into(), EVERY_CLIENT, "Default".into(), c.routing.loose.len(), default, None))
 }
 
-/// The connections, for the sidebar.
 pub fn nested(s: &State, k: &Kit) -> Option<El> {
     list(s, k).nested(k)
 }
 
-/// Back to the list of connections.
 pub fn close(s: &mut State) {
     s.connections.selected = None;
     s.connections.message = None;
@@ -410,8 +395,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if !s.gw.running() {
         return ld.detail("connection-main", gateway_down(s, k)).build(k);
     }
-    if c.selected.is_some() {
-        return ld.detail("connection-main", detail(s, k, layer)).build(k);
+    if let Some(selected) = &c.selected {
+        return ld.detail("connection-main", detail(s, k, layer, selected)).build(k);
     }
     if let Some(e) = &c.error {
         ld = ld.notice(ui::error(k, e));
@@ -427,13 +412,9 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .on_submit(|s: &mut State, _: &mut Tx| create(s))
         .build(k)
         .key("new-connection-name");
-    let mut field = col().w_full().gap(space::S).child(input);
-    if let Some(e) = &s.connections.new_error {
-        field = field.child(ui::error(k, e));
-    }
     ui::dialog("new-connection-dialog", "New connection", 440.0)
         .description("A named client setup. Start a client with it, and attach an environment to every conversation it has.")
-        .child(ui::field_row(k, "Name", field))
+        .child(ui::name_field(k, input, s.connections.new_error.as_deref()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.connections.new_open = false).key("new-connection-cancel"),
             button::confirm(k, button::primary("Create").disabled(s.connections.creating).on_press(|s: &mut State| create(s))).key("new-connection"),
@@ -544,7 +525,7 @@ fn message(s: &State, k: &Kit) -> Option<El> {
         Ok(t) => {
             let mut r = row().key("connection-message").w_full().gap(space::S).items_center().child(col().grow(1.0).shrink().w(0.0).child(ui::ok(k, t)));
             if let Some(name) = c.made_eval.clone() {
-                r = r.child(ui::button::secondary("Run it…").on_press(move |s: &mut State| run_new_eval(s, &name)).build(k).key("eval-run"));
+                r = r.child(ui::button::secondary("Run it…").on_press(move |s: &mut State| crate::screens::run_sheet::open(s, Some(&name))).build(k).key("eval-run"));
             }
             r
         }
@@ -572,9 +553,8 @@ fn body(s: &State, k: &Kit) -> El {
     body.children(message(s, k).map(|m| m.pt(space::M)))
 }
 
-fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+fn detail(s: &State, k: &Kit, layer: &mut Vec<El>, selected: &str) -> El {
     let c = &s.connections;
-    let Some(selected) = c.selected.clone() else { return col() };
     if c.unseen.is_some() {
         if let Some(x) = unseen_shown(s) {
             return unseen_level(s, k, x);
@@ -583,7 +563,7 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return conversation_level(s, k, layer, x);
     }
     let every = selected == EVERY_CLIENT;
-    let rule = selected_rule(s);
+    let rule = rule_on(s, selected);
 
     let mut about = row().key("gateway-upstreams").gap(6.0).items_center().grow(1.0).shrink().w(0.0);
     if every {
@@ -599,18 +579,18 @@ fn detail(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         let menu = Menu::new("connection-actions")
             .trigger(ui::button::icon(&ui::icons::MORE, "More actions").build(k).key("connection-more"))
             .open_state(&c.actions, |s: &mut State| &mut s.connections.actions);
-        head = head.child(connection_actions(menu, "actions-", &selected, rule, close).build(k, layer));
+        head = head.child(connection_actions(menu, "actions-", selected, rule, close).build(k, layer));
     }
 
     let inherited = if every { None } else { c.routing.default.as_ref() };
     let seen = conversations_of(s);
     let mut sections = vec![ui::rail(k, "Reads", None, reads(s, k, rule, inherited)).key("environment-panel")];
     if !every {
-        sections.push(ui::rail(k, "Connect a client", None, setup(s, k, seen, has_conversations(s, &selected))).key("setup-panel"));
+        sections.push(ui::rail(k, "Connect a client", None, setup(s, k, seen, has_conversations(s, selected))).key("setup-panel"));
     }
     sections.push(ui::rail(k, "Conversations", None, conversations(k, seen, unseen_of(s), every)).key("conversations-panel"));
     if attaching(s) == Some(Level::Connection) {
-        let target = if every { RuleTarget::Everyone } else { RuleTarget::Connection { name: selected.clone() } };
+        let target = if every { RuleTarget::Everyone } else { RuleTarget::Connection { name: selected.to_owned() } };
         let (title, about) = if every {
             ("Set the default environment", "Each connection and conversation without an environment of its own reads it, from its next search or fetch.".to_owned())
         } else {
@@ -671,8 +651,8 @@ impl Level {
     }
     fn slots(self, c: &mut ConnectionsScreen) -> (&mut Option<String>, &mut rune_kit::SelectState, &mut Variant) {
         match self {
-            Level::Connection => (&mut c.attach_environment, &mut c.attach_pick, &mut c.attach_web),
-            Level::Conversation => (&mut c.own_environment, &mut c.own_pick, &mut c.own_web),
+            Level::Connection => (&mut c.attach_environment, &mut c.attach_pick, &mut c.attach_web.0),
+            Level::Conversation => (&mut c.own_environment, &mut c.own_pick, &mut c.own_web.0),
         }
     }
     fn seed(self, s: &mut State) {
@@ -718,8 +698,8 @@ fn attach_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: 
     let prefix = level.prefix();
     let c = &s.connections;
     let (current, pick, web) = match level {
-        Level::Connection => (c.attach_environment.clone(), &c.attach_pick, c.attach_web),
-        Level::Conversation => (c.own_environment.clone(), &c.own_pick, c.own_web),
+        Level::Connection => (c.attach_environment.clone(), &c.attach_pick, c.attach_web.0),
+        Level::Conversation => (c.own_environment.clone(), &c.own_pick, c.own_web.0),
     };
     let names = s.environment_names();
     let mut popups = Vec::new();
@@ -742,26 +722,19 @@ fn attach_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, level: Level, target: 
         Level::Connection => "attach",
         Level::Conversation => "own-attach",
     };
+    let refused = c.message.as_ref().and_then(|m| m.as_ref().err());
     let buttons = ui::dialog_footer([
         ui::cancel(k, move |s: &mut State| close_attach(s, level)).key(format!("{prefix}-cancel")),
         button::confirm(k, button::primary("Attach").disabled(c.busy).on_press(move |s: &mut State| attach(s, current.clone(), web, target.clone()))).key(attach_key),
     ]);
-    let footer = match &c.message {
-        Some(Err(e)) => col().w_full().gap(space::S).child(ui::error(k, e).key(format!("{prefix}-error"))).child(buttons),
-        _ => buttons,
-    };
+    let footer = ui::footer_with_refusal(k, refused.map(String::as_str), format!("{prefix}-error"), buttons);
     ui::dialog(&format!("{prefix}-dialog"), title, 460.0).description(about).child(form).footer(footer).on_close(move |s: &mut State| close_attach(s, level)).build(k, layer);
     layer.extend(popups);
 }
 
-/// A connection's Reads section: what it reads, what that applies to, and the buttons that change it.
 fn reads(s: &State, k: &Kit, rule: Option<&Rule>, inherited: Option<&Rule>) -> El {
     let every = s.connections.selected.as_deref() == Some(EVERY_CLIENT);
-    let words = match (rule, inherited) {
-        (Some(_), _) => reading(k, rule, "attached here"),
-        (None, Some(_)) => reading(k, inherited, "the default for every client"),
-        (None, None) => reading(k, None, ""),
-    };
+    let words = reading(k, rule.or(inherited), if rule.is_some() { "attached here" } else { "the default for every client" });
     let mut line = ui::line()
         .key("attach-current")
         .child(words)

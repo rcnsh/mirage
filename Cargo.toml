@@ -31,7 +31,6 @@ clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
 include_dir = "0.7"
-# mirage-core on macOS: what a child process inherits (`os::command`).
 libc = "0.2"
 http = "1"
 # Named for `ext::ReasonPhrase` alone; reqwest brings the rest.
@@ -62,17 +61,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-
-# mirage-inspect
 indexmap = { version = "2", features = ["serde"] }
-
-# mirage-model
 async-trait = "0.1"
-
-# mirage-eval
 tokio-util = "0.7"
-
-# mirage-gateway
 time = "0.3"
 webpki-root-certs = "1"
 # Reading a request body Codex compressed. The version `zip` already brings.
@@ -84,7 +75,6 @@ zstd = { version = "0.14", default-features = false }
 wreq = { version = "=6.0.0-rc.31", features = ["cookies"] }
 wreq-util = "=3.0.0-rc.14"
 
-# mirage-cli (pulldown-cmark also backs mirage-core's `preview` feature)
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 # On Windows: mirage-app letting go of a console it was given, and mirage-core's job that ends a

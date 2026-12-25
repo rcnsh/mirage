@@ -7,6 +7,8 @@ use mirage_model::names::{Provider, resolve};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::routes::Routed;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JudgeEngine {
@@ -103,9 +105,8 @@ impl JudgeEngine {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JudgeWith {
-    /// Spelled `auto`; `automatic` is read too.
     #[default]
-    #[serde(rename = "auto", alias = "automatic")]
+    #[serde(rename = "auto")]
     Automatic,
     Api,
     ClaudeCode,
@@ -113,8 +114,6 @@ pub enum JudgeWith {
 }
 
 impl JudgeWith {
-    pub const ALL: [JudgeWith; 4] = [JudgeWith::Automatic, JudgeWith::Api, JudgeWith::ClaudeCode, JudgeWith::Codex];
-
     pub fn engine(self) -> Option<JudgeEngine> {
         match self {
             JudgeWith::Automatic => None,
@@ -122,19 +121,6 @@ impl JudgeWith {
             JudgeWith::ClaudeCode => Some(JudgeEngine::ClaudeCode),
             JudgeWith::Codex => Some(JudgeEngine::Codex),
         }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        self.engine().map_or("auto", JudgeEngine::as_str)
-    }
-
-    pub fn label(self) -> &'static str {
-        self.engine().map_or("Automatic", JudgeEngine::label)
-    }
-
-    pub fn parse(text: &str) -> Option<JudgeWith> {
-        let text = text.trim().to_ascii_lowercase();
-        JudgeWith::ALL.into_iter().find(|with| with.as_str() == text).or((text == "automatic").then_some(JudgeWith::Automatic))
     }
 }
 
@@ -170,15 +156,6 @@ impl JudgeChoice {
             JudgeEngine::Api => &self.api,
             JudgeEngine::ClaudeCode => &self.claude_code,
             JudgeEngine::Codex => &self.codex,
-        }
-    }
-
-    pub fn set_model(&mut self, engine: JudgeEngine, model: impl Into<String>) {
-        let model = model.into();
-        match engine {
-            JudgeEngine::Api => self.api = model,
-            JudgeEngine::ClaudeCode => self.claude_code = model,
-            JudgeEngine::Codex => self.codex = model,
         }
     }
 
@@ -220,13 +197,12 @@ fn fits(engine: JudgeEngine, model: &str) -> Result<(), String> {
 
 /// In the order they are tried. `Err` when the engine named can't run the model.
 pub fn subject_engines(with: JudgeWith, model: &str) -> Result<Vec<JudgeEngine>, String> {
-    let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
     match with.engine() {
-        Some(engine) => match engine.provider() {
-            Some(runs) if runs != provider => Err(format!("{} runs {} models only, not '{model}'", engine.label(), runs.label())),
-            _ => Ok(vec![engine]),
-        },
-        None => Ok([JudgeEngine::Api].into_iter().chain(JudgeEngine::client_for(&provider)).collect()),
+        Some(engine) => Routed::through(model, engine).check().map(|()| vec![engine]),
+        None => {
+            let (provider, _) = resolve(model).map_err(|e| e.to_string())?;
+            Ok([JudgeEngine::Api].into_iter().chain(JudgeEngine::client_for(&provider)).collect())
+        }
     }
 }
 
@@ -328,15 +304,9 @@ mod tests {
 
     #[test]
     fn the_engine_is_spelled_one_way_for_settings_and_flags() {
-        for with in JudgeWith::ALL {
-            assert_eq!(JudgeWith::parse(with.as_str()), Some(with));
+        for (with, spelled) in [(JudgeWith::Automatic, "auto"), (JudgeWith::Api, "api"), (JudgeWith::ClaudeCode, "claude-code"), (JudgeWith::Codex, "codex")] {
+            assert_eq!(serde_json::to_value(with).unwrap(), serde_json::json!(spelled));
         }
-        assert_eq!((JudgeWith::parse(" Automatic "), JudgeWith::parse("claude_code")), (Some(JudgeWith::Automatic), None));
-        // A settings file spells each as a flag does, and reads the long form of `auto` too.
-        for with in JudgeWith::ALL {
-            assert_eq!(serde_json::to_value(with).unwrap(), serde_json::json!(with.as_str()));
-        }
-        assert_eq!(serde_json::from_value::<JudgeWith>(serde_json::json!("automatic")).unwrap(), JudgeWith::Automatic);
         assert_eq!(serde_json::to_value(JudgeEngine::ClaudeCode).unwrap(), serde_json::json!(JudgeEngine::ClaudeCode.as_str()));
         assert_eq!(judging(JudgeEngine::Api, "sonnet-5-5").label(), "sonnet-5-5");
         assert_eq!(judging(JudgeEngine::ClaudeCode, "sonnet-5-5").label(), "sonnet-5-5 via Claude Code");

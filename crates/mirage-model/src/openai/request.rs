@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::ITEM;
 use super::response::message_text;
-use crate::types::{Content, ContentBlock, Message, Request, Role, System, TextBlock, Tool, ToolChoice, ToolResultBlock, ToolUseBlock};
+use crate::types::{Content, ContentBlock, Message, Request, Role, System, TextBlock, Tool, ToolResultBlock, ToolUseBlock};
 
 /// The `POST /responses` body for `request`, without `stream` (the client sets it).
 pub fn body(request: &Request) -> Value {
@@ -17,15 +17,12 @@ pub fn body(request: &Request) -> Value {
     let tools = tools(request.tools.as_deref().unwrap_or_default());
     if !tools.is_empty() {
         body.insert("tools".into(), tools.into());
-        if let Some(choice) = &request.tool_choice {
-            body.insert("tool_choice".into(), tool_choice(choice));
+        if request.tool_choice.is_some() {
+            body.insert("tool_choice".into(), "auto".into());
         }
     }
     if request.max_tokens > 0 {
         body.insert("max_output_tokens".into(), request.max_tokens.into());
-    }
-    if let Some(temperature) = request.temperature {
-        body.insert("temperature".into(), temperature.into());
     }
     for (key, value) in &request.extra {
         body.entry(key.clone()).or_insert_with(|| value.clone());
@@ -80,22 +77,6 @@ fn tools(tools: &[Tool]) -> Vec<Value> {
         }
     }
     out
-}
-
-fn tool_choice(choice: &ToolChoice) -> Value {
-    match (choice.kind.as_str(), &choice.name) {
-        ("any", _) => "required".into(),
-        ("none", _) => "none".into(),
-        ("tool", Some(name)) => {
-            let (namespace, function) = namespaced(name);
-            let mut choice = json!({"type": "function", "name": function});
-            if let Some(namespace) = namespace {
-                choice["namespace"] = namespace.into();
-            }
-            choice
-        }
-        _ => "auto".into(),
-    }
 }
 
 fn input(messages: &[Message]) -> Vec<Value> {

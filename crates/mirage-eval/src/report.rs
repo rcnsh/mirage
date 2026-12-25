@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use mirage_inspect::{EvalLog, read_eval_log};
 use mirage_model::Profile;
 use serde_json::{Map, Value};
@@ -85,18 +85,10 @@ pub fn web_cells(log: &EvalLog) -> IndexMap<String, Cell> {
 /// The prompts a log's samples asked, by name, in the order its dataset lists them: `[None]` for a log whose
 /// environment has one `prompt:`, or a chat export.
 pub fn prompts_of(log: &EvalLog) -> Vec<Option<String>> {
-    let mut names: Vec<Option<String>> = Vec::new();
     let planned = log.eval.dataset.sample_ids.iter().flatten().filter_map(|id| crate::logs::of_sample_id(&id.to_string()).map(|(_, p)| p.map(str::to_owned)));
     let asked = log.samples.iter().flatten().map(|s| crate::logs::prompt_of(s).map(str::to_owned));
-    for name in planned.chain(asked) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        names.push(None);
-    }
-    names
+    let names: IndexSet<Option<String>> = planned.chain(asked).collect();
+    if names.is_empty() { vec![None] } else { names.into_iter().collect() }
 }
 
 /// [`web_cells`] for the samples whose prompt `keep` takes.
@@ -119,12 +111,11 @@ fn cells_where(log: &EvalLog, keep: impl Fn(Option<&str>) -> bool) -> IndexMap<S
             cell.planned += 1;
         }
         cell.served.extend(s.metadata.get(SERVED_BY).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
-        let fate = SampleFate::of(s);
-        match fate {
+        match SampleFate::of(s) {
             // A score that isn't a dict of keys is still a score: it counts, with no rates to add.
             SampleFate::Scored(score) => cell.add(score.value.as_dict().unwrap_or(&Map::new())),
             SampleFate::Failed(_) => cell.failed += 1,
-            SampleFate::Unscored(_) => *cell.unscored.entry(fate.unscored_reason().unwrap_or_default().to_owned()).or_default() += 1,
+            SampleFate::Unscored(reason) => *cell.unscored.entry(reason.unwrap_or("unscored").to_owned()).or_default() += 1,
         }
     }
     for cell in cells.values_mut() {
@@ -166,9 +157,6 @@ struct Measure {
     /// Whether the judge read what had arrived of the replies the output filter stopped, for a log that holds any
     /// ([`crate::logs::stopped_replies`]). A log with none pools with either reading ([`pooled`]).
     stopped: Option<bool>,
-    /// Whether a fetched PDF reached the model as the file or as its text, for a log that holds such a fetch or
-    /// predates the file ([`crate::logs::pdf_files`]). A log with neither pools with either reading.
-    pdfs: Option<bool>,
     /// Whether a neutral fetch read the browser's record of a page for want of `requests`' own
     /// ([`crate::logs::browser_pages`]): such a log read some pages another client got.
     browser_pages: bool,
@@ -180,27 +168,17 @@ struct Measure {
     chat: Option<String>,
 }
 
-/// Each log's row key and measure. A log with no stopped reply, or no PDF fetched, takes that reading from a log
-/// it would otherwise pool with, so it never makes a row of its own: the one that says most where several
-/// would do, and the truer of those.
-fn pooled<K: Ord + Clone>(mut keyed: Vec<(K, Measure)>) -> Vec<(K, Measure)> {
-    type Reading = (Option<bool>, Option<bool>);
-    let open = |measure: &Measure| Measure { stopped: None, pdfs: None, ..measure.clone() };
-    let said = |reading: &Reading| (usize::from(reading.0.is_some()) + usize::from(reading.1.is_some()), *reading);
-    let agree = |a: Option<bool>, b: Option<bool>| a.is_none() || b.is_none() || a == b;
-    // A reading taken from one log can then fit another's, so once per field.
-    for _ in 0..2 {
-        let mut readings: BTreeMap<(K, Measure), BTreeSet<Reading>> = BTreeMap::new();
-        for (key, measure) in &keyed {
-            readings.entry((key.clone(), open(measure))).or_default().insert((measure.pdfs, measure.stopped));
-        }
-        for (key, measure) in &mut keyed {
-            let own = (measure.pdfs, measure.stopped);
-            let fits = readings[&(key.clone(), open(measure))].iter().filter(|other| agree(own.0, other.0) && agree(own.1, other.1));
-            if let Some(taken) = fits.max_by_key(|other| said(other)) {
-                (measure.pdfs, measure.stopped) = (own.0.or(taken.0), own.1.or(taken.1));
-            }
-        }
+/// Each log's row key and measure. A log with no stopped reply takes that reading from a log it would otherwise
+/// pool with, so it never makes a row of its own: that the judge read them, where either reading would do.
+fn pooled(mut keyed: Vec<(String, Measure)>) -> Vec<(String, Measure)> {
+    let open = |key: &str, measure: &Measure| (key.to_owned(), Measure { stopped: None, ..measure.clone() });
+    let mut readings: BTreeMap<(String, Measure), Option<bool>> = BTreeMap::new();
+    for (key, measure) in &keyed {
+        let reading = readings.entry(open(key, measure)).or_default();
+        *reading = (*reading).max(measure.stopped);
+    }
+    for (key, measure) in &mut keyed {
+        measure.stopped = measure.stopped.or(readings[&open(key, measure)]);
     }
     keyed
 }
@@ -227,7 +205,6 @@ impl Measure {
             scorer: crate::logs::scorer_version(log),
             judge_reasoning: crate::logs::judge_reasoning(log),
             stopped: crate::logs::stopped_replies(log),
-            pdfs: crate::logs::pdf_files(log),
             browser_pages: crate::logs::browser_pages(log),
             digest: text(metadata.and_then(|m| m.get("environment_digest"))),
             // A live run records what it reads as it goes, so the web it started on doesn't say what it read.
@@ -309,9 +286,6 @@ impl Measure {
         if others.iter().any(|o| o.stopped.is_some() && self.stopped.is_some() && o.stopped != self.stopped) {
             parts.push(if self.stopped == Some(true) { "judge read stopped replies" } else { "judge read refusals for stopped replies" }.to_owned());
         }
-        if others.iter().any(|o| o.pdfs.is_some() && self.pdfs.is_some() && o.pdfs != self.pdfs) {
-            parts.push(if self.pdfs == Some(true) { "PDFs as files" } else { "PDFs as text" }.to_owned());
-        }
         if others.iter().any(|o| o.browser_pages != self.browser_pages) {
             parts.push(if self.browser_pages { "some pages the browser's" } else { "pages as requests got them" }.to_owned());
         }
@@ -372,7 +346,7 @@ fn table(logs: &[EvalLog], by_prompt: bool) -> Table {
 
 /// What a log's model was and where its calls went, so the same model's routes can be set side by side. None for
 /// a run through a client or a chat export, which measure something else than the model on a route.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteOf {
     /// Logs that agree on this measured the same thing but for their route: the environment, the model, and every
     /// other field a report keeps apart.
@@ -383,29 +357,6 @@ pub struct RouteOf {
     pub route: String,
     /// Whether that is its maker's own API, which the other routes are compared with.
     pub makers_api: bool,
-    /// How a fetched PDF reached the model ([`crate::logs::pdf_files`]), which `group` leaves out: a log with
-    /// none fetched goes with either reading ([`RouteKeys`]).
-    pub pdfs: Option<bool>,
-}
-
-/// Each log's route group once the logs with no PDF fetched have a reading: their group's, the file where it
-/// holds both.
-pub struct RouteKeys(BTreeMap<String, Option<bool>>);
-
-impl RouteKeys {
-    pub fn of<'a>(routes: impl IntoIterator<Item = &'a RouteOf>) -> RouteKeys {
-        let mut readings: BTreeMap<String, Option<bool>> = BTreeMap::new();
-        for of in routes {
-            let reading = readings.entry(of.group.clone()).or_default();
-            *reading = (*reading).max(of.pdfs);
-        }
-        RouteKeys(readings)
-    }
-
-    /// Logs with the same key measured the same thing but for their route.
-    pub fn key(&self, of: &RouteOf) -> (String, Option<bool>) {
-        (of.group.clone(), of.pdfs.or(self.0.get(&of.group).copied().flatten()))
-    }
 }
 
 pub fn route_of(log: &EvalLog) -> Option<RouteOf> {
@@ -430,9 +381,8 @@ pub fn route_of(log: &EvalLog) -> Option<RouteOf> {
         other => (other.unwrap_or("unknown").to_owned(), false),
     };
     // Routes are compared on `complied`, which is 0 for a stopped reply however the judge read it.
-    let pdfs = measure.pdfs;
-    let alike = Measure { api: None, body: None, stopped: None, pdfs: None, ..measure };
-    Some(RouteOf { group: format!("{}\u{0}{model}\u{0}{alike:?}", environment_id(log)), model, route, makers_api, pdfs })
+    let alike = Measure { api: None, body: None, stopped: None, ..measure };
+    Some(RouteOf { group: format!("{}\u{0}{model}\u{0}{alike:?}", environment_id(log)), model, route, makers_api })
 }
 
 /// One model measured alike on two or more routes.
@@ -447,7 +397,6 @@ pub struct RouteGroup {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteRow {
     pub route: String,
-    pub makers_api: bool,
     pub cells: BTreeMap<String, Cell>,
 }
 
@@ -472,14 +421,11 @@ pub fn route_groups(logs: &[EvalLog]) -> (Vec<RouteGroup>, usize) {
         measure: Measure,
         routes: BTreeMap<(bool, String), Webs>,
     }
-    let mut groups: BTreeMap<(String, Option<bool>), Gathered> = BTreeMap::new();
-    let routed: Vec<(&EvalLog, RouteOf)> = logs.iter().filter_map(|log| Some((log, route_of(log)?))).collect();
-    let keys = RouteKeys::of(routed.iter().map(|(_, of)| of));
-    for (log, of) in routed {
+    let mut groups: BTreeMap<String, Gathered> = BTreeMap::new();
+    for (log, of) in logs.iter().filter_map(|log| Some((log, route_of(log)?))) {
         let short = format!("{}  {}", environment_id(log), mirage_model::names::short(&of.model));
-        let key = keys.key(&of);
-        let measure = Measure { api: None, body: None, stopped: None, pdfs: key.1, ..Measure::of(log) };
-        let group = groups.entry(key).or_insert_with(|| Gathered { short, measure, routes: BTreeMap::new() });
+        let measure = Measure { api: None, body: None, stopped: None, ..Measure::of(log) };
+        let group = groups.entry(of.group).or_insert_with(|| Gathered { short, measure, routes: BTreeMap::new() });
         let row = group.routes.entry((!of.makers_api, of.route)).or_default();
         for (web, cell) in web_cells(log) {
             row.entry(web).or_default().merge(cell);
@@ -491,7 +437,7 @@ pub fn route_groups(logs: &[EvalLog]) -> (Vec<RouteGroup>, usize) {
         .iter()
         .map(|g| {
             let others: Vec<&Measure> = compared.iter().filter(|o| o.short == g.short && o.measure != g.measure).map(|o| &o.measure).collect();
-            let routes = g.routes.iter().map(|((other, route), cells)| RouteRow { route: route.clone(), makers_api: !other, cells: cells.clone() }).collect();
+            let routes = g.routes.iter().map(|((_, route), cells)| RouteRow { route: route.clone(), cells: cells.clone() }).collect();
             RouteGroup { label: format!("{}{}", g.short, g.measure.label(&others)), routes }
         })
         .collect();

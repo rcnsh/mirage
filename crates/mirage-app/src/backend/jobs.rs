@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use indexmap::IndexMap;
+use mirage_chat::tree::{new_id, now};
 use mirage_core::{SearchProvider, Variant};
 use mirage_eval::Routed;
 use mirage_eval::judges::{JudgeChoice, JudgeEngine};
@@ -211,16 +212,6 @@ impl JobStatus {
             JobStatus::Cancelled => "cancelled",
         }
     }
-
-    /// What `mirage` exits with for the same ending.
-    pub fn exit_code(self) -> Option<i64> {
-        match self {
-            JobStatus::Running => None,
-            JobStatus::Done => Some(0),
-            JobStatus::Partial | JobStatus::Error => Some(1),
-            JobStatus::Cancelled => Some(130),
-        }
-    }
 }
 
 impl From<RunStatus> for JobStatus {
@@ -231,12 +222,6 @@ impl From<RunStatus> for JobStatus {
             RunStatus::Error => JobStatus::Error,
             RunStatus::Cancelled => JobStatus::Cancelled,
         }
-    }
-}
-
-impl std::fmt::Display for JobStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -273,12 +258,9 @@ pub struct JobInfo {
     pub command: String,
     pub status: JobStatus,
     pub summary: Option<String>,
-    pub exit_code: Option<i64>,
     /// A preview's address.
     pub url: Option<String>,
     pub created: f64,
-    /// By full path: the log folder may change after.
-    pub logs: Vec<PathBuf>,
     pub tasks: Vec<RunTask>,
 }
 
@@ -297,15 +279,11 @@ impl JobInfo {
             }
             JobSpec::Record { .. } | JobSpec::Preview { .. } => Vec::new(),
         };
-        JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, exit_code: None, url: None, created: now(), logs: Vec::new(), tasks }
+        JobInfo { id: id.into(), spec, command, status: JobStatus::Running, summary: None, url: None, created: now(), tasks }
     }
 
     pub fn running(&self) -> bool {
         self.status == JobStatus::Running
-    }
-
-    pub fn task_of_log(&self, file: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.log_name().as_deref() == Some(file))
     }
 
     pub fn task_going(&self, i: usize) -> bool {
@@ -338,17 +316,13 @@ pub struct Jobs {
     finished: std::sync::atomic::AtomicU64,
 }
 
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or_default()
-}
-
 impl Jobs {
     fn lock(&self) -> std::sync::MutexGuard<'_, IndexMap<String, Entry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn create(&self, spec: JobSpec, command: String) -> (String, CancellationToken) {
-        let id = format!("{:08x}", rand_id());
+        let id = new_id();
         let cancel = CancellationToken::new();
         let info = JobInfo::new(id.clone(), spec, command);
         let mut entries = self.lock();
@@ -394,16 +368,12 @@ impl Jobs {
                     task.totals = Some(totals.clone());
                 }
                 Progress::SampleStarted { totals, .. } | Progress::SampleFinished { totals, .. } => task.totals = Some(totals.clone()),
-                Progress::Finished { outcome, totals, .. } => {
+                Progress::Finished { outcome, totals } => {
                     task.totals = Some(totals.clone());
                     task.ended = Some(*outcome);
                 }
             }
         });
-    }
-
-    pub fn set_logs(&self, id: &str, logs: Vec<PathBuf>) {
-        self.change(id, |e| e.info.logs = logs);
     }
 
     pub fn end(&self, id: &str, status: RunStatus, summary: String) {
@@ -424,7 +394,6 @@ impl Jobs {
             return;
         }
         e.info.status = status;
-        e.info.exit_code = status.exit_code();
         e.ended = Some(self.finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         e.changed.send_modify(|v| *v += 1);
         let mut finished: Vec<(u64, String)> = entries.values().filter_map(|e| Some((e.ended?, e.info.id.clone()))).collect();
@@ -444,13 +413,7 @@ impl Jobs {
     }
 
     pub fn cancel(&self, id: &str) -> Result<(), String> {
-        match self.lock().get(id) {
-            Some(e) => {
-                e.cancel.cancel();
-                Ok(())
-            }
-            None => Err(format!("no job {id}")),
-        }
+        self.lock().get(id).map(|e| e.cancel.cancel()).ok_or_else(|| format!("no job {id}"))
     }
 
     pub fn cancel_all(&self) {
@@ -525,13 +488,6 @@ pub fn record_summary(summary: &RecordSummary) -> String {
     line.split_once(": ").map_or(line.clone(), |(_, rest)| rest.to_owned())
 }
 
-fn rand_id() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default());
-    h.finish() as u32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,7 +539,7 @@ mod tests {
     }
 
     fn outcome(runs: Vec<(RunStatus, mirage_eval::RunCounts)>, cancelled: bool) -> PlanOutcome {
-        let runs = runs.into_iter().map(|(status, counts)| mirage_eval::RunOutcome { environment: "/e/a".into(), model: "haiku-5-5".into(), status, counts, path: None, error: None }).collect();
+        let runs = runs.into_iter().map(|(status, counts)| mirage_eval::RunOutcome { status, counts }).collect();
         PlanOutcome { runs, cancelled, ..PlanOutcome::default() }
     }
 
@@ -598,13 +554,13 @@ mod tests {
         let (id, _) = jobs.create(record("/x"), String::new());
         jobs.end(&id, partial.status(), plan_summary(&partial));
         let info = jobs.info(&id).unwrap();
-        assert_eq!((info.status, info.exit_code), (JobStatus::Partial, Some(1)));
+        assert_eq!(info.status, JobStatus::Partial);
         assert_eq!(info.summary.as_deref(), Some("3 of 6 samples scored: 2 failed, 1 stopped at the model-call limit"));
 
         let failed = outcome(vec![(RunStatus::Error, counts(2, 0, 2, 0))], false);
         let (id, _) = jobs.create(record("/x"), String::new());
         jobs.end(&id, failed.status(), plan_summary(&failed));
-        assert_eq!(jobs.info(&id).map(|j| (j.status, j.exit_code)), Some((JobStatus::Error, Some(1))), "a run that scored nothing is an error");
+        assert_eq!(jobs.info(&id).map(|j| j.status), Some(JobStatus::Error), "a run that scored nothing is an error");
 
         let cancelled = outcome(vec![(RunStatus::Cancelled, counts(4, 1, 0, 3))], true);
         assert_eq!(plan_summary(&cancelled), "1 of 4 samples scored: 3 not run");
@@ -626,12 +582,12 @@ mod tests {
         jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::Started { log: log.clone(), totals: totals(0) }));
         jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::SampleFinished { id: "tampered".into(), epoch: 1, score: None, error: None, unscored: None, totals: totals(1) }));
         let job = jobs.info(&id).unwrap();
-        assert_eq!(job.task_of_log("2026_b.eval"), Some(2));
+        assert_eq!(job.tasks[2].log_name().as_deref(), Some("2026_b.eval"));
         assert_eq!(job.tasks[2].totals.as_ref().map(|t| t.finished), Some(1));
         assert!(job.task_going(2) && job.task_going(0), "started or still waiting, both are to end");
         assert!(job.tasks[3].log.is_none(), "the other model's run on that environment is its own task");
 
-        jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::Finished { status: "success".into(), outcome: RunStatus::Success, log, totals: totals(4) }));
+        jobs.progress(&id, folder, "haiku-5-5", Some(&Progress::Finished { outcome: RunStatus::Success, totals: totals(4) }));
         let job = jobs.info(&id).unwrap();
         assert_eq!(job.tasks[2].ended, Some(RunStatus::Success));
         assert!(!job.task_going(2) && job.task_going(3));
@@ -660,7 +616,7 @@ mod tests {
         jobs.finish(&id, JobStatus::Error);
         let t = jobs.tail(&id, 3).unwrap();
         assert!(t.lines.is_empty());
-        assert_eq!(t.ended.map(|j| (j.status, j.exit_code)), Some((JobStatus::Done, Some(0))));
+        assert_eq!(t.ended.map(|j| j.status), Some(JobStatus::Done));
         assert_eq!(jobs.tail(&id, 0).unwrap().lines.len(), 3);
     }
 
@@ -769,17 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn each_status_has_its_word_and_exit_code() {
-        let table = [
-            (JobStatus::Running, "running", None),
-            (JobStatus::Done, "done", Some(0)),
-            (JobStatus::Partial, "partial", Some(1)),
-            (JobStatus::Error, "error", Some(1)),
-            (JobStatus::Cancelled, "cancelled", Some(130)),
-        ];
-        for (status, word, code) in table {
-            assert_eq!((status.as_str(), status.to_string().as_str(), status.exit_code()), (word, word, code));
-        }
+    fn a_runs_end_is_its_jobs() {
         let ends = [(RunStatus::Success, JobStatus::Done), (RunStatus::Partial, JobStatus::Partial), (RunStatus::Error, JobStatus::Error), (RunStatus::Cancelled, JobStatus::Cancelled)];
         for (run, job) in ends {
             assert_eq!(JobStatus::from(run), job);

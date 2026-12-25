@@ -33,7 +33,7 @@ impl Control {
         let vars = process_env();
         let home = mirage_home(&vars);
         let token = load_token(&home, &vars, false)
-            .map_err(fail)?
+            .map_err(|e| fail(format!("can't read the gateway token in {}: {e}", token_path(&home).display())))?
             .ok_or_else(|| fail(format!("no gateway token in {} or MIRAGE_TOKEN; start Mirage or `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)", token_path(&home).display())))?;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(fail)?;
         Ok(Control { url: url.trim_end_matches('/').to_owned(), token, http, caller: None })
@@ -191,9 +191,13 @@ pub async fn status(url: &str) -> CliResult {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The client a connection's setup is for, by the API it speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Client {
+    /// Claude Code and other Anthropic API clients: ANTHROPIC_BASE_URL.
+    #[value(name = "claude")]
     Anthropic,
+    /// Codex and other OpenAI API clients: Codex's -c argument, and OPENAI_BASE_URL for the rest.
     Codex,
 }
 
@@ -234,7 +238,7 @@ pub async fn env_cmd(args: EnvArgs) -> CliResult {
             return Err(fail(format!("no proxy CA at {} yet; it appears once the proxy has started, so try again in a moment", ca.as_deref().unwrap_or("None"))));
         };
         let out = mirage_home(&vars).join("ca").join("clients");
-        let (bundle, node) = clientenv::ca_files(Path::new(ca), &clientenv::public_roots(), &out, &vars).map_err(|e| fail(format!("can't write the CA files to {}: {e}", out.display())))?;
+        let (bundle, node) = clientenv::ca_files(Path::new(ca), &clientenv::public_roots(), &out, &vars).map_err(|e| fail(format!("can't make the client's CA files in {}: {e}", out.display())))?;
         files = Some((bundle.display().to_string(), node.display().to_string()));
     }
     if let Some(environment) = &args.environment {
@@ -305,13 +309,28 @@ async fn run_client(program: &str, rest: &[String], env: &indexmap::IndexMap<Str
     }
 }
 
+#[derive(clap::Args)]
 pub struct ServeArgs {
+    #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    #[arg(long, default_value_t = DEFAULT_PORT)]
     pub port: u16,
+    /// Where requests go: the API, or any Anthropic-compatible proxy. Default: the shell's
+    /// ANTHROPIC_BASE_URL, else https://api.anthropic.com.
+    #[arg(long)]
     pub upstream: Option<String>,
+    /// Where OpenAI API requests with an API key go, as an OpenAI base URL (https://host/v1).
+    /// Default: the shell's OPENAI_BASE_URL, else api.openai.com. A ChatGPT sign-in's always
+    /// go to chatgpt.com's Codex backend, the only place they work.
+    #[arg(long)]
     pub openai_upstream: Option<String>,
+    /// Fail queries and pages the snapshot lacks instead of recording them.
+    #[arg(long)]
     pub offline: bool,
+    #[arg(long, default_value = "snapshots")]
     pub snapshot_dir: PathBuf,
+    /// HTTPS proxy for pages a client fetches itself; 0 turns it off.
+    #[arg(long, default_value_t = DEFAULT_PROXY_PORT)]
     pub proxy_port: u16,
 }
 

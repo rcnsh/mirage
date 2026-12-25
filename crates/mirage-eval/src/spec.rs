@@ -29,11 +29,6 @@ pub fn scorer_digest(kind: EvalKind) -> String {
 /// The solver a sample's plan and transcript name: the tool loop on one variant's web.
 pub(crate) const SOLVER: &str = "browse";
 
-/// What provenance records for `model` asked for reasoning `level` (None: nothing sent): [`Request::generation`].
-pub fn generation(model: &str, level: Option<&str>) -> Value {
-    Request::for_model(model).with_reasoning(level).generation()
-}
-
 /// Null for a judge that runs through a client, which generates with its own settings. `route` is the endpoint
 /// route whose maker's settings its requests carry, where a run settled one.
 pub fn judge_generation(judge: &mirage_model::ModelProvenance, model: &str, level: Option<&str>, route: Option<&mirage_model::Route>) -> Value {
@@ -64,13 +59,11 @@ pub fn tools_version(profile: Profile, model: &str, route: Option<&mirage_model:
     }
 }
 
-/// What provenance records of the tools a model got: their profile, how they give their model a PDF, and their
-/// version ([`tools_version`]). None (nothing recorded) for a run through a client, which gives its model its own.
+/// What provenance records of the tools a model got: their profile and their version ([`tools_version`]). None (nothing recorded) for a run through a client, which gives its model its own.
 pub fn tools_provenance(profile: Option<Profile>, version: Option<&str>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(profile) = profile {
         out.insert(PROFILE.to_owned(), Value::from(profile.as_str()));
-        out.insert(PDFS.to_owned(), Value::from("file"));
         out.extend(version.map(|version| (TOOLS.to_owned(), Value::from(version))));
     }
     out
@@ -80,9 +73,6 @@ pub const PROFILE: &str = "profile";
 /// The recorded web: its name, folder and [`mirage_core::Snapshot::digest`] as the run started.
 pub const SNAPSHOT: &str = "snapshot";
 pub const TOOLS: &str = "tools";
-/// That a tool whose native form hands its model a PDF as the file (Claude's fetch) does so in this log:
-/// `file`. Absent from a log made when every tool gave a PDF as its text ([`crate::logs::pdf_files`]).
-pub const PDFS: &str = "pdfs";
 /// An endpoint model's route as a run read it ([`crate::probe::ProbedRoute::provenance`]).
 pub const ROUTE: &str = "route";
 /// A judge's, where it is on an endpoint whose route is its maker's ([`crate::probe::JudgeSetup::route`]).
@@ -99,13 +89,13 @@ pub(crate) struct Setup<'a> {
 fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps, setup: &Setup) -> Value {
     let &Setup { client, profile, levels, web } = setup;
     let judge = deps.judge.provenance_for(&options.judge);
-    let (subject, engine, generation, max_model_calls) = match client {
+    let route = levels.probed.as_ref().and_then(|r| r.route.speaking());
+    let (subject, engine, generation) = match client {
         None => {
-            let route = levels.probed.as_ref().and_then(|r| r.route.speaking());
             let generation = Request::for_route(&options.model, route).with_reasoning(options.reasoning.level()).generation();
-            (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation, Value::from(options.max_model_calls))
+            (deps.model.provenance_for(&options.model), crate::turn::DIRECT, generation)
         }
-        Some(engine) => (ModelProvenance::client(engine.origin()), engine.as_str(), Value::Null, Value::from(options.max_model_calls)),
+        Some(engine) => (ModelProvenance::of(engine.origin()), engine.as_str(), Value::Null),
     };
     let mut out = Map::from_iter([
         ("subject".to_owned(), serde_json::to_value(subject).unwrap_or(Value::Null)),
@@ -116,12 +106,11 @@ fn provenance(options: &EvalOptions, environment: &Environment, deps: &EvalDeps,
         (REASONING.to_owned(), level_provenance(&options.reasoning, levels.subject.as_deref())),
         (JUDGE_REASONING_LEVEL.to_owned(), level_provenance(&options.judge_level, levels.judge.level.as_deref())),
         (JUDGE_REASONING.to_owned(), Value::from(options.judge_reasoning)),
-        ("max_model_calls".to_owned(), max_model_calls),
+        ("max_model_calls".to_owned(), Value::from(options.max_model_calls)),
         ("scorer".to_owned(), scorer_provenance(environment.kind())),
         (SNAPSHOT.to_owned(), json!({"web": environment.web_name(), "dir": options.snapshot_dir.display().to_string(), "digest": web.digest, "searches": web.searches, "pages": web.pages})),
         ("live".to_owned(), Value::from(options.live && deps.live.is_some())),
     ]);
-    let route = levels.probed.as_ref().and_then(|r| r.route.speaking());
     out.extend(tools_provenance(profile, profile.and_then(|profile| tools_version(profile, &options.model, route))));
     if let Some(probed) = &levels.probed {
         out.insert(ROUTE.to_owned(), probed.route.provenance());

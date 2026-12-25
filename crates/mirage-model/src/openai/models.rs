@@ -13,13 +13,7 @@ use crate::names::Provider;
 pub(super) struct Listed {
     id: String,
     /// Unix seconds.
-    #[serde(default)]
     created: Option<i64>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Page {
-    pub data: Vec<Listed>,
 }
 
 /// Words in an id that name something other than a text model (`gpt-audio`, `gpt-4o-mini-tts`,

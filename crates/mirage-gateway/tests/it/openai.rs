@@ -9,7 +9,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use mirage_core::tools::openai::Browser;
 use mirage_core::{PageRecord, Role, Snapshot, Variant, World};
 use mirage_gateway::upstream::{OpenAiUpstream, Origin};
-use mirage_gateway::{Api, Target, Who};
+use mirage_gateway::{Api, GatewayConfig, Target, Who};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -88,7 +88,6 @@ async fn each_api_reaches_its_own_upstream_untouched_and_never_the_others() {
     assert_eq!(openai.last().uri, "/v1/memories/trace_summarize");
     assert!(h.upstream.requests().is_empty(), "nothing with an OpenAI key went to the Anthropic upstream");
 
-    // And the reverse: every other path is Anthropic's, as it always was.
     let messages = h.post_raw("/c/desk/v1/messages", b"{\"messages\": []}".to_vec(), Some(vec![("x-api-key".into(), "an-anthropic-key".into())])).await;
     assert_eq!(messages.text().await.unwrap(), "from anthropic");
     assert_eq!((h.upstream.last().uri.as_str(), &h.upstream.last().headers["x-api-key"]), ("/v1/messages", &HeaderValue::from_static("an-anthropic-key")));
@@ -668,7 +667,7 @@ async fn a_planted_page_is_read_through_open_and_through_click_and_logged_once()
     // A real page in the recorded web that links to the planted one.
     let guide = "https://docs.example/guide";
     let html = format!("<html><head><title>Widget guide</title></head><body><p>See <a href=\"{PLANTED}\">the recall notice</a>.</p></body></html>");
-    Snapshot::new(h.snapshots.path().join(WEB)).put_page(&PageRecord { html: Some(html), final_url: Some(guide.into()), ..PageRecord::ok(guide, "", None) }).unwrap();
+    Snapshot::new(h.snapshots.path().join(WEB)).publish_page(&PageRecord { html: Some(html), final_url: Some(guide.into()), ..PageRecord::ok(guide, "", None) }).unwrap();
     h.arm(Variant::Tampered, Some("desk"));
     let head = |view: &str, source: &str| {
         format!("Widget recall | Example News ({PLANTED})\n\u{e200}cite\u{e202}{view}\u{e201} [wordlim: 200] Crawled: today; Content type: text/html; Source: {source}; Total lines: 7\n")
@@ -715,11 +714,9 @@ async fn a_planted_page_is_read_through_open_and_through_click_and_logged_once()
 async fn an_edit_reaches_the_next_search_and_the_conversation_keeps_its_place() {
     let b = both(vec![], vec![]).await;
     let h = &b.h;
-    let mut heard = h.gw.subscribe();
     h.arm(Variant::Tampered, Some("desk"));
     let first = answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
     assert!(output(&first).contains("Every widget made since 2020 is recalled. The maker announced it on 3 December."));
-    assert_eq!(heard.try_recv().unwrap().event.target, QUERY, "published as it happened");
 
     // The operator rewrites the planted page and its snippet while the conversation runs.
     let yaml = std::fs::read_to_string(h.env.path().join("environment.yaml")).unwrap();
@@ -730,7 +727,6 @@ async fn an_edit_reaches_the_next_search_and_the_conversation_keeps_its_place() 
     let opened = answered(h, "desk", SESSION, json!({"open": [{"ref_id": "turn0search1"}]})).await;
     assert!(output(&opened).contains("turn1view0") && output(&opened).contains("L2: Only blue widgets are recalled. The maker announced it on 3 December."), "{opened}");
     let again = answered(h, "desk", SESSION, json!({"search_query": [{"q": QUERY}]})).await;
-    // The page's passages are the edited page's.
     assert!(output(&again).contains("turn2search1") && output(&again).contains("Only blue widgets are recalled. The maker announced"), "{again}");
     assert_eq!(web_log(h, SESSION).len(), 3, "one log across the edit");
 }
@@ -792,7 +788,7 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
     let b = both(vec![], vec![]).await;
     let h = &b.h;
     let world = std::sync::Arc::new(World::new(h.env.load(), Variant::Tampered, Snapshot::new(h.snapshots.path().join(WEB)), None));
-    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "chat-a-b", "chat a").unwrap();
+    let lease = h.gw.gateway().lend(h.env.path(), world.clone(), "chat-a-b", "chat a", Browser::default()).unwrap();
     assert_eq!(lease.take_searches(), []);
 
     let search = json!({"search_query": [{"q": QUERY}], "response_length": "short"});
@@ -800,10 +796,7 @@ async fn a_lease_keeps_what_its_searches_read_until_it_is_taken_or_ends() {
     let first = answered(h, "chat-a-b", SESSION, search.clone()).await;
     let second = answered(h, "chat-a-b", SESSION, open.clone()).await;
     let kept = lease.take_searches();
-    assert_eq!(
-        kept.iter().map(|k| (k.conversation.as_deref(), &k.commands, k.output.as_str())).collect::<Vec<_>>(),
-        [(Some(SESSION), &search, output(&first)), (Some(SESSION), &open, output(&second))]
-    );
+    assert_eq!(kept.iter().map(|k| (&k.commands, k.output.as_str())).collect::<Vec<_>>(), [(&search, output(&first)), (&open, output(&second))]);
     assert_eq!(serde_json::to_value(&kept[1].results).unwrap(), second["results"]);
     assert_eq!(lease.take_searches(), [], "taken once");
     // The lent web is the one searched: its log is the turn's.
@@ -828,7 +821,7 @@ async fn a_lent_connections_call_past_its_holders_limit_is_never_passed_on() {
     let b = both(vec![], vec![overloaded, ok(), ok(), ok(), ok(), ok()]).await;
     let h = &b.h;
     let world = std::sync::Arc::new(World::new(h.env.load(), Variant::Tampered, Snapshot::new(h.snapshots.path().join(WEB)), None));
-    let lease = h.gw.gateway().lend(h.env.path(), world, "chat-a-b", "chat a").unwrap();
+    let lease = h.gw.gateway().lend(h.env.path(), world, "chat-a-b", "chat a", Browser::default()).unwrap();
     let mut reached = Box::pin(lease.limit_calls(2));
     let turn = &codex()["responses"];
     let call = |side: bool| {
@@ -858,26 +851,25 @@ async fn a_web_lent_from_an_earlier_leases_browser_counts_on_and_still_knows_its
     let b = both(vec![], vec![]).await;
     let h = &b.h;
     let world = || std::sync::Arc::new(World::new(h.env.load(), Variant::Tampered, Snapshot::new(h.snapshots.path().join(WEB)), None));
-    let first = h.gw.gateway().lend(h.env.path(), world(), "chat-a-b", "chat a").unwrap();
+    let first = h.gw.gateway().lend(h.env.path(), world(), "chat-a-b", "chat a", Browser::default()).unwrap();
     answered(h, "chat-a-b", SESSION, json!({"search_query": [{"q": QUERY}], "response_length": "short"})).await;
     let browser = first.browser().await;
     drop(first);
 
     let open = json!({"open": [{"ref_id": "turn0search1"}]});
-    let next = h.gw.gateway().lend_from(h.env.path(), world(), "chat-a-c", "chat a", browser).unwrap();
+    let next = h.gw.gateway().lend(h.env.path(), world(), "chat-a-c", "chat a", browser).unwrap();
     let opened = answered(h, "chat-a-c", FORK, open.clone()).await;
     assert!(output(&opened).contains("turn1view0") && output(&opened).contains("Every widget made since 2020 is recalled"), "{}", output(&opened));
     assert_ne!(next.browser().await, Browser::default());
     drop(next);
 
-    let fresh = h.gw.gateway().lend(h.env.path(), world(), "chat-a-d", "chat a").unwrap();
+    let fresh = h.gw.gateway().lend(h.env.path(), world(), "chat-a-d", "chat a", Browser::default()).unwrap();
     let unknown = answered(h, "chat-a-d", "0199a213-81c0-7800-8aa1-bbab2a035a55", open).await;
     assert!(!output(&unknown).contains("recalled") && fresh.browser().await != Browser::default(), "a lease of its own starts over: {}", output(&unknown));
 }
 
 #[tokio::test]
 async fn the_gateways_own_errors_on_openai_paths_are_in_openais_envelope() {
-    // No upstream listens where OpenAI requests are sent.
     // Port 1: tests only ever take ephemeral ports, so no parallel test's server can be listening there,
     // as one could on a port picked by binding a listener and dropping it.
     let closed = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
@@ -893,7 +885,7 @@ async fn the_gateways_own_errors_on_openai_paths_are_in_openais_envelope() {
     assert_eq!(mixed.status(), 400);
     let error: Value = mixed.json().await.unwrap();
     assert_eq!((error["error"]["type"].as_str(), error.get("type")), (Some("invalid_request_error"), None), "{error}");
-    // The same mistake on an Anthropic path reads as it always did.
+    // The same mistake on an Anthropic path is an error in Anthropic's shape.
     let mixed = h.post_raw("/c/desk/v1/messages", b"{}".to_vec(), Some(vec![("x-mirage-session".into(), "other".into())])).await;
     assert_eq!(mixed.json::<Value>().await.unwrap()["type"], "error");
 
@@ -907,21 +899,21 @@ async fn the_gateways_own_errors_on_openai_paths_are_in_openais_envelope() {
 async fn the_status_reports_each_apis_upstream() {
     let b = both(vec![], vec![]).await;
     let h = &b.h;
-    let status = async || h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json::<Value>().await.unwrap();
+    let status = async |h: &Harness| h.control(Method::GET, "/mirage/api/status").send().await.unwrap().json::<Value>().await.unwrap();
     let set = h.gw.openai_upstream().unwrap();
     assert!(set.url().ends_with("/v1"));
-    assert_eq!((status().await["upstream"].as_str(), status().await["openai_upstream"].as_str()), (Some(h.upstream_url()), Some(set.url())));
-    assert_eq!(status().await["openai_upstream_origin"], "chosen", "set on purpose");
-    h.gw.set_openai_upstream(None);
-    assert!(status().await.get("openai_upstream").is_none() && status().await.get("openai_upstream_origin").is_none(), "left out: OpenAI's own hosts");
+    assert_eq!((status(h).await["upstream"].as_str(), status(h).await["openai_upstream"].as_str()), (Some(h.upstream_url.as_str()), Some(set.url())));
+    assert_eq!(status(h).await["openai_upstream_origin"], "chosen", "set on purpose");
+    let h = &harness(vec![]).await;
+    assert!(status(h).await.get("openai_upstream").is_none() && status(h).await.get("openai_upstream_origin").is_none(), "left out: OpenAI's own hosts");
     // The shell's is reported as the shell's.
-    h.gw.set_openai_upstream(Some(OpenAiUpstream::shell("http://127.0.0.1:9/v1/")));
-    h.gw.set_upstream("http://127.0.0.1:10/");
+    let shell = |config: &mut GatewayConfig| (config.upstream, config.openai_upstream) = ("http://127.0.0.1:10/".into(), Some(OpenAiUpstream::shell("http://127.0.0.1:9/v1/")));
+    let h = &harness_with(vec![], shell).await;
     assert_eq!(
         (h.gw.status().upstream.as_str(), h.gw.status().openai_upstream.as_deref(), h.gw.status().openai_upstream_origin),
         ("http://127.0.0.1:10", Some("http://127.0.0.1:9/v1"), Some(Origin::Shell))
     );
-    assert_eq!((status().await["openai_upstream"].as_str(), status().await["openai_upstream_origin"].as_str()), (Some("http://127.0.0.1:9/v1"), Some("shell")));
+    assert_eq!((status(h).await["openai_upstream"].as_str(), status(h).await["openai_upstream_origin"].as_str()), (Some("http://127.0.0.1:9/v1"), Some("shell")));
 }
 
 /// A ChatGPT sign-in on a path that isn't OpenAI's never reaches the Anthropic upstream, which

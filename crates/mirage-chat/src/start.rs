@@ -103,11 +103,6 @@ impl Ready {
         deps.record_sources(web.map(|web| web.search), &keys);
         (deps, keys)
     }
-
-    /// The judge, named with its route as a log and a Copy command name it.
-    pub fn judge(&self) -> Routed {
-        self.chosen.routed()
-    }
 }
 
 #[cfg(test)]
@@ -222,8 +217,8 @@ mod tests {
         assert_eq!(*machine.0.lock().unwrap(), ["haiku-5-5"], "the subject is asked first");
 
         let ready = super::ready(plan(vec![recall.path().into()]), &api_judge("opus-5-5"), None, None, &machine).await.unwrap();
-        assert_eq!((ready.plan.judge.as_str(), ready.judge()), ("opus-5-5", Routed::api("opus-5-5")));
-        ready.plan.check().expect("a plan ready to run passes every check, the judge's name among them");
+        assert_eq!((ready.plan.judge.as_str(), ready.chosen.routed()), ("opus-5-5", Routed::api("opus-5-5")));
+        ready.plan.prepare().expect("a plan ready to run passes every check, the judge's name among them");
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ use mirage_core::keys::Source;
 
 use mirage_model::{Provider, Reasoning};
 
+use crate::screens::chat::COPIED_TICKS;
 use crate::settings::{Appearance, Folders, KeyKind, Keys, MODEL_KEYS, OnClose, SEARCHES, SearchChoice, Settings, check_upstream, key_model, key_placeholder, search_choice};
 use crate::state::State;
 use crate::theme::{size, space};
@@ -70,25 +71,13 @@ impl Choice for Tab {
     }
 }
 
-impl Tab {
-    pub fn slug(self) -> &'static str {
-        match self {
-            Tab::General => "general",
-            Tab::Gateway => "gateway",
-            Tab::Web => "web",
-            Tab::Models => "models",
-            Tab::Accounts => "accounts",
-        }
-    }
-}
-
 /// With no engine (a scene), the saved choice when its key is set, else keyless.
 pub fn search_in_use(s: &State) -> &'static str {
     let p = match s.backend() {
         Some(b) => b.search().provider(),
         None => {
             let chosen = s.settings.saved.web.search;
-            if KeyKind::for_search(chosen).is_none_or(|k| s.settings.keys.set(k)) { chosen } else { SearchProvider::Keyless }
+            if chosen.key().is_none_or(|k| s.settings.keys.set(k)) { chosen } else { SearchProvider::Keyless }
         }
     };
     search_choice(p).name
@@ -101,7 +90,7 @@ pub struct EndpointState {
     pub label: Option<String>,
     pub url: String,
     /// The first is the one runs use.
-    pub apis: Vec<&'static str>,
+    pub apis: Vec<mirage_model::Api>,
     /// In name order.
     pub saved: Vec<String>,
     pub in_use: Option<String>,
@@ -118,7 +107,7 @@ impl EndpointState {
             host: endpoint.host.clone(),
             label: endpoint.label.clone(),
             url: endpoint.url(),
-            apis: endpoint.apis.iter().map(|a| a.as_str()).collect(),
+            apis: endpoint.apis.iter().copied().map(mirage_eval::endpoints::of).collect(),
             saved: endpoint.keys().iter().map(|s| s.name.clone()).collect(),
             in_use,
             unclear,
@@ -190,8 +179,6 @@ impl KeyState {
     }
 }
 
-const COPIED_TICKS: u64 = 2;
-
 /// Where a wrong value is said: under the fields it is about while their tab shows, else above
 /// every tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,6 +188,7 @@ enum Under {
     Evals,
 }
 
+#[derive(Default)]
 pub struct SettingsScreen {
     pub tab: Tab,
     pub saved: Settings,
@@ -269,58 +257,7 @@ pub struct SettingsScreen {
 
 impl SettingsScreen {
     pub fn new(s: &Settings) -> SettingsScreen {
-        let mut screen = SettingsScreen {
-            tab: Tab::General,
-            saved: s.clone(),
-            want: s.clone(),
-            appearance: Appearance::System,
-            on_close: OnClose::KeepRunning,
-            dock_while_closed: false,
-            open_at_login: false,
-            port: TextEdit::new(""),
-            proxy_port: TextEdit::new(""),
-            upstream_custom: false,
-            upstream: TextEdit::new(""),
-            openai_upstream_custom: false,
-            openai_upstream: TextEdit::new(""),
-            start_on_open: true,
-            record: true,
-            search: SearchProvider::Keyless,
-            environments: TextEdit::new(""),
-            snapshots: TextEdit::new(""),
-            logs: TextEdit::new(""),
-            judge: JudgePick::default(),
-            judge_reasoning: true,
-            judge_level: Reasoning::Default,
-            epochs: TextEdit::new(""),
-            max_connections: TextEdit::new(""),
-            key_edits: KeyKind::ALL.map(|_| TextEdit::new("")),
-            key_names: KeyKind::ALL.map(|_| TextEdit::new("")),
-            keys_file: None,
-            keys: KeyState::default(),
-            key_message: None,
-            endpoint_url: TextEdit::new(""),
-            endpoint_label: TextEdit::new(""),
-            endpoint_messages: true,
-            endpoint_responses: false,
-            endpoint_keys: std::collections::HashMap::new(),
-            endpoint_message: None,
-            message: None,
-            saving: false,
-            seen: None,
-            quiet: 0,
-            load_error: None,
-            failed: None,
-            login_status: String::new(),
-            cli: None,
-            cli_message: None,
-            cli_busy: false,
-            default_folders: None,
-            shell_upstream: String::new(),
-            shell_openai_upstream: None,
-            uncredentialed: Vec::new(),
-            sign_in_copied: None,
-        };
+        let mut screen = SettingsScreen { endpoint_messages: true, ..SettingsScreen::default() };
         screen.fill(s);
         screen
     }
@@ -374,7 +311,7 @@ impl SettingsScreen {
         s.gateway.start_on_open = self.start_on_open;
         s.web.record = self.record;
         s.web.search = self.search;
-        s.evals.judge_with = self.judge.with;
+        s.evals.judge_with = self.judge.engine.into();
         s.evals.judge_api = self.judge.saved_api();
         s.evals.judge_reasoning = self.judge_reasoning;
         s.evals.judge_level = self.judge_level.clone();
@@ -521,11 +458,8 @@ fn showing(s: &mut State) {
 
 /// True when it forgot one: nothing else on this screen changes with the clock.
 pub fn forget_copied(s: &mut State) -> bool {
-    let over = s.settings.sign_in_copied.is_some_and(|(_, tick)| s.tick > tick + COPIED_TICKS);
-    if over {
-        s.settings.sign_in_copied = None;
-    }
-    over
+    let now = s.tick;
+    s.settings.sign_in_copied.take_if(|(_, tick)| now > *tick + COPIED_TICKS).is_some()
 }
 
 fn copy_sign_in(s: &mut State, client: Client) {
@@ -626,7 +560,7 @@ pub fn set_appearance(s: &mut State, tx: &mut Tx, appearance: Appearance) {
 /// A route or model picked applies at once, as a switch does: a new route can move the model with it.
 fn judge_picked(s: &mut State) {
     let f = &s.settings;
-    let engine = f.judge.engine();
+    let engine = f.judge.engine;
     let judge = f.judge.choice();
     let model = judge.model(engine);
     if ui::reasoning::check(model, &f.judge_level, f.judge.levels(s).as_ref()).is_err() {
@@ -640,34 +574,36 @@ fn judge_picked(s: &mut State) {
 
 fn take_text(s: &mut State, retry: bool) {
     let f = &mut s.settings;
-    let unfinished = f.unfinished();
-    match f.form() {
-        _ if unfinished => {
-            if matches!(f.message, Some(Err(_))) && f.failed.is_none() {
-                f.message = None;
-            }
-            return;
-        }
-        Ok(n) => {
-            if matches!(f.message, Some(Err(_))) && f.failed.is_none() {
-                f.message = None;
-            }
-            f.want = n;
-        }
+    let want = match f.form() {
+        _ if f.unfinished() => None,
+        Ok(want) => Some(want),
         Err(e) => {
             f.message = Some(Err(e));
             return;
         }
-    }
-    if retry {
+    };
+    if retry && want.is_some() {
         f.failed = None;
     }
+    if f.failed.is_none() && matches!(f.message, Some(Err(_))) {
+        f.message = None;
+    }
+    let Some(want) = want else { return };
+    f.want = want;
     push(s);
 }
 
 /// One apply at a time: one in flight starts the next when it lands. The screens reset for what
 /// the engine says the change moved, never by comparing the form's text.
 fn push(s: &mut State) {
+    let f = &mut s.settings;
+    if f.want == f.saved && !f.saving && f.failed.take().is_some() {
+        // The refused change was undone, so what the engine said of it goes; a wrong field's own message stays.
+        let of_the_form = f.form().err().map(Err);
+        if f.message != of_the_form {
+            s.settings.message = note_now(s);
+        }
+    }
     let f = &s.settings;
     if f.want == f.saved || f.saving || f.failed.as_ref() == Some(&f.want) || s.backend().is_none() {
         return;
@@ -703,7 +639,7 @@ fn push(s: &mut State) {
                         crate::screens::environments::library_changed(s);
                     }
                     if moved(Reaction::Web) {
-                        crate::screens::environments::web_changed(s);
+                        crate::screens::environments::drop_preview(s);
                     }
                     if moved(Reaction::Runs) {
                         crate::screens::runs::folder_moved(s);
@@ -782,6 +718,17 @@ fn set_default_key(s: &mut State, kind: KeyKind, name: String) {
     s.net(move |b| b.set_default_key(kind, &picking), move |s, _, r| key_changed(s, kind, r.map(|()| format!("{} {name} is the default now.", kind.title()))));
 }
 
+/// What a search waits for while `kind` has no key in use.
+fn until_keyed(f: &SettingsScreen, kind: KeyKind) -> &'static str {
+    if f.keys.error.is_some() {
+        "until the keys file reads"
+    } else if f.keys.unclear(kind).is_some() {
+        "until you set one as default"
+    } else {
+        "until you save one"
+    }
+}
+
 fn key_changed(s: &mut State, kind: KeyKind, done: Result<String, String>) {
     if key_model(kind).is_some() && done.is_ok() {
         // Another key can use other models; a fetch on the old key is dropped when it lands.
@@ -792,9 +739,9 @@ fn key_changed(s: &mut State, kind: KeyKind, done: Result<String, String>) {
     }
     let done = done.map(|done| {
         let chosen = search_choice(s.settings.search);
-        match (KeyKind::for_search(chosen.provider) == Some(kind), s.settings.keys.set(kind)) {
+        match (chosen.provider.key() == Some(kind), s.settings.keys.set(kind)) {
             (true, true) => format!("{done} Searches use {} now.", chosen.name),
-            (true, false) => format!("{done} Searches run without a key until you add one."),
+            (true, false) => format!("{done} Searches run without a key {}.", until_keyed(&s.settings, kind)),
             _ => done,
         }
     });
@@ -912,7 +859,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Tab::Models => models(s, k, layer, said(Under::Evals)),
         Tab::Accounts => accounts(s, k),
     };
-    let body = col().key(format!("settings-{}", f.tab.slug())).w_full().max_w(size::FORM + 2.0 * size::INSET).px(size::INSET).pb(space::XXL + space::S).child(ui::rails(k, sections));
+    let body = col().key(format!("settings-{}", f.tab.label().to_lowercase())).w_full().max_w(size::FORM + 2.0 * size::INSET).px(size::INSET).pb(space::XXL + space::S).child(ui::rails(k, sections));
     view.child(col().key("settings-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
@@ -1112,7 +1059,7 @@ fn gateway(f: &SettingsScreen, k: &Kit, ports_wrong: Option<El>, forwarding_wron
             detail: openai_upstream_detail(f),
             custom: f.openai_upstream_custom,
             field: &f.openai_upstream,
-            placeholder: OPENAI_API_URL,
+            placeholder: mirage_model::openai::API_URL,
             key: "settings-openai-upstream",
             pick: |s, custom| s.settings.openai_upstream_custom = custom,
             edit: |s| &mut s.settings.openai_upstream,
@@ -1192,14 +1139,12 @@ fn forwarding_row(k: &Kit, r: ForwardingRow) -> El {
 fn openai_upstream_detail(f: &SettingsScreen) -> Option<(String, bool)> {
     (!f.openai_upstream_custom).then(|| match &f.shell_openai_upstream {
         Some(shell) => (shell.clone(), true),
-        None => (OPENAI_API_URL.into(), false),
+        None => (mirage_model::openai::API_URL.into(), false),
     })
 }
 
 /// Windows reads no login shell: there it is the user's environment.
 const FROM_SHELL: &str = if cfg!(windows) { " · from your environment" } else { " · from your shell" };
-
-const OPENAI_API_URL: &str = "https://api.openai.com/v1";
 
 fn key_status(f: &SettingsScreen, kind: KeyKind) -> String {
     let (set, saved) = (f.keys.set(kind), f.keys.saved(kind));
@@ -1268,10 +1213,7 @@ fn saved_key_row(f: &SettingsScreen, k: &Kit, kind: KeyKind, name: &str) -> El {
 fn keys_file_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let shown = match &f.keys_file {
         None => "~/.mirage/keys.toml".to_owned(),
-        Some(file) => match std::env::home_dir().and_then(|home| file.strip_prefix(home).ok().map(|rest| rest.to_path_buf())) {
-            Some(rest) => format!("~/{}", rest.display()),
-            None => file.display().to_string(),
-        },
+        Some(file) => ui::home_relative(file),
     };
     let open = Link::new("Open folder")
         .on_press(|s: &mut State, tx: &mut Tx| {
@@ -1285,12 +1227,13 @@ fn keys_file_row(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     row().gap(space::S).items_center().child(with_mono(k, "Kept in ", &shown, ", readable by you alone.").key(format!("settings-{}-file", kind.as_str())).shrink().truncate()).child(open)
 }
 
-fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static str>) -> El {
+fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind) -> El {
     let (slug, saved) = (kind.as_str(), f.keys.saved(kind));
-    let name = if key_model(kind).is_some() { "API key" } else { kind.title() };
+    let model = key_model(kind).is_some();
+    let name = if model { "API key" } else { kind.title() };
     let mut head = col().w_full().child(ui::line().child(row_name(k, name)).child(ui::fact(k, key_status(f, kind)).key(format!("settings-{slug}-status"))));
-    if let Some(note) = note {
-        head = head.child(ui::fact(k, note).wrap());
+    if model {
+        head = head.child(ui::fact(k, "For API runs, Direct chats and the API judge.").wrap());
     }
     let mut b = col().w_full().gap(space::S).child(head);
     if !saved.is_empty() {
@@ -1326,7 +1269,7 @@ fn key_block(f: &SettingsScreen, k: &Kit, kind: KeyKind, note: Option<&'static s
         b = b.child(ui::fact(k, format!("Set in your shell. Unset {var} to remove it.")));
     }
     let get_key = kind.search().and_then(|p| search_choice(p).get_key);
-    if let Some((url, note)) = get_key.filter(|_| !f.keys.set(kind)) {
+    if let Some((url, note)) = get_key.filter(|_| !f.keys.set(kind) && saved.is_empty()) {
         let get = Link::new(format!("Get a {}", kind.title()))
             .on_press(move |_: &mut State, tx: &mut Tx| {
                 let _ = tx.open_url(url);
@@ -1378,10 +1321,11 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
     if !notes.is_empty() {
         search = search.child(col().w_full().children(notes));
     }
-    if let Some(kind) = KeyKind::for_search(f.search) {
-        search = search.child(key_block(f, k, kind, None));
+    if let Some(kind) = f.search.key() {
+        search = search.child(key_block(f, k, kind));
         if !f.keys.set(kind) {
-            search = search.child(col().w_full().key(format!("settings-{}-pending", kind.as_str())).child(ui::warning(k, "Not in use yet: searches run without a key until you save one.")));
+            search =
+                search.child(col().w_full().key(format!("settings-{}-pending", kind.as_str())).child(ui::warning(k, &format!("Not in use yet: searches run without a key {}.", until_keyed(f, kind)))));
         }
     }
     let snapshots =
@@ -1394,7 +1338,7 @@ fn web(f: &SettingsScreen, k: &Kit) -> Vec<El> {
 fn judge_level(s: &State, k: &Kit) -> El {
     let f = &s.settings;
     let judge = f.judge.choice();
-    let model = judge.model(f.judge.engine());
+    let model = judge.model(f.judge.engine);
     let levels = f.judge.levels(s);
     let picked = f.judge_level.as_str();
     let mut names: Vec<String> = std::iter::once(Reasoning::DEFAULT.to_owned()).chain(levels.iter().flat_map(|l| l.levels.iter().cloned())).collect();
@@ -1436,7 +1380,7 @@ const REASONING_NOTE: &str =
 fn models(s: &State, k: &Kit, layer: &mut Vec<El>, evals_wrong: Option<El>) -> Vec<El> {
     let f = &s.settings;
     let (line, problem) = judge_pick::line(s, &f.judge.choice(), None);
-    let pick = col().w(JUDGE_WIDTH).shrink().min_w(0.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, true, None));
+    let pick = col().w(JUDGE_WIDTH).shrink().min_w(0.0).child(judge_pick::route_field(s, k, layer, "settings-judge", &f.judge, |s| &mut s.settings.judge, judge_picked, apply, None));
     let mut picked = row().w_full().gap(space::M).items_start().child(pick);
     if !problem {
         picked = picked
@@ -1472,20 +1416,15 @@ fn models(s: &State, k: &Kit, layer: &mut Vec<El>, evals_wrong: Option<El>) -> V
     vec![section(k, "Judge", Some(judge_note), judge), section(k, "Eval defaults", None, evals), section(k, "Logs", None, vec![logs])]
 }
 
-pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, client: Client) -> (String, bool) {
+pub fn sign_in_line(said: Option<&Result<SignIn, String>>, checking: bool, client: Client) -> String {
     match said {
-        None if checking => ("Checking…".to_owned(), false),
-        None => ("Not checked yet".to_owned(), false),
-        Some(Ok(SignIn::In { with: Some(how) })) => (format!("Signed in with {how}"), false),
-        Some(Ok(SignIn::In { with: None })) => ("Signed in".to_owned(), false),
-        Some(Ok(SignIn::Out)) => ("Not signed in. Run this in a terminal, then check again:".to_owned(), true),
-        Some(Err(why)) => (format!("Couldn't ask {}: {}", client.label(), ui::clip(why, 120)), true),
+        None if checking => "checking…".to_owned(),
+        None => "not checked yet".to_owned(),
+        Some(Ok(SignIn::In { with: Some(how) })) => format!("signed in with {how}"),
+        Some(Ok(SignIn::In { with: None })) => "signed in".to_owned(),
+        Some(Ok(SignIn::Out)) => "not signed in".to_owned(),
+        Some(Err(why)) => format!("Couldn't ask {}: {}", client.label(), ui::clip(why, 120)),
     }
-}
-
-fn lower_first(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 fn client_use(client: Client) -> &'static str {
@@ -1509,12 +1448,12 @@ fn sign_in_command(f: &SettingsScreen, k: &Kit, client: Client, slug: &str) -> E
 fn client_row(s: &State, k: &Kit, client: Client) -> El {
     let (f, slug) = (&s.settings, client.label().to_lowercase().replace(' ', "-"));
     let (said, checking) = (s.clients.said(client), s.clients.checking(client));
-    let (line, _) = sign_in_line(said, checking, client);
+    let line = sign_in_line(said, checking, client);
     let (mark, more) = match said {
-        Some(Ok(SignIn::Out)) => (ui::status_mark(k, k.c.warning.icon, "not signed in"), None),
+        Some(Ok(SignIn::Out)) => (ui::status_mark(k, k.c.warning.icon, line), None),
         Some(Err(_)) => (ui::status_mark(k, k.c.danger.icon, "couldn't ask"), Some(line)),
-        Some(Ok(SignIn::In { .. })) => (ui::status_mark(k, k.c.success.icon, lower_first(&line)), None),
-        None => (ui::status_waiting(k, lower_first(&line)), None),
+        Some(Ok(SignIn::In { .. })) => (ui::status_mark(k, k.c.success.icon, line), None),
+        None => (ui::status_waiting(k, line), None),
     };
     let head = ui::line().child(row_name(k, client.label())).child(mark.key(format!("settings-{slug}-sign-in")));
     let mut words = col().child(head).child(ui::fact(k, client_use(client)).wrap());
@@ -1536,7 +1475,7 @@ fn accounts(s: &State, k: &Kit) -> Vec<El> {
     let f = &s.settings;
     let mut sections = Vec::new();
     for key in &MODEL_KEYS {
-        let mut block = col().w_full().child(key_block(f, k, key.kind, Some(key.note())));
+        let mut block = col().w_full().child(key_block(f, k, key.kind));
         if let Some((_, why)) = f.uncredentialed.iter().find(|(p, _)| *p == key.provider) {
             block = block.child(col().w_full().pt(space::S).key(format!("settings-{}-missing", key.kind.as_str())).child(ui::warning(k, &format!("{}.", ui::sentence(why)))));
         }
@@ -1585,9 +1524,10 @@ fn endpoint_block(f: &SettingsScreen, k: &Kit, e: &EndpointState) -> El {
     };
     let reached = if e.url == format!("https://{host}") { host.clone() } else { e.url.clone() };
     let gone = host.clone();
+    let apis = e.apis.iter().map(|api| api.as_str()).collect::<Vec<_>>().join(", ");
     let words = col()
         .child(ui::line().child(row_name(k, e.label.as_deref().unwrap_or(&host))).child(ui::fact(k, status).key(format!("settings-endpoint-{host}-status"))))
-        .child(with_mono(k, "", &reached, &format!(" · {}", e.apis.join(", "))).wrap_anywhere());
+        .child(with_mono(k, "", &reached, &format!(" · {apis}")).wrap_anywhere());
     let remove = ui::button::quiet("Remove endpoint").on_press(move |s: &mut State| remove_endpoint(s, gone.clone())).build(k).key(format!("settings-endpoint-{host}-remove"));
     let mut block = col().w_full().gap(space::S).key(format!("settings-endpoint-{host}")).child(ui::form_line(words, remove));
     if !e.saved.is_empty() {
@@ -1716,12 +1656,11 @@ mod tests {
     #[test]
     fn a_clients_line_says_what_it_said_of_its_sign_in() {
         let line = |said: Option<Result<SignIn, String>>, checking| sign_in_line(said.as_ref(), checking, Client::Codex);
-        assert_eq!(line(None, true), ("Checking…".to_owned(), false));
-        assert_eq!(line(None, false), ("Not checked yet".to_owned(), false));
-        assert_eq!(line(Some(Ok(SignIn::In { with: Some("ChatGPT".into()) })), false), ("Signed in with ChatGPT".to_owned(), false));
-        assert_eq!(line(Some(Ok(SignIn::In { with: None })), true), ("Signed in".to_owned(), false));
-        assert_eq!(line(Some(Ok(SignIn::Out)), false), ("Not signed in. Run this in a terminal, then check again:".to_owned(), true));
-        assert_eq!(line(Some(Err("no `codex` on PATH".into())), false), ("Couldn't ask Codex: no `codex` on PATH".to_owned(), true));
-        assert_eq!(Client::ALL.map(Client::sign_in_command), ["claude auth login", "codex login"]);
+        assert_eq!(line(None, true), "checking…");
+        assert_eq!(line(None, false), "not checked yet");
+        assert_eq!(line(Some(Ok(SignIn::In { with: Some("ChatGPT".into()) })), false), "signed in with ChatGPT");
+        assert_eq!(line(Some(Ok(SignIn::In { with: None })), true), "signed in");
+        assert_eq!(line(Some(Ok(SignIn::Out)), false), "not signed in");
+        assert_eq!(line(Some(Err("no `codex` on PATH".into())), false), "Couldn't ask Codex: no `codex` on PATH");
     }
 }

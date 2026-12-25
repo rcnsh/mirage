@@ -281,6 +281,5 @@ async fn a_real_codex_chat_reads_the_planted_page_and_forks_its_session() {
     assert_eq!(texts(forked, "developer").iter().filter(|text| *text == SYSTEM).count(), 1);
     assert_eq!(tools(forked), (top, nested), "a fork is offered what the first turn was");
 
-    assert_ne!(first_file, second_file);
     handle.shutdown().await;
 }

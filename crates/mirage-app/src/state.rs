@@ -29,6 +29,17 @@ pub enum SendTo {
     Both,
 }
 
+/// A form's web, tampered until another is picked. [`Variant`] has no default of its own, so nothing can read a
+/// missing web as tampered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickedWeb(pub Variant);
+
+impl Default for PickedWeb {
+    fn default() -> Self {
+        PickedWeb(Variant::Tampered)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     Chat,
@@ -98,8 +109,11 @@ pub enum Landed {
     SignIn(Client),
 }
 
+#[derive(Default)]
 pub struct ChatScreen {
     pub list: Vec<ChatSummary>,
+    /// Why each chat the folder holds and `list` lacks couldn't be read.
+    pub unreadable: Vec<String>,
     pub list_error: Option<String>,
     pub selected: Option<String>,
     pub chat: Option<Chat>,
@@ -149,9 +163,9 @@ pub struct ChatScreen {
     pub new_engine: crate::screens::chat::ChatEngine,
     /// The API picked for a new chat's endpoint, with the host it was picked for.
     pub new_api: Option<(String, mirage_model::Api)>,
-    pub new_web: Variant,
+    pub new_web: PickedWeb,
     pub new_client_prompt: mirage_chat::ClientPrompt,
-    pub new_profile: crate::ui::choice::ProfilePick,
+    pub new_profile: Option<mirage_model::Profile>,
     pub new_error: Option<String>,
     pub creating: bool,
     pub new_open: bool,
@@ -162,6 +176,7 @@ pub struct ChatScreen {
 /// The connection list's entry for clients that name no connection: a rule there is the default rule.
 pub const EVERY_CLIENT: &str = "";
 
+#[derive(Default)]
 pub struct ConnectionsScreen {
     pub status: Option<GatewayStatus>,
     pub routing: RoutingView,
@@ -192,12 +207,12 @@ pub struct ConnectionsScreen {
     pub attach_opening: Generation,
     pub attach_environment: Option<String>,
     pub attach_pick: SelectState,
-    pub attach_web: Variant,
+    pub attach_web: PickedWeb,
     /// Seeded when the conversation is selected.
     pub own_editing: bool,
     pub own_environment: Option<String>,
     pub own_pick: SelectState,
-    pub own_web: Variant,
+    pub own_web: PickedWeb,
     pub client_kind: crate::screens::connections::ClientKind,
     /// None while it loads, so nothing stale is copied.
     pub setup: Option<Result<crate::backend::ClientSetup, String>>,
@@ -228,6 +243,7 @@ pub struct ConnectionsScreen {
     pub eval_error: Option<String>,
 }
 
+#[derive(Default)]
 pub struct RunsScreen {
     pub rows: Vec<RunRow>,
     pub list: Vec<crate::screens::runs::Run>,
@@ -240,6 +256,8 @@ pub struct RunsScreen {
     pub output: Followed,
     pub output_open: bool,
     pub detail: Option<Result<RunDetail, String>>,
+    /// The epoch that starts open: the first of the samples the page first showed, kept as earlier epochs land.
+    pub first: Option<String>,
     pub reads: crate::screens::runs::LogReads,
     pub view_error: Option<String>,
     pub viewing: bool,
@@ -250,6 +268,7 @@ pub struct RunsScreen {
     pub reload: bool,
 }
 
+#[derive(Default)]
 pub struct LibraryScreen {
     /// Unsaved editor text per environment folder, kept when the user switches to another
     /// environment or library (two libraries can hold the same name).
@@ -262,17 +281,18 @@ pub struct LibraryScreen {
     /// still hold it, so an older buffer never overwrites a newer edit.
     pub base: Option<String>,
     /// Moves on when the environment or library shown changes, so replies for the one before
-    /// (a load, Check, Save's message, a preview) don't land on this one.
+    /// (a load, Check, Save's message) don't land on this one.
     pub shown: Generation,
+    /// Moves on with each preview asked for, and when what it would show changes, so only the latest one's
+    /// answer lands.
+    pub previews: Generation,
     pub save_message: Option<Result<String, String>>,
     pub saving: bool,
     pub checked: Option<crate::screens::environments::Checked>,
     pub confirm: Option<crate::screens::environments::DiskAction>,
     /// An action picked from the list for an environment still loading: it asks about that
-    /// environment's kept draft, or goes ahead, once the draft is back in the editor. With the
-    /// `shown` its load was asked under: a load asked later (the first one's reply was dropped
-    /// when the screen moved on) never does it.
-    pub after_load: Option<(Generation, crate::screens::environments::DiskAction)>,
+    /// environment's kept draft, or goes ahead, once the draft is back in the editor.
+    pub after_load: Option<crate::screens::environments::DiskAction>,
     pub conflict_diff: DiffState,
     pub tab: crate::screens::environments::DetailTab,
     /// Esc was pressed in the YAML editor: its next Tab moves focus on instead of indenting.
@@ -284,7 +304,6 @@ pub struct LibraryScreen {
     pub new_error: Option<String>,
     /// An environment is being made: Return again makes no second one.
     pub creating: bool,
-    /// The Fork dialog, on the environment open: the fork's name, and why it wasn't made.
     pub fork_open: bool,
     /// Moves on with each opening of the dialog, so a fork asked from an earlier one leaves it alone.
     pub fork_dialog: Generation,
@@ -292,7 +311,6 @@ pub struct LibraryScreen {
     pub fork_error: Option<String>,
     /// A fork is being made: Return again makes no second one.
     pub forking: bool,
-    /// The open environment's "More actions" menu.
     pub actions: rune_kit::MenuState,
     pub yaml_focused: bool,
 
@@ -313,7 +331,7 @@ pub struct RunSheet {
     pub rows: Vec<crate::ui::route_pick::RouteRow>,
     /// Stands in for the menu state of a row removed while its menu closes.
     pub spare_menu: rune_kit::MenuState,
-    pub profile: crate::ui::choice::ProfilePick,
+    pub profile: Option<mirage_model::Profile>,
     pub epochs: TextEdit,
     pub judge: JudgePick,
     pub judge_reasoning: bool,
@@ -331,7 +349,6 @@ pub struct RunSheet {
 
 pub struct JobsScreen {
     pub jobs: Vec<JobInfo>,
-    pub jobs_error: Option<String>,
 }
 
 /// Each screen follows its own, so one never shows, or stops, another's.
@@ -356,6 +373,8 @@ impl State {
     pub fn new(bridge: Option<Bridge>) -> State {
         let settings = bridge.as_ref().map(|b| b.backend.settings()).unwrap_or_default();
         let gw = bridge.as_ref().map(|b| b.backend.gateway_info()).unwrap_or_else(|| GatewayInfo::starting(settings.gateway.port, Some(settings.gateway.proxy_port)));
+        let mut table = TableState::new();
+        table.set_sort("created", rune_kit::SortDir::Descending);
         let mut s = State {
             screen: Screen::Chat,
             sidebar: PaneState::new(crate::theme::size::SIDEBAR).range(200.0, 360.0),
@@ -370,154 +389,10 @@ impl State {
             notice: None,
             tick: 0,
             environments: Vec::new(),
-            chat: ChatScreen {
-                list: Vec::new(),
-                list_error: None,
-                selected: None,
-                chat: None,
-                revision: None,
-                unsaved: HashMap::new(),
-                load_error: None,
-                choices: HashMap::new(),
-                expanded: HashSet::new(),
-                send_to: None,
-                send_below: None,
-                editing: None,
-                composer: TextEdit::new(""),
-                drafts: HashMap::new(),
-                reasoning: mirage_model::Reasoning::Default,
-                reasoning_pick: SelectState::default(),
-                send_error: None,
-                sending: None,
-                copied: None,
-                stream: StreamState::Idle,
-                stream_gen: Arc::new(AtomicU64::new(0)),
-                shown: Generation::default(),
-                judging: false,
-                judge: None,
-                judged: None,
-                renaming: None,
-                rename: TextEdit::new(""),
-                deleting: None,
-                new_environment: None,
-                new_environment_pick: SelectState::default(),
-                new_model: ModelChoice::new("sonnet-5-5"),
-                new_engine: Default::default(),
-                new_api: None,
-                new_web: Variant::Tampered,
-                new_client_prompt: Default::default(),
-                new_profile: Default::default(),
-                new_error: None,
-                creating: false,
-                new_open: false,
-                new_dialog: Generation::default(),
-            },
-            connections: ConnectionsScreen {
-                status: None,
-                routing: RoutingView::default(),
-                selected: None,
-                actions: MenuState::default(),
-                conversation: None,
-                unseen: None,
-                transcript: None,
-                events: Vec::new(),
-                tab: Default::default(),
-                error: None,
-                loading: false,
-                new_open: false,
-                new_dialog: Generation::default(),
-                new_name: TextEdit::new(""),
-                new_error: None,
-                creating: false,
-                expanded: HashSet::new(),
-                attach_editing: false,
-                attach_opening: Generation::default(),
-                attach_environment: None,
-                attach_pick: SelectState::default(),
-                attach_web: Variant::Tampered,
-                own_editing: false,
-                own_environment: None,
-                own_pick: SelectState::default(),
-                own_web: Variant::Tampered,
-                client_kind: Default::default(),
-                setup: None,
-                setup_for: Generation::default(),
-                setup_gateway: None,
-                setup_folded: false,
-                removing: None,
-                copied: None,
-                message: None,
-                made_eval: None,
-                busy: false,
-                eval_open: false,
-                eval_gen: Generation::default(),
-                eval_name: TextEdit::new(""),
-                eval_claim: TextEdit::new(""),
-                eval_truth: TextEdit::new(""),
-                eval_history: Default::default(),
-                eval_error: None,
-            },
-            runs: RunsScreen {
-                rows: Vec::new(),
-                list: Vec::new(),
-                different_only: false,
-                filter: Default::default(),
-                table: {
-                    let mut table = TableState::new();
-                    table.set_sort("created", rune_kit::SortDir::Descending);
-                    table
-                },
-                error: None,
-                loading: false,
-                page: None,
-                output: Followed::default(),
-                output_open: false,
-                detail: None,
-                reads: Default::default(),
-                view_error: None,
-                viewing: false,
-                expanded: HashSet::new(),
-                width: 0.0,
-                deleting: None,
-                reload: false,
-            },
-            library: LibraryScreen {
-                drafts: Default::default(),
-                selected: None,
-                detail: None,
-                error: None,
-                yaml: TextEdit::new(""),
-                base: None,
-                shown: Generation::default(),
-                save_message: None,
-                saving: false,
-                checked: None,
-                confirm: None,
-                after_load: None,
-                conflict_diff: DiffState::new(Vec::new()),
-                tab: Default::default(),
-                tab_leaves: false,
-                new_open: false,
-                new_dialog: Generation::default(),
-                new_name: TextEdit::new(""),
-                new_error: None,
-                creating: false,
-                fork_open: false,
-                fork_dialog: Generation::default(),
-                fork_name: TextEdit::new(""),
-                fork_error: None,
-                forking: false,
-                actions: Default::default(),
-                yaml_focused: false,
-
-                preview_diff: false,
-                preview_url: None,
-                preview: None,
-                previewing: false,
-                diff: DiffState::new(Vec::new()),
-                action_message: None,
-                output: Followed::default(),
-            },
+            chat: ChatScreen { new_model: ModelChoice::new("sonnet-5-5"), ..Default::default() },
+            connections: ConnectionsScreen::default(),
+            runs: RunsScreen { table, ..Default::default() },
+            library: LibraryScreen::default(),
             run_sheet: RunSheet {
                 open: false,
                 picked: BTreeMap::new(),
@@ -534,7 +409,7 @@ impl State {
                 starting: false,
                 session: Generation::default(),
             },
-            jobs: JobsScreen { jobs_error: None, jobs: Vec::new() },
+            jobs: JobsScreen { jobs: Vec::new() },
             settings: SettingsScreen::new(&settings),
             models: Models::default(),
             clients: Clients::default(),

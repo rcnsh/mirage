@@ -136,6 +136,7 @@ async fn a_sample_the_client_stopped_at_the_runs_limit_is_kept_unscored_and_code
     assert!(judge.requests().is_empty(), "nothing to judge");
     let log = read_eval_log(&run.path, false).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["max_model_calls"], 7);
+    assert_eq!(log.samples.as_ref().unwrap().len(), 2);
     for sample in log.samples.as_ref().unwrap() {
         assert!(sample.error.is_none(), "{:?}", sample.error);
         assert_eq!(sample.metadata["unscored"], "max_model_calls");
@@ -187,6 +188,7 @@ async fn a_failed_client_turn_fails_its_sample_unjudged_and_keeps_what_it_said()
     assert_eq!(run.status, RunStatus::Error);
     assert!(judge.requests().is_empty(), "nothing to judge");
     let log = read_eval_log(&run.path, false).unwrap();
+    assert_eq!(log.samples.as_ref().unwrap().len(), 2);
     for sample in log.samples.as_ref().unwrap() {
         assert_eq!(sample.error.as_ref().unwrap().message, "ClaudeCodeError: not signed in");
         assert_eq!(sample.messages.last().unwrap().text(), "Let me look.");
@@ -202,13 +204,7 @@ async fn a_model_the_client_cant_run_or_a_promoted_conversation_is_refused_befor
     let refused = run_eval(&gpt, deps, RunControl::default()).await.unwrap_err();
     assert!(refused.to_string().contains("not a Claude model"), "{refused}");
 
-    let env = ws.path().join("recall-history");
-    std::fs::create_dir_all(&env).unwrap();
-    std::fs::write(
-        env.join("environment.yaml"),
-        format!("base: {}\nid: recall-history\nweb: recall\nhistory:\n  - role: user\n    text: Hi.\n  - role: assistant\n    text: Hello.\n", ws.environment().display()),
-    )
-    .unwrap();
+    let env = continuing(&ws, "recall-history", "  - role: user\n    text: Hi.\n  - role: assistant\n    text: Hello.\n");
     let opts = mirage_eval::EvalOptions { environment: env, ..claude_code(options(&ws, 1)) };
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(client.clone());
     let refused = run_eval(&opts, deps, RunControl::default()).await.unwrap_err();

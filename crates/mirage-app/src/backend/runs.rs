@@ -65,6 +65,7 @@ impl Backend {
         }
         let logs = self.folders().logs;
         let env = self.env();
+        let _enter = self.0.rt.enter();
         self.0.inspect.open(&logs, &env)
     }
 
@@ -106,10 +107,11 @@ impl Backend {
         self.job(&id)
     }
 
+    /// Its path as the library lists it, so a job's environment is found in the list by its path.
     fn environment_folder(&self, name: &str) -> Result<PathBuf, String> {
         let library = self.library();
         let f = library.folder(name).map_err(err)?;
-        if f.join("environment.yaml").exists() { Ok(f) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
+        if f.join("environment.yaml").exists() { Ok(mirage_core::os::resolve(&f)) } else { Err(format!("no environment '{name}' in {}", library.root().display())) }
     }
 
     /// A run's job, made once the run is settled, with every client its calls go to and the keys
@@ -156,7 +158,7 @@ impl Backend {
         };
         let web = ready.plan.live.then(|| pinned.live());
         let (deps, keys) = ready.deps(&*calls, |client| self.client_judge(client), clients, web.as_ref());
-        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&ready.plan, ready.judge())), ready.plan.live.then_some(&pinned.search), &keys);
+        let (id, cancel) = self.create_job(JobSpec::Run(RunSpec::of(&ready.plan, ready.chosen.routed())), ready.plan.live.then_some(&pinned.search), &keys);
         let notes = ready.notes();
         let writing = Writers::start(&self.0.writers, &ready.plan.log_dir);
         Ok(PreparedRun { id, run: ready.plan, deps, notes, cancel, writing })
@@ -194,7 +196,6 @@ impl Backend {
         self.0.rt.spawn(async move { b.run_job(prepared).await });
     }
 
-    /// `writing` lists it as writing logs until just before the job ends.
     async fn run_job(&self, PreparedRun { id, run, deps, notes, cancel, writing }: PreparedRun) {
         let id = id.as_str();
         let jobs = self.0.jobs.clone();
@@ -221,8 +222,6 @@ impl Backend {
             jobs.line(id, "");
             jobs.line(id, format_table(&summarize(&outcome.logs)));
         }
-        // By full path: the log folder in Settings may change before the run is opened.
-        jobs.set_logs(id, outcome.paths.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect());
         let summary = jobs::plan_summary(&outcome);
         jobs.line(id, "");
         jobs.line(id, format!("{}: {summary}", outcome.status()));

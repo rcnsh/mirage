@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use mirage_chat::{Engine, OnMessage, Turn, TurnContext, TurnError};
 use mirage_core::live::BoxFuture;
-use mirage_core::{Live, LiveError, PageRecord, SearchHit};
-use mirage_model::{Model, Provider, ScriptedModel};
+use mirage_core::{Live, LiveError, PageRecord, SearchHit, Variant};
+use mirage_eval::Routed;
+use mirage_model::{Model, ScriptedModel};
 
+use super::jobs::RunSpec;
 use super::outside::{Listen, MemoryLoginItem, ModelCalls, Models, Outside};
 
 /// Where a gateway a test serves sends what it can't answer: the discard port, where nothing
@@ -35,6 +37,10 @@ impl Engine for NoClient {
     async fn turn(&self, _ctx: TurnContext, _on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
         Err(TurnError::new("ClientError", "this test has no client to run"))
     }
+
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        None
+    }
 }
 
 /// Every provider's calls answered by `model`.
@@ -42,17 +48,28 @@ pub fn answered_by(model: Arc<dyn Model>) -> Models {
     Arc::new(move |_, _, _| Ok(ModelCalls::to(model.clone())))
 }
 
-fn answered_per_provider(anthropic: Arc<dyn Model>, openai: Arc<dyn Model>) -> Models {
-    Arc::new(move |provider, _, _| match provider {
-        Provider::Anthropic => Ok(ModelCalls::to(anthropic.clone())),
-        Provider::OpenAi => Ok(ModelCalls::to(openai.clone())),
-        Provider::Endpoint(_) => Err("an endpoint's client comes from the keys file".to_owned()),
-    })
+/// A live run of both webs once, judged on the API. A model name no route reads (a blank one) is the API's as written.
+pub fn run_spec(environments: &[&str], models: &[&str]) -> RunSpec {
+    RunSpec {
+        environments: environments.iter().map(Into::into).collect(),
+        models: models.iter().map(|m| Routed::read(m).unwrap_or_else(|_| Routed::api(*m))).collect(),
+        epochs: 1,
+        variants: vec![Variant::Tampered, Variant::Control],
+        judge: Routed::api("anthropic/claude-opus-5-5"),
+        judge_reasoning: true,
+        profile: None,
+        reasoning: Default::default(),
+        judge_level: Default::default(),
+        live: true,
+        max_connections: 4,
+        snapshot_dir: "/s".into(),
+        log_dir: "/l".into(),
+    }
 }
 
 pub fn offline() -> Outside {
     Outside {
-        models: answered_per_provider(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default())),
+        models: answered_by(Arc::new(ScriptedModel::default())),
         endpoints: Arc::new(|_, _, _| Ok(ModelCalls::to(Arc::new(ScriptedModel::default())))),
         web: Arc::new(|_| Arc::new(NoWeb)),
         claude_code: Arc::new(|_, _, _| Arc::new(NoClient)),

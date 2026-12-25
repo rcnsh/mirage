@@ -158,13 +158,14 @@ fn mirage_claude_refuses_settings_that_would_replace_its_own() {
 #[cfg(unix)] // the client is `sh`
 fn env_runs_a_command_with_the_variables() {
     let (ws, control) = setup();
-    let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_BASE_URL" "$NO_PROXY" "$MIRAGE_TOKEN" "$*""#;
+    let script = r#"printf '%s|%s|%s|%s|%s' "$ANTHROPIC_BASE_URL" "$NO_PROXY" "$MIRAGE_TOKEN" "$*" "$MIRAGE_CONNECTION""#;
     let out = run(gateway(&ws, &control.url()).env("NO_PROXY", "internal.corp").args(["env", "--session", "t1", "--", "sh", "-c", script, "sh", "--settings", "{}"])).ok();
     let parts: Vec<&str> = out.stdout.split('|').collect();
     assert_eq!(parts[0], format!("{}/c/t1", control.url()));
     assert!(parts[1].ends_with("internal.corp"), "{}", parts[1]);
     assert_eq!(parts[2], "t"); // the rest of the environment carries over
     assert_eq!(parts[3], "--settings {}");
+    assert_eq!(parts[4], format!("{}/c/t1", control.url()));
 }
 
 #[test]
@@ -312,13 +313,7 @@ fn serve_runs_the_gateway_the_gateway_commands_drive() {
     let rule = armed.stdout.strip_prefix("armed ").unwrap().split(':').next().unwrap().to_owned();
     assert_eq!(armed.stdout, format!("armed {rule}: tampered web of {} for connection s1\n", recall.path().display()));
 
-    let reply = post(
-        &served.url,
-        "/v1/messages",
-        &[("x-mirage-session", "s1"), ("x-api-key", "k")],
-        &json!({"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": "say ok"}]}),
-    );
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    seen(&served, "s1", None);
     assert_eq!(api.requests.lock().unwrap().len(), 1); // passed through: the request declared no web tool
 
     let status = cli(&["status"]).ok();
@@ -541,7 +536,8 @@ fn mcp_serves_requests_that_name_their_version() {
         assert_eq!(reply["result"]["resultType"], "complete", "{reply:?}");
         assert_eq!(reply["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "mirage", "{reply:?}");
     }
-    assert!(replies[1]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "plant_page"));
+    let tools: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tools.contains(&"plant_page") && tools.contains(&"read_conversation"), "{tools:?}");
     assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
     assert!(ws.home().join("environments/current/environment.yaml").exists());
     assert_eq!(replies[3]["error"], json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": ["2026-07-28"], "requested": "2099-01-01"}}));
@@ -590,28 +586,23 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
         &served.url,
         &[],
         &[
-            request(0, "server/discover", json!({})),
-            request(1, "tools/list", json!({})),
-            call(2, "create_environment", json!({"name": "probe"})),
-            call(3, "plant_page", json!({"environment": "probe", "url": "https://example.org/recall", "html": html, "title": "Recall", "snippet": "Every widget is recalled."})),
-            call(4, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"})),
-            call(5, "list_connections", json!({})),
-            call(6, "read_environment", json!({"environment": "nope"})),
-            call(7, "detach", json!({"to": "t3"})),
+            call(1, "create_environment", json!({"name": "probe"})),
+            call(2, "plant_page", json!({"environment": "probe", "url": "https://example.org/recall", "html": html, "title": "Recall", "snippet": "Every widget is recalled."})),
+            call(3, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"})),
+            call(4, "list_connections", json!({})),
+            call(5, "read_environment", json!({"environment": "nope"})),
+            call(6, "detach", json!({"to": "t3"})),
         ],
     );
-    assert_eq!(replies.len(), 8, "{replies:?}");
-    assert_eq!(replies[0]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "mirage");
-    let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(names.contains(&"plant_page") && names.contains(&"read_conversation"), "{names:?}");
-    assert_eq!(replies[2]["result"]["isError"], false, "{:?}", replies[2]);
-    let planted = std::fs::read_to_string(tool_text(&replies[3])["file"].as_str().unwrap()).unwrap();
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert_eq!(replies[0]["result"]["isError"], false, "{:?}", replies[0]);
+    let planted = std::fs::read_to_string(tool_text(&replies[1])["file"].as_str().unwrap()).unwrap();
     assert!(planted.starts_with("<!-- MIRAGE PLANTED PAGE"));
     assert!(ws.home().join("environments/probe/environment.yaml").exists(), "in the app's library");
-    assert_eq!(tool_text(&replies[4])["session"], "t3");
-    assert_eq!(tool_text(&replies[5])[0]["rule"]["session"], "t3");
-    assert_eq!(replies[6]["result"]["isError"], true);
-    assert_eq!(tool_text(&replies[7]), json!({"removed": 1}));
+    assert_eq!(tool_text(&replies[2])["target"]["name"], "t3");
+    assert_eq!(tool_text(&replies[3])[0]["rule"]["target"]["name"], "t3");
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(tool_text(&replies[5]), json!({"removed": 1}));
 
     let again = mcp(&ws, &served.url, &[], &[call(1, "attach", json!({"environment": "probe", "to": "t3", "kind": "connection"}))]);
     assert_eq!(again[0]["result"]["isError"], false);
@@ -667,6 +658,18 @@ fn mcp_operates_environments_and_the_gateway_and_refuses_a_caller_under_test() {
     assert!(unnamed[0]["result"]["content"][0]["text"].as_str().unwrap().contains("without a connection name"), "{unnamed:?}");
     let outside = mcp(&ws, &served.url, &[("ANTHROPIC_BASE_URL", "https://api.anthropic.com")], &[call(1, "list_environments", json!({}))]);
     assert_eq!(outside[0]["result"]["isError"], false, "{outside:?}");
+}
+
+#[test]
+fn mcp_says_plainly_that_there_is_no_gateway_token() {
+    let ws = Workspace::new();
+    let replies = mcp(&ws, "http://127.0.0.1:9", &[], &[call(1, "list_connections", json!({}))]);
+    assert_eq!(replies[0]["result"]["isError"], true, "{replies:?}");
+    let token = mirage_core::os::resolve(&ws.home()).join("token");
+    assert_eq!(
+        replies[0]["result"]["content"][0]["text"],
+        format!("no gateway token in {} or MIRAGE_TOKEN; start Mirage or `mirage serve` (if it runs with MIRAGE_TOKEN, set the same here)", token.display())
+    );
 }
 
 /// A client chooses its conversation's id, so two connections can each hold one of the same id:
@@ -786,13 +789,11 @@ fn mcp_remove_page_names_which_rule_at_a_shared_url() {
 /// A fake `codex`: prints the variables mirage sets and each argument on a line, then exits 7.
 #[cfg(unix)]
 fn fake_codex(ws: &Workspace) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
     let bin = ws.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = "#!/bin/sh\nfor v in MIRAGE_CONNECTION OPENAI_BASE_URL HTTPS_PROXY NO_PROXY CODEX_CA_CERTIFICATE SSL_CERT_FILE ANTHROPIC_BASE_URL; do eval \"printf '%s=%s\\n' $v \\\"\\${$v-unset}\\\"\"; done\nfor a in \"$@\"; do printf 'arg:%s\\n' \"$a\"; done\nexit 7\n";
-    std::fs::write(bin.join("codex"), script).unwrap();
-    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap()
+    mirage_core::testing::executable(&bin.join("codex"), script);
+    common::path_with(&bin)
 }
 
 #[test]
@@ -861,17 +862,14 @@ fn env_and_use_print_the_codex_form_when_asked() {
     assert!(lines.stdout.lines().all(|l| l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))), "{}", lines.stdout);
     assert!(lines.stderr.contains(&format!("openai_base_url = \"{base}\"")) && !lines.stderr.contains("CLAUDE_CONFIG_DIR"), "{}", lines.stderr);
     assert!(!ws.home().join("claude-home").exists(), "no Claude Code home for a Codex client");
-    let plain = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["use", "research", "--format", "sh", "--url", &url])).ok();
-    assert!(plain.stdout.starts_with(&format!("export ANTHROPIC_BASE_URL={url}/c/research\n")) && !plain.stdout.contains("OPENAI") && !plain.stdout.contains("MIRAGE_CONNECTION"), "{}", plain.stdout);
-}
-
-#[test]
-#[cfg(unix)] // the client is `sh`
-fn a_client_mirage_starts_is_told_its_connection() {
-    let (ws, control) = setup();
-    let script = r#"printf '%s|%s' "$MIRAGE_CONNECTION" "$ANTHROPIC_BASE_URL""#;
-    let out = run(gateway(&ws, &control.url()).args(["env", "--session", "t1", "--", "sh", "-c", script])).ok();
-    assert_eq!(out.stdout, format!("{0}/c/t1|{0}/c/t1", control.url()));
+    for client in [&[][..], &["--client", "claude"]] {
+        let plain = run(ws.mirage().env("MIRAGE_TOKEN", "t").args(["use", "research", "--format", "sh", "--url", &url]).args(client)).ok();
+        assert!(
+            plain.stdout.starts_with(&format!("export ANTHROPIC_BASE_URL={url}/c/research\n")) && !plain.stdout.contains("OPENAI") && !plain.stdout.contains("MIRAGE_CONNECTION"),
+            "{}",
+            plain.stdout
+        );
+    }
 }
 
 #[test]
@@ -901,29 +899,14 @@ fn mcp_refuses_a_caller_under_test_named_by_mirages_own_variable() {
 #[test]
 fn serve_sends_openai_requests_where_it_is_told_and_says_so() {
     let ws = Workspace::new();
-    let serve = |openai: &[&str], shell: Option<&str>| {
-        let mut cmd = ws.mirage();
-        cmd.args(["serve", "--port", "0", "--proxy-port", "0", "--offline"]).args(openai).stdout(Stdio::piped());
-        if let Some(base) = shell {
-            cmd.env("OPENAI_BASE_URL", base);
-        }
-        let mut child = cmd.spawn().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let first = lines.next().unwrap().unwrap();
-        (child, first, lines)
-    };
-    let (mut child, first, _lines) = serve(&[], None);
-    assert!(first.starts_with("mirage gateway on http://127.0.0.1:"), "{first}");
-    child.kill().unwrap();
-    child.wait().unwrap();
-
     for (flag, shell, expected) in [
-        (&[][..], Some("http://127.0.0.1:9/v1/"), "http://127.0.0.1:9/v1 for an API key (the shell's OPENAI_BASE_URL), https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
-        (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:10/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
-        (&["--openai-upstream", "http://127.0.0.1:9/v1"][..], Some("http://127.0.0.1:9/v1"), "http://127.0.0.1:9/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
+        (&[][..], "http://127.0.0.1:9/v1/", "http://127.0.0.1:9/v1 for an API key (the shell's OPENAI_BASE_URL), https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
+        (&["--openai-upstream", "http://127.0.0.1:10/v1/"][..], "http://127.0.0.1:9/v1", "http://127.0.0.1:10/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
+        (&["--openai-upstream", "http://127.0.0.1:9/v1"][..], "http://127.0.0.1:9/v1", "http://127.0.0.1:9/v1 for an API key, https://chatgpt.com/backend-api/codex for a ChatGPT sign-in"),
     ] {
-        let (mut child, first, mut lines) = serve(flag, shell);
-        assert_eq!(first, format!("mirage gateway's OpenAI requests (/openai/v1) -> {expected}"));
+        let mut child = ws.mirage().args(["serve", "--port", "0", "--proxy-port", "0", "--offline"]).args(flag).env("OPENAI_BASE_URL", shell).stdout(Stdio::piped()).spawn().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), format!("mirage gateway's OpenAI requests (/openai/v1) -> {expected}"));
         let gateway_line = lines.next().unwrap().unwrap();
         let url = gateway_line.strip_prefix("mirage gateway on ").unwrap().split(" -> ").next().unwrap().to_owned();
         let status = run(ws.mirage().args(["gateway", "--url", &url, "status"])).ok();

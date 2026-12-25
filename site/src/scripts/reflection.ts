@@ -59,9 +59,8 @@ void main() {
 
 // The page's --steel (tokens.css), as the shader's RGB.
 function steel(): [number, number, number] {
-  const hex = getComputedStyle(document.documentElement).getPropertyValue("--steel").trim().replace("#", "");
-  const n = parseInt(hex.length === 3 ? [...hex].map((h) => h + h).join("") : hex, 16);
-  return Number.isNaN(n) ? [0x5a / 255, 0x78 / 255, 0x94 / 255] : [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  const n = parseInt(getComputedStyle(document.documentElement).getPropertyValue("--steel").trim().slice(1), 16);
+  return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 }
 
 export interface Reflection {
@@ -89,8 +88,6 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     return null;
   }
   const gl = renderer.gl;
-  if (!gl) return null;
-  gl.clearColor(0, 0, 0, 0);
   gl.canvas.setAttribute("aria-hidden", "true");
   host.appendChild(gl.canvas);
 
@@ -164,7 +161,6 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     }
     ctx.restore();
 
-    texture.image = source;
     texture.needsUpdate = true;
     program.uniforms.uAspect.value = box.width / height;
     return true;
@@ -193,23 +189,13 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
   // The CSS reflection stays visible until this one has drawn, and comes back if it can't.
   const show = (on: boolean) => host.classList.toggle("live", on);
 
-  const onLost = (e: Event) => {
-    e.preventDefault();
+  // ogl can't rebuild what a lost context held, so the CSS reflection stands in until the next page.
+  const onLost = () => {
     lost = true;
     show(false);
     sync();
   };
-  const onRestored = () => {
-    lost = false;
-    texture.needsUpdate = true;
-    if (layout()) {
-      draw();
-      show(true);
-    }
-    sync();
-  };
   gl.canvas.addEventListener("webglcontextlost", onLost);
-  gl.canvas.addEventListener("webglcontextrestored", onRestored);
 
   if (layout()) {
     draw();
@@ -229,7 +215,6 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
   });
   seen.observe(host);
 
-  // Follow the reader's motion setting if it changes while the page is open.
   const onMotion = () => {
     still = motion.matches;
     if (still && !lost) draw();
@@ -244,12 +229,10 @@ export async function mountReflection(word: HTMLElement, horizon: HTMLElement, h
     },
     destroy() {
       gsap.ticker.remove(tick);
-      running = false;
       resize.disconnect();
       seen.disconnect();
       motion.removeEventListener("change", onMotion);
       gl.canvas.removeEventListener("webglcontextlost", onLost);
-      gl.canvas.removeEventListener("webglcontextrestored", onRestored);
       // Free the context now: a browser keeps only a few, and every page makes one.
       gl.getExtension("WEBGL_lose_context")?.loseContext();
       gl.canvas.remove();

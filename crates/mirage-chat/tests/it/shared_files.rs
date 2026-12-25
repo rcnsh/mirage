@@ -115,7 +115,7 @@ async fn another_process_changes_reach_a_subscriber_as_the_whole_chat() {
     assert!(matches!(app.revision(&chat.id), Err(ChatError::NotFound(_))));
     let heard = until(&mut sub, Duration::from_secs(3), gone).await;
     assert_eq!(heard.iter().filter(|e| matches!(e, ChatEvent::Gone(_))).count(), 1);
-    assert_eq!(heard.last().unwrap().name(), "gone");
+    assert!(matches!(heard.last(), Some(ChatEvent::Gone(_))));
     assert!(sub.wait(Duration::from_millis(600)).await.is_empty(), "nothing after Gone");
 }
 
@@ -127,13 +127,13 @@ async fn a_chat_deleted_by_another_process_mid_turn_ends_the_wait_and_the_turn()
     let app = service(dir.path(), vec![("direct", engine)]);
     let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
     let mut sub = app.subscribe(&chat.id).unwrap();
-    let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+    app.send(&chat.id, &[None], "hi", None).unwrap();
     tokio::task::yield_now().await;
     service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat rm` in another terminal
     let heard = until(&mut sub, Duration::from_secs(3), gone).await;
     assert!(gone(&heard), "{heard:?}");
     tokio::time::timeout(Duration::from_secs(3), app.wait(&chat.id)).await.expect("the turn stops once its chat is gone").unwrap();
-    assert!(!app.is_running(&running));
+    assert_eq!(app.running_here(), 0);
 }
 
 #[cfg(unix)]
@@ -155,7 +155,7 @@ async fn a_turn_whose_end_cant_be_saved_still_ends_for_its_subscribers() {
     let unsaved = heard.iter().find_map(|e| if let ChatEvent::Unsaved(t) = e { Some(t.clone()) } else { None }).expect("the turn's end reaches its subscribers");
     assert_eq!(unsaved.node, running);
     assert!(unsaved.error.contains("couldn't be saved"), "{}", unsaved.error);
-    assert!(!app.is_running(&running));
+    assert_eq!(app.running_here(), 0);
 }
 
 #[tokio::test]
@@ -165,10 +165,10 @@ async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
     let env = recall();
     let app = service(dir.path(), echo());
     let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
-    assert_eq!(app.list()[0].node_count, 0);
+    assert_eq!(app.list().chats[0].node_count, 0);
     let cli = service(dir.path(), echo());
     turn(&cli, &chat.id, "hi").await;
-    assert_eq!(app.list()[0].node_count, 2);
+    assert_eq!(app.list().chats[0].node_count, 2);
     // A turn a process is running, then that process stops without saving: the file is the same,
     // but the turn no longer runs anywhere.
     let store = app.store().clone();
@@ -178,11 +178,11 @@ async fn the_list_reads_a_chat_again_only_when_it_changed_or_a_turn_stopped() {
     let running = store.mark_running(&node.id).unwrap();
     saved.add(node).unwrap();
     store.save(&mut saved).unwrap();
-    assert_eq!(app.list()[0].running, 1);
+    assert_eq!(app.list().chats[0].running, 1);
     drop(running); // the process is gone
-    assert_eq!(app.list()[0].running, 0);
+    assert_eq!(app.list().chats[0].running, 0);
     app.delete(&chat.id).unwrap();
-    assert!(app.list().is_empty());
+    assert!(app.list().chats.is_empty());
 }
 
 /// Says when its turn has started, waits for `go`, adds one message, says so, then ends.
@@ -201,6 +201,10 @@ impl Engine for Stepped {
         on_message(reply.clone());
         self.said.send_replace(true);
         Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
+    }
+
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        None
     }
 }
 
@@ -271,6 +275,10 @@ impl Engine for ReadOnlyWhileSaying {
         }
         Ok(mirage_chat::Turn { messages, stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
     }
+
+    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+        None
+    }
 }
 
 #[cfg(unix)]
@@ -337,7 +345,7 @@ async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching
     let (engine, _gate) = EchoEngine::gated(); // never opened: the model never answers
     let app = service(dir.path(), vec![("direct", engine.clone())]);
     let chat = app.create(NewChat::new(env.path(), "haiku-5-5")).await.unwrap();
-    let running = app.send(&chat.id, &[None], "hi", None).unwrap()[1].id.clone();
+    app.send(&chat.id, &[None], "hi", None).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while engine.calls().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -347,7 +355,7 @@ async fn a_turn_stops_when_another_process_deletes_its_chat_with_no_one_watching
     .expect("the turn started");
     service(dir.path(), vec![]).delete(&chat.id).unwrap(); // `mirage chat rm` in another terminal
     tokio::time::timeout(Duration::from_secs(3), app.wait(&chat.id)).await.expect("the turn stops once its chat is gone").unwrap();
-    assert!(!app.is_running(&running));
+    assert_eq!(app.running_here(), 0);
     assert!(matches!(app.chat(&chat.id), Err(ChatError::NotFound(_))), "nothing saved it back");
 }
 

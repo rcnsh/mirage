@@ -9,12 +9,7 @@ use axum::routing::get;
 use mirage_model::{Api, Auth, Endpoint, Message, Model, Request, ScriptedModel};
 use serde_json::json;
 
-async fn serve(app: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}")
-}
+use crate::common::{Canned, fake, handle, serve};
 
 #[tokio::test]
 async fn an_endpoint_lists_every_model_it_serves_with_its_host() {
@@ -41,7 +36,7 @@ async fn an_endpoint_lists_every_model_it_serves_with_its_host() {
     // One `url` serves both APIs, written with or without the `/v1` an OpenAI base URL usually has.
     let given = [url.clone(), format!("{url}/v1"), format!("{url}/v1/")];
     for (api, auth, given) in given.iter().flat_map(|given| [(Api::Messages, Auth::ApiKey("k".into()), given), (Api::Responses, Auth::Bearer("k".into()), given)]) {
-        let list = Endpoint::new(&host, given, api, auth).unwrap().list_models().await.unwrap();
+        let list = Endpoint::new(&host, given, api, auth, Default::default()).unwrap().list_models().await.unwrap();
         let names: Vec<String> = list.iter().map(|m| m.name()).collect();
         assert_eq!(names.len(), 3, "{names:?}");
         assert!(names.contains(&format!("{host}/zai/glm-5.3")) && names.contains(&format!("{host}/anthropic/claude-opus-5.5")), "{names:?}");
@@ -69,15 +64,18 @@ async fn the_router_sends_an_endpoints_model_to_the_client_for_its_host() {
     assert_eq!((request.thinking.clone(), request.betas.clone(), request.max_tokens), (None, Vec::<String>::new(), mirage_model::DEFAULT_MAX_TOKENS));
     router.generate(&request).await.unwrap();
     router.generate(&request).await.unwrap();
-    assert_eq!(router.check("localhost:8080/qwen3").unwrap_err(), "no endpoint for localhost:8080");
-    assert!(router.check("haiku-5-5").is_err(), "a provider's model isn't an endpoint's");
+    assert_eq!(router.client_for("localhost:8080/qwen3").err().as_deref(), Some("no endpoint for localhost:8080"));
+    assert!(router.client_for("haiku-5-5").is_err(), "a provider's model isn't an endpoint's");
     assert_eq!(*asked.lock().unwrap(), ["ai-gateway.vercel.sh", "localhost:8080"], "a host's client is made once");
 
     // A client for one host refuses another's model, so no request reaches the wrong endpoint.
-    let direct = Endpoint::new("ai-gateway.vercel.sh", "http://127.0.0.1:1", Api::Messages, Auth::None).unwrap();
-    let elsewhere = Request::for_model("localhost:8080/qwen3").with_message(Message::user("hi"));
-    assert!(direct.generate(&elsewhere).await.unwrap_err().to_string().contains("isn't a model on ai-gateway.vercel.sh"));
-    assert!(direct.generate(&Request::for_model("haiku-5-5")).await.is_err());
+    let (url, seen) = fake(Router::new().fallback(handle), (0..2).map(|_| Canned::json(400, &json!({}))).collect()).await;
+    let direct = Endpoint::new("ai-gateway.vercel.sh", &url, Api::Messages, Auth::None, Default::default()).unwrap();
+    for elsewhere in ["localhost:8080/qwen3", "haiku-5-5"] {
+        let refused = direct.generate(&Request::for_model(elsewhere).with_message(Message::user("hi"))).await.unwrap_err();
+        assert!(refused.to_string().contains("isn't a model on ai-gateway.vercel.sh"), "{refused}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -100,7 +98,7 @@ async fn a_key_never_follows_a_redirect_to_another_host() {
     }))
     .await;
     let host = redirecting.trim_start_matches("http://").to_owned();
-    let endpoint = Endpoint::new(&host, &redirecting, Api::Messages, Auth::ApiKey("SECRET".into())).unwrap();
+    let endpoint = Endpoint::new(&host, &redirecting, Api::Messages, Auth::ApiKey("SECRET".into()), Default::default()).unwrap();
     assert!(endpoint.list_models().await.is_err(), "a redirect elsewhere is an answer, not followed");
     let request = Request::for_model(&format!("{host}/zai/glm-5.3")).with_message(Message::user("hi"));
     assert!(endpoint.generate(&request).await.is_err());
@@ -124,7 +122,7 @@ async fn an_endpoints_messages_list_is_followed_through_its_pages() {
     );
     let url = serve(app).await;
     let host = url.trim_start_matches("http://").to_owned();
-    let list = Endpoint::new(&host, &url, Api::Messages, Auth::None).unwrap().list_models().await.unwrap();
+    let list = Endpoint::new(&host, &url, Api::Messages, Auth::None, Default::default()).unwrap().list_models().await.unwrap();
     let mut ids: Vec<String> = list.iter().map(|m| m.id.clone()).collect();
     ids.sort();
     assert_eq!(ids, ["m1", "m2", "m3"], "every page");
@@ -147,7 +145,7 @@ async fn an_endpoints_route_reads_whose_model_it_is_and_its_levels_from_the_list
     );
     let url = serve(app).await;
     let host = url.trim_start_matches("http://").to_owned();
-    let endpoint = Endpoint::new(&host, &url, Api::Messages, Auth::None).unwrap();
+    let endpoint = Endpoint::new(&host, &url, Api::Messages, Auth::None, Default::default()).unwrap();
     let route = |slug: &str| {
         let endpoint = &endpoint;
         let name = format!("{host}/{slug}");
@@ -163,6 +161,6 @@ async fn an_endpoints_route_reads_whose_model_it_is_and_its_levels_from_the_list
     assert_eq!(route("zai/glm-5.3").await.identity, None);
     assert_eq!(endpoint.levels(&format!("{host}/zai/glm-5.3")).await.unwrap().levels, ["low", "high", "max"]);
 
-    let unlisted = Endpoint::new(&host, "http://127.0.0.1:9", Api::Messages, Auth::None).unwrap().route(&format!("{host}/anthropic/claude-sonnet-5.5")).await.unwrap();
+    let unlisted = Endpoint::new(&host, "http://127.0.0.1:9", Api::Messages, Auth::None, Default::default()).unwrap().route(&format!("{host}/anthropic/claude-sonnet-5.5")).await.unwrap();
     assert!(unlisted.unlisted.is_some() && unlisted.identity.is_some(), "the id alone, where the list can't be read");
 }

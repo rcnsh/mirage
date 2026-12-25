@@ -179,10 +179,6 @@ impl Outcome {
         self.of(reaction).is_some()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub fn put_off(&self) -> bool {
         self.0.iter().any(|(_, status)| *status == Status::PutOff)
     }
@@ -465,7 +461,7 @@ mod tests {
     fn what_lands_later_replaces_what_was_put_off() {
         use Reaction::{Chats, Gateway, LoginItem};
         let mut outcome = Outcome::from([(LoginItem, Status::Failed(Failure::LoginItemNeedsApproval)), (Chats, Status::PutOff), (Gateway, Status::PutOff)]);
-        assert!(outcome.put_off() && outcome.landed() && !outcome.is_empty());
+        assert!(outcome.put_off() && outcome.landed());
         assert_eq!((outcome.of(Chats), outcome.of(Reaction::Runs)), (Some(&Status::PutOff), None));
         assert!(outcome.asked_for(Gateway) && !outcome.asked_for(Reaction::Library));
         let later = Outcome::from([(Chats, Status::Done), (Gateway, Status::Failed(Failure::Gateway(GatewayFailure::PortInUse(9000))))]);

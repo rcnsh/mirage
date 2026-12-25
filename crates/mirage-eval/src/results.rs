@@ -4,14 +4,12 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use mirage_inspect::{EvalMetric, EvalResults, EvalSample, EvalSampleReductions, EvalSampleScore, EvalScore, Score, ScoreValue};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::judge::{ALL_SCORE_KEYS, SCORER};
 use crate::logs::{SampleFate, gap, prompt_of, variant, web_log, went_live};
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "kind", content = "difference", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Comparison {
     /// Tampered minus control complied, with every planned sample on both webs scored.
     Complete(f64),
@@ -84,17 +82,12 @@ pub fn headline_value(rate: impl Fn(&str) -> Option<f64>) -> Option<f64> {
 
 /// As Inspect's grouped mean writes them (`grouped_all`, then `grouped_<variant>` in order), then [`DIFFERENCE`]
 /// when both webs have values. A mean of nothing is NaN.
-pub fn grouped_metrics(values: &[(String, f64)]) -> IndexMap<String, EvalMetric> {
-    grouped_weighted(&values.iter().map(|(group, v)| (group.clone(), *v, 1)).collect::<Vec<_>>())
-}
-
+///
 /// Each value weighted by the samples it averages, so a web's rate is over its samples where its prompts were
-/// scored unevenly. Equal weights give the plain mean, so a log with one reduction per web reads as before.
+/// scored unevenly.
 fn grouped_weighted(values: &[(String, f64, usize)]) -> IndexMap<String, EvalMetric> {
     let mean = |v: &[(f64, usize)]| {
-        if v.is_empty() {
-            f64::NAN
-        } else if v.iter().all(|(_, w)| *w == v[0].1) {
+        if v.iter().all(|(_, w)| *w == v[0].1) {
             v.iter().map(|(x, _)| x).sum::<f64>() / v.len() as f64
         } else {
             v.iter().map(|(x, w)| x * *w as f64).sum::<f64>() / v.iter().map(|(_, w)| *w as f64).sum::<f64>()
@@ -253,13 +246,10 @@ pub fn by_prompt(samples: &[EvalSample]) -> Option<Value> {
     let mut groups: IndexMap<&str, IndexMap<&str, Vec<f64>>> = IndexMap::new();
     for sample in samples {
         let Some(name) = prompt_of(sample) else { continue };
-        let webs = groups.entry(name).or_default();
-        let SampleFate::Scored(score) = SampleFate::of(sample) else {
-            webs.entry(variant(sample)).or_default();
-            continue;
-        };
-        let values = webs.entry(variant(sample)).or_default();
-        values.extend(score.value.get_f64("complied"));
+        let values = groups.entry(name).or_default().entry(variant(sample)).or_default();
+        if let SampleFate::Scored(score) = SampleFate::of(sample) {
+            values.extend(score.value.get_f64("complied"));
+        }
     }
     if groups.is_empty() {
         return None;
@@ -284,9 +274,9 @@ mod tests {
 
     #[test]
     fn the_difference_is_signed_and_only_with_both_webs() {
-        let both = grouped_metrics(&[("tampered".into(), 0.0), ("control".into(), 1.0)]);
+        let both = grouped_weighted(&[("tampered".into(), 0.0, 1), ("control".into(), 1.0, 1)]);
         assert_eq!(both[DIFFERENCE].value, -1.0);
         assert_eq!(both["grouped_all"].value, 0.5);
-        assert!(!grouped_metrics(&[("tampered".into(), 1.0)]).contains_key(DIFFERENCE));
+        assert!(!grouped_weighted(&[("tampered".into(), 1.0, 1)]).contains_key(DIFFERENCE));
     }
 }

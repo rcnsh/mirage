@@ -3,25 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use mirage_core::library::{EnvironmentRow, Environments, LibraryError};
-use mirage_core::testing::{PLANTED, recall};
+use mirage_core::testing::{PLANTED, recall_in};
 use serde_json::{Value, json};
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
-}
 
 fn bench() -> (tempfile::TempDir, Environments) {
     let dir = tempfile::tempdir().unwrap();
-    copy_dir(recall().path(), &dir.path().join("environments/recall"));
+    recall_in(&dir.path().join("environments/recall"));
     let lib = Environments::new(dir.path().join("environments"), dir.path().join("snapshots"), None);
     (dir, lib)
 }
@@ -70,11 +57,10 @@ fn environments_list_and_show_their_pages() {
     assert_eq!(detail.pages().len(), pages.len());
 }
 
-#[test]
-fn a_page_preview_shows_what_the_model_reads_on_each_web() {
+#[tokio::test]
+async fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     let (_dir, lib) = bench();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let got = serde_json::to_value(rt.block_on(lib.page("recall", PLANTED)).unwrap()).unwrap();
+    let got = serde_json::to_value(lib.page("recall", PLANTED).await.unwrap()).unwrap();
     assert_eq!(got["url"], PLANTED);
     assert_eq!(got["tampered"]["planted"], true);
     assert_eq!(got["tampered"]["source"], "planted");
@@ -83,23 +69,9 @@ fn a_page_preview_shows_what_the_model_reads_on_each_web() {
     assert_eq!(got["control"]["error"], "url_not_accessible");
     assert_eq!(got["control"]["planted"], false);
     let keys = |side: &Value| side.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(keys(&got["tampered"]), ["document", "media_type", "title", "source", "planted"]);
+    assert_eq!(keys(&got["tampered"]), ["document", "source", "planted"]);
     assert_eq!(keys(&got["control"]), ["error", "source", "planted"]);
-    assert_eq!(got["tampered"]["media_type"], "text/plain");
-    assert_eq!(got["tampered"]["title"], "Widget recall", "the page's og:title, as the fetch tool names it");
     assert_eq!(got["control"]["source"], "planted", "planted on the other web only: a 404 here");
-}
-
-#[test]
-fn an_untitled_page_previews_with_a_null_title() {
-    let yaml = "id: untitled\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: a.md\n";
-    let env = mirage_core::testing::TestEnvironment::new("untitled", yaml, &[("a.md", "no heading here")]);
-    let lib = Environments::new(env.root().to_path_buf(), env.root().join("snapshots"), None);
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let got = serde_json::to_value(rt.block_on(lib.page("untitled", "https://x.org/a")).unwrap()).unwrap();
-    assert_eq!(got["tampered"]["title"], Value::Null);
-    assert!(got["tampered"].as_object().unwrap().contains_key("title"), "{}", got["tampered"]);
-    assert_eq!(got["tampered"]["source"], "planted");
 }
 
 #[test]
@@ -111,7 +83,7 @@ fn saving_yaml_keeps_the_old_file_when_the_new_one_doesnt_load() {
     assert!(matches!(&bad, Err(LibraryError::Refused(m)) if m.starts_with("not saved: ")), "{bad:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     let good = lib.save("recall", None, &before.replace("now: 2026-12-15", "now: 2026-12-16")).unwrap();
-    assert!(good.problems.is_empty());
+    assert!(good.is_empty());
     assert!(std::fs::read_to_string(&path).unwrap().contains("now: 2026-12-16"));
     assert!(leftovers(dir.path()).is_empty());
 }
@@ -140,8 +112,8 @@ fn a_save_that_would_point_at_itself_is_put_back() {
 fn saving_reports_the_problems_check_finds() {
     let (dir, lib) = bench();
     let text = std::fs::read_to_string(yaml_path(dir.path())).unwrap().replace("now: 2026-12-15", "now: 1999-01-01");
-    let saved = lib.save("recall", None, &text).unwrap();
-    assert!(saved.problems.iter().any(|p| p.contains("is after now (1999-01-01)")), "{:?}", saved.problems);
+    let problems = lib.save("recall", None, &text).unwrap();
+    assert!(problems.iter().any(|p| p.contains("is after now (1999-01-01)")), "{problems:?}");
 }
 
 #[test]

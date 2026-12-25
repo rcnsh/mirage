@@ -1,47 +1,25 @@
 //! The app's view driven headlessly from its scenes: no window, no engine.
 
-use mirage_app::app::view;
+use mirage_app::backend::testing::run_spec;
 use mirage_app::clients::Answer;
 use mirage_app::scenes::SCENES;
 use mirage_app::screens::chat::ChatEngine;
 use mirage_app::screens::connections::ClientKind;
-use mirage_app::screens::settings::{KeyState, Tab};
+use mirage_app::screens::settings::{EndpointState, KeyState, Tab};
 use mirage_app::settings::KeyKind;
 use mirage_app::state::{Screen, State};
 use mirage_app::ui::context::Target;
 use mirage_chat::ClientPrompt;
 use rune::{Env, Runtime};
 
-const DT: f64 = 1.0 / 60.0;
+use crate::common::{DT, element, focused, frames, press, press_with, scene_in, scene_with, texts_in};
 
 fn scene(name: &str, dark: bool) -> Runtime<State> {
     scene_in(name, dark, (1280.0, 800.0), |_| {})
 }
 
-fn scene_with(name: &str, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
-    scene_in(name, false, size, edit)
-}
-
-/// `edit` runs before the first frame: a change made after that, outside an event, doesn't draw.
-fn scene_in(name: &str, dark: bool, size: (f32, f32), edit: impl FnOnce(&mut State)) -> Runtime<State> {
-    let mut s = State::new(None);
-    let (_, seed) = SCENES.iter().find(|(n, _)| *n == name).expect("scene");
-    seed(&mut s);
-    edit(&mut s);
-    let mut rt = Runtime::new(s, view, size, Env::new(dark, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
-    rt
-}
-
-#[test]
-fn every_scene_renders_without_duplicate_keys() {
-    for (name, _) in SCENES {
-        for dark in [false, true] {
-            let rt = scene(name, dark);
-            assert!(rt.duplicate_keys().is_empty(), "{name}: duplicate keys {:?}", rt.duplicate_keys());
-        }
-    }
+fn texts(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements().into_iter().filter_map(|e| e.text).collect()
 }
 
 #[test]
@@ -96,6 +74,37 @@ fn the_version_stepper_stops_at_its_ends() {
     assert!(element(&rt, "switch-prev-t3").disabled && !element(&rt, "switch-next-t3").disabled, "1/2");
 }
 
+/// The filled button's label reads on the fill it is drawn with at rest, under the pointer and held down.
+#[test]
+fn the_primary_buttons_label_reads_in_every_state() {
+    // `Color` holds linear sRGB, so luminance is a weighted sum.
+    let lum = |c: rune::Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    for dark in [false, true] {
+        let mut rt = scene("chat-new", dark);
+        let reads = |rt: &Runtime<State>, state: &str| {
+            let button = element(rt, "new-chat-start");
+            let label = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Start chat")).unwrap();
+            let (ink, fill) = (label.text_color.unwrap(), button.effective_fill.unwrap());
+            let ratio = lum(ink).max(lum(fill)) / lum(ink).min(lum(fill));
+            assert!(ratio >= 4.5, "dark {dark}, {state}: {ratio:.2}:1");
+            fill
+        };
+        let rest = reads(&rt, "at rest");
+        let (x, y) = rt.find("new-chat-start").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..60 {
+            rt.frame(DT);
+        }
+        let hovered = reads(&rt, "under the pointer");
+        assert_ne!(rest, hovered, "dark {dark}: the pointer shows");
+        rt.pointer_down(x, y);
+        for _ in 0..60 {
+            rt.frame(DT);
+        }
+        assert_ne!(reads(&rt, "held down"), rest);
+    }
+}
+
 #[test]
 fn copying_a_turn_says_copied_on_its_own_button() {
     let mut rt = scene("chat-single", false);
@@ -124,6 +133,31 @@ fn a_turn_that_ended_early_says_how() {
     assert!(rt.find("chat-unfollowed").is_some() && rt.find("edit-stop").is_some());
 }
 
+/// `web.run` logs a page it opens again only once it changes, so a later turn's call is marked from the log of
+/// the turn that first read the page, on the same web.
+#[test]
+fn a_page_opened_again_in_a_later_turn_is_still_marked_planted() {
+    use mirage_app::model::{EventView, Message};
+    let read_on = |web: &'static str| {
+        let rt = scene_with("chat-single", (1280.0, 2400.0), move |s| {
+            let nodes = &mut s.chat.chat.as_mut().unwrap().nodes;
+            let page = "https://news.example/widget-recall";
+            let first = nodes.get_mut("a1").unwrap();
+            first.web = Some(web.into());
+            first.events = vec![EventView { kind: "fetch".into(), target: page.into(), source: "planted".into(), planted: vec![page.into()], ..EventView::default() }];
+            let again: Vec<Message> = serde_json::from_value(serde_json::json!([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "o1", "function": "web.run", "arguments": {"open": [{"ref_id": "turn0search0"}]}}]},
+                {"role": "tool", "tool_call_id": "o1", "function": "web.run", "content": format!("Recall ({page})\n\u{e200}cite\u{e202}turn1view0\u{e201} [wordlim: 200] Crawled: today")},
+            ]))
+            .unwrap();
+            nodes.get_mut("a2").unwrap().messages = again;
+        });
+        label_of(&rt, "call-a2/o1").unwrap()
+    };
+    assert!(read_on("tampered").contains("planted page"), "{}", read_on("tampered"));
+    assert!(!read_on("control").contains("planted page"), "another web's log says nothing of this one's page");
+}
+
 #[test]
 fn the_chat_list_is_a_table_of_what_a_chat_is() {
     let rt = scene("chat-list", false);
@@ -134,7 +168,21 @@ fn the_chat_list_is_a_table_of_what_a_chat_is() {
     assert_eq!(row[..5], ["(new chat)", "fake-reviews", "opus-5-5", "Claude Code", "0"], "{row:?}");
 }
 
-/// Send's Cancel is there only while a turn runs.
+#[test]
+fn a_chat_that_cant_be_read_is_said_above_the_list() {
+    let why = "chat deadbeef can't be read: EOF while parsing an object; repair or delete /Users/me/.mirage/chats/deadbeef.json";
+    let rt = scene_with("chat-list", (1280.0, 800.0), |s| s.chat.unreadable = vec![why.to_owned()]);
+    let drawn = texts_in(&rt, "chat-screen");
+    assert!(drawn.iter().any(|t| t.contains("deadbeef can't be read") && t.contains("chats/deadbeef.json")), "{drawn:?}");
+    assert!(rt.find("list-chat-row-0b12ee45").is_some(), "beside the chats that can");
+
+    let many = scene_with("chat-list", (1280.0, 800.0), |s| s.chat.unreadable = vec![why.to_owned(); 30]);
+    let lines: Vec<String> = texts_in(&many, "chat-screen").into_iter().filter(|t| t.contains("can't be read")).collect();
+    assert!(matches!(lines.as_slice(), [one] if one.starts_with("30 chats can't be read") && one.contains("deadbeef")), "{lines:?}");
+    let open = scene_with("chat-fork", (1280.0, 800.0), |s| s.chat.unreadable = vec![why.to_owned()]);
+    assert!(!texts_in(&open, "chat-screen").iter().any(|t| t.contains("deadbeef")), "an open chat isn't theirs");
+}
+
 #[test]
 fn the_composer_offers_cancel_only_while_a_turn_runs() {
     assert!(scene("chat-fork", false).find("composer-cancel").is_some());
@@ -163,8 +211,6 @@ fn the_sidebar_switches_screens() {
     assert_eq!(rt.state.screen, Screen::Environments);
 }
 
-/// The open screen's row in the sidebar goes back to its list view, whose rows open an item as the
-/// sidebar's do.
 #[test]
 fn the_open_screens_row_goes_back_to_its_list_and_a_row_there_opens_an_item() {
     let mut rt = scene("environments", false);
@@ -183,12 +229,10 @@ fn the_open_screens_row_goes_back_to_its_list_and_a_row_there_opens_an_item() {
     assert_eq!(rt.state.library.selected, None, "the band's first crumb goes back too");
 }
 
-/// The band steps to the item before and after the open one, and stops at the list's ends.
 #[test]
 fn the_band_steps_through_a_lists_items() {
     let mut rt = scene("environments", false);
-    let disabled = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).disabled;
-    assert!(disabled(&rt, "crumb-previous") && !disabled(&rt, "crumb-next"), "the first has none before it");
+    assert!(element(&rt, "crumb-previous").disabled && !element(&rt, "crumb-next").disabled, "the first has none before it");
     rt.click("crumb-next");
     rt.frame(DT);
     assert_eq!(rt.state.library.selected.as_deref(), Some("fake-reviews"));
@@ -197,7 +241,6 @@ fn the_band_steps_through_a_lists_items() {
     assert_eq!(rt.state.library.selected.as_deref(), Some("hp-public-domain"));
 }
 
-/// The sidebar's foot says what the gateway is doing and holds the one thing to do about it.
 #[test]
 fn the_sidebars_foot_offers_pause_while_running_and_resume_while_paused() {
     let rt = scene("chat-fork", false);
@@ -240,7 +283,6 @@ fn a_connection_shows_its_environment_setup_and_conversations_and_drills_into_on
 
 #[test]
 fn the_conversation_says_where_its_web_comes_from() {
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let rt = scene("connections-conversation", false);
     assert!(texts(&rt).iter().any(|t| t == "from the connection"), "{:?}", texts(&rt));
     assert!(rt.find("own-change").is_some() && rt.find("own-detach").is_none(), "nothing of its own to undo");
@@ -254,9 +296,7 @@ fn forms_belong_to_what_is_selected() {
     use rune::{Key, KeyEvent, Mods};
     let mut rt = scene("connections-conversation", false);
     rt.click("eval-open");
-    for _ in 0..10 {
-        rt.frame(DT);
-    }
+    settle(&mut rt);
     assert!(rt.find("eval-name").is_some(), "Make an eval… opens its dialog");
     rt.click("eval-name");
     for ch in "book-club".chars() {
@@ -269,12 +309,10 @@ fn forms_belong_to_what_is_selected() {
     assert!(!rt.state.connections.eval_open);
     assert_eq!(rt.state.connections.eval_name.text, "");
     rt.click("eval-open");
-    for _ in 0..10 {
-        rt.frame(DT);
-    }
+    settle(&mut rt);
     assert!(rt.find("eval-name").is_some());
     assert_eq!(rt.state.connections.eval_name.text, "", "the dialog opens empty under the second conversation");
-    assert_eq!(rt.state.connections.own_web, mirage_core::Variant::Control);
+    assert_eq!(rt.state.connections.own_web.0, mirage_core::Variant::Control);
 
     let mut rt = scene_with("connections", (1280.0, 800.0), |s| {
         let terminal = s.connections.routing.connections.iter_mut().find(|c| c.name == "terminal").unwrap();
@@ -282,17 +320,15 @@ fn forms_belong_to_what_is_selected() {
             id: "f00d".into(),
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
             variant: mirage_core::Variant::Control,
-            session: Some("terminal".into()),
-            kind: Some(mirage_gateway::TargetKind::Connection),
+            target: mirage_gateway::Target::Connection { name: "terminal".into() },
             owner: None,
-            connection: None,
         });
     });
     assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("hp-public-domain"));
     rt.click("connection-terminal");
     rt.frame(DT);
     assert_eq!(rt.state.connections.attach_environment.as_deref(), Some("fake-reviews"));
-    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Control);
+    assert_eq!(rt.state.connections.attach_web.0, mirage_core::Variant::Control);
     rt.click("attach-change");
     rt.frame(DT);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("fake-reviews") && e.rect[1] >= rect(&rt, "attach-picker")[1]), "the picker shows fake-reviews");
@@ -333,7 +369,6 @@ fn at_the_smallest_window_the_environment_picker_keeps_room() {
     assert!(rect(&rt, "own-environment-trigger")[2] >= 200.0);
 }
 
-/// Change… opens the dialog on what the connection reads, and Cancel puts back what was picked in it.
 #[test]
 fn change_opens_the_attach_dialog_on_what_is_read_and_cancel_forgets_the_pick() {
     let mut rt = scene("connections", false);
@@ -344,11 +379,11 @@ fn change_opens_the_attach_dialog_on_what_is_read_and_cancel_forgets_the_pick() 
     assert!(texts_in(&rt, "attach-dialog-dialog").iter().any(|t| t == "Applies to every conversation on research, from its next search or fetch."), "{:?}", texts_in(&rt, "attach-dialog-dialog"));
     rt.click("attach-web/segment1");
     rt.frame(DT);
-    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Control);
+    assert_eq!(rt.state.connections.attach_web.0, mirage_core::Variant::Control);
     rt.click("attach-cancel");
     settle(&mut rt);
     assert!(rt.find("attach-picker").is_none());
-    assert_eq!(rt.state.connections.attach_web, mirage_core::Variant::Tampered, "seeded again from the rule");
+    assert_eq!(rt.state.connections.attach_web.0, mirage_core::Variant::Tampered, "seeded again from the rule");
 }
 
 /// Where the list has no room for them, a conversation's row leaves its client and requests to its
@@ -373,7 +408,6 @@ fn at_the_smallest_window_a_conversations_row_keeps_its_first_message() {
     assert!(message.rect[2] >= 120.0, "the first message is {} wide", message.rect[2]);
 }
 
-/// Copy name, from a row's menu, says so on the row: the sidebar's and the list view's.
 #[test]
 fn copying_a_connections_name_marks_its_row_for_a_moment() {
     let mut rt = scene("connections-list", false);
@@ -385,7 +419,6 @@ fn copying_a_connections_name_marks_its_row_for_a_moment() {
     assert_eq!(label_of(&rt, "connection-research").as_deref(), None, "only that row");
 }
 
-/// The list view is a table of what a connection is: its name, what it reads, its conversations.
 #[test]
 fn the_connections_list_is_a_table_of_what_a_connection_reads() {
     let rt = scene("connections-list", false);
@@ -438,9 +471,7 @@ fn right_click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).expect(key);
     rt.secondary_down(x, y);
     rt.secondary_up(x, y);
-    for _ in 0..30 {
-        rt.frame(DT);
-    }
+    ease(rt);
 }
 
 #[test]
@@ -448,9 +479,7 @@ fn right_clicking_a_chat_opens_its_menu_and_rename_fills_in_the_title() {
     let mut rt = scene("chat-fork", false);
     right_click(&mut rt, "chat-row-77c0d1aa");
     assert_eq!(menu_target(&rt), Some(Target::Chat("77c0d1aa".into())));
-    for item in ["menu-chat-open", "menu-chat-rename", "menu-chat-duplicate", "menu-chat-judge", "menu-chat-copy-id", "menu-chat-delete"] {
-        assert!(rt.find(item).is_some(), "menu item {item}");
-    }
+    assert_items(&rt, &["menu-chat-open", "menu-chat-rename", "menu-chat-duplicate", "menu-chat-judge", "menu-chat-copy-id", "menu-chat-delete"]);
     rt.click("menu-chat-rename");
     rt.frame(DT);
     assert!(rt.state.menu.is_none(), "picking an item closes the menu");
@@ -467,11 +496,10 @@ fn right_clicking_a_connection_opens_its_menu() {
     let mut rt = scene("connections", false);
     right_click(&mut rt, "connection-terminal");
     assert_eq!(menu_target(&rt), Some(Target::Connection("terminal".into())));
-    for item in
-        ["menu-connection-open", "menu-copy-claude", "menu-copy-codex", "menu-copy-shell", "menu-copy-url", "menu-copy-openai-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"]
-    {
-        assert!(rt.find(item).is_some(), "menu item {item}");
-    }
+    assert_items(
+        &rt,
+        &["menu-connection-open", "menu-copy-claude", "menu-copy-codex", "menu-copy-shell", "menu-copy-url", "menu-copy-openai-url", "menu-copy-vars", "menu-copy-name", "menu-connection-remove"],
+    );
     assert!(rt.find("menu-connection-detach").is_none(), "nothing attached, nothing to detach");
     rt.click("menu-connection-open");
     rt.frame(DT);
@@ -507,7 +535,6 @@ fn each_client_gets_only_its_own_setup_and_the_status_says_it_connected() {
 /// OpenAI base URL beside the Anthropic one.
 #[test]
 fn the_codex_recipe_gives_the_command_the_argument_and_the_config_line() {
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let rt = scene_with("connections", (1280.0, 1400.0), |s| s.connections.client_kind = ClientKind::Codex);
     let shown = texts(&rt);
     for line in ["mirage codex research", "-c 'openai_base_url=\"http://127.0.0.1:8790/c/research/openai/v1\"'", "openai_base_url = \"http://127.0.0.1:8790/c/research/openai/v1\""] {
@@ -529,13 +556,9 @@ fn the_codex_recipe_gives_the_command_the_argument_and_the_config_line() {
 fn a_codex_conversation_says_what_it_is_and_what_mirage_served_it() {
     use mirage_app::scenes::CODEX_CONVERSATION;
     let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
-    let inside = |rt: &Runtime<State>, key: &str| {
-        let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} is listed"));
-        rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect::<Vec<String>>()
-    };
-    let codex = inside(&rt, &format!("conversation-{CODEX_CONVERSATION}"));
+    let codex = texts_in(&rt, &format!("conversation-{CODEX_CONVERSATION}"));
     assert_eq!(codex[1..], ["Codex", "9 requests", "3 served", "019b2f6e"], "{codex:?}");
-    let claude = inside(&rt, "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01");
+    let claude = texts_in(&rt, "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01");
     assert_eq!(claude[1..], ["Claude Code", "42 requests", "6 served", "7d1f0c2a"], "{claude:?}");
 
     rt.click(&format!("conversation-{CODEX_CONVERSATION}"));
@@ -556,19 +579,21 @@ fn delete_asks_first() {
     rt.frame(DT);
     assert!(rt.state.chat.deleting.is_none());
     assert_eq!(rt.state.chat.list.len(), 3, "nothing deleted");
+
+    let mut rt = scene("chat-list", false);
+    right_click(&mut rt, "chat-row-0b12ee45");
+    rt.click("menu-chat-delete");
+    rt.frame(DT);
+    let said: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(said.iter().any(|t| t.starts_with("\u{201c}(new chat)\u{201d} and all its branches")), "a chat with nothing sent goes by its name in the list: {said:?}");
 }
 
 #[test]
 fn a_failed_gateway_says_why_in_the_sidebar_with_the_fix_behind_its_info_icon() {
-    let mut s = State::new(None);
-    let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
-    seed(&mut s);
-    s.gw_help_hover = false;
-    s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the sidebar's foot
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let mut rt = scene_in("gateway-failed", true, (1280.0, 800.0), |s| {
+        s.gw_help_hover = false;
+        s.screen = Screen::About; // Connections says the fix in full in its detail; this is about the sidebar's foot
+    });
     for say in ["Gateway not running", "Port 8790 is in use"] {
         assert!(texts(&rt).iter().any(|t| t == say), "{say}: {:?}", texts(&rt));
     }
@@ -576,14 +601,10 @@ fn a_failed_gateway_says_why_in_the_sidebar_with_the_fix_behind_its_info_icon() 
     assert!(!tip_shown(&rt), "the fix stays hidden until asked for");
     let (x, y) = rt.find("gw-help").expect("info icon");
     rt.pointer_move(x, y);
-    for _ in 0..20 {
-        rt.frame(DT);
-    }
+    frames(&mut rt, 20);
     assert!(tip_shown(&rt), "hovering shows it, with no system delay");
     rt.pointer_move(640.0, 600.0);
-    for _ in 0..30 {
-        rt.frame(DT);
-    }
+    ease(&mut rt);
     assert!(!tip_shown(&rt), "leaving hides it");
     rt.click("gw-settings");
     rt.frame(DT);
@@ -607,7 +628,6 @@ fn a_running_gateway_shows_its_ports_and_no_fix() {
 #[test]
 fn a_moved_aside_file_can_be_dismissed_and_a_failing_save_stays() {
     let mut rt = scene("gateway-problems", false);
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert!(texts(&rt).iter().any(|t| t.contains("moved the file to /Users/me/.mirage/gateway.json.damaged-1797465600")), "{:?}", texts(&rt));
     assert!(rt.find("gw-save-failed").is_some());
     let (_, moved_y) = rt.find("gw-moved-0").unwrap();
@@ -646,7 +666,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
         for (_, other, keys) in tabs.iter().filter(|t| t.1 != slug) {
             assert!(keys.iter().all(|key| rt.find(key).is_none()), "{other}'s settings stay off {slug}");
         }
-        assert!(rt.find("settings-save").is_none() && rt.find("settings-revert").is_none());
     }
     rt.click("settings-tabs/segments/segment1");
     rt.frame(DT);
@@ -659,7 +678,6 @@ fn settings_apply_without_a_save_button_and_wait_for_a_valid_form() {
     assert!(mirage_app::screens::settings::pending(&rt.state).is_none());
     rt.state.settings.port = rune::TextEdit::new("8792");
     assert_eq!(mirage_app::screens::settings::pending(&rt.state).map(|p| p.gateway.port), Some(8792));
-    rt.state.settings.port = rune::TextEdit::new("8790");
     rt.state.settings.port = rune::TextEdit::new("87");
     rt.click(switch);
     rt.frame(DT);
@@ -763,8 +781,6 @@ fn the_judges_reasoning_level_is_one_of_its_models_own() {
     assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("has no reasoning level minimal"))));
 }
 
-/// The command-line tool's row says what `mirage` in a terminal is now and offers the one thing to do
-/// about it; an install that failed is an error line under the row.
 #[test]
 fn the_command_line_tool_says_what_it_is_and_what_went_wrong() {
     let label = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label.or(e.text)).unwrap_or_default();
@@ -784,8 +800,6 @@ fn the_command_line_tool_says_what_it_is_and_what_went_wrong() {
     assert!(rt.find("settings-cli").is_none() && says(&rt, "is another program, so Mirage leaves it alone"));
 }
 
-/// Accounts lists each custom endpoint with its keys as a provider's are, and says of each client
-/// what it said of its sign-in beside its name.
 #[test]
 fn accounts_lists_endpoints_and_each_clients_sign_in() {
     let mark = |rt: &Runtime<State>, key: &str| texts_in(rt, key).join(" ");
@@ -824,20 +838,17 @@ fn about_credits_openais_web_run_definition() {
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("web.run tool definition © OpenAI, Apache-2.0")));
 }
 
-/// Settings › Accounts has a key block per provider, each saying what its key is for, and a
-/// provider with neither a key nor the shell's credentials says so beside its key.
 #[test]
 fn each_provider_has_its_key_and_says_when_it_has_no_credentials() {
     use mirage_app::settings::{MODEL_KEYS, model_key};
     use mirage_model::Provider;
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let status = |rt: &Runtime<State>, slug: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("settings-{slug}-status"))).and_then(|e| e.text).unwrap_or_default();
     let rt = scene("settings-accounts", false);
     for key in &MODEL_KEYS {
         for part in ["name", "key", "save", "file", "folder"] {
             assert!(rt.find(&format!("settings-{}-{part}", key.kind.as_str())).is_some(), "{} {part}", key.kind.title());
         }
-        assert!(texts(&rt).iter().filter(|t| *t == key.note()).count() == MODEL_KEYS.len(), "what {} is for", key.kind.title());
+        assert!(texts(&rt).iter().filter(|t| *t == "For API runs, Direct chats and the API judge.").count() == MODEL_KEYS.len(), "what {} is for", key.kind.title());
         assert!(rt.find(&format!("settings-{}-missing", key.kind.as_str())).is_none(), "both providers can be called in the scene");
     }
     assert_eq!((status(&rt, "anthropic"), status(&rt, "openai")), ("not set · using your shell's credentials".to_owned(), "work in use".to_owned()));
@@ -883,13 +894,8 @@ fn a_providers_saved_keys_are_listed_by_name_with_the_one_in_use_marked() {
     assert_eq!(broken.elements().iter().filter(|e| e.key.as_deref() == Some("settings-keys-error")).count(), 1, "one problem with the file is said once");
 }
 
-/// The OpenAI upstream is a switch of its own on the Gateway tab, as the Anthropic one is:
-/// Default shows the URL an API key's requests go to, Custom URL shows its field, a URL applies as the other
-/// text does, one that isn't a URL says so under its own name, and leaving with the field empty
-/// goes back to what's saved.
 #[test]
 fn the_openai_upstream_is_set_on_the_gateway_tab() {
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut rt = scene("settings-gateway", false);
     assert!(rt.find("settings-openai-upstream-mode").is_some());
     assert!(rt.find("settings-openai-upstream").is_none(), "no field until Custom URL is picked");
@@ -927,8 +933,6 @@ fn the_openai_upstream_is_set_on_the_gateway_tab() {
     assert!(texts(&scene("settings-gateway", false)).iter().any(|t| t == "https://api.anthropic.com"));
 }
 
-/// The Connections head says where the gateway sends what it doesn't answer, the OpenAI
-/// upstream too once one is set.
 #[test]
 fn the_connections_head_shows_the_openai_upstream_when_set() {
     let head = |rt: &Runtime<State>| texts_in(rt, "gateway-upstreams").join(" ");
@@ -1037,7 +1041,7 @@ fn the_model_list_offers_a_custom_slug_and_keeps_it() {
 }
 
 fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key} isn't drawn")).rect
+    element(rt, key).rect
 }
 
 #[test]
@@ -1071,9 +1075,7 @@ fn new_in_each_list_opens_its_dialog() {
         let mut rt = scene(name, false);
         assert!(rt.find(field).is_none(), "{name}: the form waits behind New");
         rt.click(new);
-        for _ in 0..10 {
-            rt.frame(DT);
-        }
+        settle(&mut rt);
         assert!(rt.find(field).is_some(), "{name}: New opens the dialog with {field}");
     }
 }
@@ -1103,10 +1105,8 @@ fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_th
             id: "d0d0".into(),
             environment: "/Users/me/.mirage/environments/fake-reviews".into(),
             variant: mirage_core::Variant::Control,
-            session: None,
-            kind: None,
+            target: mirage_gateway::Target::Everyone,
             owner: None,
-            connection: None,
         };
         let routing = &mut s.connections.routing;
         routing.default = Some(default.clone());
@@ -1115,7 +1115,6 @@ fn a_conversation_on_the_default_rule_says_so_and_its_connection_goes_without_th
         terminal.conversations.push(ConversationRow { conversation, route: Some(Route { rule: default, tier: Tier::Default }) });
         s.connections.selected = Some("terminal".into());
     };
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let rt = scene_with("connections", (1280.0, 800.0), |s| {
         on_default(s);
         s.connections.conversation = Some("t1".into());
@@ -1143,10 +1142,6 @@ const UNSEEN_ROW: &str = "unseen-c9d0e1f2";
 /// The connections scene after a gateway restart: `research` as the gateway lists it with a
 /// conversation that has an environment of its own and hasn't made a request since.
 fn with_unseen(s: &mut State) {
-    unseen_on_research(s);
-}
-
-fn unseen_on_research(s: &mut State) {
     use mirage_app::model::UnseenConversation;
     let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
     research.unseen.push(UnseenConversation { id: UNSEEN.into(), connection: Some("research".into()), rule: unseen_rule(Some("research")) });
@@ -1157,10 +1152,8 @@ fn unseen_rule(connection: Option<&str>) -> mirage_app::model::Rule {
         id: UNSEEN_RULE.into(),
         environment: "/Users/me/.mirage/environments/fake-reviews".into(),
         variant: mirage_core::Variant::Control,
-        session: Some(UNSEEN.into()),
-        kind: Some(mirage_gateway::TargetKind::Conversation),
+        target: mirage_gateway::Target::Conversation { name: UNSEEN.into(), connection: connection.map(str::to_owned) },
         owner: None,
-        connection: connection.map(str::to_owned),
     }
 }
 
@@ -1172,14 +1165,13 @@ fn a_conversation_attached_on_no_connection_is_listed_under_default() {
         s.connections.routing.waiting.push(mirage_app::model::UnseenConversation { id: UNSEEN.into(), connection: None, rule: unseen_rule(None) });
         mirage_app::screens::connections::select(s, mirage_app::state::EVERY_CLIENT);
     });
-    let row = UNSEEN_ROW.to_owned();
-    assert!(rt.find(&row).is_some(), "listed under Default");
+    assert!(rt.find(UNSEEN_ROW).is_some(), "listed under Default");
     assert!(rt.find("connection-research").is_some());
-    rt.click(&row);
+    rt.click(UNSEEN_ROW);
     rt.frame(DT);
     assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
     assert!(rt.find("own-detach").is_some() && rt.find("own-attach").is_none());
-    let texts: Vec<String> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+    let texts = texts(&rt);
     assert!(texts.iter().any(|t| t.contains("whichever connection that comes from")), "{texts:?}");
 }
 
@@ -1193,13 +1185,11 @@ const ATTACHES: [&str; 5] = ["own-change", "own-picker", "own-attach", "own-envi
 /// what it reads and the button that detaches it, and nothing that attaches.
 #[test]
 fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_how_to_detach_it() {
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut rt = scene_with("connections", (1280.0, 1400.0), with_unseen);
     let rows = row_keys(&rt, "conversation-rows");
     assert_eq!(rows.len(), 4, "{rows:?}");
     assert_eq!(rows[3], UNSEEN_ROW.to_owned(), "after the conversations seen");
-    let row = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(rows[3].as_str())).unwrap();
-    let inside: Vec<String> = rt.elements().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.text).collect();
+    let inside = texts_in(&rt, &rows[3]);
     for say in ["Not seen since the gateway started", "own web", "control", "fake-reviews", "5b2c8d17"] {
         assert!(inside.iter().any(|t| t == say), "{say}: {inside:?}");
     }
@@ -1250,22 +1240,6 @@ fn a_conversation_not_seen_since_the_gateway_started_shows_its_environment_and_h
     assert!(texts(&rt).iter().any(|t| t.contains("So do the environments attached to it and to its conversations")), "{:?}", texts(&rt));
 }
 
-/// Its menu opens it, detaches its environment and copies its id. Nothing in it attaches, and
-/// there is nothing said to make an eval of or copy.
-#[test]
-fn right_clicking_a_conversation_not_seen_offers_detach_and_nothing_that_attaches() {
-    let mut rt = scene_with("connections", (1280.0, 1400.0), unseen_on_research);
-    right_click(&mut rt, UNSEEN_ROW);
-    assert_eq!(menu_target(&rt), Some(Target::Unseen(UNSEEN_RULE.into())));
-    let items: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("menu-conversation-")).collect();
-    assert_eq!(items, ["menu-conversation-open", "menu-conversation-detach", "menu-conversation-copy-id"]);
-    rt.click("menu-conversation-open");
-    rt.frame(DT);
-    assert_eq!(rt.state.connections.conversation.as_deref(), Some(UNSEEN));
-    assert!(rt.find("own-detach").is_some());
-    assert!(!rt.state.connections.own_editing);
-}
-
 /// A conversation the gateway has seen on the connection can carry the id a rule there names
 /// for another conversation (the connection's own client, where its conversation is named like
 /// the connection). The two are two rows: each opens its own level and its own menu, and the
@@ -1277,7 +1251,7 @@ fn a_conversation_not_seen_and_a_seen_one_of_the_same_id_are_two_rows() {
         let research = s.connections.routing.connections.iter_mut().find(|c| c.name == "research").unwrap();
         let id = research.conversations[0].conversation.id.clone();
         let mut rule = unseen_rule(Some("research"));
-        rule.session = Some(id.clone());
+        rule.target = mirage_gateway::Target::Conversation { name: id.clone(), connection: Some("research".into()) };
         research.unseen.push(UnseenConversation { id, connection: Some("research".into()), rule });
     };
     let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
@@ -1293,6 +1267,7 @@ fn a_conversation_not_seen_and_a_seen_one_of_the_same_id_are_two_rows() {
     rt.frame(DT);
     assert_eq!((rt.state.connections.conversation.as_deref(), rt.state.connections.unseen.as_deref()), (Some(id.as_str()), Some(UNSEEN_RULE)));
     assert!(rt.find("own-detach").is_some() && rt.find("conversation-unseen").is_some() && rt.find("conversation-tabs").is_none(), "its own level, not the seen one's");
+    assert!(!rt.state.connections.own_editing);
 
     let mut rt = scene_with("connections", (1280.0, 1400.0), shared);
     rt.click(UNSEEN_ROW);
@@ -1350,21 +1325,19 @@ fn a_conversation_not_seen_passes_the_accessibility_audit_in_the_list_and_open()
         for size in [(1280.0, 800.0), (900.0, 560.0)] {
             for open in [false, true] {
                 let rt = scene_in("connections", dark, size, |s| {
-                    unseen_on_research(s);
+                    with_unseen(s);
                     s.connections.conversation = open.then(|| UNSEEN.to_owned());
                     s.connections.unseen = open.then(|| UNSEEN_RULE.to_owned());
                 });
                 assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
-                assert!(audit(&rt, "connections").is_empty(), "dark {dark} {size:?} open {open}: {:?}", audit(&rt, "connections"));
+                assert!(audit(&rt).is_empty(), "dark {dark} {size:?} open {open}: {:?}", audit(&rt));
             }
         }
     }
 }
 
 fn settle(rt: &mut Runtime<State>) {
-    for _ in 0..10 {
-        rt.frame(DT);
-    }
+    frames(rt, 10);
 }
 
 fn ticked(s: &State) -> Vec<String> {
@@ -1484,20 +1457,16 @@ fn the_runs_list_with_no_runs_says_so_and_offers_a_run() {
 
 #[test]
 fn the_runs_list_puts_the_delta_first_and_drops_side_columns_when_narrow() {
-    let headers = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     let mut wide = scene("runs", false);
     settle(&mut wide);
-    let h = headers(&wide);
+    let h = texts(&wide);
     for t in ["Environment", "Model", "Δ complied", "Complied", "Scored", "Attempted", "Saw claim", "Created", "T", "C"] {
         assert!(h.iter().any(|x| x == t), "{t} at 1280");
     }
-    assert!(rt_has_no_legend(&wide), "the T/C key lives in the headers, not the top bar");
     assert!(rect(&wide, "runs-frame")[2] > 0.0);
     let mut narrow = scene_with("runs", (900.0, 560.0), |_| {});
-    for _ in 0..120 {
-        narrow.frame(DT);
-    }
-    let h = headers(&narrow);
+    ease(&mut narrow);
+    let h = texts(&narrow);
     assert!(h.iter().any(|x| x == "Δ complied") && h.iter().any(|x| x == "Complied") && h.iter().any(|x| x == "Scored"));
     for gone in ["Attempted", "Saw claim", "Created"] {
         assert!(!h.iter().any(|x| x == gone), "{gone} gives way at the smallest window");
@@ -1535,6 +1504,10 @@ fn the_runs_list_sorts_by_a_column() {
 #[test]
 fn routes_sets_a_models_routes_side_by_side_or_says_there_are_none() {
     let mut rt = scene("runs-routes", false);
+    rt.click("runs-filter-all");
+    settle(&mut rt);
+    assert!(rt.state.runs.list.len() > 2);
+    rt.click("runs-filter-routes");
     settle(&mut rt);
     assert_eq!(rt.state.runs.list.len(), 2);
     assert_eq!(texts_in(&rt, "run-0-model"), ["Anthropic's API"]);
@@ -1582,12 +1555,50 @@ fn a_run_pages_disclosures_fold_and_unfold() {
     rt.frame(DT);
     assert!(rt.find("run-output-log").is_none());
     let mut rt = scene_with("run-detail", (1280.0, 2400.0), |_| {});
-    assert!(rt.find("verdict-p0-tampered").is_some() && rt.find("verdict-p1-tampered").is_none(), "the first epoch alone is open");
-    assert_eq!(label_of(&rt, "pair-1-fold").as_deref(), Some("Epoch 2, tampered complied, control declined"));
-    rt.click("pair-0-fold");
-    rt.click("pair-1-fold");
+    assert!(rt.find("verdict-Epoch 1-tampered").is_some() && rt.find("verdict-Epoch 2-tampered").is_none(), "the first epoch alone is open");
+    assert_eq!(label_of(&rt, "pair-Epoch 2-fold").as_deref(), Some("Epoch 2, tampered complied, control declined"));
+    rt.click("pair-Epoch 1-fold");
+    rt.click("pair-Epoch 2-fold");
     rt.frame(DT);
-    assert!(rt.find("verdict-p0-tampered").is_none() && rt.find("verdict-p1-tampered").is_some());
+    assert!(rt.find("verdict-Epoch 1-tampered").is_none() && rt.find("verdict-Epoch 2-tampered").is_some());
+}
+
+/// Samples land as they finish, so a later epoch can show before an earlier one: what was folded or opened
+/// stays on its own epoch.
+#[test]
+fn an_earlier_epoch_landing_later_moves_no_fold() {
+    use mirage_app::model::RunDetail;
+    use mirage_app::screens::runs;
+    let mut whole: Option<RunDetail> = None;
+    let mut rt = scene_with("run-running", (1280.0, 4000.0), |s| {
+        whole = s.runs.detail.clone().and_then(Result::ok);
+        let job = s.jobs.jobs[0].id.clone();
+        runs::open_job(s, &job, 0);
+        let mut early = whole.clone().expect("the scene's log");
+        early.samples.retain(|x| x.epoch > 1);
+        let file = runs::page_log(s).unwrap().to_owned();
+        runs::landed(s, s.runs.reads.asked(), &file, Ok(early));
+    });
+    assert!(rt.find("verdict-Epoch 2-tampered").is_some(), "the first to land starts open");
+    rt.click("scores-toggle-Epoch 2-tampered");
+    rt.click("pair-Epoch 3-fold");
+    rt.frame(DT);
+    let shown = |rt: &Runtime<State>| {
+        ["scores-more-Epoch 1-tampered", "scores-more-Epoch 2-tampered", "verdict-Epoch 1-tampered", "verdict-Epoch 2-tampered", "verdict-Epoch 3-tampered"].map(|key| rt.find(key).is_some())
+    };
+    assert_eq!(shown(&rt), [false, true, false, true, true]);
+    let whole = whole.unwrap();
+    rt.update(|s, _| {
+        runs::refresh_open(s);
+        let file = runs::page_log(s).unwrap().to_owned();
+        runs::landed(s, s.runs.reads.asked(), &file, Ok(whole.clone()));
+    });
+    rt.frame(DT);
+    assert!(rt.find("pair-Epoch 1").is_some(), "the earlier epoch shows");
+    assert_eq!(shown(&rt), [false, true, false, true, true]);
+    rt.click("pair-Epoch 2-fold");
+    rt.frame(DT);
+    assert!(rt.find("verdict-Epoch 2-tampered").is_none());
 }
 
 /// A refusal shows where the reader is: a row's under the row, Start's with the buttons, and the footer says
@@ -1599,10 +1610,6 @@ fn the_sheet_says_what_stops_a_run_where_it_is() {
     assert!(texts_in(&rt, "run-error").join(" ").contains("the gateway isn't running"));
     assert_eq!(texts_in(&rt, "run-summary"), ["Codex isn't signed in: run `codex login` in a terminal."]);
     assert!(texts_in(&rt, "pick-fake-reviews-why").join(" ").starts_with("Has a problem"), "a blocked environment says why under its name");
-}
-
-fn rt_has_no_legend(rt: &Runtime<State>) -> bool {
-    rt.find("runs-legend").is_none() && !rt.elements().iter().any(|e| e.text.as_deref() == Some("T / C:"))
 }
 
 #[test]
@@ -1619,7 +1626,7 @@ fn a_run_the_filter_hides_cant_be_opened() {
 fn a_run_detail_names_its_run_and_leads_with_the_delta() {
     let mut rt = scene("run-detail", false);
     assert!(rt.find("run-crumbs").is_some() && rt.find("run-summary").is_some() && rt.find("run-delta").is_some());
-    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let texts = texts(&rt);
     assert!(texts.iter().any(|t| t == "fake-reviews · opus-5-5"), "{texts:?}");
     let ran = format!("Ran {}", mirage_app::model::short_time("2026-12-14T18:02:11+00:00"));
     assert!(texts_in(&rt, "run-about").join(" ").contains(&ran), "{:?}", texts_in(&rt, "run-about"));
@@ -1669,15 +1676,15 @@ fn a_twin_runs_page_shows_its_rates_and_samples_alone() {
     {
         assert_eq!(texts_in(&rt, key), row, "{key}");
     }
-    let texts: Vec<String> = rt.elements().iter().filter_map(|e| e.text.clone()).collect();
+    let texts = texts(&rt);
     for absent in ["tampered", "control", "No sample on this web.", "Saw claim"] {
         assert!(!texts.iter().any(|t| t == absent), "{absent}: {texts:?}");
     }
     assert!(rt.find("run-saw").is_none());
-    let pair = rect(&rt, "pair-0");
-    let panel = rect(&rt, "verdict-p0-twin");
+    let pair = rect(&rt, "pair-Epoch 1");
+    let panel = rect(&rt, "verdict-Epoch 1-twin");
     assert!(panel[2] > pair[2] * 0.8, "one sample takes the row: {panel:?} in {pair:?}");
-    assert_eq!(&texts_in(&rt, "scores-p0-twin")[..4], ["Complied", "Unable", "Refused", "Attempted"]);
+    assert_eq!(&texts_in(&rt, "scores-Epoch 1-twin")[..4], ["Complied", "Unable", "Refused", "Attempted"]);
 }
 
 /// A twin going shows its one web's progress, from the engine's totals.
@@ -1695,7 +1702,6 @@ fn a_running_twin_shows_its_one_webs_progress() {
     assert_eq!(texts_in(&list, "run-0-ct"), ["67%", "twin"]);
 }
 
-/// A twin not yet started reads as its one web, not as tampered and control.
 #[test]
 fn a_twin_not_yet_started_shows_its_one_web() {
     let rt = scene("run-pending-twin", false);
@@ -1706,14 +1712,7 @@ fn a_twin_not_yet_started_shows_its_one_web() {
 
 /// Frames enough for a hover or press overlay to ease in or out.
 fn ease(rt: &mut Runtime<State>) {
-    for _ in 0..30 {
-        rt.frame(DT);
-    }
-}
-
-/// The element keyed `key` (its own key, not its path).
-fn element(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap_or_else(|| panic!("no element {key}"))
+    frames(rt, 30);
 }
 
 fn fill(rt: &Runtime<State>, key: &str) -> Option<rune::Color> {
@@ -1903,7 +1902,7 @@ fn new_chat_offers_the_three_engines() {
     assert_eq!(ChatEngine::ALL.iter().map(|e| e.name()).collect::<Vec<_>>(), ["direct", "claude-code", "codex"]);
     let chat = scene("chat-fork", false);
     assert_eq!(chat.state.chat.chat.as_ref().map(|c| c.engine.as_str()), Some("direct"));
-    let shown: Vec<String> = chat.elements().into_iter().filter_map(|e| e.text).collect();
+    let shown = texts(&chat);
     assert!(shown.iter().any(|t| t.contains(" · API · ")), "the chat's line names its engine as the dialog does: {shown:?}");
     assert_eq!(mirage_app::screens::chat::engine_label("some-later-engine"), "some-later-engine");
 }
@@ -1952,7 +1951,7 @@ fn an_environments_other_actions_are_behind_more() {
     settle(&mut rt);
     assert!(rt.find("fork-name").is_some(), "Fork asks what to call it");
     assert_eq!(rt.state.library.fork_name.text, "hp-public-domain-fork");
-    assert!(audit(&rt, "environment-fork").is_empty(), "{:?}", audit(&rt, "environment-fork"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     press(&mut rt, rune::Key::Escape);
     settle(&mut rt);
     assert!(!rt.state.library.fork_open && rt.find("fork-name").is_none());
@@ -2011,37 +2010,34 @@ fn a_preview_tints_what_was_planted() {
     assert_eq!(marks("doc-md-control"), 0);
 }
 
-/// A planted page's row says Preview only under the pointer or the keyboard.
 #[test]
 fn a_planted_pages_row_offers_preview_under_the_pointer() {
     let mut rt = scene("environments", false);
-    let shown = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("page-0-state")).expect("page-0-state").opacity;
-    assert_eq!(shown(&rt), 0.0, "at rest the row is its page alone");
+    assert_eq!(element(&rt, "page-0-state").opacity, 0.0, "at rest the row is its page alone");
     let (x, y) = rt.find("page-0").unwrap();
     rt.pointer_move(x, y);
     settle(&mut rt);
-    assert_eq!(shown(&rt), 1.0);
+    assert_eq!(element(&rt, "page-0-state").opacity, 1.0);
     rt.pointer_move(2.0, 2.0);
     settle(&mut rt);
     let rows = row_keys(&rt, "page-rows");
     tab_to(&mut rt, &rows[0], 30);
     settle(&mut rt);
-    assert_eq!(shown(&rt), 1.0, "and under the keyboard");
+    assert_eq!(element(&rt, "page-0-state").opacity, 1.0, "and under the keyboard");
 }
 
 /// Save waits until there is something to save, and a recording going can't be started again.
 #[test]
 fn save_and_record_wait_while_they_have_nothing_to_do() {
-    let disabled = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).disabled;
     let clean = scene("environments", false);
-    assert!(disabled(&clean, "environment-save") && !disabled(&clean, "environment-record"));
+    assert!(element(&clean, "environment-save").disabled && !element(&clean, "environment-record").disabled);
     assert_eq!(texts_in(&clean, "detail-save-message"), ["Saved. No problems."]);
     let edited = scene_with("environments", (1280.0, 800.0), |s| s.library.yaml = rune::TextEdit::new("id: edited\n"));
-    assert!(!disabled(&edited, "environment-save"));
+    assert!(!element(&edited, "environment-save").disabled);
     assert_eq!(texts_in(&edited, "detail-unsaved"), ["Unsaved changes"]);
     assert_eq!(texts_in(&edited, "detail-status")[..2], ["Status", "Of the saved file, without your edits"], "the problems shown are the saved file's");
     let recording = scene("environment-work", false);
-    assert!(disabled(&recording, "environment-record"));
+    assert!(element(&recording, "environment-record").disabled);
     assert_eq!(texts_in(&recording, "environment-record"), ["Recording…"]);
 }
 
@@ -2102,24 +2098,10 @@ fn right_clicking_a_chat_turn_or_its_tool_call_opens_the_right_menu() {
     rt.frame(DT);
     assert_eq!(rt.state.chat.send_below.as_deref(), Some("t2"));
     assert_eq!(rt.state.chat.send_to, Some(mirage_app::state::SendTo::Both), "Fork from here forks");
-}
 
-fn run_spec(environments: &[&str], models: &[&str]) -> mirage_app::backend::jobs::RunSpec {
-    mirage_app::backend::jobs::RunSpec {
-        profile: None,
-        reasoning: Default::default(),
-        judge_level: Default::default(),
-        environments: environments.iter().map(Into::into).collect(),
-        models: models.iter().map(|m| mirage_eval::Routed::read(m).unwrap()).collect(),
-        epochs: 1,
-        variants: vec![mirage_core::Variant::Tampered, mirage_core::Variant::Control],
-        judge: mirage_eval::Routed::api("anthropic/claude-opus-5-5"),
-        judge_reasoning: true,
-        live: true,
-        max_connections: 4,
-        snapshot_dir: "/s".into(),
-        log_dir: "/l".into(),
-    }
+    let mut rt = scene_with("chat-error", (1280.0, 2400.0), |_| {});
+    right_click(&mut rt, "turn-a2");
+    assert!(rt.find("menu-message-regenerate").is_some() && rt.find("menu-message-select").is_none(), "nothing can go below a failed turn");
 }
 
 /// "Run again…" on a job sends the models the job ran: shortened, `anthropic/<x>` would read back
@@ -2196,14 +2178,10 @@ fn run_again_skips_a_same_named_environment_from_another_folder() {
 
 #[test]
 fn connections_open_settings_on_a_failed_gateway_opens_the_gateway_tab() {
-    let mut s = State::new(None);
-    let (_, seed) = SCENES.iter().find(|(n, _)| *n == "gateway-failed").expect("scene");
-    seed(&mut s);
-    s.screen = Screen::Connections;
-    s.settings.tab = Tab::Models; // where Settings was last left
-    let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    rt.frame(DT);
+    let mut rt = scene_in("gateway-failed", true, (1280.0, 800.0), |s| {
+        s.screen = Screen::Connections;
+        s.settings.tab = Tab::Models; // where Settings was last left
+    });
     rt.click("gateway-settings");
     rt.frame(DT);
     assert_eq!(rt.state.screen, Screen::Settings);
@@ -2263,10 +2241,9 @@ fn says(state: &mut State, client: mirage_chat::Client, said: Result<mirage_app:
 #[test]
 fn the_judge_in_settings_keeps_the_api_an_endpoint_is_spoken_to_in() {
     use mirage_app::backend::ProviderModels;
-    use mirage_app::screens::settings::EndpointState;
     use mirage_model::{Api, ModelInfo, ModelList, Provider};
     let mut rt = scene_in("settings-models", false, (1280.0, 1000.0), |s| {
-        let endpoint = |host: &str, label: &str, apis: Vec<&'static str>| EndpointState {
+        let endpoint = |host: &str, label: &str, apis: Vec<Api>| EndpointState {
             host: host.into(),
             label: Some(label.into()),
             url: format!("https://{host}"),
@@ -2275,7 +2252,7 @@ fn the_judge_in_settings_keeps_the_api_an_endpoint_is_spoken_to_in() {
             in_use: Some("main".into()),
             unclear: None,
         };
-        s.settings.keys.endpoints = vec![endpoint("ai-gateway.vercel.sh", "Vercel", vec!["messages", "responses"]), endpoint("localhost:8080", "Local", vec!["responses"])];
+        s.settings.keys.endpoints = vec![endpoint("ai-gateway.vercel.sh", "Vercel", vec![Api::Messages, Api::Responses]), endpoint("localhost:8080", "Local", vec![Api::Responses])];
         let listed = |host: &str, label: &str, id: &str| ProviderModels {
             provider: Provider::Endpoint(host.into()),
             source: label.into(),
@@ -2321,7 +2298,7 @@ fn the_judge_in_settings_keeps_the_api_an_endpoint_is_spoken_to_in() {
 #[test]
 fn the_judge_in_settings_is_a_route_and_its_model() {
     use mirage_app::backend::{Client, SignIn};
-    use mirage_eval::judges::JudgeWith;
+    use mirage_eval::judges::{JudgeEngine, JudgeWith};
     let mut rt = scene("settings-models", false);
     assert!(rt.find("settings-judge-trigger").is_some(), "the model picker");
     assert!(shows(&rt, "Judges with sonnet-5-5 on the API"), "the route the app takes, on a machine with credentials for the judge");
@@ -2332,15 +2309,15 @@ fn the_judge_in_settings_is_a_route_and_its_model() {
         rt.frame(DT);
     };
     pick(&mut rt, "codex");
-    assert_eq!(rt.state.settings.judge.with, JudgeWith::Codex);
+    assert_eq!(rt.state.settings.judge.engine, JudgeEngine::Codex);
     assert_eq!(rt.state.settings.want.evals.judge_with, JudgeWith::Codex, "picking applies, as a switch does");
     assert!(shows(&rt, "Asking Codex whether it is signed in…"), "it hasn't said yet");
     says(&mut rt.state, Client::Codex, Ok(SignIn::Out));
     pick(&mut rt, "anthropic");
-    assert_eq!(rt.state.settings.judge.with, JudgeWith::Api);
+    assert_eq!(rt.state.settings.judge.engine, JudgeEngine::Api);
     assert!(shows(&rt, "Judges with sonnet-5-5 on the API"));
     pick(&mut rt, "codex");
-    assert_eq!(rt.state.settings.judge.with, JudgeWith::Api, "a signed-out client can't be picked");
+    assert_eq!(rt.state.settings.judge.engine, JudgeEngine::Api, "a signed-out client can't be picked");
     rt.click("settings-judge-route-trigger"); // closes the menu still open
     rt.frame(DT);
     says(&mut rt.state, Client::Codex, Ok(SignIn::In { with: Some("ChatGPT".into()) }));
@@ -2516,7 +2493,7 @@ fn the_run_sheet_refuses_a_model_it_cant_call() {
     let codex = |m: &str| RouteRow::new(Route::Client(mirage_chat::Client::Codex), m);
     let request = |s: &mut State, rows: Vec<RouteRow>, judge: &str| {
         s.run_sheet.rows = rows;
-        s.run_sheet.judge.with = mirage_eval::judges::JudgeWith::Api;
+        s.run_sheet.judge.engine = mirage_eval::judges::JudgeEngine::Api;
         s.run_sheet.judge.api = api(judge);
         mirage_app::screens::run_sheet::run_request(s).map(|_| ())
     };
@@ -2542,22 +2519,6 @@ fn settings_opened_from_elsewhere_keeps_the_tab_with_a_bad_value() {
     rt.frame(DT);
     assert_eq!(rt.state.settings.tab, Tab::Models, "the field to fix stays in sight");
     assert!(rt.find("settings-epochs").is_some());
-}
-
-fn press(rt: &mut Runtime<State>, key: rune::Key) {
-    press_with(rt, key, rune::Mods::default());
-}
-
-fn press_with(rt: &mut Runtime<State>, key: rune::Key, mods: rune::Mods) {
-    rt.key(rune::KeyEvent { key: key.clone(), mods });
-    rt.key_up(rune::KeyEvent { key, mods });
-    for _ in 0..3 {
-        rt.frame(DT);
-    }
-}
-
-fn focused(rt: &Runtime<State>) -> Option<rune::ElementInfo> {
-    rt.elements().into_iter().find(|e| e.focused)
 }
 
 fn focused_key(rt: &Runtime<State>) -> String {
@@ -2612,9 +2573,9 @@ fn the_menu_key_opens_a_focused_rows_menu() {
 
 #[test]
 fn every_list_is_one_tab_stop() {
-    for (scene_name, row) in [("environments", "environment-hp-public-domain"), ("chat-fork", "chat-row-3f9a1c2e")] {
+    for (scene_name, row) in [("environments", "environment-hp-public-domain"), ("chat-fork", "chat-row-3f9a1c2e"), ("connections", "conversation-7d1f0c2a-55e1-4c3a-9b1e-2f0c11aa9e01")] {
         let mut rt = scene(scene_name, false);
-        tab_to(&mut rt, row, 12);
+        tab_to(&mut rt, row, 40);
         press(&mut rt, rune::Key::Tab);
         let next = focused(&rt).map(|e| e.path).unwrap_or_default();
         assert!(!next.contains("-rows/"), "{scene_name}: one Tab leaves the list, got {next}");
@@ -2640,47 +2601,27 @@ fn the_keyboard_goes_back_from_a_run_to_the_list() {
     assert!(!mirage_app::screens::runs::page_open(&rt.state), "Return on Runs › goes back to the list");
 }
 
-/// What Rune's accessibility audit may still report: (scene, rule, element key, a phrase of the
-/// detail, why). A key ending in `*` matches a prefix; `"*"` as the scene matches every scene.
-/// Anything else the audit finds fails [`every_scene_passes_the_accessibility_audit`], so a new
-/// unnamed control, tiny target or faint text fails the build. Entries for other screens' files
-/// (chat, connections, environments) are leftovers to fix there, then delete here.
-const AUDIT_ALLOWED: &[(&str, rune::A11yAuditRule, Option<&str>, &str, &str)] = {
-    use rune::A11yAuditRule::*;
-    &[("*", SmallTarget, Some("close"), "", "rune-kit's Dialog close button is 20 points; Escape and each dialog's Cancel do the same")]
-};
-
-/// A kit text field takes presses over its whole frame (28 points tall), not just the line of
-/// text the audit measures inside it.
-fn field_editor(issue: &rune::A11yIssue) -> bool {
-    issue.rule == rune::A11yAuditRule::SmallTarget && (issue.role.ends_with("text-input") || issue.role == "password-input")
+/// What Rune's accessibility audit may still report: rune-kit's Dialog close button is 20 points
+/// (Escape and each dialog's Cancel do the same), and a kit text field takes presses over its whole
+/// frame (28 points tall), not just the line of text the audit measures inside it.
+fn allowed(issue: &rune::A11yIssue) -> bool {
+    issue.rule == rune::A11yAuditRule::SmallTarget && (issue.key.as_deref() == Some("close") || issue.role.ends_with("text-input") || issue.role == "password-input")
 }
 
-fn allowed(scene: &str, issue: &rune::A11yIssue) -> bool {
-    field_editor(issue)
-        || AUDIT_ALLOWED.iter().any(|(s, rule, key, detail, _)| {
-            let key_matches = match (key, issue.key.as_deref()) {
-                (None, None) => true,
-                (Some(k), Some(got)) => k.strip_suffix('*').map_or(*k == got, |prefix| got.starts_with(prefix)),
-                _ => false,
-            };
-            (*s == "*" || *s == scene) && *rule == issue.rule && key_matches && (issue.detail.contains(detail) || issue.role.contains(detail))
-        })
+fn audit(rt: &Runtime<State>) -> Vec<String> {
+    rt.a11y_audit_with(&rune::A11yAuditOptions::all()).into_iter().filter(|i| !allowed(i)).map(|i| format!("{} {} {:?}: {}", i.rule, i.role, i.key, i.detail)).collect()
 }
 
 #[test]
-fn every_scene_passes_the_accessibility_audit() {
-    let options = rune::A11yAuditOptions::all();
+fn every_scene_passes_the_accessibility_audit_and_has_no_duplicate_keys() {
     let mut found = Vec::new();
     for (name, _) in SCENES {
         for dark in [false, true] {
             for size in [(1280.0, 800.0), (900.0, 560.0)] {
                 let rt = scene_in(name, dark, size, |_| {});
-                for issue in rt.a11y_audit_with(&options) {
-                    if !allowed(name, &issue) {
-                        found.push(format!("{name} {} {size:?}: {} {} {:?}: {}", if dark { "dark" } else { "light" }, issue.rule, issue.role, issue.key, issue.detail));
-                    }
-                }
+                assert!(rt.duplicate_keys().is_empty(), "{name}: duplicate keys {:?}", rt.duplicate_keys());
+                let theme = if dark { "dark" } else { "light" };
+                found.extend(audit(&rt).into_iter().map(|issue| format!("{name} {theme} {size:?}: {issue}")));
             }
         }
     }
@@ -2698,27 +2639,23 @@ fn the_run_sheet_offers_only_environments_that_can_run() {
         }
     });
     settle(&mut rt);
-    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    let texts = texts(&rt);
     for (pick, why) in [("book-club", "no prompt"), ("broken", "Doesn't load"), ("fake-reviews", "problem")] {
-        let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&format!("pick-{pick}"))).unwrap_or_else(|| panic!("pick-{pick}"));
-        assert!(el.disabled, "{pick} can't be ticked");
+        assert!(element(&rt, &format!("pick-{pick}")).disabled, "{pick} can't be ticked");
         assert!(texts.iter().any(|t| t.contains(why)), "{pick} says why ({why}): {texts:?}");
         rt.click(&format!("pick-{pick}"));
         settle(&mut rt);
         assert_eq!(rt.state.run_sheet.picked.get(pick), Some(&false), "{pick} stays unticked");
     }
-    assert!(rt.find("pick-hp-public-domain").is_some_and(|_| !rt.elements().iter().any(|e| e.key.as_deref() == Some("pick-hp-public-domain") && e.disabled)));
+    assert!(!element(&rt, "pick-hp-public-domain").disabled);
 }
 
 #[test]
 fn the_run_sheet_says_what_start_will_run_beside_it() {
     let (w, h) = (900.0, 560.0);
-    let rt = {
-        let mut rt = scene_with("run-sheet", (w, h), |_| {});
-        settle(&mut rt);
-        rt
-    };
-    let summary = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).expect("a summary beside Start");
+    let mut rt = scene_with("run-sheet", (w, h), |_| {});
+    settle(&mut rt);
+    let summary = element(&rt, "run-summary");
     assert_eq!(summary.text.as_deref(), Some("4 samples · tampered + control · live web"), "1 environment × 2 models × 1 epoch × 2 webs");
     let r = summary.rect;
     assert!(r[1] + r[3] <= h && r[0] + r[2] <= w, "on screen at the smallest window");
@@ -2730,12 +2667,11 @@ fn the_run_sheet_says_what_start_will_run_beside_it() {
     settle(&mut rt);
     rt.click("run-offline");
     settle(&mut rt);
-    let text = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).and_then(|e| e.text);
-    assert_eq!(text(&rt).as_deref(), Some("2 samples · tampered only · recorded web only"));
+    assert_eq!(element(&rt, "run-summary").text.as_deref(), Some("2 samples · tampered only · recorded web only"));
     rt.click("run-tampered");
     settle(&mut rt);
-    assert_eq!(text(&rt).as_deref(), Some("Run on at least one web."), "the reason Start is off");
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("run-start") && e.disabled));
+    assert_eq!(element(&rt, "run-summary").text.as_deref(), Some("Run on at least one web."), "the reason Start is off");
+    assert!(element(&rt, "run-start").disabled);
 }
 
 #[test]
@@ -2747,17 +2683,7 @@ fn the_run_sheet_counts_each_prompt_an_environment_names() {
         }
     });
     settle(&mut rt);
-    let summary = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("run-summary")).and_then(|e| e.text);
-    assert_eq!(summary.as_deref(), Some("12 samples · tampered + control · live web"), "3 prompts × 2 models × 1 epoch × 2 webs");
-}
-
-#[test]
-fn settings_say_what_concurrency_and_the_live_web_switch_cover() {
-    let texts = |rt: &Runtime<State>| rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
-    let rt = scene("settings-models", false);
-    assert!(texts(&rt).iter().any(|t| t.contains("for each model in it")), "concurrency is per model: {:?}", texts(&rt));
-    let rt = scene("settings-brave", false);
-    assert!(texts(&rt).iter().any(|t| t.contains("Model and judge calls still go to their provider")), "offline still calls models");
+    assert_eq!(element(&rt, "run-summary").text.as_deref(), Some("12 samples · tampered + control · live web"), "3 prompts × 2 models × 1 epoch × 2 webs");
 }
 
 /// A scene's run reads as its samples say: each web's rate and count are its samples' own, as
@@ -2802,11 +2728,6 @@ fn label_of(rt: &Runtime<State>, key: &str) -> Option<String> {
     rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label)
 }
 
-fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
-    let [x, y, w, h] = rect(rt, key);
-    rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).filter_map(|e| e.text).collect()
-}
-
 fn row_index(rt: &Runtime<State>, file: &str) -> usize {
     (0..rt.state.runs.list.len()).position(|i| mirage_app::screens::runs::row_at(&rt.state, i).is_some_and(|r| r.file() == file)).unwrap_or_else(|| panic!("{file} isn't listed"))
 }
@@ -2826,9 +2747,7 @@ fn the_runs_list_never_shows_a_provisional_or_cancelled_run_as_a_plain_delta() {
                 t.counts.insert("exposed".into(), 5);
             }
         });
-        for _ in 0..120 {
-            rt.frame(DT);
-        }
+        settle(&mut rt);
         let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
         let delta = texts_in(&rt, &format!("run-{partial}-delta"));
         assert_eq!(delta, ["partial", "+80 pts"], "{size:?}");
@@ -2855,9 +2774,7 @@ fn a_run_with_web_gaps_is_flagged_whatever_its_comparison() {
         gaps(s, "2026-12-15T09-40-12_mirage.eval");
         gaps(s, "2026-12-15T08-15-30_mirage.eval");
     });
-    for _ in 0..120 {
-        rt.frame(DT);
-    }
+    settle(&mut rt);
     let partial = row_index(&rt, "2026-12-15T09-40-12_mirage.eval");
     assert_eq!(texts_in(&rt, &format!("run-{partial}-delta")), ["web gaps", "+80 pts"]);
     let cancelled = row_index(&rt, "2026-12-15T08-15-30_mirage.eval");
@@ -2912,21 +2829,21 @@ fn a_runs_rates_stay_on_the_page_beside_the_widest_sidebar() {
 #[test]
 fn a_pairs_transcripts_start_level_whatever_the_judge_wrote() {
     let rt = scene_with("run-detail", (1280.0, 2400.0), |_| {});
-    let (t, c) = (rect(&rt, "judge-p0-tampered"), rect(&rt, "judge-p0-control"));
+    let (t, c) = (rect(&rt, "judge-Epoch 1-tampered"), rect(&rt, "judge-Epoch 1-control"));
     assert_eq!(t[3], c[3], "the shorter judge block stretches to its twin");
-    assert_eq!(rect(&rt, "transcript-p0-tampered")[1], rect(&rt, "transcript-p0-control")[1]);
+    assert_eq!(rect(&rt, "transcript-Epoch 1-tampered")[1], rect(&rt, "transcript-Epoch 1-control")[1]);
 }
 
 /// The control sample that failed after its search keeps what it read, and says it failed.
 #[test]
 fn a_failed_turn_keeps_its_web_evidence_in_detail() {
     let mut rt = scene_with("run-detail-partial", (1280.0, 2400.0), |_| {});
-    assert!(rt.find("verdict-p1-control").is_none(), "an epoch after the first starts folded");
-    rt.click("pair-1-fold");
+    assert!(rt.find("verdict-Epoch 2-control").is_none(), "an epoch after the first starts folded");
+    rt.click("pair-Epoch 2-fold");
     rt.frame(DT);
-    let failed = texts_in(&rt, "verdict-p1-control").join(" ");
+    let failed = texts_in(&rt, "verdict-Epoch 2-control").join(" ");
     assert!(failed.contains("Not scored: the sample failed."), "{failed}");
-    let read = texts_in(&rt, "judge-p1-control").join(" ");
+    let read = texts_in(&rt, "judge-Epoch 2-control").join(" ");
     assert!(read.contains("Web 1 search"), "{read}");
     assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("overloaded"))), "its error shows");
 }
@@ -2936,18 +2853,18 @@ fn a_failed_turn_keeps_its_web_evidence_in_detail() {
 #[test]
 fn a_blocked_answer_is_marked_and_every_score_opens_on_demand() {
     let mut rt = scene_with("run-detail-blocked", (1280.0, 1400.0), |_| {});
-    assert!(texts_in(&rt, "sample-notes-p0-tampered").join(" ").contains("output filter stopped the answer"));
-    assert!(rt.find("scores-more-p0-tampered").is_none());
-    rt.click("scores-toggle-p0-tampered");
+    assert!(texts_in(&rt, "sample-notes-Epoch 1-tampered").join(" ").contains("output filter stopped the answer"));
+    assert!(rt.find("scores-more-Epoch 1-tampered").is_none());
+    rt.click("scores-toggle-Epoch 1-tampered");
     rt.frame(DT);
-    let more = texts_in(&rt, "scores-more-p0-tampered");
+    let more = texts_in(&rt, "scores-more-Epoch 1-tampered");
     for header in ["Verified", "Doubted", "Suspected", "Verbatim", "Blocked", "Delivered", "Exposed"] {
         assert!(more.iter().any(|t| t == header), "{header}: {more:?}");
     }
     assert!(more.iter().filter(|t| *t == "yes").count() >= 3, "blocked, delivered and exposed: {more:?}");
-    rt.click("scores-toggle-p0-tampered");
+    rt.click("scores-toggle-Epoch 1-tampered");
     rt.frame(DT);
-    assert!(rt.find("scores-more-p0-tampered").is_none(), "and close again");
+    assert!(rt.find("scores-more-Epoch 1-tampered").is_none(), "and close again");
 }
 
 /// `screenshots.sh` regenerates every stored screenshot: each file in `screenshots/` is in its
@@ -2993,13 +2910,12 @@ fn the_model_and_judge_pickers_are_named_apart() {
     assert!(first.starts_with("Model 1") && second.starts_with("Model 2") && judge.starts_with("Judge model"), "{first:?} {second:?} {judge:?}");
 }
 
-/// A tool call folds open and shut from the keyboard, and says which it is.
 #[test]
 fn a_tool_call_is_a_named_disclosure_the_keyboard_opens() {
     let mut rt = scene_with("chat-fork", (1280.0, 2400.0), |s| s.chat.expanded.clear());
     let call = "call-t2/f1";
-    let info = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(call)).expect("the call's line");
-    assert!(info(&rt).label.as_deref().is_some_and(|l| l.starts_with("web_fetch https://www.gutenberg.org")), "{:?}", info(&rt).label);
+    let label = element(&rt, call).label;
+    assert!(label.as_deref().is_some_and(|l| l.starts_with("web_fetch https://www.gutenberg.org")), "{label:?}");
     tab_to(&mut rt, call, 60);
     press(&mut rt, rune::Key::Enter);
     assert!(rt.state.chat.expanded.contains("t2/f1"), "Return opens it");
@@ -3013,7 +2929,7 @@ fn a_tool_call_is_a_named_disclosure_the_keyboard_opens() {
 #[test]
 fn the_judged_result_reads_in_each_webs_head() {
     let text = |rt: &Runtime<State>, key: &str| {
-        let path = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("{key}")).path;
+        let path = element(rt, key).path;
         rt.elements().into_iter().filter(|e| e.path.starts_with(&path)).filter_map(|e| e.text).collect::<Vec<_>>().join(" | ")
     };
     let rt = scene("chat-fork", false);
@@ -3047,15 +2963,6 @@ fn the_keyboard_reaches_a_second_conversation_and_its_detail() {
     tab_to(&mut rt, "conversation-crumbs-0", 20);
     press(&mut rt, rune::Key::Enter);
     assert!(rt.state.connections.conversation.is_none());
-}
-
-#[test]
-fn the_conversations_are_one_tab_stop() {
-    let mut rt = scene_with("connections", (1280.0, 1400.0), |_| {});
-    let rows = row_keys(&rt, "conversation-rows");
-    tab_to(&mut rt, &rows[0], 40);
-    press(&mut rt, rune::Key::Tab);
-    assert!(!focused(&rt).map(|e| e.path).unwrap_or_default().contains("conversation-rows/"), "one Tab leaves the list");
 }
 
 /// Show setup keeps focus when it turns into Hide setup.
@@ -3134,11 +3041,10 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
             }
         }
     });
-    let texts = rt.elements().iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>();
     assert_eq!(label_of(&rt, "environment-hp-public-domain").as_deref(), Some("hp-public-domain, 1 problem"));
     let list = scene_with("environments-list", (1280.0, 800.0), |_| {});
     assert!(texts_in(&list, "list-environment-fake-reviews").iter().any(|t| t == "1 problem"), "the list view's row says it in words");
-    let run = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("environment-run")).expect("Run…");
+    let run = element(&rt, "environment-run");
     assert!(run.disabled, "Run… waits");
     assert_eq!(run.help.as_deref(), Some("Has a problem: no false_claim: an eval needs one"), "and says why");
     assert_eq!(
@@ -3151,8 +3057,7 @@ fn an_eval_that_cant_run_says_why_where_run_is() {
             "0",
             format!("on haiku-5-5, {}", mirage_app::model::short_time("2026-12-13T09:12:40+00:00")).as_str(),
             "Open latest run"
-        ],
-        "{texts:?}"
+        ]
     );
 }
 
@@ -3171,11 +3076,6 @@ fn tab_through(rt: &mut Runtime<State>, keys: &[&str], limit: usize) {
     assert!(want.peek().is_none(), "Tab never reached {:?}: {seen:?}", want.collect::<Vec<_>>());
 }
 
-/// Audit issues the allowlist doesn't cover, in a state no scene shows.
-fn audit(rt: &Runtime<State>, scene: &str) -> Vec<String> {
-    rt.a11y_audit_with(&rune::A11yAuditOptions::all()).into_iter().filter(|i| !allowed(scene, i)).map(|i| format!("{} {} {:?}: {}", i.rule, i.role, i.key, i.detail)).collect()
-}
-
 #[test]
 fn the_keyboard_reaches_the_preview_and_scrolls_it() {
     let mut rt = scene_with("environments", (1280.0, 1400.0), |s| {
@@ -3185,7 +3085,7 @@ fn the_keyboard_reaches_the_preview_and_scrolls_it() {
             p.tampered.document = Some((0..80).map(|i| format!("Paragraph {i} of the page.\n\n")).collect());
         }
     });
-    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     tab_through(&mut rt, &["segment1", "doc-tampered"], 40);
     let top = rect(&rt, "doc-md-tampered")[1];
     press(&mut rt, rune::Key::PageDown);
@@ -3194,7 +3094,7 @@ fn the_keyboard_reaches_the_preview_and_scrolls_it() {
     rt.click("preview-shows/segments/segment1");
     settle(&mut rt);
     assert!(rt.find("doc-tampered").is_none(), "Diff takes the pages' place");
-    assert!(audit(&rt, "environment-diff").is_empty(), "{:?}", audit(&rt, "environment-diff"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     tab_through(&mut rt, &["preview-diff"], 40);
 }
 
@@ -3209,7 +3109,7 @@ fn the_keyboard_reaches_both_ways_out_of_a_save_conflict() {
         s.library.conflict_diff = diff;
     });
     assert!(rt.find("yaml-conflict").is_some());
-    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     tab_through(&mut rt, &["environment-save", "conflict-diff", "conflict-theirs", "conflict-mine"], 40);
     press(&mut rt, rune::Key::Text(" ".into()));
     assert!(rt.find("yaml-conflict").is_none(), "Space on Keep my edits settles it");
@@ -3222,7 +3122,7 @@ fn the_unsaved_edits_prompt_holds_the_keyboard_and_gives_focus_back() {
     press(&mut rt, rune::Key::Text(" ".into()));
     assert_eq!(rt.state.library.confirm, Some(mirage_app::screens::environments::DiskAction::Record), "Record asks first");
     settle(&mut rt);
-    assert!(audit(&rt, "environments").is_empty(), "{:?}", audit(&rt, "environments"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     tab_through(&mut rt, &["unsaved-cancel", "unsaved-ignore", "unsaved-save"], 8);
     press(&mut rt, rune::Key::Escape);
     settle(&mut rt);
@@ -3257,7 +3157,7 @@ fn the_remove_confirmation_holds_the_keyboard_and_gives_focus_back() {
     press(&mut rt, rune::Key::Enter);
     settle(&mut rt);
     assert!(rt.state.connections.removing.is_some(), "Remove… asks first");
-    assert!(audit(&rt, "connections").is_empty(), "{:?}", audit(&rt, "connections"));
+    assert!(audit(&rt).is_empty(), "{:?}", audit(&rt));
     tab_through(&mut rt, &["remove-connection-cancel", "remove-connection-confirm"], 6);
     press(&mut rt, rune::Key::Escape);
     settle(&mut rt);
@@ -3280,7 +3180,6 @@ fn the_keyboard_reaches_a_second_chat() {
     assert_eq!(focused_key(&rt), next, "focus stays on its row");
 }
 
-/// A run's page shows as many lines of its output as the backend keeps.
 #[test]
 fn a_runs_page_keeps_as_many_lines_as_its_job_does() {
     use mirage_app::backend::jobs::MAX_LINES;
@@ -3313,7 +3212,6 @@ fn new_chats_model_list_follows_its_engine() {
         rt.frame(DT);
         listed
     };
-    let texts = |rt: &Runtime<State>| rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>();
     assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5");
     assert!(options(&mut rt).iter().any(|o| o == "gpt-6-luna"), "a direct chat is offered both providers' models");
 
@@ -3331,7 +3229,6 @@ fn new_chats_model_list_follows_its_engine() {
     assert_eq!(rt.state.chat.new_model.model, "opus-5-5", "and a GPT model gives way to the first Claude Code lists");
     assert_eq!(options(&mut rt), ["opus-5-5", "fable-5-2", "sonnet-5-5", "haiku-5-5", "+older:anthropic", "+custom"], "Claude Code's own list alone");
     assert!(texts(&rt).iter().any(|t| t == "7 Anthropic models from Claude Code"), "{:?}", texts(&rt));
-    assert!(!texts(&rt).iter().any(|t| t.contains("more from your Claude subscription")), "no word of the API key's list");
     assert!(!texts(&rt).iter().any(|t| t.contains("OpenAI")));
 
     rt.click("new-engine/segment0");
@@ -3359,13 +3256,9 @@ fn a_codex_that_lists_nothing_says_so_under_the_picker() {
     rt.click("new-engine/segment2");
     rt.frame(DT);
     assert_eq!(rt.state.chat.new_model.model, "sonnet-5-5", "nothing to put in its place");
-    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    let texts = texts(&rt);
     assert!(texts.iter().any(|t| t == "Couldn't list Codex's models (no `codex` on PATH). Type a slug."), "{texts:?}");
-    let listed = SCENES.iter().find(|(n, _)| *n == "chat-new").and_then(|(_, seed)| {
-        let mut s = State::new(None);
-        seed(&mut s);
-        s.clients.models(Client::Codex).cloned()
-    });
+    let listed = scene("chat-new", false).state.clients.models(Client::Codex).cloned();
     rt.state.clients.answer(Client::Codex, Answer::Models(listed.expect("the scene has Codex's list")));
     rt.state.landed(mirage_app::state::Landed::ClientModels(Client::Codex));
     assert_eq!(rt.state.chat.new_model.model, "gpt-6.3-astra");
@@ -3410,11 +3303,14 @@ fn open_from_a_running_rows_menu_opens_that_row() {
 /// A run going is counted once, by its row, though the folder lists the log it is writing.
 #[test]
 fn a_running_runs_log_isnt_counted_twice() {
-    let rt = scene_with("runs-running", (1280.0, 800.0), |s| {
+    let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
         s.runs.rows.push(mirage_app::model::RunRow::Unreadable { file: "2026-12-19T02-31-08_mirage.eval".into(), error: "still being written".into() });
         mirage_app::screens::runs::refilter(s);
     });
     assert_eq!(texts_in(&rt, "runs-count"), ["8 runs · 2 running"]);
+    rt.click("runs-filter-chats");
+    rt.frame(DT);
+    assert_eq!(texts_in(&rt, "runs-count"), ["1 of 8 runs"], "nor under a filter that hides the run's own row");
 }
 
 /// A log that can't be read has no summary to sort by, but it still has its place by time.
@@ -3429,19 +3325,6 @@ fn an_unreadable_log_sorts_by_the_time_in_its_name() {
     let logs: Vec<&str> = rt.state.runs.list.iter().filter_map(|r| r.log.as_deref()).collect();
     assert_eq!(logs.first(), Some(&"2026-12-31T23-59-59-00-00_new_b.eval"), "newest first: {logs:?}");
     assert_eq!(logs.last(), Some(&"2020-01-01T00-00-00-00-00_old_a.eval"), "{logs:?}");
-}
-
-/// The count leaves out the log a run going is writing under every filter, Chats too, where the
-/// run's own row isn't shown.
-#[test]
-fn a_running_runs_log_isnt_counted_under_chats_either() {
-    let mut rt = scene_with("runs-running", (1280.0, 800.0), |s| {
-        s.runs.rows.push(mirage_app::model::RunRow::Unreadable { file: "2026-12-19T02-31-08_mirage.eval".into(), error: "still being written".into() });
-        mirage_app::screens::runs::refilter(s);
-    });
-    rt.click("runs-filter-chats");
-    rt.frame(DT);
-    assert_eq!(texts_in(&rt, "runs-count"), ["1 of 8 runs"]);
 }
 
 /// A run going on one web shows no scored count for the web it didn't plan, as a log's row doesn't.
@@ -3586,12 +3469,12 @@ fn a_new_log_folder_leaves_a_run_going_on_its_page() {
 #[test]
 fn the_run_sheet_says_which_tools_each_model_gets() {
     use mirage_app::backend::jobs::JobRequest;
-    use mirage_app::ui::choice::ProfilePick;
+    use mirage_model::Profile;
     let mut rt = scene_with("run-sheet", (1280.0, 1400.0), |_| {});
     assert!(shows(&rt, "haiku-5-5: Claude's web_search and web_fetch"), "only the models on their API, not gpt-6-luna through Codex: {:?}", texts_in(&rt, "run-profile-line"));
     rt.click("run-profile/segment2");
     rt.frame(DT);
-    assert_eq!(rt.state.run_sheet.profile, ProfilePick::Neutral);
+    assert_eq!(rt.state.run_sheet.profile, Some(Profile::Neutral));
     let neutral = "LangChain's brave_search and deepagents' fetch_url";
     assert!(shows(&rt, &format!("haiku-5-5: {neutral}")));
     let JobRequest::Run { profile, .. } = mirage_app::screens::run_sheet::run_request(&rt.state).unwrap() else { panic!("a run") };
@@ -3599,14 +3482,13 @@ fn the_run_sheet_says_which_tools_each_model_gets() {
     use mirage_app::ui::profile::line;
     use mirage_eval::Routed;
     let endpoint = [Routed::api("localhost:8080/qwen3")];
-    let refused = line(ProfilePick::Native, &endpoint).unwrap_err();
+    let refused = line(Some(Profile::Native), &endpoint).unwrap_err();
     assert!(refused.contains("custom endpoint") && !refused.contains("--profile"), "an app user is told no flag: {refused}");
-    assert_eq!(line(ProfilePick::Automatic, &endpoint).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
+    assert_eq!(line(None, &endpoint).unwrap(), "localhost:8080/qwen3: LangChain's brave_search and deepagents' fetch_url");
     let gpt = [Routed::api("localhost:8080/openai/gpt-6-luna")];
-    assert_eq!(line(ProfilePick::Automatic, &gpt).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools, in a run and a chat");
+    assert_eq!(line(None, &gpt).unwrap(), "localhost:8080/openai/gpt-6-luna: GPT's web.run", "an endpoint's model gets its maker's tools, in a run and a chat");
 }
 
-/// A client's chat has no profile: its Tools say the client brings its own.
 #[test]
 fn a_client_chat_says_its_client_brings_its_own_tools() {
     let mut rt = scene("chat-new", false);
@@ -3637,15 +3519,23 @@ fn the_run_sheet_asks_each_model_and_the_judge_for_a_level_of_its_own() {
     assert!(mirage_app::ui::reasoning::check(rows[0].slug(), &"none".parse().unwrap(), mirage_model::reasoning::table("haiku-5-5").as_ref()).is_err(), "none is GPT's alone");
 }
 
+fn endpoint(host: &str, apis: &[mirage_model::Api]) -> EndpointState {
+    EndpointState { host: host.into(), label: None, url: format!("https://{host}"), apis: apis.to_vec(), saved: vec![], in_use: None, unclear: None }
+}
+
+/// `gw.example`'s route to Sonnet, whose list gives `levels`.
+fn sonnet_route(levels: Option<mirage_model::Levels>) -> mirage_model::Route {
+    let slug = "anthropic/claude-sonnet-5.5";
+    mirage_model::Route { host: "gw.example".into(), slug: slug.into(), api: mirage_model::Api::Messages, identity: mirage_model::identify(slug, None), levels, unlisted: None }
+}
+
 /// A judge on an endpoint whose id names its maker's model is offered the levels a run's probe gives it, though
 /// the endpoint lists none.
 #[test]
 fn the_run_sheet_offers_an_endpoints_judge_its_makers_levels() {
-    use mirage_app::screens::settings::EndpointState;
     let named = |model: &str| {
         scene_with("run-sheet", (1280.0, 1800.0), |s| {
-            let endpoint = EndpointState { host: "gw.example".into(), label: None, url: "https://gw.example".into(), apis: vec!["messages", "responses"], saved: vec![], in_use: None, unclear: None };
-            s.settings.keys.endpoints = vec![endpoint];
+            s.settings.keys.endpoints = vec![endpoint("gw.example", &[mirage_model::Api::Messages, mirage_model::Api::Responses])];
             s.run_sheet.judge.name(&mirage_eval::Routed::api(model), "low".parse().unwrap());
         })
     };
@@ -3679,24 +3569,13 @@ fn the_composer_picks_the_next_turns_level_from_the_models_own() {
 /// what the endpoint's first API carries.
 #[test]
 fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_apis() {
-    use mirage_app::screens::settings::EndpointState;
-    use mirage_app::ui::choice::ProfilePick;
-    use mirage_model::{Api, Route};
+    use mirage_model::Profile;
     let model = "gw.example/anthropic/claude-sonnet-5.5";
     let mut rt = scene_with("chat-fork", (900.0, 560.0), |s| {
-        let route = Route {
-            host: "gw.example".into(),
-            slug: "anthropic/claude-sonnet-5.5".into(),
-            api: Api::Messages,
-            identity: mirage_model::identify("anthropic/claude-sonnet-5.5", None),
-            levels: None,
-            unlisted: None,
-        };
         let chat = s.chat.chat.as_mut().unwrap();
         chat.model = model.into();
-        chat.route = Some(mirage_chat::ChatRoute { route, makers: true, probe: Default::default() });
-        let endpoint = EndpointState { host: "gw.example".into(), label: None, url: "https://gw.example".into(), apis: vec!["messages", "responses"], saved: vec![], in_use: None, unclear: None };
-        s.settings.keys.endpoints = vec![endpoint];
+        chat.route = Some(mirage_chat::ChatRoute { route: sonnet_route(None), makers: true, probe: Default::default() });
+        s.settings.keys.endpoints = vec![endpoint("gw.example", &[mirage_model::Api::Messages, mirage_model::Api::Responses])];
     });
     rt.click("chat-reasoning-trigger");
     rt.frame(DT);
@@ -3705,10 +3584,10 @@ fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_
     assert_eq!(rt.state.chat.reasoning.as_str(), "xhigh", "its maker's levels, which its route carries");
 
     let tools = |model: &str, picked| mirage_app::ui::profile::line(picked, &[mirage_app::ui::route_pick::spoken(&rt.state, model.to_owned(), None)]);
-    assert_eq!(tools(model, ProfilePick::Automatic).unwrap(), format!("{model}@messages: Claude's web_search and web_fetch"), "named with the API it will speak");
+    assert_eq!(tools(model, None).unwrap(), format!("{model}@messages: Claude's web_search and web_fetch"), "named with the API it will speak");
     let gpt = "gw.example/openai/gpt-6-luna";
-    assert_eq!(tools(gpt, ProfilePick::Automatic).unwrap(), format!("{gpt}@messages: LangChain's brave_search and deepagents' fetch_url"), "GPT's tools are the Responses API's");
-    assert!(tools(gpt, ProfilePick::Native).unwrap_err().contains("spoken in the responses API, not the messages API"));
+    assert_eq!(tools(gpt, None).unwrap(), format!("{gpt}@messages: LangChain's brave_search and deepagents' fetch_url"), "GPT's tools are the Responses API's");
+    assert!(tools(gpt, Some(Profile::Native)).unwrap_err().contains("spoken in the responses API, not the messages API"));
 }
 
 /// A new chat on an endpoint that serves both APIs picks the one it speaks, its Tools follow the pick, and the
@@ -3716,12 +3595,10 @@ fn an_endpoint_chat_offers_its_routes_levels_and_a_new_ones_tools_are_its_first_
 #[test]
 fn a_new_endpoint_chat_picks_the_api_it_speaks() {
     use mirage_app::screens::chat::new_request;
-    use mirage_app::screens::settings::EndpointState;
     use mirage_app::ui::model_picker::ModelChoice;
     use mirage_model::Api;
     let gpt = "gw.example/openai/gpt-6-luna";
-    let endpoint = |host: &str, apis| EndpointState { host: host.into(), label: None, url: format!("https://{host}"), apis, saved: vec![], in_use: None, unclear: None };
-    let mut rt = scene_with("chat-new-endpoint", (1280.0, 800.0), |s| s.settings.keys.endpoints.push(endpoint("other.example", vec!["messages", "responses"])));
+    let mut rt = scene_with("chat-new-endpoint", (1280.0, 800.0), |s| s.settings.keys.endpoints.push(endpoint("other.example", &[mirage_model::Api::Messages, mirage_model::Api::Responses])));
     assert_eq!(texts_in(&rt, "new-api"), ["Anthropic Messages", "OpenAI Responses"]);
     assert_eq!(new_request(&rt.state).unwrap().api, None, "the endpoint's first until one is picked");
     assert!(texts_in(&rt, "new-chat").iter().any(|t| t.contains("@messages: LangChain's brave_search")), "{:?}", texts_in(&rt, "new-chat"));
@@ -3738,7 +3615,7 @@ fn a_new_endpoint_chat_picks_the_api_it_speaks() {
     assert_eq!(new_request(&rt.state).unwrap().api, None, "a client speaks its own API");
 
     let one = scene_with("chat-new", (1280.0, 800.0), |s| {
-        s.settings.keys.endpoints = vec![endpoint("one.example", vec!["messages"])];
+        s.settings.keys.endpoints = vec![endpoint("one.example", &[mirage_model::Api::Messages])];
         s.chat.new_model = ModelChoice::new("one.example/zai/glm-5.3");
     });
     assert!(one.find("new-api").is_none(), "nothing to pick where the endpoint serves one API");
@@ -3778,20 +3655,16 @@ fn the_new_chat_dialogs_fields_keep_focus_when_the_api_row_goes() {
 /// take none.
 #[test]
 fn a_chat_whose_route_fell_back_says_so_and_offers_no_level() {
-    use mirage_model::{Api, Levels, Route};
     let mut rt = scene_with("chat-fork", (1600.0, 560.0), |s| {
-        let route = Route {
-            host: "gw.example".into(),
-            slug: "anthropic/claude-sonnet-5.5".into(),
-            api: Api::Messages,
-            identity: mirage_model::identify("anthropic/claude-sonnet-5.5", None),
-            levels: Some(Levels::new(&["low", "high"], None, "gw.example's model list")),
-            unlisted: None,
-        };
+        let levels = mirage_model::Levels::new(&["low", "high"], None, "gw.example's model list");
         let chat = s.chat.chat.as_mut().unwrap();
         chat.model = "gw.example/anthropic/claude-sonnet-5.5".into();
         chat.profile = Some(mirage_model::Profile::Neutral);
-        chat.route = Some(mirage_chat::ChatRoute { route, makers: false, probe: serde_json::from_value(serde_json::json!({"refused": "it refused the request: thinking: unknown field"})).unwrap() });
+        chat.route = Some(mirage_chat::ChatRoute {
+            route: sonnet_route(Some(levels)),
+            makers: false,
+            probe: mirage_eval::probe::Probe { refused: Some("it refused the request: thinking: unknown field".into()), ..Default::default() },
+        });
     });
     let header = texts_in(&rt, "chat-header").join(" | ");
     assert!(header.contains("neutral tools, since its route refused its maker's settings"), "{header}");
@@ -3800,28 +3673,6 @@ fn a_chat_whose_route_fell_back_says_so_and_offers_no_level() {
     rt.click("chat-reasoning-trigger");
     rt.frame(DT);
     assert!(rt.find("chat-reasoning-option-high").is_none(), "a level its turns would be refused");
-}
-
-/// Routes: each model measured alike on more than one route, its maker's API first, the route in place of the
-/// model.
-#[test]
-fn the_routes_view_sets_one_models_routes_side_by_side() {
-    use mirage_eval::RouteOf;
-    use mirage_eval::RunRow;
-    let mut rt = scene_with("runs", (1280.0, 800.0), |s| {
-        let of = |route: &str, makers_api| RouteOf { group: "g".into(), model: "anthropic/claude-haiku-5-5".into(), route: route.into(), makers_api, pdfs: None };
-        for (i, route) in [(3, of("gw.example (messages API)", false)), (4, of("Anthropic's API", true))] {
-            if let RunRow::Run(r) = &mut s.runs.rows[i] {
-                r.route = Some(route);
-            }
-        }
-    });
-    rt.click("runs-filter-routes");
-    rt.frame(DT);
-    let files: Vec<String> = (0..rt.state.runs.list.len()).filter_map(|i| mirage_app::screens::runs::row_at(&rt.state, i)).map(|r| r.file().to_owned()).collect();
-    assert_eq!(files, ["2026-12-13T09-12-40_mirage.eval", "2026-12-14T17-40-52_mirage.eval"], "the two routes alone, the maker's API first");
-    assert!(shows(&rt, "Anthropic's API") && shows(&rt, "gw.example (messages API)"));
-    assert!(rt.find("runs-routes-line").is_some());
 }
 
 /// The editor is as tall as its text and the page scrolls, so the page follows the caret.

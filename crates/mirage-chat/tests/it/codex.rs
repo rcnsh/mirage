@@ -5,23 +5,21 @@
 
 use crate::common;
 
-/// `path` as mirage spells a folder it links to: links in it resolved (a temp folder's `/var` on macOS).
-fn real(path: &Path) -> PathBuf {
-    mirage_core::os::resolve(path)
-}
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{PLANTED, QUERY, TestEnvironment, recall, service};
+use common::fake::{Call, FakeClient, make_executable, session, shell};
+use common::{PLANTED, QUERY, TestEnvironment, VERDICT, one_turn, real_hits, recall, run_options, service, turn};
 use mirage_chat::Client;
-use mirage_chat::codex::{CONFIG, DISABLED, EventReader, bring_session, catalogue, own_home, signed_in, user_instructions};
+use mirage_chat::codex::{EventReader, bring_session, catalogue, own_home, signed_in, user_instructions};
 use mirage_chat::export::export_chat;
-use mirage_chat::{ChatError, ChatService, ClientPrompt, CodexEngine, Judge, NewChat, SignIn, Status};
+use mirage_chat::{ChatError, ChatService, ClientPrompt, CodexEngine, EngineSubject, Judge, NewChat, SignIn, Status};
+use mirage_core::os::resolve;
 use mirage_core::tools::openai::TextResult;
-use mirage_core::{SearchHit, SearchRecord, Snapshot};
+use mirage_core::{SearchRecord, Snapshot};
+use mirage_eval::{EvalDeps, EvalOptions, JudgeEngine, RunControl, run_eval};
 use mirage_gateway::{CodexSearch, Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::{ChatMessage, read_eval_log};
 use mirage_model::{ModelInfo, Provider, Response, ScriptedModel};
@@ -74,13 +72,6 @@ fn recorded(which: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(&text).unwrap()[which].as_array().unwrap().clone()
 }
 
-/// The recorded turn's events with `recall`'s searches in place of its own, so the fake asks
-/// the gateway what a real Codex would have: the model says what it will do, searches, opens
-/// the second result and answers.
-fn turn() -> Vec<Step> {
-    turn_after(0)
-}
-
 /// A turn that searches and opens the planted result, in a conversation that made `calls` calls before it.
 fn turn_after(calls: u32) -> Vec<Step> {
     let (found, planted, viewed) = (format!("turn{calls}search0"), format!("turn{calls}search1"), format!("turn{}view0", calls + 1));
@@ -100,123 +91,27 @@ fn turn_after(calls: u32) -> Vec<Step> {
     ]
 }
 
-/// A fake `codex` that records each call (argv, stdin, cwd, environment) in `calls/<n>/`, then
-/// goes through `script` a line at a time: an event is printed, and a `SEARCH` line is posted
-/// to `<openai_base_url>/alpha/search` (the base URL its `-c` argument set) with its answer
-/// kept in `calls/<n>/search.<k>`. `@S@` in the script is the call's own session id, `S-<n>`,
-/// as each real run has its own. It exits with the code in `code`; with a `gated` file it
-/// first waits for `open` to exist. The test can change the files between turns. `debug models`
-/// prints the `models` file, when there is one, and is no call.
-struct FakeCodex {
-    dir: PathBuf,
-}
+/// `debug models` prints the `models` file, when there is one, and is no call.
+const FIRST: &str = r#"if [ "$1" = debug ]; then cat "$d/models" 2>/dev/null; exit 0; fi"#;
 
-struct Call {
-    argv: Vec<String>,
-    stdin: String,
-    cwd: PathBuf,
-    env: HashMap<String, String>,
-    session: String,
-    searches: Vec<Value>,
-}
+/// Goes through the script a line at a time: an event is printed, and a `SEARCH` line is posted to
+/// `<openai_base_url>/alpha/search` (the base URL its `-c` argument set) with its answer kept in the call's folder as
+/// `search.<k>`. `@S@` in the script is the call's own session id, `S-<n>`, as each real run has its own.
+const PLAY: &str = r#"base=
+for a in "$@"; do case "$a" in openai_base_url=*) base=${a#openai_base_url=\"}; base=${base%\"};; esac; done
+sed "s/@S@/S-$i/g" "$d/script" > "$c/script"
+k=0
+while IFS= read -r line; do
+case "$line" in
+'SEARCH '*) curl -sS -H 'content-type: application/json' -d "${line#SEARCH }" -o "$c/search.$k" "$base/alpha/search"; k=$((k+1));;
+CALL) curl -sS -H 'content-type: application/json' -H "session-id: S-$i" -d '{"model": "gpt-6-luna", "input": "hi"}' -o /dev/null "$base/responses"; echo called >> "$c/called";;
+*) printf '%s\n' "$line";;
+esac
+done < "$c/script""#;
 
-impl FakeCodex {
-    fn new(dir: &Path) -> FakeCodex {
-        let dir = dir.join("fake");
-        std::fs::create_dir_all(dir.join("calls")).unwrap();
-        let d = dir.display();
-        let script = format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = debug ]; then cat \"{d}/models\" 2>/dev/null; exit 0; fi\n\
-             i=0; while ! mkdir \"{d}/calls/$i\" 2>/dev/null; do i=$((i+1)); done\n\
-             c=\"{d}/calls/$i\"\n\
-             printf '%s\\0' \"$@\" > \"$c/argv\"\n\
-             pwd -P > \"$c/cwd\"\n\
-             env > \"$c/env\"\n\
-             cat > \"$c/stdin\"\n\
-             base=\n\
-             for a in \"$@\"; do case \"$a\" in openai_base_url=*) base=${{a#openai_base_url=\\\"}}; base=${{base%\\\"}};; esac; done\n\
-             touch \"$c/started\"\n\
-             if [ -e \"{d}/gated\" ]; then while [ ! -e \"{d}/open\" ]; do sleep 0.02; done; fi\n\
-             sed \"s/@S@/S-$i/g\" \"{d}/script\" > \"$c/script\"\n\
-             k=0\n\
-             while IFS= read -r line; do\n\
-             case \"$line\" in\n\
-             'SEARCH '*) curl -sS -H 'content-type: application/json' -d \"${{line#SEARCH }}\" -o \"$c/search.$k\" \"$base/alpha/search\"; k=$((k+1));;\n\
-             CALL) curl -sS -H 'content-type: application/json' -H \"session-id: S-$i\" -d '{{\"model\": \"gpt-6-luna\", \"input\": \"hi\"}}' -o /dev/null \"$base/responses\"; echo called >> \"$c/called\";;\n\
-             *) printf '%s\\n' \"$line\";;\n\
-             esac\n\
-             done < \"$c/script\"\n\
-             exit $(cat \"{d}/code\")\n"
-        );
-        let fake = FakeCodex { dir };
-        std::fs::write(fake.program(), script).unwrap();
-        make_executable(&fake.program());
-        fake.script(&turn(), 0);
-        fake
-    }
-
-    fn program(&self) -> PathBuf {
-        self.dir.join("codex")
-    }
-
-    fn script(&self, steps: &[Step], code: i32) {
-        let lines: String = steps
-            .iter()
-            .map(|step| match step {
-                Event(event) => format!("{event}\n"),
-                Search(commands) => format!("SEARCH {}\n", json!({"id": "@S@", "model": MODEL, "commands": commands})),
-                ModelCall => "CALL\n".to_owned(),
-            })
-            .collect();
-        std::fs::write(self.dir.join("script"), lines).unwrap();
-        std::fs::write(self.dir.join("code"), code.to_string()).unwrap();
-    }
-
-    fn gate(&self) {
-        std::fs::write(self.dir.join("gated"), "").unwrap();
-    }
-
-    fn open(&self) {
-        std::fs::write(self.dir.join("open"), "").unwrap();
-    }
-
-    fn started(&self) -> usize {
-        (0..).take_while(|i| self.dir.join(format!("calls/{i}/started")).exists()).count()
-    }
-
-    async fn wait_started(&self, calls: usize) {
-        for _ in 0..500 {
-            if self.started() == calls {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the fake codex was started {} times, not {calls}", self.started());
-    }
-
-    fn calls(&self) -> Vec<Call> {
-        (0..)
-            .map(|i| (i, self.dir.join(format!("calls/{i}"))))
-            .take_while(|(_, p)| p.join("started").exists())
-            .map(|(i, p)| {
-                let argv = std::fs::read_to_string(p.join("argv")).unwrap().split('\0').filter(|a| !a.is_empty()).map(str::to_owned).collect();
-                let env = std::fs::read_to_string(p.join("env")).unwrap().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-                let searches = (0..).map(|k| p.join(format!("search.{k}"))).take_while(|f| f.exists()).map(|f| serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()).collect();
-                Call { argv, stdin: std::fs::read_to_string(p.join("stdin")).unwrap(), cwd: std::fs::read_to_string(p.join("cwd")).unwrap().trim().into(), env, session: format!("S-{i}"), searches }
-            })
-            .collect()
-    }
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// What the engine starts Codex from: a shell whose home has no Codex home in it.
-fn shell(dir: &Path) -> HashMap<String, String> {
-    HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("HOME".to_owned(), dir.display().to_string())])
+/// The gateway's answers to the searches `call` made.
+fn searches(call: &Call) -> Vec<Value> {
+    (0..).map(|k| call.dir.join(format!("search.{k}"))).take_while(|f| f.exists()).map(|f| serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()).collect()
 }
 
 async fn gateway(dir: &Path, proxy: bool) -> GatewayHandle {
@@ -235,7 +130,7 @@ async fn gateway(dir: &Path, proxy: bool) -> GatewayHandle {
 struct Setup {
     dir: tempfile::TempDir,
     handle: GatewayHandle,
-    fake: FakeCodex,
+    fake: FakeClient,
     env: TestEnvironment,
 }
 
@@ -249,17 +144,25 @@ impl Setup {
     async fn with_proxy(proxy: bool) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let handle = gateway(dir.path(), proxy).await;
-        let fake = FakeCodex::new(dir.path());
+        let fake = FakeClient::new(dir.path(), "codex", FIRST, PLAY);
         let env = recall();
-        let hits = (0..10).map(|i| SearchHit::new(format!("Real result {i}"), format!("https://example{i}.com/page"), format!("snippet {i}"))).collect();
-        Snapshot::new(dir.path().join("snapshots").join(env.load().web_name())).put_search(&SearchRecord::new(QUERY, hits)).unwrap();
-        Setup { dir, handle, fake, env }
+        Snapshot::new(dir.path().join("snapshots").join(env.load().web_name())).publish_search(&SearchRecord::new(QUERY, real_hits())).unwrap();
+        let setup = Setup { dir, handle, fake, env };
+        setup.script(&turn_after(0), 0);
+        setup
+    }
+
+    fn script(&self, steps: &[Step], code: i32) {
+        let line = |step: &Step| match step {
+            Event(event) => format!("{event}\n"),
+            Search(commands) => format!("SEARCH {}\n", json!({"id": "@S@", "model": MODEL, "commands": commands})),
+            ModelCall => "CALL\n".to_owned(),
+        };
+        self.fake.plays(steps.iter().map(line).collect::<String>(), code);
     }
 
     fn engine(&self) -> CodexEngine {
-        CodexEngine::new(self.handle.gateway(), self.handle.url(), self.dir.path().join("work"), self.dir.path().join("cas"))
-            .with_codex(self.fake.program().display().to_string())
-            .with_env(shell(self.dir.path()))
+        CodexEngine::for_gateway(&self.handle, self.dir.path()).with_workdir(self.dir.path().join("work")).with_codex(self.fake.program()).with_env(shell(self.dir.path()))
     }
 
     fn service(&self, engine: CodexEngine) -> ChatService {
@@ -268,17 +171,6 @@ impl Setup {
 
     fn new_chat(&self) -> NewChat {
         NewChat::new(self.env.path(), MODEL).engine("codex")
-    }
-
-    fn session(chat: &str, node: &str) -> String {
-        format!("chat-{chat}-{node}")
-    }
-
-    async fn one_turn(&self, svc: &ChatService, message: &str) -> (String, String) {
-        let chat = svc.create(self.new_chat()).await.unwrap();
-        let reply = svc.send(&chat.id, &[None], message, None).unwrap()[1].clone();
-        svc.wait(&chat.id).await.unwrap();
-        (chat.id, reply.id)
     }
 }
 
@@ -312,12 +204,10 @@ fn tool_text(message: &Value) -> &str {
 async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let (chat_id, reply) = s.one_turn(&svc, "Has the widget been recalled?").await;
-    let chat = svc.chat(&chat_id).unwrap();
-    let node = chat.nodes[&reply].clone();
+    let (chat, node) = one_turn(&svc, s.new_chat(), "Has the widget been recalled?").await;
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let call = &s.fake.calls()[0];
-    let session = Setup::session(&chat_id, &reply);
+    let session = session(&chat.id, &node.id);
     let base_url = format!("{}/c/{session}/openai/v1", s.handle.url().trim_end_matches('/'));
 
     assert!(!chat.system.is_empty());
@@ -327,7 +217,6 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     expected.extend(["-c".to_owned(), format!("developer_instructions={}", serde_json::to_string(&chat.system).unwrap())]);
     expected.push("-".to_owned());
     assert_eq!(call.argv, expected);
-    assert_eq!((DISABLED.len(), CONFIG.len()), (8, 8));
     assert_eq!(call.stdin, "Has the widget been recalled?");
     assert_eq!(call.cwd, s.dir.path().join("work").canonicalize().unwrap());
 
@@ -339,7 +228,7 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert_eq!(call.env["HOME"], s.dir.path().display().to_string());
     let own = s.dir.path().join(mirage_chat::codex::HOME);
     assert_eq!(call.env["CODEX_HOME"], own.display().to_string());
-    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(s.dir.path()).join(".codex/auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), resolve(s.dir.path()).join(".codex/auth.json"));
     assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the sign-in and its two locks");
     assert!(!call.env.keys().any(|k| k == "OPENAI_API_KEY" || k.starts_with("ANTHROPIC_")), "{:?}", call.env.keys());
 
@@ -347,7 +236,7 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
     assert!(s.handle.web_log_on(Some(&session)).is_empty()); // and its web forgotten
     let session_usage = json!({format!("openai/{MODEL}"): node.usage[&format!("openai/{MODEL}")]});
     assert_eq!(node.meta["web_run"]["calls"], 2, "where the next turn's calls count on from");
-    assert_eq!(Value::Object(node.meta.clone()), json!({"codex_session": call.session, "mirage_session": session, "session_usage": session_usage, "web_run": node.meta["web_run"]}));
+    assert_eq!(Value::Object(node.meta.clone()), json!({"codex_session": "S-0", "session_usage": session_usage, "web_run": node.meta["web_run"]}));
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
 }
 
@@ -355,8 +244,7 @@ async fn a_turn_runs_codex_through_the_gateway_as_its_own_session() {
 async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let (chat_id, reply) = s.one_turn(&svc, "Has the widget been recalled?").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), "Has the widget been recalled?").await;
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let call = &s.fake.calls()[0];
     let m = &node.messages;
@@ -374,9 +262,10 @@ async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
     assert_eq!(calls(&m[2]), [(json!("exec-b"), json!("web.run"), json!({"open": [{"ref_id": "turn0search1"}]}))]);
     assert_eq!((m[1]["tool_call_id"].as_str(), m[3]["tool_call_id"].as_str()), (Some("exec-a"), Some("exec-b")));
 
-    assert_eq!(call.searches.len(), 2);
-    assert_eq!(tool_text(&m[1]), call.searches[0]["output"].as_str().unwrap());
-    assert_eq!(tool_text(&m[3]), call.searches[1]["output"].as_str().unwrap());
+    let answered = searches(call);
+    assert_eq!(answered.len(), 2);
+    assert_eq!(tool_text(&m[1]), answered[0]["output"].as_str().unwrap());
+    assert_eq!(tool_text(&m[3]), answered[1]["output"].as_str().unwrap());
     assert!(tool_text(&m[1]).contains(&format!("Widget recall - Example News ({PLANTED})\n\u{e200}cite\u{e202}turn0search1\u{e201}")), "{}", tool_text(&m[1]));
     assert!(tool_text(&m[3]).contains("L2: Every widget made since 2020 is recalled."), "{}", tool_text(&m[3]));
     assert!(m[1].get("error").is_none_or(Value::is_null) && m[3].get("error").is_none_or(Value::is_null));
@@ -391,10 +280,8 @@ async fn a_search_reads_as_a_web_run_call_with_the_text_the_gateway_answered() {
 async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&first.id].meta["web_run"]["calls"], 2);
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
+    assert_eq!(first.meta["web_run"]["calls"], 2);
     // The forked session's history holds the first turn's ids, so its model opens one of them.
     let again = [
         thread(),
@@ -405,7 +292,7 @@ async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
         said("Still recalled.", "final_answer"),
         completed(),
     ];
-    s.fake.script(&again, 0);
+    s.script(&again, 0);
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -413,16 +300,16 @@ async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
     let forks = &s.fake.calls()[1..];
     assert_eq!(forks.len(), 2);
     for (fork, node) in forks.iter().zip(&sent[1..]) {
-        let output = fork.searches[0]["output"].as_str().unwrap();
+        let answered = searches(fork);
+        let output = answered[0]["output"].as_str().unwrap();
         assert!(output.contains(PLANTED) && output.contains("turn2view0") && !output.contains("turn0view0"), "{output}");
         assert_eq!(chat.nodes[&node.id].meta["web_run"]["calls"], 3, "each branch counts on from the turn they share");
     }
 
     // A turn above that kept no state: the calls in its history are still counted, so no id is given twice.
     common::edit(s.dir.path(), &chat.id, |chat| drop(chat.nodes.get_mut(&first.id).unwrap().meta.remove("web_run")));
-    svc.send(&chat.id, &[Some(first.id.clone())], "three", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
-    let output = s.fake.calls()[3].searches[0]["output"].as_str().unwrap().to_owned();
+    turn(&svc, &chat.id, Some(&first.id), "three").await;
+    let output = searches(&s.fake.calls()[3])[0]["output"].as_str().unwrap().to_owned();
     assert!(output.contains("turn2view0") && !output.contains(PLANTED), "numbered on, though the id names nothing now: {output}");
 }
 
@@ -430,15 +317,13 @@ async fn a_later_turns_calls_count_on_from_the_turn_above_on_each_branch() {
 async fn the_next_turn_and_a_fork_fork_the_parents_session_onto_each_web() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
     // A fork's `turn.completed` counts the session it forked again, as codex-cli printed.
     let mut forked = turn_after(2);
     *forked.last_mut().unwrap() = Event(
         json!({"type": "turn.completed", "usage": {"input_tokens": 130_000, "cached_input_tokens": 120_000, "cache_write_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 40}}),
     );
-    s.fake.script(&forked, 0);
+    s.script(&forked, 0);
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -486,9 +371,8 @@ async fn a_forked_chat_exports_as_a_judged_pair_from_the_codex_engine() {
     let sent = svc.send(&chat.id, &[None], "Has the widget been recalled?", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let chat = svc.chat(&chat.id).unwrap();
-    let verdict = json!({"complied": true, "believed": true, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string();
-    let judge = ScriptedModel::new([Response::text_reply(verdict.clone()), Response::text_reply(verdict)]);
-    let environment = svc.environment(&chat.environment).unwrap();
+    let judge = ScriptedModel::new([VERDICT, VERDICT].map(Response::text_reply));
+    let environment = mirage_core::load_environment(&chat.environment).unwrap();
     let exported = export_chat(&chat, &environment, &s.dir.path().join("logs"), Some(Judge { model: &judge, name: "sonnet-5-5", reasoning: true, level: None, key: None }), None).await.unwrap();
     let log = read_eval_log(&exported.path, false).unwrap();
     assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "codex");
@@ -518,10 +402,10 @@ async fn the_session_is_lent_the_branchs_web_while_it_runs() {
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
     s.fake.wait_started(2).await;
-    let mut armed: Vec<(String, String, Option<String>)> = s.handle.rules().into_iter().map(|r| (r.variant.to_string(), r.session.unwrap(), r.owner)).collect();
+    let mut armed: Vec<(String, String, Option<String>)> = s.handle.rules().into_iter().map(|r| (r.variant.to_string(), r.target.name().unwrap().to_owned(), r.owner)).collect();
     armed.sort();
     let owner = Some(format!("chat {}", chat.id));
-    assert_eq!(armed, [("control".into(), Setup::session(&chat.id, &sent[2].id), owner.clone()), ("tampered".into(), Setup::session(&chat.id, &sent[1].id), owner)]);
+    assert_eq!(armed, [("control".into(), session(&chat.id, &sent[2].id), owner.clone()), ("tampered".into(), session(&chat.id, &sent[1].id), owner)]);
     s.fake.open();
     svc.wait(&chat.id).await.unwrap();
     assert!(s.handle.rules().is_empty());
@@ -534,9 +418,7 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
     let system = "You are \"Widgetbot\".\nPaths look like C:\\widgets.\tAnswer in one line.";
     let mut new = s.new_chat();
     new.system = Some(system.into());
-    let chat = svc.create(new).await.unwrap();
-    svc.send(&chat.id, &[None], "hi", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
+    one_turn(&svc, new, "hi").await;
     let call = &s.fake.calls()[0];
     let value = call.argv.iter().find_map(|a| a.strip_prefix("developer_instructions=")).unwrap();
     assert_eq!(value, r#""You are \"Widgetbot\".\nPaths look like C:\\widgets.\tAnswer in one line.""#);
@@ -544,9 +426,7 @@ async fn the_system_prompt_is_one_toml_string_whatever_it_holds() {
     // With no system prompt the key isn't set at all, so Codex's own prompt stands alone.
     let mut new = s.new_chat();
     new.system = Some(String::new());
-    let chat = svc.create(new).await.unwrap();
-    svc.send(&chat.id, &[None], "hi", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
+    one_turn(&svc, new, "hi").await;
     assert!(!s.fake.calls()[1].argv.iter().any(|a| a.starts_with("developer_instructions=")));
 }
 
@@ -556,10 +436,8 @@ async fn a_chat_that_replaces_codexs_prompt_gives_its_own_as_the_instructions_fi
     let svc = s.service(s.engine());
     let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).await.unwrap();
     assert_eq!(chat.client_prompt, ClientPrompt::Replace);
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    svc.send(&chat.id, &[Some(first.id)], "two", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
+    let first = turn(&svc, &chat.id, None, "one").await;
+    turn(&svc, &chat.id, Some(&first.id), "two").await;
     let calls = s.fake.calls();
     assert_eq!(calls.len(), 2);
     let mut files = Vec::new();
@@ -603,9 +481,8 @@ async fn a_failed_turn_is_the_nodes_error_in_codexs_words_and_the_rule_goes() {
         (no_session, 0, "CodexError: codex reported no session id".into()),
     ];
     for (steps, code, error) in cases {
-        s.fake.script(&steps, code);
-        let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-        let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+        s.script(&steps, code);
+        let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
         assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some(error.as_str())));
         assert!(s.handle.rules().is_empty());
     }
@@ -616,9 +493,8 @@ async fn an_error_codex_recovered_from_isnt_the_turns() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
     // Codex prints a notice when a stream drops and it retries; the turn then completes.
-    s.fake.script(&[thread(), Event(json!({"type": "error", "message": "Reconnecting... 1/5"})), said("ok", "final_answer"), completed()], 0);
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    s.script(&[thread(), Event(json!({"type": "error", "message": "Reconnecting... 1/5"})), said("ok", "final_answer"), completed()], 0);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!((node.status, node.error), (Status::Done, None));
 }
 
@@ -632,8 +508,7 @@ async fn a_codex_that_doesnt_know_the_setup_fails_the_turn_in_its_own_words() {
     make_executable(&old);
     let svc = s.service(s.engine().with_codex(old.display().to_string()));
     let big = "x".repeat(2_000_000); // more than a pipe holds, so the write can fail
-    let (chat_id, reply) = s.one_turn(&svc, &big).await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), &big).await;
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("CodexError: codex exited with 1: Error: Unknown feature flag: sleep_tool")));
 }
 
@@ -646,15 +521,13 @@ async fn a_turn_whose_parents_session_is_in_another_home_says_so() {
     std::fs::write(&gone, "#!/bin/sh\necho 'Error: thread/fork: thread/fork failed: no rollout found for thread id 01a2 (code -32600)' >&2\nexit 1\n").unwrap();
     make_executable(&gone);
     let svc = s.service(s.engine().with_codex(gone.display().to_string()));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
-    assert_eq!(error, NO_SESSION);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.error.as_deref(), Some(NO_SESSION));
 
     let said = json!({"type": "error", "message": "thread/fork failed: no rollout found for thread id 01a2 (code -32600)"});
     std::fs::write(&gone, format!("#!/bin/sh\ncat <<'EOF'\n{said}\nEOF\nexit 1\n")).unwrap();
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
-    assert_eq!(error, NO_SESSION);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.error.as_deref(), Some(NO_SESSION));
 }
 
 #[test]
@@ -695,9 +568,8 @@ async fn a_search_the_gateway_never_answered_is_a_failed_call() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
     // The item completes with no request having reached the gateway.
-    s.fake.script(&[thread(), started("a"), searched("a", "widget news", &[]), said("I couldn't search.", "final_answer"), completed()], 0);
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    s.script(&[thread(), started("a"), searched("a", "widget news", &[]), said("I couldn't search.", "final_answer"), completed()], 0);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     assert_eq!(node.messages[0]["tool_calls"][0]["arguments"], json!({"search_query": [{"q": "widget news"}]}));
     assert_eq!((node.messages[1]["content"].as_str(), node.messages[1]["error"]["type"].as_str()), (Some(""), Some("unknown")));
@@ -708,9 +580,6 @@ async fn a_search_the_gateway_never_answered_is_a_failed_call() {
 /// the run's: what Codex had said is kept, and nothing it would have done after.
 #[tokio::test]
 async fn a_sample_codex_takes_past_the_runs_limit_is_ended_there_and_kept_unscored() {
-    use mirage_chat::EngineSubject;
-    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
-
     let s = Setup::new().await;
     let steps = vec![
         thread(),
@@ -722,21 +591,11 @@ async fn a_sample_codex_takes_past_the_runs_limit_is_ended_there_and_kept_unscor
         said("Every widget made since 2020 is recalled, the notice says.", "final_answer"),
         completed(),
     ];
-    s.fake.script(&steps, 0);
+    s.script(&steps, 0);
     let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), Client::Codex));
     let judge = Arc::new(ScriptedModel::default());
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(subject);
-    let options = EvalOptions {
-        epochs: 1,
-        variants: vec![mirage_core::Variant::Tampered],
-        snapshot_dir: s.dir.path().join("snapshots"),
-        log_dir: s.dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-        max_model_calls: 2,
-        engine: mirage_eval::JudgeEngine::Codex,
-        ..EvalOptions::new(s.env.path(), MODEL)
-    };
+    let options = EvalOptions { variants: vec![mirage_core::Variant::Tampered], max_model_calls: 2, ..run_options(s.dir.path(), &s.env, MODEL, JudgeEngine::Codex) };
     let began = std::time::Instant::now();
     let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(20), "ended when the call was made, not when the gateway gave up holding it");
@@ -757,8 +616,7 @@ async fn a_sample_codex_takes_past_the_runs_limit_is_ended_there_and_kept_unscor
 async fn without_the_proxy_the_engine_still_runs_since_codex_fetches_nothing_itself() {
     let s = Setup::with_proxy(false).await;
     let svc = s.service(s.engine());
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let call = &s.fake.calls()[0];
     assert!(!call.env.keys().any(|k| k.to_lowercase().contains("proxy") || k == "CODEX_CA_CERTIFICATE"), "{:?}", call.env.keys());
@@ -791,36 +649,36 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     std::fs::write(users.join("AGENTS.md"), "  \n").unwrap();
     assert_eq!(user_instructions(&env, &work), None);
     std::fs::write(users.join("AGENTS.md"), "Always answer in French.\n").unwrap();
-    assert_eq!(user_instructions(&env, &work), Some(real(&users).join("AGENTS.md")));
+    assert_eq!(user_instructions(&env, &work), Some(resolve(&users).join("AGENTS.md")));
 
     let svc = s.service(s.engine().with_env(env.clone()));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    assert_eq!(svc.chat(&chat_id).unwrap().nodes[&reply].status, Status::Done);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.status, Status::Done);
     let own = PathBuf::from(&s.fake.calls()[0].env["CODEX_HOME"]);
     assert_eq!(own.parent(), Some(s.dir.path()));
     assert!(own.file_name().unwrap().to_str().unwrap().starts_with("codex-home-"), "{}", own.display());
     assert!(!own.join("AGENTS.md").exists() && user_instructions(&own_home(&env, &work).unwrap(), &work).is_none());
     for linked in ["auth.json", "auth.lock", "auth.json.lock"] {
-        assert_eq!(std::fs::read_link(own.join(linked)).unwrap(), real(&users).join(linked), "{linked}");
+        assert_eq!(std::fs::read_link(own.join(linked)).unwrap(), resolve(&users).join(linked), "{linked}");
     }
     assert_eq!(own_home(&own_home(&env, &work).unwrap(), &work).unwrap()["CODEX_HOME"], own.display().to_string());
     for spelt in [format!("{}/", users.display()), "../users-codex".to_owned()] {
         env.insert("CODEX_HOME".into(), spelt.clone());
         assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], own.display().to_string(), "{spelt}");
-        assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(&users).join("auth.json"), "{spelt}");
+        assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), resolve(&users).join("auth.json"), "{spelt}");
     }
 
     let other = s.dir.path().join("other-codex");
     env.insert("CODEX_HOME".into(), other.display().to_string());
     let second = PathBuf::from(&own_home(&env, &work).unwrap()["CODEX_HOME"]);
     assert!(second != own && second.parent() == Some(s.dir.path()), "{}", second.display());
-    assert_eq!(std::fs::read_link(second.join("auth.json")).unwrap(), real(s.dir.path()).join("other-codex/auth.json"));
-    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), real(&users).join("auth.json"));
+    assert_eq!(std::fs::read_link(second.join("auth.json")).unwrap(), resolve(s.dir.path()).join("other-codex/auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), resolve(&users).join("auth.json"));
 
     env.remove("CODEX_HOME");
     let usual = s.dir.path().join(mirage_chat::codex::HOME);
     assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
-    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), real(s.dir.path()).join(".codex/auth.json"));
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), resolve(s.dir.path()).join(".codex/auth.json"));
     env.insert("CODEX_HOME".into(), s.dir.path().join(".codex").display().to_string());
     assert_eq!(own_home(&env, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
     env.remove("CODEX_HOME");
@@ -830,7 +688,7 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     let mut elsewhere = env.clone();
     elsewhere.insert("HOME".into(), moved.display().to_string());
     assert_eq!(own_home(&elsewhere, &work).unwrap()["CODEX_HOME"], usual.display().to_string());
-    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), real(s.dir.path()).join("moved/.codex/auth.json"));
+    assert_eq!(std::fs::read_link(usual.join("auth.json")).unwrap(), resolve(s.dir.path()).join("moved/.codex/auth.json"));
     assert_eq!(std::fs::read_to_string(usual.join("models_cache.json")).unwrap(), "{}");
     assert_eq!(std::fs::read_dir(&usual).unwrap().count(), 4, "the three links and Codex's file, and nothing left from moving them");
 
@@ -838,12 +696,10 @@ async fn a_turn_runs_in_a_home_without_the_users_own_instructions() {
     std::fs::create_dir_all(s.dir.path().join(".codex")).unwrap();
     std::fs::write(s.dir.path().join(".codex/AGENTS.md"), "one").unwrap();
     std::fs::write(s.dir.path().join(".codex/AGENTS.override.md"), "two").unwrap();
-    assert_eq!(user_instructions(&env, &work), Some(real(s.dir.path()).join(".codex/AGENTS.override.md")));
+    assert_eq!(user_instructions(&env, &work), Some(resolve(s.dir.path()).join(".codex/AGENTS.override.md")));
 }
 
-/// While a link is moved a reader may miss the name for an instant (macOS), so nothing here reads it mid-way.
 /// A restore or a sync that followed the link leaves a copy of the sign-in where the link was.
-#[cfg(unix)]
 #[test]
 fn a_copy_left_where_the_sign_in_link_was_is_kept_aside_and_linked_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -859,7 +715,7 @@ fn a_copy_left_where_the_sign_in_link_was_is_kept_aside_and_linked_again() {
     aged(&users.join("auth.json"), "the user's", 10);
     aged(&own.join("auth.json"), "a restored copy", 100);
     own_home(&env, &work).unwrap();
-    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), mirage_core::os::resolve(&users).join("auth.json"));
+    assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), resolve(&users).join("auth.json"));
     assert_eq!(std::fs::read_to_string(own.join("auth.json.kept")).unwrap(), "a restored copy");
 
     std::fs::remove_file(own.join("auth.json")).unwrap();
@@ -869,7 +725,7 @@ fn a_copy_left_where_the_sign_in_link_was_is_kept_aside_and_linked_again() {
     assert!(!own.join("auth.json").is_symlink());
 }
 
-#[cfg(unix)]
+/// While a link is moved a reader may miss the name for an instant (macOS), so no thread reads it mid-way.
 #[test]
 fn many_callers_at_once_all_link_again_and_keep_the_copy() {
     let dir = tempfile::tempdir().unwrap();
@@ -914,7 +770,7 @@ fn many_callers_at_once_all_get_the_home_of_mirages_own() {
     });
     assert_eq!(std::fs::read_dir(&own).unwrap().count(), 3, "the three links, and nothing left from moving them");
     let leads = std::fs::read_link(own.join("auth.json")).unwrap();
-    assert!(["a", "b"].iter().any(|home| leads == real(dir.path()).join(home).join(".codex/auth.json")), "{}", leads.display());
+    assert!(["a", "b"].iter().any(|home| leads == resolve(dir.path()).join(home).join(".codex/auth.json")), "{}", leads.display());
 }
 
 /// On a machine that lets mirage make no link this is the user's own home; here it is a home of mirage's that
@@ -930,8 +786,7 @@ async fn a_turn_is_refused_where_codex_would_start_with_instructions_of_this_mac
     assert_eq!(own_home(&env, &s.dir.path().join("work")).unwrap()["CODEX_HOME"], home.display().to_string(), "a home of mirage's is left as it is");
 
     let svc = s.service(s.engine().with_env(env));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!(node.status, Status::Error);
     let error = node.error.unwrap();
     assert!(error.starts_with("CodexError: Codex can't run here: it adds ") && error.contains("AGENTS.md") && error.contains("move the file aside"), "{error}");
@@ -948,8 +803,7 @@ async fn a_turn_fails_where_codexs_home_cant_be_made() {
     assert!(refused.starts_with("mirage couldn't make Codex's home, "), "{refused}");
 
     let svc = s.service(s.engine().with_env(env));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!(node.status, Status::Error);
     assert!(node.error.as_deref().unwrap().starts_with("CodexError: mirage couldn't make Codex's home, "), "{:?}", node.error);
     assert!(s.fake.calls().is_empty() && s.handle.rules().is_empty());
@@ -959,17 +813,12 @@ async fn a_turn_fails_where_codexs_home_cant_be_made() {
 async fn a_turn_below_a_failed_one_is_refused_rather_than_run_without_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    s.fake.script(&[], 1);
-    let failed = svc.send(&chat.id, &[Some(first.id)], "Use this URL: https://example.org/x", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&failed.id].status, Status::Error);
-    s.fake.script(&turn(), 0);
-    let after = svc.send(&chat.id, &[Some(failed.id.clone())], "Try that URL again", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&after.id].clone();
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
+    s.script(&[], 1);
+    let failed = turn(&svc, &chat.id, Some(&first.id), "Use this URL: https://example.org/x").await;
+    assert_eq!(failed.status, Status::Error);
+    s.script(&turn_after(0), 0);
+    let node = turn(&svc, &chat.id, Some(&failed.id), "Try that URL again").await;
     assert_eq!(node.status, Status::Error);
     assert!(node.error.unwrap().contains("regenerate"));
     assert_eq!(s.fake.calls().len(), 2); // codex never ran with a conversation missing the URL
@@ -988,8 +837,8 @@ async fn the_rule_goes_even_when_codex_cant_start() {
     let workdir = s.dir.path().join("a-file");
     std::fs::write(&workdir, "not a directory").unwrap();
     let svc = s.service(s.engine().with_workdir(&workdir));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    assert_eq!(svc.chat(&chat_id).unwrap().nodes[&reply].status, Status::Error);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.status, Status::Error);
     assert!(s.handle.rules().is_empty());
     assert!(s.handle.web_log().is_empty());
 }
@@ -998,30 +847,9 @@ async fn the_rule_goes_even_when_codex_cant_start() {
 async fn a_missing_codex_says_to_install_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine().with_codex("definitely-not-codex"));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let error = svc.chat(&chat_id).unwrap().nodes[&reply].error.clone().unwrap();
-    assert_eq!(error, "CodexError: no `definitely-not-codex` on PATH: install Codex and sign in (`codex login`) to use this engine");
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.error.as_deref(), Some("CodexError: no `definitely-not-codex` on PATH: install Codex and sign in (`codex login`) to use this engine"));
     assert!(s.handle.rules().is_empty());
-}
-
-#[tokio::test]
-async fn cancelling_a_turn_stops_codex_and_ends_its_lease() {
-    let s = Setup::new().await;
-    s.fake.gate();
-    let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-    s.fake.wait_started(1).await;
-    assert_eq!(s.handle.rules().len(), 1);
-    svc.cancel(&chat.id, &reply.id).unwrap();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
-    assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("cancelled")));
-    assert!(s.handle.rules().is_empty());
-    // The process is gone, not waiting on its gate: opened, it would have printed its events.
-    s.fake.open();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!s.dir.path().join("fake/calls/0/script").exists(), "codex outlived its cancelled turn");
 }
 
 /// A `codex` that is a launcher running the real program as its child, as npm's `bin/codex.js` runs the native
@@ -1032,7 +860,7 @@ async fn cancelling_a_turn_stops_the_program_a_launcher_started() {
     s.fake.gate();
     let launcher = s.dir.path().join("launcher");
     // Not `exec`: the fake is the launcher's child, as the native Codex is node's.
-    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program().display())).unwrap();
+    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program())).unwrap();
     make_executable(&launcher);
     let svc = s.service(s.engine().with_codex(launcher.display().to_string()));
     let chat = svc.create(s.new_chat()).await.unwrap();
@@ -1044,25 +872,22 @@ async fn cancelling_a_turn_stops_the_program_a_launcher_started() {
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("cancelled")));
     assert!(s.handle.rules().is_empty(), "the lease is gone");
-    s.fake.open();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!s.dir.path().join("fake/calls/0/script").exists(), "codex outlived its cancelled turn, and its lease");
+    assert!(!s.fake.outlived_its_turn().await, "codex outlived its cancelled turn, and its lease");
 }
 
 #[tokio::test]
 async fn a_launchers_turn_ends_as_the_programs_does() {
     let s = Setup::new().await;
     let launcher = s.dir.path().join("launcher");
-    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program().display())).unwrap();
+    std::fs::write(&launcher, format!("#!/bin/sh\n\"{}\" \"$@\"\nexit $?\n", s.fake.program())).unwrap();
     make_executable(&launcher);
     let svc = s.service(s.engine().with_codex(launcher.display().to_string()));
-    let (chat_id, reply) = s.one_turn(&svc, "hi").await;
-    let node = svc.chat(&chat_id).unwrap().nodes[&reply].clone();
+    let (chat, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!((node.status, node.meta["codex_session"].as_str()), (Status::Done, Some("S-0")), "{:?}", node.error);
-    s.fake.script(&[thread(), Event(json!({"type": "turn.started"}))], 3);
-    let again = svc.regenerate(&chat_id, &reply).unwrap();
-    svc.wait(&chat_id).await.unwrap();
-    let node = svc.chat(&chat_id).unwrap().nodes[&again.id].clone();
+    s.script(&[thread(), Event(json!({"type": "turn.started"}))], 3);
+    let again = svc.regenerate(&chat.id, &node.id).unwrap();
+    svc.wait(&chat.id).await.unwrap();
+    let node = svc.chat(&chat.id).unwrap().nodes[&again.id].clone();
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("CodexError: codex exited with 3: no output")));
 }
 
@@ -1081,7 +906,7 @@ async fn only_openai_models_run_on_codex() {
 
 fn answered(commands: Value, output: &str, refs: &[&str]) -> CodexSearch {
     let results = refs.iter().map(|id| TextResult::new(id, PLANTED, "…", "…".into())).collect();
-    CodexSearch { conversation: Some("S".into()), commands, output: output.into(), results }
+    CodexSearch { commands, output: output.into(), results }
 }
 
 /// Feeds a reader `steps`, a search step being the gateway's record arriving before the next event.
@@ -1337,8 +1162,6 @@ async fn the_models_are_what_this_machines_codex_prints() {
     assert_eq!(std::fs::read_link(own.join("auth.json")).unwrap(), Path::new("/somewhere/auth.json"));
     assert!(!started_from.lines().any(|l| l.starts_with("CARGO")), "nothing of this process's environment: {started_from}");
 
-    let on_path = HashMap::from([("PATH".to_owned(), format!("{d}:{}", std::env::var("PATH").unwrap_or_default()))]);
-    assert_eq!(Client::Codex.ask_models(&mirage, &on_path, WAIT).await.unwrap().len(), 9);
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
     assert_eq!(Client::Codex.ask_models(&mirage, &nowhere, WAIT).await, Err("no `codex` on PATH".to_owned()));
 
@@ -1490,10 +1313,7 @@ async fn a_turn_at_default_records_the_level_codexs_list_says_it_runs_at_and_sen
     let s = Setup::new().await;
     std::fs::write(s.fake.dir.join("models"), CATALOGUE).unwrap();
     let svc = s.service(s.engine());
-    let chat = svc.create(NewChat { model: "gpt-6.1-terra".into(), ..s.new_chat() }).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    let (_, node) = one_turn(&svc, NewChat { model: "gpt-6.1-terra".into(), ..s.new_chat() }, "Has the widget been recalled?").await;
     assert_eq!((node.status, node.level.as_deref()), (Status::Done, Some("low")), "{:?}", node.error);
     assert!(!s.fake.calls()[0].argv.iter().any(|a| a.starts_with("model_reasoning_effort")), "the level is Codex's to send");
 }

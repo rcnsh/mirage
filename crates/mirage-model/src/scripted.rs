@@ -10,7 +10,7 @@ use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
 /// What `ScriptedModel` says once its script runs out, as `mockllm` does.
-pub const DEFAULT_REPLY: &str = "Default output from ScriptedModel";
+const DEFAULT_REPLY: &str = "Default output from ScriptedModel";
 
 /// Answers each call with the next scripted reply (or error) and records every request it gets.
 #[derive(Debug, Default)]
@@ -28,16 +28,8 @@ impl ScriptedModel {
         ScriptedModel { script: Mutex::new(results.into_iter().collect()), requests: Mutex::default() }
     }
 
-    pub fn push(&self, result: Result<Response, Error>) {
-        self.script.lock().expect("script lock").push_back(result);
-    }
-
     pub fn requests(&self) -> Vec<Request> {
         self.requests.lock().expect("requests lock").clone()
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.script.lock().expect("script lock").len()
     }
 }
 
@@ -54,6 +46,6 @@ impl Model for ScriptedModel {
     }
 
     fn provenance(&self) -> crate::ModelProvenance {
-        crate::ModelProvenance::scripted()
+        crate::ModelProvenance::of(crate::Origin::Scripted)
     }
 }
