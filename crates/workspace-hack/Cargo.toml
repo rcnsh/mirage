@@ -19,31 +19,31 @@ futures-task = { version = "0.3.34", default-features = false, features = ["allo
 futures-util = { version = "0.3.34", default-features = true, features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 getrandom = { version = "0.4.4", default-features = false, features = ["std", "sys_rng", "wasm_js"] }
 hashbrown = { version = "0.17.2", default-features = false, features = ["default-hasher", "inline-more"] }
-hyper = { version = "1.13.1", default-features = true, features = ["client", "http1", "http2", "server"] }
+hyper = { workspace = true, default-features = true, features = ["client", "http2", "server"] }
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "http2", "log", "logging", "tls12", "webpki-roots", "webpki-tokio"] }
 hyper-util = { version = "0.1.22", default-features = true, features = ["client", "client-legacy", "client-proxy", "http1", "http2", "server", "service", "tokio"] }
-idna = { version = "1.1.0", default-features = true, features = ["alloc", "compiled_data", "std"] }
-indexmap = { version = "2.15.0", default-features = true, features = ["serde", "std"] }
-libc = { version = "0.2.191", default-features = true, features = ["extra_traits", "std"] }
+idna = { workspace = true, features = ["alloc", "compiled_data", "std"] }
+indexmap = { workspace = true, features = ["std"] }
+libc = { workspace = true, features = ["extra_traits", "std"] }
 log = { version = "0.4.35", default-features = false, features = ["alloc", "std"] }
 memchr = { version = "2.8.4", default-features = true, features = ["alloc", "std"] }
 nom = { version = "7.1.3", default-features = true, features = ["alloc", "std"] }
 num-traits = { version = "0.2.19", default-features = true, features = ["i128", "std"] }
 once_cell = { version = "1.21.4", default-features = true, features = ["alloc", "race", "std"] }
-regex = { version = "1.13.2", default-features = true, features = ["perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+regex = { workspace = true, features = ["perf", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "perf-onepass", "std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["alloc", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
 regex-syntax = { version = "0.8.12", default-features = true, features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["__rustls", "__rustls-aws-lc-rs", "__tls", "brotli", "charset", "deflate", "gzip", "http2", "json", "query", "rustls", "stream", "zstd"] }
+reqwest = { workspace = true, features = ["__rustls", "__rustls-aws-lc-rs", "__tls", "charset", "http2", "query"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "aws_lc_rs", "log", "logging", "std", "tls12"] }
 serde_core = { version = "1.0.230", default-features = true, features = ["alloc", "result", "std"] }
-serde_json = { version = "1.0.157", default-features = true, features = ["alloc", "indexmap", "preserve_order", "raw_value", "std"] }
+serde_json = { workspace = true, features = ["alloc", "indexmap", "raw_value", "std"] }
 simd-adler32 = { version = "0.3.10", default-features = true, features = ["const-generics", "std"] }
 slab = { version = "0.4.12", default-features = true, features = ["std"] }
-time = { version = "0.3.55", default-features = true, features = ["alloc", "formatting", "macros", "parsing", "std"] }
+time = { workspace = true, features = ["alloc", "formatting", "macros", "parsing", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = true, features = ["aws-lc-rs", "aws_lc_rs", "logging", "tls12"] }
-tokio-util = { version = "0.7.20", default-features = true, features = ["codec", "io", "libc"] }
-tower = { version = "0.5.3", default-features = false, features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "retry", "sync_wrapper", "timeout", "tokio", "tracing", "util"] }
-tracing = { version = "0.1.45", default-features = true, features = ["attributes", "log", "std", "tracing-attributes"] }
+tokio-util = { workspace = true, features = ["codec", "io", "libc"] }
+tower = { workspace = true, features = ["futures-core", "futures-util", "log", "make", "pin-project-lite", "retry", "sync_wrapper", "timeout", "tokio", "tracing"] }
+tracing = { workspace = true, features = ["attributes", "log", "std", "tracing-attributes"] }
 tracing-core = { version = "0.1.37", default-features = true, features = ["std"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
 zeroize = { version = "1.9.2", default-features = true, features = ["alloc", "derive", "zeroize_derive"] }
