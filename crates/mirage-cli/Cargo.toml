@@ -13,6 +13,7 @@ name = "mirage"
 path = "src/main.rs"
 
 [dependencies]
+workspace-hack.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 indexmap.workspace = true

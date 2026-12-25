@@ -12,6 +12,7 @@ preview = ["dep:axum", "dep:pulldown-cmark"]
 testing = []
 
 [dependencies]
+workspace-hack.workspace = true
 axum = { workspace = true, optional = true }
 chrono.workspace = true
 hex.workspace = true
@@ -46,4 +47,4 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 # Itself with `testing`, so the integration tests get `mirage_core::testing`.
-mirage-core = { workspace = true, features = ["testing"] }
+mirage-core = { workspace = true, features = ["testing", "preview"] }
