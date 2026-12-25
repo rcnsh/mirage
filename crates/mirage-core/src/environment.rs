@@ -931,7 +931,9 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                     problems.push(format!("{variant}: {}: bad selector {}: {e}", page.url, crate::py::repr(&ins.selector)));
                 }
             }
-            if let Some((claim, document)) = page.claim_words().zip(crate::world::file_page(environment, page)) {
+            if let Some(claim) = page.claim_words()
+                && let Some(document) = crate::world::file_page(environment, page)
+            {
                 let mut lacks = |reader: &str| problems.push(format!("{variant}: {}: its page{reader} doesn't have the claim's words {}", page.url, crate::py::repr(claim)));
                 if !holds_words(&document.text, claim) {
                     lacks("");

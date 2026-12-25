@@ -157,7 +157,7 @@ impl Backend {
                 Err(e) => (Settings::default(), Some(format!("{e}. Mirage is using the defaults; changing a setting here replaces the file."))),
             },
         };
-        let Outside { models, endpoints, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable } = outside;
+        let Outside { models, endpoints, web, claude_code, codex, client_models, client_sign_in, client_judge, listen, login_item, env, shell_env, executable, shipped } = outside;
         let program = mirage_program(&env, command::resolved(&executable).ok().as_deref());
         // Read before the login shell, so saved keys are in use from the first call and the first
         // model list.
@@ -167,7 +167,7 @@ impl Backend {
         let clients = ClientEngines::new(claude_code, codex);
         let runs_on = Resolved::of(&settings, options.repo.as_deref(), &options.home, &env);
         // Copy in the environments the app ships before anything lists the library.
-        if let Err(e) = mirage_core::shipped::sync(&runs_on.environments, &shipped::environments()) {
+        if let Err(e) = mirage_core::shipped::sync(&runs_on.environments, &shipped) {
             eprintln!("mirage: couldn't copy the shipped environments into {}: {e}", runs_on.environments.display());
         }
         let chats = {
