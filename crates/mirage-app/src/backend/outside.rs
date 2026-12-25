@@ -3,7 +3,7 @@
 //!
 //! [`Outside`] has no `Default`, and [`Outside::system`] is the only way this crate hands out the
 //! real ones, so an engine started without it cannot reach the network or the login item. Only
-//! the app's `main` and `tests/live.rs` call it, which a test here checks.
+//! the app's `main` and `tests/it/live.rs` call it, which a test here checks.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -303,7 +303,7 @@ mod tests {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
         let real: [(&str, &[&str]); 16] = [
-            ("Outside::system(", &[HERE, "src/main.rs", "tests/live.rs"]),
+            ("Outside::system(", &[HERE, "src/main.rs", "tests/it/live.rs"]),
             // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
             // by its own name too, so the list says both are meant.
             ("Client::new(", &[HERE]),
@@ -326,7 +326,7 @@ mod tests {
         let mut files = Vec::new();
         sources(&root.join("src"), root, &mut files);
         sources(&root.join("tests"), root, &mut files);
-        assert!(files.iter().any(|(name, _)| name == "tests/workflows.rs"), "the walk found the tests: {:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>());
+        assert!(files.iter().any(|(name, _)| name == "tests/it/workflows.rs"), "the walk found the tests: {:?}", files.iter().map(|(n, _)| n).collect::<Vec<_>>());
         let mut found = Vec::new();
         for (name, text) in &files {
             for (call, allowed) in real {

@@ -43,16 +43,16 @@ run() {
   cargo test --locked ${cargo_args[@]+"${cargo_args[@]}"} "$@"
 }
 
-run -p mirage-inspect --test real_logs -- --ignored
-run -p mirage-eval --test real_logs -- --ignored
-run -p mirage-inspect --test inspect -- --ignored
-run -p mirage-eval --test eval -- --ignored --exact inspect_reads_the_log
-run -p mirage-eval --test measure -- --ignored --exact inspect_headlines_the_difference
-run -p mirage-eval --test openai -- --ignored --exact inspect_reads_a_gpt_models_log_and_can_send_it_on
+run -p mirage-inspect --test it -- --ignored real_logs::
+run -p mirage-eval --test it -- --ignored real_logs::
+run -p mirage-inspect --test it -- --ignored inspect::
+run -p mirage-eval --test it -- --ignored --exact eval::inspect_reads_the_log
+run -p mirage-eval --test it -- --ignored --exact measure::inspect_headlines_the_difference
+run -p mirage-eval --test it -- --ignored --exact openai::inspect_reads_a_gpt_models_log_and_can_send_it_on
 if [ "$live" = 1 ]; then
-  MIRAGE_LIVE=1 run -p mirage-app --test live -- --ignored
+  MIRAGE_LIVE=1 run -p mirage-app --test it -- --ignored live::
 fi
 if [ "$codex" = 1 ]; then
-  MIRAGE_LIVE_CODEX=1 run -p mirage-chat --test codex_live -- --ignored
+  MIRAGE_LIVE_CODEX=1 run -p mirage-chat --test it -- --ignored codex_live::
 fi
 echo "all gated tests passed" >&2
