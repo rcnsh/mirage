@@ -155,6 +155,8 @@ pub struct ChatScreen {
     pub new_error: Option<String>,
     pub creating: bool,
     pub new_open: bool,
+    /// Moves on with each opening of the New chat dialog, so a chat asked from an earlier one leaves it alone.
+    pub new_dialog: Generation,
 }
 
 /// The connection list's entry for clients that name no connection: a rule there is the default rule.
@@ -177,8 +179,12 @@ pub struct ConnectionsScreen {
     pub error: Option<String>,
     pub loading: bool,
     pub new_open: bool,
+    /// Moves on with each opening of the New connection dialog, so a connection asked from an earlier one leaves it alone.
+    pub new_dialog: Generation,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
+    /// A connection is being made: Return again makes no second one.
+    pub creating: bool,
     pub expanded: HashSet<String>,
     /// Seeded from the selected connection's rule each time one is selected.
     pub attach_editing: bool,
@@ -272,8 +278,12 @@ pub struct LibraryScreen {
     /// Esc was pressed in the YAML editor: its next Tab moves focus on instead of indenting.
     pub tab_leaves: bool,
     pub new_open: bool,
+    /// Moves on with each opening of the New environment dialog, so an environment asked from an earlier one leaves it alone.
+    pub new_dialog: Generation,
     pub new_name: TextEdit,
     pub new_error: Option<String>,
+    /// An environment is being made: Return again makes no second one.
+    pub creating: bool,
     /// The Fork dialog, on the environment open: the fork's name, and why it wasn't made.
     pub fork_open: bool,
     /// Moves on with each opening of the dialog, so a fork asked from an earlier one leaves it alone.
@@ -400,6 +410,7 @@ impl State {
                 new_error: None,
                 creating: false,
                 new_open: false,
+                new_dialog: Generation::default(),
             },
             connections: ConnectionsScreen {
                 status: None,
@@ -414,8 +425,10 @@ impl State {
                 error: None,
                 loading: false,
                 new_open: false,
+                new_dialog: Generation::default(),
                 new_name: TextEdit::new(""),
                 new_error: None,
+                creating: false,
                 expanded: HashSet::new(),
                 attach_editing: false,
                 attach_opening: Generation::default(),
@@ -485,8 +498,10 @@ impl State {
                 tab: Default::default(),
                 tab_leaves: false,
                 new_open: false,
+                new_dialog: Generation::default(),
                 new_name: TextEdit::new(""),
                 new_error: None,
+                creating: false,
                 fork_open: false,
                 fork_dialog: Generation::default(),
                 fork_name: TextEdit::new(""),

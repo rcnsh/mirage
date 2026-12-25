@@ -194,6 +194,7 @@ pub fn editing(s: &State) -> Option<String> {
 pub(crate) fn open_new(s: &mut State) {
     s.library.new_error = None;
     s.library.new_open = true;
+    s.library.new_dialog.bump();
 }
 
 /// Whether the open environment's page has a Run button: it is an eval.
@@ -388,25 +389,39 @@ fn make_fork(s: &mut State) {
 }
 
 fn create(s: &mut State) {
+    if s.library.creating {
+        return;
+    }
     let name = s.library.new_name.text.trim().to_owned();
     if name.is_empty() {
         s.library.new_error = Some("give the new environment a name".into());
         return;
     }
+    let (asked, named) = (s.library.new_dialog, name.clone());
+    s.library.creating = true;
+    s.library.new_error = None;
     s.net(
         move |b| b.environment_create(&name),
-        |s, _, r| match r {
-            Ok(d) => {
+        move |s, tx, r| {
+            s.library.creating = false;
+            let left = !s.library.new_open || s.library.new_dialog != asked;
+            if r.is_ok() && (!left || s.library.new_name.text.trim() == named) {
                 s.library.new_name = rune::TextEdit::new("");
-                s.library.new_open = false;
-                s.library.new_error = None;
-                s.load_environments();
-                open(s, &d.name);
-                s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
             }
-            Err(e) => {
-                s.library.new_error = Some(e);
-                s.library.new_open = true;
+            match r {
+                // The dialog that asked is gone: list the environment without taking the user to it.
+                Ok(d) if left => {
+                    s.load_environments();
+                    s.show_notice(tx, format!("Created {}.", d.name));
+                }
+                Err(e) if left => s.show_notice(tx, format!("Creating {named} failed: {e}")),
+                Ok(d) => {
+                    s.library.new_open = false;
+                    s.load_environments();
+                    open(s, &d.name);
+                    s.library.action_message = Some(Ok(format!("Created {}.", d.name)));
+                }
+                Err(e) => s.library.new_error = Some(e),
             }
         },
     );
@@ -848,7 +863,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(name_field(k, input, s.library.new_error.as_ref()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
-            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-environment"),
+            button::confirm(k, button::primary("Create").disabled(s.library.creating).on_press(|s: &mut State| create(s))).key("new-environment"),
         ]))
         .on_close(|s: &mut State| s.library.new_open = false)
         .build(k, layer);

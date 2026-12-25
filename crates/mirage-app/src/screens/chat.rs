@@ -486,22 +486,27 @@ pub fn create(s: &mut State) {
     };
     s.chat.creating = true;
     s.chat.new_error = None;
+    let asked = s.chat.new_dialog;
+    let on = s.chat.new_environment.clone().unwrap_or_default();
     s.net(
         move |b| b.chat_create(new),
-        |s, _, r| {
+        move |s, tx, r| {
             s.chat.creating = false;
+            let left = !s.chat.new_open || s.chat.new_dialog != asked;
             match r {
+                // The dialog that asked is gone: list the chat without taking the user to it.
+                Ok(_) if left => {
+                    load_list(s);
+                    s.show_notice(tx, format!("Started a chat on {on}."));
+                }
+                Err(e) if left => s.show_notice(tx, format!("Couldn't start the chat on {on}: {e}")),
                 Ok(view) => {
                     s.chat.new_open = false;
                     let id = view.chat.id;
                     load_list(s);
                     select(s, &id);
                 }
-                Err(e) => {
-                    // Reopened if it was closed meanwhile, so the error shows.
-                    s.chat.new_error = Some(e);
-                    s.chat.new_open = true;
-                }
+                Err(e) => s.chat.new_error = Some(e),
             }
         },
     );
@@ -638,6 +643,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn open_new(s: &mut State) {
     s.chat.new_error = None;
     s.chat.new_open = true;
+    s.chat.new_dialog.bump();
     if let Offer::Client(client) = s.chat.new_engine.offer() {
         // A client's list is asked for with the Chat screen; a dialog opened before it answered asks.
         if s.clients.models(client).is_none() {

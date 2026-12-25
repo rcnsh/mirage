@@ -230,6 +230,35 @@ fn a_fork_from_a_cancelled_dialog_leaves_the_next_one_alone() {
     assert_eq!(app.rt.state.library.fork_name.text, "mine");
 }
 
+/// An environment made after its dialog was cancelled is listed, and leaves a newer dialog's draft.
+#[test]
+fn an_environment_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = library(dir.path(), "lib");
+    let mut app = App::new(on_library(&lib), (1280.0, 800.0), Screen::Environments);
+    app.click("environment-new");
+    app.act(|s| s.library.new_name = rune::TextEdit::new("mine"));
+    app.click("new-environment");
+    let first = app.held.len() - 1;
+    app.click("new-environment");
+    assert_eq!(app.held.len(), first + 1, "a second press makes no second one");
+    app.click("new-environment-cancel");
+    app.click("environment-new");
+    app.act(|s| s.library.new_name = rune::TextEdit::new("other"));
+    app.run(first);
+    app.run_all();
+    assert!(lib.join("mine/environment.yaml").exists(), "the first was made");
+    assert_eq!(app.rt.state.library.selected, None, "without opening it");
+    assert_eq!(app.rt.state.notice.as_deref(), Some("Created mine."));
+    assert!(app.rt.find("new-environment-name").is_some(), "the newer dialog stays");
+    assert_eq!(app.rt.state.library.new_name.text, "other");
+    app.click("new-environment");
+    app.act(|s| s.library.new_name = rune::TextEdit::new("other-typed-on"));
+    app.run_all();
+    assert_eq!(app.rt.state.library.selected.as_deref(), Some("other"), "and makes its own");
+    assert_eq!(app.rt.state.library.new_name.text, "", "the next dialog starts empty");
+}
+
 #[test]
 fn running_an_edited_environment_from_another_screen_asks_on_its_page() {
     let (mut app, _dir, lib) = environments_app((1280.0, 800.0));
@@ -897,6 +926,34 @@ fn an_attach_from_a_cancelled_dialog_leaves_the_next_one_alone() {
     assert!(app.rt.find("attach-picker").is_some(), "the newer dialog stays");
 }
 
+/// A connection made after its dialog was cancelled is listed, and leaves a newer dialog's draft.
+#[test]
+fn a_connection_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let mut app = connections_app();
+    app.click("connection-new");
+    app.act(|s| s.connections.new_name = rune::TextEdit::new("c"));
+    app.click("new-connection");
+    let first = app.held.len() - 1;
+    app.click("new-connection");
+    assert_eq!(app.held.len(), first + 1, "a second press makes no second one");
+    app.click("new-connection-cancel");
+    app.click("connection-new");
+    app.act(|s| s.connections.new_name = rune::TextEdit::new("d"));
+    app.run(first);
+    app.run_all();
+    let state = &app.rt.state.connections;
+    assert!(state.routing.connection("c").is_some(), "the first was made and is listed");
+    assert_eq!(state.selected, None, "without opening it");
+    assert_eq!(app.rt.state.notice.as_deref(), Some("Made c."));
+    assert!(app.rt.find("new-connection-name").is_some(), "the newer dialog stays");
+    assert_eq!(app.rt.state.connections.new_name.text, "d");
+    app.click("new-connection");
+    app.act(|s| s.connections.new_name = rune::TextEdit::new("d-typed-on"));
+    app.run_all();
+    assert_eq!(app.rt.state.connections.selected.as_deref(), Some("d"), "and makes its own");
+    assert_eq!(app.rt.state.connections.new_name.text, "", "the next dialog starts empty");
+}
+
 #[test]
 fn an_attach_that_failed_after_moving_on_says_so_where_it_can_be_seen() {
     let mut app = connections_app();
@@ -1521,6 +1578,40 @@ fn a_claude_code_chat_is_picked_from_claude_codes_models_whatever_mirages_creden
     assert!(!texts.iter().any(|t| t.contains("credentials") || t.contains("API key")), "{texts:?}");
     app.click("new-model-trigger");
     assert!(app.rt.find("new-model-option-opus-5-5").is_some());
+}
+
+/// A chat made after its dialog was cancelled is listed, and leaves a newer dialog open; one that
+/// failed says so where it can be seen.
+#[test]
+fn a_chat_from_a_cancelled_dialog_leaves_the_next_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(on_library(&library(dir.path(), "lib")), (1280.0, 800.0), Screen::Chat);
+    app.act(|s| s.load_environments());
+    app.run_all();
+    let ask = |app: &mut App, environment: &str| {
+        app.click("chat-new");
+        let environment = environment.to_owned();
+        app.act(|s| {
+            s.chat.new_environment = Some(environment);
+            s.chat.new_model = mirage_app::ui::model_picker::ModelChoice::new("haiku-5-5");
+        });
+        app.click("new-chat-start");
+        let asked = app.held.len() - 1;
+        app.click("new-chat-cancel");
+        app.click("chat-new");
+        app.run(asked);
+        app.run_all();
+    };
+    ask(&mut app, "recall");
+    assert_eq!(app.rt.state.chat.list.len(), 1, "the first was made and is listed: {:?}", app.rt.state.notice);
+    assert_eq!(app.rt.state.chat.selected, None, "without opening it");
+    assert_eq!(app.rt.state.notice.as_deref(), Some("Started a chat on recall."));
+    assert!(app.rt.find("new-chat-start").is_some(), "the newer dialog stays");
+    app.click("new-chat-cancel");
+    ask(&mut app, "no-such-environment");
+    let notice = app.rt.state.notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("Couldn't start the chat on no-such-environment"), "{notice}");
+    assert!(app.rt.find("new-chat-start").is_some() && app.rt.state.chat.new_error.is_none(), "the newer dialog has no refusal of its own");
 }
 
 /// The new chat's model is one its engine can run however the dialog got there: a list that

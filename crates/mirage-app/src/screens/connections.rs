@@ -238,23 +238,38 @@ fn done(s: &mut State, tx: &mut Tx, from: Shown, opening: Generation, r: Result<
 }
 
 fn create(s: &mut State) {
+    if s.connections.creating {
+        return;
+    }
     let name = s.connections.new_name.text.trim().to_owned();
     if name.is_empty() {
         s.connections.new_error = Some("give the connection a name".into());
         return;
     }
+    let (asked, named) = (s.connections.new_dialog, name.clone());
+    s.connections.creating = true;
+    s.connections.new_error = None;
     s.net(
-        move |b| b.connection_add(&name).map(|_| name),
-        |s, _, r| match r {
-            Ok(name) => {
+        move |b| b.connection_add(&name),
+        move |s, tx, r| {
+            s.connections.creating = false;
+            let left = !s.connections.new_open || s.connections.new_dialog != asked;
+            if r.is_ok() && (!left || s.connections.new_name.text.trim() == named) {
                 s.connections.new_name = rune::TextEdit::new("");
-                s.connections.new_open = false;
-                select(s, &name);
-                s.connections.message = Some(Ok(format!("Made {name}. Start a client with it below.")));
             }
-            Err(e) => {
-                s.connections.new_error = Some(e);
-                s.connections.new_open = true;
+            match r {
+                // The dialog that asked is gone: list the connection without taking the user to it.
+                Ok(_) if left => {
+                    refresh(s);
+                    s.show_notice(tx, format!("Made {named}."));
+                }
+                Err(e) if left => s.show_notice(tx, format!("Making {named} failed: {e}")),
+                Ok(_) => {
+                    s.connections.new_open = false;
+                    select(s, &named);
+                    s.connections.message = Some(Ok(format!("Made {named}. Start a client with it below.")));
+                }
+                Err(e) => s.connections.new_error = Some(e),
             }
         },
     );
@@ -352,6 +367,7 @@ pub fn close(s: &mut State) {
 pub(crate) fn open_new(s: &mut State) {
     s.connections.new_error = None;
     s.connections.new_open = true;
+    s.connections.new_dialog.bump();
 }
 
 pub(crate) fn in_conversation(s: &State) -> bool {
@@ -420,7 +436,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(ui::field_row(k, "Name", field))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.connections.new_open = false).key("new-connection-cancel"),
-            button::confirm(k, button::primary("Create").on_press(|s: &mut State| create(s))).key("new-connection"),
+            button::confirm(k, button::primary("Create").disabled(s.connections.creating).on_press(|s: &mut State| create(s))).key("new-connection"),
         ]))
         .on_close(|s: &mut State| s.connections.new_open = false)
         .build(k, layer);
