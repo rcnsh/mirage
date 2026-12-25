@@ -89,3 +89,44 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 # On Windows: mirage-app letting go of a console it was given, and mirage-core's job that ends a
 # child process with everything it started.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Dev and test builds: enough debug info for a backtrace's file and line in our crates, none in
+# dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The app's UI tests spend their time in font and layout code. A named package doesn't inherit from
+# "*", so each repeats debug.
+[profile.dev.package.read-fonts]
+opt-level = 1
+debug = false
+[profile.dev.package.font-types]
+opt-level = 1
+debug = false
+[profile.dev.package.skrifa]
+opt-level = 1
+debug = false
+[profile.dev.package.harfrust]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-core]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-text]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-motion]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-taffy]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-svg]
+opt-level = 1
+debug = false
+[profile.dev.package.rune-webp]
+opt-level = 1
+debug = false
