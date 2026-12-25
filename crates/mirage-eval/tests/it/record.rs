@@ -150,6 +150,13 @@ async fn a_recording_of_pages_alone_is_partial_when_one_is_lost_and_an_error_whe
     assert_eq!(summary().await.to_string(), "partial: 0/0 searches recorded, 2 pages (1 with a damaged record)");
     std::fs::write(&pages[1], "{").unwrap();
     assert_eq!(summary().await.to_string(), "error: 0/0 searches recorded, 2 pages (2 with a damaged record)");
+
+    let empty = Snapshot::new(dir.path().join("down"));
+    let down = RecordSummary::of(&record(&environment, empty.clone(), Arc::new(Down), &RecordOptions::default(), |_| {}).await);
+    assert_eq!(down.to_string(), "error: 0/0 searches recorded, 2 pages (2 failed and not kept, asked again next time)");
+    let unasked = RecordOptions { pages: false, ..Default::default() };
+    let none = RecordSummary::of(&record(&environment, empty, Arc::new(Down), &unasked, |_| {}).await);
+    assert_eq!(none.status(), RunStatus::Success, "nothing was asked for, so nothing was lost");
 }
 
 struct Down;

@@ -133,11 +133,11 @@ impl RecordSummary {
     /// With no search asked for (a history of fetches alone), the pages say whether anything was recorded.
     pub fn status(&self) -> RunStatus {
         let lost_pages = self.unsaved_pages + self.damaged_pages;
-        let nothing_recorded = if self.searches > 0 { self.recorded_searches() == 0 } else { lost_pages + self.asked_again_pages == self.pages };
-        if self.recorded_searches() == self.searches && lost_pages == 0 {
-            RunStatus::Success
-        } else if nothing_recorded {
+        let nothing_recorded = if self.searches > 0 { self.recorded_searches() == 0 } else { self.pages > 0 && lost_pages + self.asked_again_pages == self.pages };
+        if nothing_recorded {
             RunStatus::Error
+        } else if self.recorded_searches() == self.searches && lost_pages == 0 {
+            RunStatus::Success
         } else {
             RunStatus::Partial
         }

@@ -59,11 +59,12 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     match summary.status() {
         RunStatus::Success => Ok(()),
         _ => Err(fail(format!(
-            "{} of {} searches aren't in the snapshot, and {} of {} pages couldn't be saved or have a damaged record",
+            "{} of {} searches aren't in the snapshot, and of {} pages {} couldn't be saved or have a damaged record and {} failed and weren't kept",
             summary.searches - summary.recorded_searches(),
             summary.searches,
+            summary.pages,
             summary.unsaved_pages + summary.damaged_pages,
-            summary.pages
+            summary.asked_again_pages
         ))),
     }
 }
