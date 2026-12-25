@@ -11,7 +11,8 @@ publish = false
 # Every crate's dependencies are declared here, so crates use `name.workspace = true`
 # (adding features locally) and the root manifest rarely changes.
 [workspace.dependencies]
-mirage-core = { path = "crates/mirage-core" }
+mirage-core = { path = "crates/mirage-core", features = ["preview"] }
+workspace-hack = { path = "crates/workspace-hack" }
 mirage-model = { path = "crates/mirage-model" }
 mirage-gateway = { path = "crates/mirage-gateway" }
 mirage-eval = { path = "crates/mirage-eval" }

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+workspace-hack.workspace = true
 async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true

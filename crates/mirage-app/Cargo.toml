@@ -19,6 +19,7 @@ category = "public.app-category.developer-tools"
 formats = ["app"]
 
 [dependencies]
+workspace-hack.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
 async-trait.workspace = true
