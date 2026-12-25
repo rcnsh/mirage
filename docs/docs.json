@@ -8,13 +8,13 @@
   "description": "Rewrite the web an AI reads, and measure what it does: run evals on it, chat on it, or route any client through it.",
   "colors": {
     "primary": "#4A6681",
-    "light": "#C3CAD3",
+    "light": "#B3C4D5",
     "dark": "#1A2230"
   },
   "background": {
     "color": {
       "light": "#EDF0F3",
-      "dark": "#17191C"
+      "dark": "#191B1E"
     }
   },
   "favicon": "/mark.svg",

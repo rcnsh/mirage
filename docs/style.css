@@ -11,20 +11,21 @@
   --mirage-surface: #f8fafb;
   --mirage-sea: #e2e8ee;
 }
-/* Dark mode is the app's graphite (crates/mirage-app/src/theme.rs), not the brand's ink. */
+/* Dark mode is the app's, not the brand's ink: each value is a tone of `DARK` in crates/mirage-app/src/theme.rs, whose test reads this block. */
 html.dark {
+  --mirage-page: #191b1e;
   --mirage-ink: #e8eaed;
-  --mirage-ink-2: #a5aab1;
-  --mirage-slate: #93989e;
-  --mirage-line: #2f3237;
-  --mirage-steel: #c3cad3;
-  --mirage-steel-ink: #c3cad3;
-  --mirage-surface: #1f2125;
-  --mirage-sea: #26292d;
+  --mirage-ink-2: #abb0b7;
+  --mirage-slate: #959aa1;
+  --mirage-line: #292c31;
+  --mirage-steel: #8199b0;
+  --mirage-steel-ink: #b3c4d5;
+  --mirage-surface: #202327;
+  --mirage-sea: #282b31;
 }
 html.dark body,
 html.dark #background-color {
-  background: #17191c !important;
+  background: var(--mirage-page) !important;
 }
 html.dark #content {
   color: var(--mirage-ink-2);

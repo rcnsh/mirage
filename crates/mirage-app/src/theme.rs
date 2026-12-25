@@ -563,6 +563,22 @@ mod tests {
     }
 
     #[test]
+    fn the_docs_dark_mode_is_the_apps() {
+        let hex = |rgb: u32| format!("#{rgb:06x}");
+        let css = include_str!("../../../docs/style.css");
+        let block = css.split_once("html.dark {").and_then(|(_, rest)| rest.split_once('}')).expect("the dark block").0;
+        let t = &DARK;
+        let tones =
+            [("page", t.bg), ("ink", t.ink), ("ink-2", t.muted), ("slate", t.faint), ("line", t.line), ("steel", t.steel), ("steel-ink", t.steel_text), ("surface", t.hover), ("sea", t.selected)];
+        let said: Vec<&str> = block.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let ours: Vec<String> = tones.iter().map(|(name, tone)| format!("--mirage-{name}: {};", hex(*tone))).collect();
+        assert_eq!(said, ours);
+        let json: serde_json::Value = serde_json::from_str(include_str!("../../../docs/docs.json")).unwrap();
+        assert_eq!(json["background"]["color"]["dark"], hex(t.bg).to_uppercase());
+        assert_eq!(json["colors"]["light"], hex(t.steel_text).to_uppercase(), "the docs' accent in dark mode");
+    }
+
+    #[test]
     fn text_reads_on_every_surface_in_both_themes() {
         for dark in [false, true] {
             let theme = if dark { "dark" } else { "light" };
