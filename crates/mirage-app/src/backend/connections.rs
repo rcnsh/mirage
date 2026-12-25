@@ -19,8 +19,6 @@ use super::{Backend, Lifecycle, err};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientSetup {
     pub connection: String,
-    /// The variables, in the order a shell sets them.
-    pub env: Vec<(String, String)>,
     pub base_url: String,
     pub claude: String,
     pub shell: String,
@@ -149,11 +147,6 @@ impl Backend {
         Ok(self.running_gateway()?.status())
     }
 
-    /// The running gateway's, else the ones `gateway.json` holds, which the next start brings back.
-    pub fn user_rules(&self) -> Vec<Rule> {
-        self.0.gateway.user_rules()
-    }
-
     /// One read of the gateway, so the screen never puts two moments side by side.
     pub fn routing(&self) -> Result<RoutingView, String> {
         Ok(self.running_gateway()?.routing())
@@ -219,7 +212,7 @@ impl Backend {
         let claude_home = clientenv::ensure_claude_home(self.home()).map_err(err)?.display().to_string();
         let codex = CodexSetup::new(&mirage, name, &clientenv::Codex::new(&url, name).map_err(err)?, Shell::native());
         let lines = clientenv::render(&either_api(&env, &openai), clientenv::Format::Env, name);
-        Ok(ClientSetup { connection: name.to_owned(), env: env.into_iter().collect(), base_url, claude, shell, claude_vars, lines, claude_home, codex })
+        Ok(ClientSetup { connection: name.to_owned(), base_url, claude, shell, claude_vars, lines, claude_home, codex })
     }
 
     /// Attaches `environment`'s `web` to exactly `target`, whatever the gateway has seen.

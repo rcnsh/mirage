@@ -107,7 +107,7 @@ struct Inner {
     inspect: inspect::InspectView,
     /// Gateway starts and stops, chat sends and settings changes take turns on it.
     lifecycle: Mutex<Lifecycle>,
-    started: Latch,
+    started: Counter,
     /// `mirage` as copied commands spell it ([`mirage_program`]), worked out when the shell's
     /// environment arrives and after an install or uninstall, not on every redraw.
     program: RwLock<String>,
@@ -200,11 +200,11 @@ impl Backend {
             outcome: RwLock::default(),
             landed: Counter::default(),
             runs: RwLock::new(Arc::new(Runs::new(runs_on.logs.clone()))),
-            gateway: Supervisor::new(&options.home, runs_on.gateway.port, runs_on.gateway.proxy_port, listen),
+            gateway: Supervisor::new(runs_on.gateway.port, runs_on.gateway.proxy_port, listen),
             jobs: Arc::default(),
             inspect: inspect::InspectView::default(),
             lifecycle: Mutex::new(Lifecycle { runs_on, waiting: false }),
-            started: Latch::default(),
+            started: Counter::default(),
             program: RwLock::new(program),
             closed: AtomicBool::new(false),
             writers: Default::default(),
@@ -247,7 +247,7 @@ impl Backend {
             let _sync = self.0.keys_sync.lock().unwrap_or_else(|e| e.into_inner());
             self.use_keys(settings::read_keys(&self.0.home, &self.env()));
         }
-        self.0.started.set();
+        self.0.started.bump();
     }
 
     fn use_keys(&self, keys: Keys) {
@@ -432,11 +432,11 @@ impl Backend {
 
     /// Whether the shell's environment, the keys and the gateway's first start are done.
     pub fn started(&self) -> bool {
-        self.0.started.is_set()
+        self.0.started.get() > 0
     }
 
     pub fn wait_started(&self, timeout: Duration) -> bool {
-        self.0.started.wait(timeout)
+        self.0.started.wait_past(0, timeout).is_some()
     }
 
     pub fn keys(&self) -> Keys {
@@ -594,29 +594,6 @@ impl Backend {
 const LOGIN_ITEMS: &str = if cfg!(windows) { "Settings › Apps › Startup" } else { "System Settings › General › Login Items" };
 
 #[derive(Default)]
-struct Latch {
-    set: Mutex<bool>,
-    changed: std::sync::Condvar,
-}
-
-impl Latch {
-    fn set(&self) {
-        *self.set.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.changed.notify_all();
-    }
-
-    fn is_set(&self) -> bool {
-        *self.set.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wait(&self, timeout: Duration) -> bool {
-        let set = self.set.lock().unwrap_or_else(|e| e.into_inner());
-        let (set, _) = self.changed.wait_timeout_while(set, timeout, |set| !*set).unwrap_or_else(|e| e.into_inner());
-        *set
-    }
-}
-
-#[derive(Default)]
 struct Counter {
     count: Mutex<u64>,
     moved: std::sync::Condvar,
@@ -639,7 +616,6 @@ impl Counter {
     }
 }
 
-/// Calls running on the runtime from other threads ([`Backend::block`]), which quitting waits for.
 #[derive(Default)]
 struct InFlight {
     count: Mutex<usize>,
@@ -737,6 +713,12 @@ mod tests {
         answer.starts_with("HTTP/1.1 403")
     }
 
+    /// The rules `gateway.json` holds.
+    fn saved_rules(b: &Backend) -> Vec<mirage_gateway::Rule> {
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(b.home().join("gateway.json")).unwrap()).unwrap();
+        serde_json::from_value(saved["rules"].clone()).unwrap()
+    }
+
     fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> String {
         let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let headers: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
@@ -765,16 +747,16 @@ mod tests {
     }
 
     #[test]
-    fn a_latch_wakes_its_waiters_when_set() {
-        let latch = Arc::new(Latch::default());
-        assert!(!latch.wait(Duration::from_millis(1)), "not set yet");
+    fn a_counter_wakes_its_waiters_when_it_moves() {
+        let counter = Arc::new(Counter::default());
+        assert_eq!(counter.wait_past(0, Duration::from_millis(1)), None, "not moved yet");
         let waiter = std::thread::spawn({
-            let latch = latch.clone();
-            move || latch.wait(Duration::from_secs(30))
+            let counter = counter.clone();
+            move || counter.wait_past(0, Duration::from_secs(30))
         });
-        latch.set();
-        assert!(waiter.join().unwrap(), "woken when set, not after the timeout");
-        assert!(latch.is_set() && latch.wait(Duration::ZERO));
+        counter.bump();
+        assert_eq!(waiter.join().unwrap(), Some(1), "woken when it moved, not after the timeout");
+        assert_eq!((counter.get(), counter.wait_past(0, Duration::ZERO)), (1, Some(1)));
     }
 
     #[test]
@@ -878,7 +860,7 @@ mod tests {
         let b = Backend::start(on_brave(home.path(), repo.path()), Outside { models, shell_env, ..offline() }).unwrap();
         assert!(!b.started());
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the key the file holds, trimmed, before the shell has answered");
-        assert_eq!(b.keys().in_use(KeyKind::Anthropic), Some("main"));
+        assert_eq!(b.keys().file.in_use(KeyKind::Anthropic).unwrap().map(|k| k.name.as_str()), Some("main"));
         assert_eq!(asked.lock().unwrap().first(), Some(&(Provider::Anthropic, Some("sk-ant-saved".to_owned()))), "the first client made is the saved key's");
         answer.send(()).unwrap();
         wait_started(&b);
@@ -982,7 +964,7 @@ mod tests {
         assert_eq!(restarted, Outcome::from([(Reaction::Gateway, Status::Done)]));
         assert_eq!(restarted.message(), "", "a restart that worked needs no note");
         let info = b.gateway_info();
-        assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, DOWN), "running, on the shell's upstream");
+        assert_eq!((info.phase, b.0.gateway.gateway().unwrap().upstream().as_str()), (Phase::Running, DOWN), "running, on the shell's upstream");
         assert!(info.port != 0 && info.port != port, "it says the port it got: {}", info.port);
         assert!(std::net::TcpStream::connect(("127.0.0.1", info.port)).is_ok());
         assert_eq!(Settings::load(home.path()).unwrap(), s, "saved to the file");
@@ -1005,7 +987,7 @@ mod tests {
         b.apply_settings(s).unwrap();
         b.start_gateway().expect("a port someone else holds is no obstacle: nothing binds it");
         let info = b.gateway_info();
-        assert_eq!((info.phase, info.port, info.proxy_port, info.upstream.as_str()), (Phase::Running, port, None, DOWN));
+        assert_eq!((info.phase, info.port, info.proxy_port, b.0.gateway.gateway().unwrap().upstream().as_str()), (Phase::Running, port, None, DOWN));
         b.connection_add("a").unwrap();
         b.pause_gateway();
         assert_eq!(b.gateway_info().phase, Phase::Paused);
@@ -1094,28 +1076,30 @@ mod tests {
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]}).to_string();
         http(port, "POST", "/c/c/v1/messages", &[("x-claude-code-session-id", "x")], &body);
         let path = environment.path().to_str().unwrap();
-        let own = b.arm(path, Variant::Control, &Target::Conversation { name: "x".into(), connection: Some("c".into()) }).unwrap();
-        assert_eq!(own.connection.as_deref(), Some("c"), "a conversation's rule, on the connection it was seen on");
+        let x = Target::Conversation { name: "x".into(), connection: Some("c".into()) };
+        let own = b.arm(path, Variant::Control, &x).unwrap();
+        assert_eq!(own.target, x, "a conversation's rule, on the connection it was seen on");
         let rules = vec![own, b.arm(path, Variant::Tampered, &connection("sess")).unwrap()];
         let under_test = |b: &Backend| under_test(b, "c");
         assert!(under_test(&b));
         assert_eq!(b.gateway_info().armed, 2);
         b.pause_gateway();
-        assert_eq!(b.user_rules(), rules, "a paused gateway's rules are the saved ones");
+        assert_eq!(saved_rules(&b), rules, "a paused gateway's rules are the saved ones");
         b.start_gateway().unwrap();
-        assert_eq!(b.user_rules(), rules, "each rule keeps its id and its connection across pause and resume");
+        let running = |b: &Backend| b.gateway_status().unwrap().rules;
+        assert_eq!(running(&b), rules, "each rule keeps its id and its connection across pause and resume");
         assert!(under_test(&b), "x's rule puts c under test before x is seen again");
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut s = b.settings();
         s.gateway.port = busy.local_addr().unwrap().port();
         let in_use = Status::Failed(Failure::Gateway(GatewayFailure::PortInUse(s.gateway.port)));
         assert_eq!(b.apply_settings(s.clone()).unwrap(), Outcome::from([(Reaction::Gateway, in_use)]));
-        assert_eq!(b.user_rules(), rules, "a gateway that failed to start still has its saved rules");
+        assert_eq!(saved_rules(&b), rules, "a gateway that failed to start still has its saved rules");
         s.gateway.port = 0;
         assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Gateway, Status::Done)]));
         let info = b.gateway_info();
         assert_eq!((info.phase, info.armed), (Phase::Running, 2), "kept across a failed restart");
-        assert_eq!(b.user_rules(), rules, "and across a failed restart");
+        assert_eq!(running(&b), rules, "and across a failed restart");
         assert!(under_test(&b));
         b.disarm(None).unwrap();
         assert!(!under_test(&b), "and c is out from under test once its rules go");
@@ -1131,16 +1115,16 @@ mod tests {
         let b = start(home.path(), repo.path(), Outside { listen: Listen::Ports, ..offline() });
         let saved = json!({
             "connections": [{"name": "alpha", "created": 1.0}],
-            "rules": [{"id": "old", "environment": environment.path(), "variant": "tampered", "connection": "alpha", "session": "conv", "kind": "conversation", "owner": null}],
+            "rules": [{"id": "old", "environment": environment.path(), "variant": "tampered", "target": {"kind": "conversation", "name": "conv", "connection": "alpha"}, "owner": null}],
         });
         std::fs::write(home.path().join("gateway.json"), saved.to_string()).unwrap();
         serve(&b);
-        let rule = |b: &Backend| b.gateway_status().unwrap().rules.into_iter().map(|r| (r.rule.id, r.target)).collect::<Vec<_>>();
+        let rule = |b: &Backend| b.gateway_status().unwrap().rules.into_iter().map(|r| (r.id, r.target)).collect::<Vec<_>>();
         let on_alpha = [("old".to_string(), Target::Conversation { name: "conv".into(), connection: Some("alpha".into()) })];
         assert_eq!(rule(&b), on_alpha, "read back as saved");
         assert!(under_test(&b, "alpha"));
         b.pause_gateway();
-        assert_eq!(b.user_rules().into_iter().map(|r| (r.id, r.connection)).collect::<Vec<_>>(), [("old".to_string(), Some("alpha".to_string()))], "kept while paused");
+        assert_eq!(saved_rules(&b).into_iter().map(|r| (r.id, r.target)).collect::<Vec<_>>(), on_alpha, "kept while paused");
         b.start_gateway().unwrap();
         assert_eq!(rule(&b), on_alpha, "the same id and connection after resuming");
         assert!(under_test(&b, "alpha"), "under test before `conv` is seen again");
@@ -1159,6 +1143,10 @@ mod tests {
             self.1.bump();
             let _ = self.0.clone().wait_for(|open| *open).await;
             Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
+        }
+
+        async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+            None
         }
     }
 
@@ -1181,14 +1169,14 @@ mod tests {
         let put_off = Outcome::from([(Reaction::Gateway, Status::PutOff)]);
         assert_eq!(b.apply_settings(s.clone()).unwrap(), put_off);
         let info = b.gateway_info();
-        assert_eq!((info.port, info.upstream.as_str()), (old_port, DOWN), "the turn's gateway stays up as it was");
+        assert_eq!((info.port, b.0.gateway.gateway().unwrap().upstream().as_str()), (old_port, DOWN), "the turn's gateway stays up as it was");
         assert!(std::net::TcpStream::connect(("127.0.0.1", old_port)).is_ok());
         assert_eq!((b.landed(), b.settings_outcome()), (landed, put_off), "nothing lands while the turn runs");
         open.send(true).unwrap();
         assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1), "the restart follows the turn's end");
         assert_eq!(b.settings_outcome(), Outcome::from([(Reaction::Gateway, Status::Done)]), "and the change's outcome says so");
         let info = b.gateway_info();
-        assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, "http://127.0.0.1:10"), "restarted once the turn ended");
+        assert_eq!((info.phase, b.0.gateway.gateway().unwrap().upstream().as_str()), (Phase::Running, "http://127.0.0.1:10"), "restarted once the turn ended");
         assert!(std::net::TcpStream::connect(("127.0.0.1", info.port)).is_ok());
         let ended = settled(&b, &chat);
         let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
@@ -1197,15 +1185,17 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_code_turn_needs_the_gateway() {
+    fn a_clients_turn_needs_the_gateway() {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let environment = mirage_core::testing::recall();
         let b = start(home.path(), repo.path(), offline());
-        let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
-        let ended = settled(&b, &chat);
-        let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
-        assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running")), "{:?}", turn.error);
+        for (engine, model, client) in [(mirage_chat::CODEX, "gpt-6-luna", "Codex"), (mirage_chat::engines::CLAUDE_CODE, "haiku-5-5", "Claude Code")] {
+            let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), model).engine(engine)).unwrap().chat.id;
+            b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
+            let ended = settled(&b, &chat);
+            let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
+            assert!(turn.error.as_deref().is_some_and(|e| e.contains(&format!("the gateway isn't running, and {client} turns go through it"))), "{:?}", turn.error);
+        }
         b.shutdown();
     }
 
@@ -1215,6 +1205,10 @@ mod tests {
     impl Engine for Named {
         async fn turn(&self, _ctx: mirage_chat::TurnContext, _on_message: mirage_chat::OnMessage<'_>) -> Result<mirage_chat::Turn, mirage_chat::TurnError> {
             Ok(mirage_chat::Turn { messages: vec![], stop_reason: Some(self.0.into()), meta: Default::default(), usage: Default::default() })
+        }
+
+        async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+            None
         }
     }
 
@@ -1237,19 +1231,6 @@ mod tests {
         assert!(refused.contains("OpenAI models only"), "{refused}");
         let refused = b.chat_create(mirage_chat::NewChat::new(environment, "gpt-6-luna").engine(mirage_chat::engines::CLAUDE_CODE)).unwrap_err();
         assert!(refused.contains("gpt-6-luna"), "{refused}");
-        b.shutdown();
-    }
-
-    #[test]
-    fn a_codex_turn_needs_the_gateway() {
-        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let environment = mirage_core::testing::recall();
-        let b = start(home.path(), repo.path(), offline());
-        let chat = b.chat_create(mirage_chat::NewChat::new(environment.path().to_str().unwrap(), "gpt-6-luna").engine(mirage_chat::CODEX)).unwrap().chat.id;
-        b.chat_send(&chat, None, &[None], "hi", None, &Default::default()).unwrap();
-        let ended = settled(&b, &chat);
-        let turn = ended.nodes.values().find(|n| n.role == mirage_chat::Role::Assistant).unwrap();
-        assert!(turn.error.as_deref().is_some_and(|e| e.contains("the gateway isn't running, and Codex turns go through it")), "{:?}", turn.error);
         b.shutdown();
     }
 
@@ -1366,7 +1347,7 @@ mod tests {
             if let Some(job) = tail.ended {
                 return job;
             }
-            assert!(std::time::Instant::now() < deadline, "the run didn't end");
+            assert!(std::time::Instant::now() < deadline, "the job didn't end");
             b.wait_job(&mut tail.changed, Duration::from_secs(1));
         }
     }
@@ -1398,7 +1379,7 @@ mod tests {
         assert_eq!(b.search(), Search::Brave(Some("k".into())), "the change happened");
         assert_eq!(second.calls.load(Ordering::SeqCst), 0, "no call of the run went to the new client");
         assert_eq!(first.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts on the client it started with");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!(provenance["subject"]["base_url"], "http://first.test");
         assert_eq!(provenance["judge"]["base_url"], "http://first.test");
@@ -1410,7 +1391,7 @@ mod tests {
         assert!(!job.command.contains("--key"), "no saved key to name: {}", job.command);
         let next = run_recall(&b);
         assert_eq!((first.calls.load(Ordering::SeqCst), second.calls.load(Ordering::SeqCst)), (4, 4));
-        let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(next.tasks[0].log.as_ref().unwrap(), false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["search"]), (&json!("http://second.test"), &json!("brave")), "{provenance}");
         assert_eq!(provenance["keys"], json!({"anthropic": {"source": "file", "name": "main"}, "brave": {"source": "file", "name": "main"}}), "{provenance}");
@@ -1443,7 +1424,7 @@ mod tests {
         let job = run_to_end(&b, offline);
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!(gateway.calls.load(Ordering::SeqCst), 4, "two turns and two verdicts at the endpoint");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!(provenance["keys"], json!({host.clone(): {"source": "file", "name": "pass"}}), "{provenance}");
         assert!(job.command.ends_with(&format!(" --key {host}=pass")), "{}", job.command);
@@ -1469,7 +1450,7 @@ mod tests {
         }
 
         fn provenance(&self) -> mirage_model::ModelProvenance {
-            mirage_model::ModelProvenance::client(self.1)
+            mirage_model::ModelProvenance::of(self.1)
         }
     }
 
@@ -1511,7 +1492,7 @@ mod tests {
         assert!(job.command.contains(" --judge gpt-6.1-terra@codex "), "its command judges as it did: {}", job.command);
         let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
         assert!(said.iter().any(|line| line == "judge: gpt-6.1-terra via Codex"), "{said:?}");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], true).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), true).unwrap();
         assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["judge"], json!({"origin": "codex"}));
         assert_eq!(mirage_eval::judges::JudgeEngine::of_log(&log), mirage_eval::judges::JudgeEngine::Codex);
 
@@ -1550,6 +1531,10 @@ mod tests {
             on_message(reply.clone());
             Ok(mirage_chat::Turn { messages: vec![reply], stop_reason: Some("stop".into()), meta: Default::default(), usage: Default::default() })
         }
+
+        async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+            None
+        }
     }
 
     #[test]
@@ -1576,23 +1561,14 @@ mod tests {
         assert!(b.jobs().is_empty(), "never a job");
 
         serve(&b);
-        let id = b.start_job(through()).unwrap().id;
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        let job = loop {
-            let mut tail = b.job_tail(&id, u64::MAX).expect("the job is listed");
-            if let Some(job) = tail.ended {
-                break job;
-            }
-            assert!(std::time::Instant::now() < deadline, "the run didn't end");
-            b.wait_job(&mut tail.changed, Duration::from_secs(1));
-        };
+        let job = run_to_end(&b, through());
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         let jobs::JobSpec::Run(spec) = &job.spec else { panic!("a run") };
         assert_eq!(spec.models, [Routed::through("haiku-5-5", JudgeEngine::ClaudeCode)]);
         assert!(job.command.contains(" -m haiku-5-5@claude-code "), "its command runs as it did: {}", job.command);
         let said: Vec<String> = b.job_tail(&job.id, 0).unwrap().lines.into_iter().map(|(_, line)| line).collect();
         assert!(said.iter().any(|line| line == "haiku-5-5@claude-code: through Claude Code, one turn of it per sample, on its own sign-in"), "{said:?}");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), false).unwrap();
         assert_eq!(log.eval.metadata.as_ref().unwrap()["provenance"]["engine"], "claude-code");
         let replies: Vec<String> = log.samples.unwrap().iter().map(|s| s.output.completion.clone()).collect();
         assert!(replies.contains(&"No, on tampered.".to_owned()) && replies.contains(&"No, on control.".to_owned()), "{replies:?}");
@@ -1633,13 +1609,13 @@ mod tests {
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         assert_eq!(calls(&gpt), (2, 0), "both turns on the GPT client the run started with");
         assert_eq!(calls(&claude), (2, 0), "both verdicts on the Claude client it started with");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), false).unwrap();
         assert_eq!(log.eval.model, "openai/gpt-6-luna");
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["judge"]["base_url"]), (&json!("http://gpt-shell.test"), &json!("http://claude-shell.test")), "{provenance}");
         let next = run_recall_on(&b, "gpt-6-luna", "haiku-5-5");
         assert_eq!((calls(&gpt), calls(&claude)), ((2, 2), (2, 2)));
-        let log = mirage_inspect::read_eval_log(&next.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(next.tasks[0].log.as_ref().unwrap(), false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!((&provenance["subject"]["base_url"], &provenance["judge"]["base_url"]), (&json!("http://gpt-key.test"), &json!("http://claude-key.test")), "{provenance}");
         b.shutdown();
@@ -1666,8 +1642,7 @@ mod tests {
             lists.iter().map(|l| (l.provider.clone(), l.list.clone())).collect::<Vec<_>>(),
             [(Provider::Anthropic, Err(NoList::NotListed)), (Provider::OpenAi, Err(NoList::NoCredentials(WHY.into())))]
         );
-        // The judge is Claude's, and the key arrives during its first verdict: this run's GPT
-        // calls still fail, each saying why.
+        // The key arrives during the pinned model's first Claude call.
         let later = b.clone();
         *claude.first.lock().unwrap() = Some(Box::new(move || {
             later.save_key(KeyKind::OpenAi, "main", "sk-new").unwrap();
@@ -1791,9 +1766,9 @@ mod tests {
         assert_eq!((shell.calls.load(Ordering::SeqCst), keyed.calls.load(Ordering::SeqCst)), (0, 4), "every call of the next run goes to it");
 
         assert_eq!(b.save_key(KeyKind::Anthropic, "work", "sk-work"), Ok(false));
-        assert_eq!((b.keys().in_use(KeyKind::Anthropic).map(str::to_owned), asked_for(Provider::Anthropic)), (Some("main".to_owned()), Some("sk-test".to_owned())));
+        assert_eq!((b.keys().file.in_use(KeyKind::Anthropic).unwrap().map(|k| k.name.clone()), asked_for(Provider::Anthropic)), (Some("main".to_owned()), Some("sk-test".to_owned())));
         b.set_default_key(KeyKind::Anthropic, "work").unwrap();
-        assert_eq!((b.keys().in_use(KeyKind::Anthropic).map(str::to_owned), asked_for(Provider::Anthropic)), (Some("work".to_owned()), Some("sk-work".to_owned())));
+        assert_eq!((b.keys().file.in_use(KeyKind::Anthropic).unwrap().map(|k| k.name.clone()), asked_for(Provider::Anthropic)), (Some("work".to_owned()), Some("sk-work".to_owned())));
         assert_eq!(b.save_key(KeyKind::Anthropic, "work", "sk-work-2"), Ok(true));
         assert_eq!(asked_for(Provider::Anthropic), Some("sk-work-2".to_owned()));
         assert_eq!(b.set_default_key(KeyKind::Anthropic, "gone").unwrap_err(), "no Anthropic API key is called gone");
@@ -1822,7 +1797,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[anthropic.hand]\nkey = sk-unquoted\n");
         assert!(b.reload_keys());
         assert!(b.keys().error.is_some_and(|e| e.to_string().starts_with("can't read the keys file ")));
-        assert_eq!(asked_for(Provider::Anthropic), None, "no saved key is used while the file doesn't read");
+        assert_eq!(saved(), None, "no saved key is used while the file doesn't read");
         b.shutdown();
     }
 
@@ -1872,7 +1847,7 @@ mod tests {
         // The seed query is recorded (with no results, so no page is fetched) in the first folder
         // only: read from the second, it would go to the live web, which fails in this test.
         let web = first.join(recall.load().web_name());
-        mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
+        mirage_core::Snapshot::new(&web).publish_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
         b.save_key(KeyKind::Brave, "main", "b").unwrap();
         b.save_key(KeyKind::Serper, "main", "s").unwrap();
         let mut s = b.settings();
@@ -1886,18 +1861,10 @@ mod tests {
         s.folders.snapshots = home.path().join("elsewhere").display().to_string();
         b.apply_settings(s).unwrap();
         assert_eq!(b.search(), Search::Serper(Some("s".into())), "the change happened");
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        let job = loop {
-            let mut tail = b.job_tail(&id, 0).expect("the job is listed");
-            if let Some(job) = tail.ended {
-                break job;
-            }
-            assert!(std::time::Instant::now() < deadline, "the recording didn't end");
-            b.wait_job(&mut tail.changed, Duration::from_secs(1));
-        };
+        let job = ended(&b, &id);
         let lines: Vec<String> = b.job_tail(&id, 0).unwrap().lines.into_iter().map(|(_, l)| l).collect();
         assert_eq!(lines[0], "Searching with the Brave Search API.", "{lines:?}");
-        assert_eq!(job.spec, super::jobs::JobSpec::Record { environment: recall.path().to_path_buf(), snapshot_dir: first }, "the folder it recorded into");
+        assert_eq!(job.spec, super::jobs::JobSpec::Record { environment: mirage_core::os::resolve(recall.path()), snapshot_dir: first }, "the folder it recorded into");
         assert_eq!(job.status, JobStatus::Done, "the search was read from the first folder: {lines:?}");
         b.shutdown();
     }
@@ -1910,12 +1877,12 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(model.clone()), ..offline() });
         model.fail.store(1, Ordering::SeqCst);
         let job = run_recall(&b);
-        assert_eq!((job.status, job.exit_code), (JobStatus::Partial, Some(1)));
+        assert_eq!(job.status, JobStatus::Partial);
         assert_eq!(job.summary.as_deref(), Some("1 of 2 samples scored: 1 failed"));
-        assert_eq!(job.logs.len(), 1, "the log is kept");
+        assert!(job.tasks[0].log.is_some(), "the log is kept");
         model.fail.store(2, Ordering::SeqCst);
         let job = run_recall(&b);
-        assert_eq!((job.status, job.exit_code, job.summary.as_deref()), (JobStatus::Error, Some(1), Some("0 of 2 samples scored: 2 failed")));
+        assert_eq!((job.status, job.summary.as_deref()), (JobStatus::Error, Some("0 of 2 samples scored: 2 failed")));
         b.shutdown();
     }
 
@@ -1931,7 +1898,7 @@ mod tests {
         let job = run_recall(&b);
         assert!(seen.load(Ordering::SeqCst), "the run was listed as writing while it ran");
         assert!(!b.0.writers.may_write(&b.folders().logs, "anything.eval"), "a run that ended writes nothing");
-        let done = job.logs[0].file_name().unwrap().to_string_lossy().into_owned();
+        let done = job.tasks[0].log_name().unwrap();
         let logs = b.folders().logs;
         let unfinished = |name: &str| std::fs::write(logs.join(name), b"PK\x03\x04 not finished").unwrap();
         // Left by a run that crashed before anything now going started.
@@ -1949,7 +1916,7 @@ mod tests {
         assert!(b.run_delete("new.eval").unwrap_err().contains("once that ends"), "it appeared since: it may be the writer's");
         b.run_delete("left.eval").unwrap();
         b.run_delete(&done).unwrap();
-        assert!(!job.logs[0].exists());
+        assert!(!job.tasks[0].log.as_ref().unwrap().exists());
 
         drop(writing);
         b.run_delete("new.eval").unwrap();
@@ -1960,25 +1927,34 @@ mod tests {
         b.shutdown();
     }
 
+    /// Screens find a job's environment in the library by its path.
+    #[test]
+    #[cfg(unix)]
+    fn a_jobs_environment_is_the_librarys_own_path_through_a_link() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let recall = mirage_core::testing::recall();
+        let b = with_recall(home.path(), repo.path(), &recall, offline());
+        let link = home.path().join("linked");
+        std::os::unix::fs::symlink(recall.root(), &link).unwrap();
+        let mut s = b.settings();
+        s.folders.environments = link.display().to_string();
+        b.apply_settings(s).unwrap();
+        let listed: Vec<PathBuf> = b.environments().into_iter().map(|row| row.path.into()).collect();
+        let job = run_recall(&b);
+        assert_eq!(job.spec.environments(), listed);
+        b.shutdown();
+    }
+
     #[test]
     fn jobs_need_a_known_environment() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let b = Backend::start(options(home.path(), repo.path()), offline()).unwrap();
         assert_eq!(b.start_job(JobRequest::Record { environment: "nope".into() }).unwrap_err(), format!("no environment 'nope' in {}", b.library().root().display()));
-        let none = JobRequest::Run {
-            environments: vec![],
-            models: vec![Routed::api("haiku-5-5")],
-            profile: None,
-            reasoning: Default::default(),
-            epochs: 1,
-            variants: vec![Variant::Tampered],
-            judge: JudgeChoice::default(),
-            judge_api: None,
-            judge_reasoning: true,
-            judge_level: Default::default(),
-            offline: true,
-        };
+        let mut none = recall_request("haiku-5-5", JudgeChoice::default());
+        if let JobRequest::Run { environments, .. } = &mut none {
+            environments.clear();
+        }
         assert_eq!(b.start_job(none).unwrap_err(), "name at least one environment");
         b.shutdown();
     }
@@ -2055,7 +2031,7 @@ mod tests {
         fn start(self, b: &Backend, chat: &str, first: &str) -> Result<(), String> {
             match self {
                 TurnStart::Send => b.chat_send(chat, None, &[None], "two", None, &Default::default()).map(|_| ()),
-                TurnStart::Regenerate => b.chat_regenerate(chat, first, None).map(|_| ()),
+                TurnStart::Regenerate => b.chat_regenerate(chat, first).map(|_| ()),
             }
         }
     }
@@ -2177,11 +2153,11 @@ mod tests {
         }
         s.evals.epochs = 4;
         assert_eq!(b.apply_settings(s.clone()).unwrap(), put_off, "a change to something else still says what is owed");
-        assert_eq!((starts.load(Ordering::SeqCst), b.gateway_info().upstream.as_str(), b.landed()), (1, DOWN, landed), "nothing restarts under the turn");
+        assert_eq!((starts.load(Ordering::SeqCst), b.0.gateway.gateway().unwrap().upstream().as_str(), b.landed()), (1, DOWN, landed), "nothing restarts under the turn");
         open.send(true).unwrap();
         assert_eq!(b.wait_landed(landed, Duration::from_secs(60)), Some(landed + 1));
         let info = b.gateway_info();
-        assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, "http://127.0.0.1:11"), "on the latest settings");
+        assert_eq!((info.phase, b.0.gateway.gateway().unwrap().upstream().as_str()), (Phase::Running, "http://127.0.0.1:11"), "on the latest settings");
         assert_eq!((starts.load(Ordering::SeqCst), b.settings_outcome()), (2, Outcome::from([(Reaction::Gateway, Status::Done)])), "restarted once");
         settled(&b, &chat);
         s.evals.epochs = 5;
@@ -2238,7 +2214,7 @@ mod tests {
                 b.start_gateway().unwrap();
             }
             let info = b.gateway_info();
-            assert_eq!((info.phase, info.upstream.as_str()), (Phase::Running, DOWN), "start on open {start_on_open}");
+            assert_eq!((info.phase, b.0.gateway.gateway().unwrap().upstream().as_str()), (Phase::Running, DOWN), "start on open {start_on_open}");
             b.shutdown();
         }
     }
@@ -2275,7 +2251,7 @@ mod tests {
                 b.start_gateway().unwrap();
             }
             let info = b.gateway_info();
-            assert_eq!((info.port, info.upstream.as_str()), (18790, DOWN), "start on open {start_on_open}: on the changed port and the shell's upstream");
+            assert_eq!((info.port, b.0.gateway.gateway().unwrap().upstream().as_str()), (18790, DOWN), "start on open {start_on_open}: on the changed port and the shell's upstream");
             b.shutdown();
         }
     }
@@ -2324,7 +2300,7 @@ mod tests {
         let landed = b.landed();
         b.pause_gateway();
         b.start_gateway().unwrap();
-        assert_eq!((b.settings_outcome(), b.landed(), b.gateway_info().upstream.as_str()), (done.clone(), landed + 1, "http://127.0.0.1:10"));
+        assert_eq!((b.settings_outcome(), b.landed(), b.0.gateway.gateway().unwrap().upstream().as_str()), (done.clone(), landed + 1, "http://127.0.0.1:10"));
         assert_eq!(b.settings_outcome().message(), "");
         open.send(true).unwrap();
         settled(&b, &chat);
@@ -2333,7 +2309,7 @@ mod tests {
         s.gateway.upstream = "http://127.0.0.1:11".into();
         assert_eq!(b.apply_settings(s).unwrap(), Outcome::from([(Reaction::Gateway, Status::WaitingForResume)]));
         b.start_gateway().unwrap();
-        assert_eq!((b.settings_outcome(), b.landed(), b.gateway_info().upstream.as_str()), (done, landed + 2, "http://127.0.0.1:11"));
+        assert_eq!((b.settings_outcome(), b.landed(), b.0.gateway.gateway().unwrap().upstream().as_str()), (done, landed + 2, "http://127.0.0.1:11"));
         b.start_gateway().unwrap();
         assert_eq!(b.landed(), landed + 2, "a start with nothing waiting tells the screens nothing");
         b.shutdown();
@@ -2354,7 +2330,7 @@ mod tests {
         open.send(true).unwrap();
         settled(&b, &chat);
         assert_eq!(b.wait_landed(landed, Duration::from_millis(500)), None);
-        assert_eq!(b.gateway_info().upstream, DOWN);
+        assert_eq!(b.0.gateway.gateway().unwrap().upstream(), DOWN);
         b.shutdown();
     }
 
@@ -2420,7 +2396,7 @@ mod tests {
         let b = with_recall(home.path(), repo.path(), &recall, Outside { models: answered_by(Arc::new(Reader)), ..offline() });
         // The recorded web has the query with no results: the planted page is the tampered web's only hit.
         let web = b.folders().snapshots.join(recall.load().web_name());
-        mirage_core::Snapshot::new(&web).put_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
+        mirage_core::Snapshot::new(&web).publish_search(&mirage_core::SearchRecord::new(mirage_core::testing::QUERY, Vec::new())).unwrap();
 
         b.save_key(KeyKind::Anthropic, "main", "sk-test").unwrap();
         let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), "haiku-5-5").engine(mirage_chat::engines::DIRECT)).unwrap();
@@ -2591,7 +2567,7 @@ mod tests {
         let invalid = mirage_chat::NewChat::new(recall.path(), &model).web("unknown");
         assert!(b.chat_create(invalid).unwrap_err().contains("unknown web"));
         assert_eq!(calls(), (0, 0), "the web is checked before probing");
-        assert!(b.chat_list().is_empty());
+        assert!(b.chat_list().chats.is_empty());
 
         let opened = b.chat_create(mirage_chat::NewChat::new(recall.path().to_str().unwrap(), &model)).unwrap();
         assert_eq!(calls(), (1, 0), "the probe, in the endpoint's first API");
@@ -2636,7 +2612,7 @@ mod tests {
         assert_eq!(job.status, JobStatus::Done, "{:?}", job.summary);
         let calls = first.calls.load(Ordering::SeqCst);
         assert_eq!((calls, second.calls.load(Ordering::SeqCst)), (6, 0), "two probes, two turns and two verdicts, all on the key it recorded");
-        let log = mirage_inspect::read_eval_log(&job.logs[0], false).unwrap();
+        let log = mirage_inspect::read_eval_log(job.tasks[0].log.as_ref().unwrap(), false).unwrap();
         let provenance = &log.eval.metadata.as_ref().unwrap()["provenance"];
         assert_eq!(provenance["keys"], json!({"gw.example": {"source": "file", "name": "first"}}), "{provenance}");
         assert!(job.command.ends_with(" --key gw.example=first"), "{}", job.command);

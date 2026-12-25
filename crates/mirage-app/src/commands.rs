@@ -462,13 +462,21 @@ mod tests {
 
     #[test]
     fn every_key_parses_and_a_sequence_can_finish() {
-        let s = State::new(None);
-        for command in reach(&s) {
+        let mut all: Vec<Command> = Vec::new();
+        for (_, seed) in crate::scenes::SCENES {
+            let mut s = State::new(None);
+            seed(&mut s);
+            all.extend(reach(&s));
+        }
+        for shown_with_something_open in [Command::Send, Command::StopEditing, Command::CancelTurns, Command::RunEnvironment, Command::Save, Command::RunAgain, Command::CopyCommand, Command::StartRun]
+        {
+            assert!(all.contains(&shown_with_something_open), "no scene shows {shown_with_something_open:?}");
+        }
+        for command in &all {
             let keys = command.keys().unwrap_or_else(|| panic!("{command:?} is in reach with no keys"));
             assert_eq!(command.strokes().len(), keys.split(' ').count(), "{keys}");
         }
         // A sequence's first key is no command's whole key, or the sequence could never finish.
-        let all = reach(&s);
         for command in &all {
             if let [first, _] = command.strokes().as_slice() {
                 assert!(!all.iter().any(|c| c.strokes().as_slice() == [*first]), "{command:?}");

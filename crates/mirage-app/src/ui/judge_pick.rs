@@ -4,7 +4,7 @@
 
 use mirage_chat::choice::{Choosing, Walked};
 use mirage_eval::Routed;
-use mirage_eval::judges::{JudgeChoice, JudgeEngine, JudgeWith, Judging};
+use mirage_eval::judges::{JudgeChoice, JudgeEngine, Judging};
 use mirage_model::{Api, Reasoning};
 use rune::{El, col, row};
 use rune_kit::Kit;
@@ -21,7 +21,7 @@ use crate::ui::route_pick::{self, Route};
 /// The judge's model for each engine, as Settings keeps one per engine for Automatic to walk. The API's
 /// is a [`RouteRow`]: a provider's API or an endpoint, and the API an endpoint is spoken to in.
 pub struct JudgePick {
-    pub with: JudgeWith,
+    pub engine: JudgeEngine,
     pub api: RouteRow,
     pub claude_code: ModelChoice,
     pub codex: ModelChoice,
@@ -34,10 +34,6 @@ impl Default for JudgePick {
 }
 
 impl JudgePick {
-    pub fn engine(&self) -> JudgeEngine {
-        self.with.engine().unwrap_or(JudgeEngine::Api)
-    }
-
     /// As Settings saved it.
     pub fn saved(evals: &crate::settings::EvalSettings) -> JudgePick {
         let mut pick = JudgePick::of(&evals.judge_choice());
@@ -51,7 +47,7 @@ impl JudgePick {
     }
 
     pub fn route(&self) -> Route {
-        match Client::of(self.engine()) {
+        match Client::of(self.engine) {
             Some(client) => Route::Client(client),
             None => self.api.route(),
         }
@@ -60,7 +56,7 @@ impl JudgePick {
     pub fn of(choice: &JudgeChoice) -> JudgePick {
         let model = |engine: JudgeEngine| ModelChoice::new(choice.model(engine));
         JudgePick {
-            with: choice.with.engine().unwrap_or(JudgeEngine::Api).into(),
+            engine: choice.with.engine().unwrap_or(JudgeEngine::Api),
             api: RouteRow::of(&Routed::api(choice.model(JudgeEngine::Api))),
             claude_code: model(JudgeEngine::ClaudeCode),
             codex: model(JudgeEngine::Codex),
@@ -69,7 +65,7 @@ impl JudgePick {
 
     /// Judged by `judge` at `level`, as a run named it; the other engines keep their models.
     pub fn name(&mut self, judge: &Routed, level: Reasoning) {
-        self.with = judge.engine.into();
+        self.engine = judge.engine;
         match judge.engine {
             JudgeEngine::Api => self.api = RouteRow::of(judge),
             engine => *self.model_mut(engine) = ModelChoice::new(judge.model.trim()),
@@ -96,19 +92,19 @@ impl JudgePick {
     /// An engine whose model is left blank judges with its default.
     pub fn choice(&self) -> JudgeChoice {
         let named = |engine: JudgeEngine| Some(self.model(engine).slug().trim()).filter(|m| !m.is_empty()).unwrap_or(engine.default_model()).to_owned();
-        JudgeChoice { with: self.engine().into(), api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
+        JudgeChoice { with: self.engine.into(), api: named(JudgeEngine::Api), claude_code: named(JudgeEngine::ClaudeCode), codex: named(JudgeEngine::Codex) }
     }
 
     /// The judge's levels on the route it judges on: an endpoint's, whose id names its maker's model, as a run's
     /// probe merges them ([`crate::ui::reasoning::subject_levels`]).
     pub fn levels(&self, s: &State) -> Option<mirage_model::Levels> {
-        let engine = self.engine();
+        let engine = self.engine;
         crate::ui::reasoning::subject_levels(s, &Routed { model: self.choice().model(engine).to_owned(), engine, api: self.speaking(s) })
     }
 
     /// The API spoken to the judge's endpoint, where it is one that serves the API picked.
     pub fn speaking(&self, s: &State) -> Option<Api> {
-        self.api.speaking(s).filter(|_| self.engine() == JudgeEngine::Api)
+        self.api.speaking(s).filter(|_| self.engine == JudgeEngine::Api)
     }
 }
 
@@ -161,10 +157,9 @@ pub fn line_el(s: &State, k: &Kit, choice: &JudgeChoice, verdicts: Option<usize>
     if problem { ui::warning(k, &line) } else { ui::faint(k, line).wrap() }.key(key.to_owned())
 }
 
-/// The judge's route, then its model from that route's list, then `trailing` (the Run sheet's reasoning level);
-/// `speak` adds the endpoint API toggle.
+/// The judge's route, its model from that route's list, `trailing`, and the endpoint API toggle under them.
 #[allow(clippy::too_many_arguments)]
-pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), speak: bool, trailing: Option<El>) -> El
+pub fn route_field<L>(s: &State, k: &Kit, layer: &mut Vec<El>, key: &str, pick: &JudgePick, lens: L, changed: fn(&mut State), submit: fn(&mut State), trailing: Option<El>) -> El
 where
     L: for<'a> Fn(&'a mut State) -> &'a mut JudgePick + Clone + 'static,
 {
@@ -185,7 +180,7 @@ where
                 api.switch(s.lists(), route.clone());
             }
             let p = on_pick(s);
-            (p.with, p.api) = (route.engine().into(), api);
+            (p.engine, p.api) = (route.engine(), api);
             changed(s);
         },
     );
@@ -199,16 +194,11 @@ where
     if let Some(typed) = &pick.model(engine).custom {
         field = field.child(model_picker::note(s, k, &route.offer(), &[typed.text.as_str()]));
     }
-    if speak {
-        let on_api = lens.clone();
-        if let Some(control) = route_pick::api_control(s, k, format!("{key}-api"), &route, pick.api.api, move |s: &mut State, api| {
-            on_api(s).api.api = Some(api);
-            changed(s);
-        }) {
-            field = field.child(control);
-        }
-    }
-    field
+    let on_api = lens.clone();
+    field.children(route_pick::api_control(s, k, format!("{key}-api"), &route, pick.api.api, move |s: &mut State, api| {
+        on_api(s).api.api = Some(api);
+        changed(s);
+    }))
 }
 
 #[cfg(test)]
@@ -216,6 +206,7 @@ mod tests {
     use super::*;
     use crate::backend::{NoList, ProviderModels, SignIn, SignInAnswer};
     use crate::clients::Answer;
+    use mirage_eval::judges::JudgeWith;
     use mirage_model::Provider;
 
     fn said(s: &mut State, client: Client, status: Result<SignIn, String>) {

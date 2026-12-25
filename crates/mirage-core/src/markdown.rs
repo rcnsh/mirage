@@ -71,9 +71,6 @@ fn next_block_content_sibling(doc: &Document, mut el: NodeId) -> Option<NodeId> 
 /// `(leading newlines, content, trailing newlines)`.
 fn extract_newlines(s: &str) -> (&str, &str, &str) {
     let lead = s.len() - s.trim_start_matches('\n').len();
-    if lead == s.len() {
-        return (s, "", "");
-    }
     let rest = &s[lead..];
     let content = rest.trim_end_matches('\n');
     (&s[..lead], content, &rest[content.len()..])
@@ -90,8 +87,6 @@ fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
     text.split('\n').map(f).collect::<Vec<_>>().join("\n")
 }
 
-/// Replace whitespace runs as markdownify does outside `<pre>`: a run with a line break becomes
-/// one `\n`, any other run of spaces and tabs one space.
 /// markdownify's `wrap=True` (with `wrap_width=None`): every run of tabs, spaces and line breaks as one space.
 fn collapse_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -110,6 +105,8 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
+/// Replace whitespace runs as markdownify does outside `<pre>`: a run with a line break becomes
+/// one `\n`, any other run of spaces and tabs one space.
 fn normalize_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -256,10 +253,7 @@ impl Converter<'_> {
     }
 
     fn colspan(&self, el: NodeId) -> usize {
-        match self.get(el, "colspan").and_then(|c| py::decimal_digits(&c)) {
-            Some(n) => n.parse::<usize>().unwrap_or(1000).clamp(1, 1000),
-            None => 1,
-        }
+        self.get(el, "colspan").and_then(|c| py::decimal_digits(&c)).map_or(1, |n| n.parse::<usize>().unwrap_or(1000).clamp(1, 1000))
     }
 
     fn convert(&self, el: NodeId, name: &str, text: String, tags: Option<&Tags>) -> String {
@@ -331,16 +325,7 @@ impl Converter<'_> {
                 if inner.is_empty() {
                     return String::new();
                 }
-                let mut max = 0;
-                let mut run = 0;
-                for c in inner.chars() {
-                    if c == '`' {
-                        run += 1;
-                        max = max.max(run);
-                    } else {
-                        run = 0;
-                    }
-                }
+                let max = inner.split(|c| c != '`').map(str::len).max().unwrap_or(0);
                 let delim = "`".repeat(max + 1);
                 let inner = if max > 0 { format!(" {inner} ") } else { inner.to_string() };
                 format!("{prefix}{delim}{inner}{delim}{suffix}")
@@ -373,13 +358,11 @@ impl Converter<'_> {
                     return "\n".into();
                 }
                 let indented = map_lines(text, |l| if l.is_empty() { String::new() } else { format!("    {l}") });
-                let mut chars = indented.chars();
-                chars.next();
-                format!(":{}\n", chars.as_str())
+                format!(":{}\n", &indented[1..])
             }
             "dt" => {
                 let text = py::strip(&text);
-                let text = normalize_all_whitespace(text);
+                let text = collapse_whitespace(text);
                 if inline {
                     return format!(" {text} ");
                 }
@@ -401,10 +384,8 @@ impl Converter<'_> {
                     return text;
                 }
                 let mut src = self.get(el, "src").unwrap_or_default();
-                if src.is_empty()
-                    && let Some(source) = self.doc.find_all(el, &["source"]).into_iter().find(|&s| self.get(s, "src").is_some())
-                {
-                    src = self.get(source, "src").unwrap_or_default();
+                if src.is_empty() {
+                    src = self.doc.find_all(el, &["source"]).into_iter().find_map(|s| self.get(s, "src")).unwrap_or_default();
                 }
                 let poster = self.get(el, "poster").unwrap_or_default();
                 match (src.is_empty(), poster.is_empty()) {
@@ -460,7 +441,7 @@ impl Converter<'_> {
                         let line = if n == 1 { "=" } else { "-" };
                         return if text.is_empty() { String::new() } else { format!("\n\n{text}\n{}\n\n", line.repeat(text.chars().count())) };
                     }
-                    let text = normalize_all_whitespace(py::strip(&text));
+                    let text = collapse_whitespace(py::strip(&text));
                     format!("\n\n{} {text}\n\n", "#".repeat(n))
                 }
                 None => text,
@@ -520,24 +501,6 @@ impl Converter<'_> {
     }
 }
 
-/// `re_all_whitespace.sub(' ', text)`: every run of spaces, tabs and line breaks becomes a space.
-fn normalize_all_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_run = false;
-    for c in text.chars() {
-        if matches!(c, '\t' | ' ' | '\r' | '\n') {
-            if !in_run {
-                out.push(' ');
-            }
-            in_run = true;
-        } else {
-            out.push(c);
-            in_run = false;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +544,10 @@ mod tests {
             ("<div><li>one</li></div><ul><li>a</li></ul>", "- one\n\n* a"),
             ("<div><li>a</li><li>b</li></div>", "- a\n- b"),
             ("<ol><li>x<div><li>y</li></div></li></ol>", "1. x\n\n   - y"),
+            ("<dl><dt>T \n t</dt><dd>one<br>two</dd><dd></dd></dl>", "T t\n:   one  \n    two"),
+            ("<video><source><source src=\"a.mp4\"><source src=\"b.mp4\">v</video>", "[v](a.mp4)"),
+            ("<video poster=p.png><source></video>", "![](p.png)"),
+            ("<code>a `` b ` c</code>", "``` a `` b ` c ```"),
         ] {
             assert_eq!(markdownify_defaults(html), expected, "{html}");
         }

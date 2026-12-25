@@ -1,7 +1,7 @@
 """Scores the `web.run` search climb's pairs (`realism --tools climb-web-run`): the shape of each result the
 service and mirage give for the same query, per split.
 
-    python3 measure_web_run.py target/realism-climb [--split climb|holdout]
+    python3 measure_web_run.py target/realism-climb
 """
 
 import json
@@ -53,6 +53,9 @@ def main():
             d = root / "web-run-pairs"
             rows.append({"native": results((d / f"{p['id']}.native.txt").read_text()), "mirage": results((d / f"{p['id']}.mirage.txt").read_text())})
         print(split)
+        if not rows:
+            print("  no pairs")
+            continue
         n, m = describe(rows, "native"), describe(rows, "mirage")
         for k in n:
             print(f"  {k}: service {n[k]} / mirage {m[k]}")

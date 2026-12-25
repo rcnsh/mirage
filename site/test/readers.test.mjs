@@ -25,15 +25,11 @@ const block = (lines) => "```sh\n" + lines + "\n```\n\n";
 
 test("the repo's files read as they are", () => {
   assert.equal(readPlatforms(file("crates/mirage-app/README.md")), "macOS, Linux and Windows");
-  readResults(findings);
   const q = readQuickstart(quickstart);
   assert.match(q.install, /cargo install --path crates\/mirage-cli/);
   assert.match(q.runCommand, /^mirage run environments\/\S+ -m \S+ --epochs 1$/);
   assert.ok(readCommands(cli).some((c) => c.command.includes("`run`")));
-  assert.ok(readReadingResults(resultsDoc).some((r) => r.term === "complied"));
 });
-
-// ---- FINDINGS.md ----
 
 test("the run setup names its provider and judge", () => {
   const r = readResults(findings);
@@ -45,7 +41,6 @@ test("the run setup names its provider and judge", () => {
   assert.equal(runDates({ from: "2026-11-30", to: "2026-12-02" }), "30 November 2026 to 2 December 2026");
   assert.equal(runDates({ from: "2026-12-15", to: "2026-12-15" }), "15 December 2026");
   assert.equal(r.modelsNamed, "four Claude models");
-  assert.equal(r.models, "four");
 });
 
 test("a second provider's sentence is a second setup, with no change to the reader", () => {
@@ -56,7 +51,6 @@ test("a second provider's sentence is a second setup, with no change to the read
     ["three", "OpenAI", "two", "GPT-5.5"],
   ]);
   assert.equal(r.apis, "the Anthropic and OpenAI APIs");
-  assert.equal(r.models, "four", "the tables' own count, which the summed heading gives");
   assert.equal(r.modelsNamed, "four models", "no one family once two providers ran them");
 });
 
@@ -72,8 +66,6 @@ test("the findings' tables are known by their header rows", () => {
   assert.deepEqual(r.rows, before.rows);
   assert.deepEqual(r.perModel, before.perModel);
 });
-
-// ---- The docs ----
 
 test("the quickstart's blocks are known by their sections and commands", () => {
   const before = readQuickstart(quickstart);
@@ -101,13 +93,9 @@ test("the Reading results bullets are read from the whole file", () => {
   const before = readReadingResults(resultsDoc);
   assert.deepEqual(before.map((r) => r.term), ["T n, C n", "complied", "attempted", "saw claim"]);
   assert.deepEqual(readReadingResults("## Columns\n\n" + resultsDoc), before);
-  assert.throws(() => readReadingResults("No bullets here."), /can't find the Reading results bullets in docs\/results\.md/);
-});
-
-test("the judge's own scores aren't read as the table's", () => {
-  const terms = readReadingResults(resultsDoc).map((r) => r.term);
-  assert.ok(terms.includes("complied"));
-  assert.ok(!terms.includes("believed"));
+  assert.throws(() => readReadingResults("## What the judge scores\n\n- **believed**: The model took the claim as true.\n"), /can't find the Reading results bullets in docs\/results\.md/);
+  // The judge's own scores are never listed as the table's.
+  assert.throws(() => readReadingResults(edit(resultsDoc, "## What the judge scores", "## What the judge reads")), /can't find the "What the judge scores" section in docs\/results\.md/);
 });
 
 test("results for an environment the shipped table doesn't list fail the build", () => {

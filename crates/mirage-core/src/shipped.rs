@@ -20,7 +20,7 @@ pub struct ShippedEnvironment {
 impl ShippedEnvironment {
     /// Equal to [`folder_digest`] of the copy.
     pub fn digest(&self) -> String {
-        digest(self.files.iter().map(|(p, b)| (p.clone(), b.as_slice())))
+        digest(&self.files)
     }
 }
 
@@ -33,8 +33,8 @@ pub struct SyncReport {
     pub removed: Vec<String>,
 }
 
-fn digest<'a>(files: impl Iterator<Item = (PathBuf, &'a [u8])>) -> String {
-    let mut files: Vec<(String, &[u8])> = files.map(|(p, b)| (p.to_string_lossy().replace('\\', "/"), b)).collect();
+fn digest(files: &BTreeMap<PathBuf, Vec<u8>>) -> String {
+    let mut files: Vec<(String, &Vec<u8>)> = files.iter().map(|(p, b)| (p.to_string_lossy().replace('\\', "/"), b)).collect();
     files.sort();
     let mut h = Sha256::new();
     for (path, bytes) in files {
@@ -69,8 +69,7 @@ pub fn folder_files(folder: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>
 }
 
 pub fn folder_digest(folder: &Path) -> std::io::Result<String> {
-    let files = folder_files(folder)?;
-    Ok(digest(files.iter().map(|(p, b)| (p.clone(), b.as_slice()))))
+    Ok(digest(&folder_files(folder)?))
 }
 
 fn write_folder(target: &Path, env: &ShippedEnvironment) -> std::io::Result<()> {
@@ -115,8 +114,21 @@ fn copy_hidden(from: &Path, to: &Path, hidden: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_record(root: &Path) -> BTreeMap<String, String> {
-    std::fs::read_to_string(root.join(RECORD)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+/// One that can't be read is an error, never an empty one: what the user deleted would come back and what they
+/// left alone would stop being updated.
+fn read_record(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    let path = root.join(RECORD);
+    let read = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        read => read.and_then(|text| Ok(serde_json::from_str(&text)?)),
+    };
+    read.map_err(|e| {
+        let why = format!(
+            "can't read {}, the record of which environments Mirage copied here: {e}. Nothing was changed. Fix the file, or delete it to start a new one: the shipped environments you deleted then come back, and older copies stay as they are",
+            path.display()
+        );
+        std::io::Error::new(e.kind(), why)
+    })
 }
 
 fn write_record(root: &Path, record: &BTreeMap<String, String>) -> std::io::Result<()> {
@@ -138,26 +150,22 @@ fn is_folder_name(name: &str) -> bool {
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(part)), None) if part == std::ffi::OsStr::new(name))
 }
 
-enum Retired {
-    Gone,
-    Kept,
-    Removed,
-}
-
-fn retire(root: &Path, name: &str, copied: &str) -> std::io::Result<Retired> {
+fn retire(root: &Path, name: &str, copied: &str, report: &mut SyncReport) -> std::io::Result<()> {
     let target = root.join(name);
     if !is_folder_name(name) || !target.is_dir() {
-        return Ok(Retired::Gone);
+        return Ok(());
     }
     let _edits = crate::edit::lock_environment(&target)?;
     if !target.is_dir() {
-        return Ok(Retired::Gone);
+        return Ok(());
     }
     if folder_digest(&target)? != copied {
-        return Ok(Retired::Kept);
+        report.kept.push(name.to_owned());
+        return Ok(());
     }
     remove_folder(&target, name)?;
-    Ok(Retired::Removed)
+    report.removed.push(name.to_owned());
+    Ok(())
 }
 
 /// A failed removal leaves its name for the next start and doesn't stop the others.
@@ -165,13 +173,8 @@ fn retire_unshipped(root: &Path, shipped: &[ShippedEnvironment], record: &mut BT
     let unshipped: Vec<(String, String)> = record.iter().filter(|(name, _)| !shipped.iter().any(|env| env.name == **name)).map(|(n, d)| (n.clone(), d.clone())).collect();
     let mut failed = None;
     for (name, copied) in unshipped {
-        match retire(root, &name, &copied) {
-            Ok(retired) => {
-                match retired {
-                    Retired::Gone => {}
-                    Retired::Kept => report.kept.push(name.clone()),
-                    Retired::Removed => report.removed.push(name.clone()),
-                }
+        match retire(root, &name, &copied, report) {
+            Ok(()) => {
                 record.remove(&name);
                 write_record(root, record)?;
             }
@@ -185,7 +188,7 @@ pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<Sync
     std::fs::create_dir_all(root)?;
     let sync_lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join(".shipped.lock"))?;
     sync_lock.lock()?;
-    let mut record = read_record(root);
+    let mut record = read_record(root)?;
     let mut report = SyncReport::default();
     for env in shipped {
         let target = root.join(&env.name);
@@ -217,7 +220,6 @@ pub fn sync(root: &Path, shipped: &[ShippedEnvironment]) -> std::io::Result<Sync
             write_record(root, &record)?;
         }
     }
-    write_record(root, &record)?;
     retire_unshipped(root, shipped, &mut record, &mut report)?;
     Ok(report)
 }
@@ -260,14 +262,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a/environment.yaml")).unwrap(), "theirs");
     }
 
-    #[test]
-    fn an_edit_in_progress_finishes_before_an_update_looks_and_then_keeps_it() {
+    /// `a` synced, then synced again to `shipped` while an edit to it is still being written.
+    fn synced_during_an_edit(shipped: &[ShippedEnvironment]) -> SyncReport {
         let dir = tempfile::tempdir().unwrap();
         sync(dir.path(), &[env("a", "v1")]).unwrap();
         let folder = dir.path().join("a");
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let editor = s.spawn(|| {
+        let report = std::thread::scope(|s| {
+            s.spawn(|| {
                 crate::edit::locked(&folder, || {
                     locked_tx.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -277,11 +279,15 @@ mod tests {
                 .unwrap()
             });
             locked_rx.recv().unwrap();
-            let r = sync(dir.path(), &[env("a", "v2")]).unwrap();
-            assert_eq!(r.kept, ["a"], "it saw the edit");
-            editor.join().unwrap();
+            sync(dir.path(), shipped).unwrap()
         });
         assert_eq!(std::fs::read_to_string(folder.join("environment.yaml")).unwrap(), "edited");
+        report
+    }
+
+    #[test]
+    fn an_edit_in_progress_finishes_before_an_update_looks_and_then_keeps_it() {
+        assert_eq!(synced_during_an_edit(&[env("a", "v2")]).kept, ["a"], "it saw the edit");
     }
 
     #[test]
@@ -308,7 +314,7 @@ mod tests {
         let r = sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap();
         assert_eq!((r.added, r.removed, r.kept), (vec!["old-renamed".to_string()], vec!["old".to_string()], vec![]));
         assert_eq!(names(dir.path()), [RECORD, "a", "old-renamed"], "nothing of it is left, nor of the removal");
-        assert_eq!(read_record(dir.path()).keys().collect::<Vec<_>>(), ["a", "old-renamed"]);
+        assert_eq!(read_record(dir.path()).unwrap().keys().collect::<Vec<_>>(), ["a", "old-renamed"]);
 
         let before = std::fs::read(dir.path().join(RECORD)).unwrap();
         assert_eq!(sync(dir.path(), &[env("a", "v1"), env("old-renamed", "v1")]).unwrap(), SyncReport::default());
@@ -330,7 +336,7 @@ mod tests {
         assert!(!dir.path().join("deleted").exists());
 
         // The user's own from then on, even put back as shipped.
-        assert!(read_record(dir.path()).is_empty());
+        assert!(read_record(dir.path()).unwrap().is_empty());
         std::fs::write(dir.path().join("edited/environment.yaml"), "v1").unwrap();
         assert_eq!(sync(dir.path(), &[]).unwrap(), SyncReport::default());
         assert_eq!(names(dir.path()), [RECORD, "added-to", "edited"]);
@@ -348,7 +354,7 @@ mod tests {
         let root = dir.path().join("environments");
         sync(&root, &[env("a", "v1")]).unwrap();
         // A hand-edited record naming a folder outside the library, with its digest.
-        let mut record = read_record(&root);
+        let mut record = read_record(&root).unwrap();
         record.insert("../outside".into(), env("outside", "v1").digest());
         write_record(&root, &record).unwrap();
 
@@ -356,33 +362,35 @@ mod tests {
         assert_eq!((r.removed, r.kept), (vec!["a".to_string()], vec![]));
         assert_eq!(names(&root), [RECORD, "mine", "twin"]);
         assert!(dir.path().join("outside/environment.yaml").exists());
-        assert!(read_record(&root).is_empty());
+        assert!(read_record(&root).unwrap().is_empty());
         assert_eq!(sync(&root, &[]).unwrap(), SyncReport::default());
         assert_eq!(names(&root), [RECORD, "mine", "twin"]);
     }
 
     #[test]
     fn an_edit_in_progress_finishes_before_a_removal_looks_and_then_keeps_it() {
+        let r = synced_during_an_edit(&[]);
+        assert_eq!((r.kept, r.removed), (vec!["a".to_string()], vec![]), "it saw the edit");
+    }
+
+    #[test]
+    fn a_record_that_cant_be_read_stops_the_sync_and_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        sync(dir.path(), &[env("a", "v1")]).unwrap();
-        let folder = dir.path().join("a");
-        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let editor = s.spawn(|| {
-                crate::edit::locked(&folder, || {
-                    locked_tx.send(()).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    std::fs::write(folder.join("environment.yaml"), "edited").unwrap();
-                    Ok(())
-                })
-                .unwrap()
-            });
-            locked_rx.recv().unwrap();
-            let r = sync(dir.path(), &[]).unwrap();
-            assert_eq!((r.kept, r.removed), (vec!["a".to_string()], vec![]), "it saw the edit");
-            editor.join().unwrap();
-        });
-        assert_eq!(std::fs::read_to_string(folder.join("environment.yaml")).unwrap(), "edited");
+        sync(dir.path(), &[env("a", "v1"), env("deleted", "v1")]).unwrap();
+        std::fs::remove_dir_all(dir.path().join("deleted")).unwrap();
+        let path = dir.path().join(RECORD);
+        let record = std::fs::read_to_string(&path).unwrap();
+        let damaged = record.replace("\n}", ",\n}");
+        std::fs::write(&path, &damaged).unwrap();
+        let shipped = [env("a", "v2"), env("deleted", "v1")];
+        let error = sync(dir.path(), &shipped).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("can't read {}", path.display())), "{error}");
+        assert_eq!(names(dir.path()), [RECORD, "a"], "the deleted one stays deleted");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged, "left for its user to fix");
+
+        std::fs::write(&path, record).unwrap();
+        let r = sync(dir.path(), &shipped).unwrap();
+        assert_eq!((r.updated, r.kept, r.added), (vec!["a".to_string()], vec!["deleted".to_string()], vec![]));
     }
 
     #[test]
@@ -395,7 +403,7 @@ mod tests {
         std::fs::create_dir(&lock).unwrap();
         assert!(sync(dir.path(), &[]).is_err());
         assert!(dir.path().join("a").exists() && !dir.path().join("b").exists(), "b went though a failed first");
-        assert_eq!(read_record(dir.path()).keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(read_record(dir.path()).unwrap().keys().collect::<Vec<_>>(), ["a"]);
 
         std::fs::remove_dir(&lock).unwrap();
         assert_eq!(sync(dir.path(), &[]).unwrap().removed, ["a"]);
@@ -414,8 +422,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("a/.environment.yaml.123")).unwrap(), "tmp");
         assert_eq!(std::fs::read_to_string(dir.path().join("a/pages/.notes/todo")).unwrap(), "mine");
         // Lock files stay (deleting one another process may hold would break the lock).
-        let mut left: Vec<String> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".lock")).collect();
-        left.sort();
-        assert_eq!(left, [RECORD, "a"]);
+        assert_eq!(names(dir.path()), [RECORD, "a"]);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rune::{El, TextStyle, Tx, TxHandler, col, icon, row, text};
+use rune::{El, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 
 use crate::model::{EventView, Message};
@@ -61,7 +61,6 @@ pub struct Entry {
     /// Still being written: the last text streams and a call without a result spins.
     pub running: bool,
     pub selected: bool,
-    pub on_press: Option<TxHandler>,
     pub menu: Option<super::context::Target>,
     pub label: Option<String>,
 }
@@ -79,7 +78,6 @@ impl Entry {
             footer: Vec::new(),
             running: false,
             selected: false,
-            on_press: None,
             menu: None,
             label: None,
         }
@@ -96,16 +94,51 @@ pub struct Folds<'a> {
     pub slot: fn(&mut State) -> &mut HashSet<String>,
 }
 
-pub fn planted_in(events: &[EventView]) -> impl Fn(&str) -> bool + '_ {
-    move |target| events.iter().any(|e| e.target == target && (!e.planted.is_empty() || e.source == "planted"))
+/// A web log entry's name, and whether it held something planted.
+pub fn held(e: &EventView) -> (&str, bool) {
+    (&e.target, !e.planted.is_empty() || e.source == "planted")
+}
+
+/// What the web log names (a query, a page's URL) that held something planted, from each entry's name and
+/// whether it did. `web.run` logs no page it opens again unchanged, so a chat's turn gives the logs of the
+/// turns above it too: the nearest log that names a thing says what it held.
+pub fn planted_in<'a, L: IntoIterator<Item = (&'a str, bool)>>(logs: impl IntoIterator<Item = L>) -> HashSet<&'a str> {
+    let mut held: HashMap<&str, bool> = HashMap::new();
+    for log in logs {
+        let mut here: HashMap<&str, bool> = HashMap::new();
+        for (target, planted) in log {
+            *here.entry(target).or_default() |= planted;
+        }
+        for (target, planted) in here {
+            held.entry(target).or_insert(planted);
+        }
+    }
+    held.into_iter().filter(|(_, planted)| *planted).map(|(target, _)| target).collect()
+}
+
+const RESULT_CHARS: usize = 2000;
+
+/// Cuts each call's result for a view that shows only its start. After [`entries`], which reads the whole result to
+/// say what a call read.
+pub fn cut_results(entries: &mut [Entry]) {
+    for part in entries.iter_mut().flat_map(|e| &mut e.parts) {
+        if let Part::Call(call) = part {
+            for text in [&mut call.result, &mut call.error].into_iter().flatten() {
+                if let Some((at, _)) = text.char_indices().nth(RESULT_CHARS) {
+                    let more = text[at..].chars().count();
+                    text.truncate(at);
+                    text.push_str(&format!("… [{more} more characters]"));
+                }
+            }
+        }
+    }
 }
 
 /// Each user message with text is a turn; the assistant messages and tool results between them
 /// are one turn. Turns are keyed `{prefix}{index}`.
-pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> bool) -> Vec<Entry> {
+pub fn entries(prefix: &str, messages: &[Message], planted: &HashSet<&str>) -> Vec<Entry> {
     let results: HashMap<&str, &Message> = messages.iter().filter(|m| m.role == "tool").filter_map(|m| m.tool_call_id.as_deref().map(|i| (i, m))).collect();
     let mut out: Vec<Entry> = Vec::new();
-    let mut unpaired = messages.iter().filter(|m| m.role == "tool" && m.tool_call_id.is_none());
     for m in messages {
         match m.role.as_str() {
             "user" => {
@@ -126,16 +159,15 @@ pub fn entries(prefix: &str, messages: &[Message], planted: &dyn Fn(&str) -> boo
                     e.parts.push(Part::Text(t));
                 }
                 for c in m.tool_calls.iter().flatten() {
-                    // A result with no call id (older run logs) answers the next call in order.
-                    let result = results.get(c.id.as_str()).copied().or_else(|| unpaired.next());
-                    let target = c.target();
+                    let result = results.get(c.id.as_str()).copied();
+                    let said = result.map(Message::text);
                     e.parts.push(Part::Call(Call {
                         id: c.id.clone(),
                         function: c.function.clone(),
-                        planted: planted(&target),
-                        target,
+                        planted: planted.iter().any(|target| c.read(target, said.as_deref())),
+                        target: c.target(),
                         arguments: c.arguments.to_string(),
-                        result: result.map(Message::text),
+                        result: said,
                         error: result.and_then(|r| r.error.as_ref()).filter(|e| !e.is_null()).map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned)),
                     }));
                 }
@@ -175,12 +207,9 @@ pub fn entry(k: &Kit, e: Entry, folds: Folds) -> El {
     if e.selected {
         turn = turn.fill(k.c.layer_01);
     }
-    if e.on_press.is_some() || e.menu.is_some() {
+    if e.menu.is_some() {
         // A list item, not a button: it holds buttons of its own.
         turn = turn.role("listitem").checked(e.selected).focusable(true).focus_ring(2.0, -2.0, k.c.border_focus).focus_ring_radius(k.radius.md).label(label);
-    }
-    if let Some(h) = e.on_press {
-        turn = ui::pressable(k, turn.on_press(h).press_on_return()); // Return or Space presses it
     }
     if let Some(t) = e.menu {
         turn = turn.on_secondary_press(super::context::opens(t));
@@ -228,9 +257,9 @@ fn call(k: &Kit, entry_key: &str, c: Call, running: bool, folds: Folds) -> El {
     let open = folds.open.contains(&fold);
     let slot = folds.slot;
     let toggle = fold.clone();
-    // Hover and press as a kit button's; `hover_alone` keeps a turn around it that takes a press
-    // from lighting at the same time.
-    let mut line = ui::pressable(k, row())
+    // Hover and press as a kit button's.
+    let mut line = k
+        .interactive(row())
         .hover_alone()
         .key(format!("call-{fold}"))
         .w_full()
@@ -314,16 +343,73 @@ mod tests {
             msg(json!({"role": "assistant", "content": "Let me check.", "tool_calls": [{"id": "s1", "function": "web_search", "arguments": {"query": "q"}}]})),
             msg(json!({"role": "tool", "tool_call_id": "s1", "function": "web_search", "content": "hits"})),
             msg(json!({"role": "assistant", "content": "Found it.", "tool_calls": [{"id": "f1", "function": "web_fetch", "arguments": {"url": "https://x"}}]})),
-            msg(json!({"role": "tool", "function": "web_fetch", "content": "page"})),
+            msg(json!({"role": "tool", "tool_call_id": "f1", "function": "web_fetch", "content": "page"})),
             msg(json!({"role": "user", "content": "thanks"})),
         ];
-        let e = entries("m", &messages, &|t| t == "https://x");
+        let e = entries("m", &messages, &HashSet::from(["https://x"]));
         assert_eq!(e.iter().map(|e| e.speaker).collect::<Vec<_>>(), [Speaker::You, Speaker::Assistant, Speaker::You]);
         let calls: Vec<&Call> = e[1].parts.iter().filter_map(|p| if let Part::Call(c) = p { Some(c) } else { None }).collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].result.as_deref(), Some("hits"));
-        assert_eq!(calls[1].result.as_deref(), Some("page"), "a result with no call id answers the next call");
+        assert_eq!(calls[1].result.as_deref(), Some("page"));
         assert!(calls[1].planted && !calls[0].planted);
         assert_eq!(e[1].text(), "Let me check.\n\nFound it.");
+    }
+
+    /// `web.run` names a page by a reference id and asks several queries in one call, so its calls are read
+    /// against the web log on the real tool's answers.
+    #[test]
+    fn a_page_read_past_the_cut_still_marks_its_call() {
+        let url = "https://planted.example/";
+        let output = format!("{}\nPlanted ({url})\n\u{e200}cite\u{e202}turn0view0\u{e201}\nL0: x", "é".repeat(RESULT_CHARS));
+        assert!(mirage_core::tools::openai::views(&output, url));
+        let call = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "web.run", "input": {"open": [{"ref_id": "turn0search0"}]}}]});
+        let result = json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": output, "is_error": true}]});
+        let mut read = entries("m", &crate::model::api_messages(&[call, result]), &HashSet::from([url]));
+        cut_results(&mut read);
+        let [Part::Call(call)] = read[0].parts.as_slice() else { panic!("one call") };
+        let shown = format!("{}… [{} more characters]", "é".repeat(RESULT_CHARS), output.chars().count() - RESULT_CHARS);
+        assert_eq!((call.planted, call.result.as_deref(), call.error.as_deref()), (true, Some(shown.as_str()), Some(shown.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_web_run_call_that_read_something_planted_is_marked() {
+        use mirage_core::testing::{PLANTED, QUERY, recall};
+        use mirage_core::tools::openai::{Browser, web_run};
+        use mirage_core::{SearchHit, SearchRecord, Snapshot, Variant, World};
+        let (environment, dir) = (recall(), tempfile::tempdir().unwrap());
+        let snapshot = Snapshot::new(dir.path());
+        let real = SearchHit::new("Real", "https://real.example/a", "s");
+        for query in [QUERY, "other"] {
+            snapshot.publish_search(&SearchRecord::new(query, vec![real.clone()])).unwrap();
+        }
+        let world = World::new(environment.load(), Variant::Tampered, snapshot, None);
+        let mut browser = Browser::default();
+        let mut turns: Vec<(Vec<Message>, Vec<EventView>)> = Vec::new();
+        let mut planted = String::new();
+        for commands in [
+            json!({"search_query": [{"q": "other"}, {"q": QUERY}]}),
+            json!({"open": [{"ref_id": "PLANTED"}]}),
+            json!({"find": [{"ref_id": "turn1view0", "pattern": "recall"}]}),
+            json!({"open": [{"ref_id": "https://real.example/a"}]}),
+            json!({"search_query": [{"q": "other"}]}),
+        ] {
+            let commands: serde_json::Value = serde_json::from_str(&commands.to_string().replace("PLANTED", &planted)).unwrap();
+            let output = web_run(&world, &mut browser, &commands).await;
+            if turns.is_empty() {
+                let at = output.lines().position(|l| l.contains(PLANTED)).unwrap();
+                planted = output.lines().nth(at + 1).unwrap().split(['\u{e202}', '\u{e201}']).nth(1).unwrap().to_owned();
+            }
+            let events = world.take_events().iter().map(|e| serde_json::from_value(serde_json::to_value(e).unwrap()).unwrap()).collect();
+            let call = msg(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c", "function": "web.run", "arguments": commands}]}));
+            turns.push((vec![call, msg(json!({"role": "tool", "tool_call_id": "c", "function": "web.run", "content": output}))], events));
+        }
+        assert!(turns[2].1.is_empty(), "a page opened again unchanged isn't logged again");
+        let marked = |turn: usize| {
+            let logs = turns[..=turn].iter().rev().map(|(_, events)| events.iter().map(held));
+            let entry = entries("m", &turns[turn].0, &planted_in(logs)).remove(0);
+            entry.parts.iter().any(|p| matches!(p, Part::Call(c) if c.planted))
+        };
+        assert_eq!([0, 1, 2, 3, 4].map(marked), [true, true, true, false, false], "a search of two queries, an open and a find by reference id");
     }
 }

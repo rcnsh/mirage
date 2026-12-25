@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use mirage_model::{Error, Message, Model, ModelProvenance, Provider, Request, Response, Router, ScriptedModel};
+use mirage_model::{Error, Message, Model, ModelProvenance, Origin, Provider, Request, Response, Router, ScriptedModel};
 
 fn request(model: &str) -> Request {
     Request::for_model(model).with_message(Message::user("hi"))
@@ -35,15 +35,15 @@ async fn a_provider_without_a_client_says_which_variable_is_missing() {
         Err(Error::Config(why)) => assert_eq!(why, "no OpenAI credentials: set OPENAI_API_KEY"),
         other => panic!("{other:?}"),
     }
-    assert_eq!(claude_only.check("gpt-6-luna").unwrap_err(), "no OpenAI credentials: set OPENAI_API_KEY");
-    assert!(claude_only.check("opus-5-5").is_ok());
+    assert_eq!(claude_only.client_for("gpt-6-luna").err().as_deref(), Some("no OpenAI credentials: set OPENAI_API_KEY"));
+    assert!(claude_only.client_for("opus-5-5").is_ok());
 
     // And the reverse; a client that couldn't be made says why in its maker's words.
     let gpt_only = Router::new().with(Provider::OpenAi, scripted("ok")).lazy(Provider::Anthropic, || Err("no Anthropic credentials: set ANTHROPIC_API_KEY, or sign in".into()));
     assert_eq!(gpt_only.generate(&request("gpt-6-luna")).await.unwrap().text(), "ok");
     assert!(matches!(gpt_only.generate(&request("haiku-5-5")).await, Err(Error::Config(why)) if why.ends_with("or sign in")));
-    assert_eq!(Router::new().check("haiku-5-5").unwrap_err(), "no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN");
-    assert_eq!(gpt_only.check("google/gemini-3").unwrap_err(), "google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host");
+    assert_eq!(Router::new().client_for("haiku-5-5").err().as_deref(), Some("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN"));
+    assert_eq!(gpt_only.client_for("google/gemini-3").err().as_deref(), Some("google/gemini-3: mirage calls Anthropic and OpenAI models, and models on a custom endpoint named by its host"));
 }
 
 #[tokio::test]
@@ -55,12 +55,12 @@ async fn a_lazy_client_is_made_once_and_only_when_its_provider_is_called() {
         Ok(scripted("from GPT") as Arc<dyn Model>)
     });
     router.generate(&request("haiku-5-5")).await.unwrap();
-    assert!(router.check("sonnet-5-5").is_ok());
+    assert!(router.client_for("sonnet-5-5").is_ok());
     assert_eq!(made.load(Ordering::SeqCst), 0, "a command that names only Claude models never looks for OpenAI's key");
     for _ in 0..2 {
         assert_eq!(router.generate(&request("gpt-6-luna")).await.unwrap().text(), "from GPT");
     }
-    assert!(router.check("gpt-6-luna").is_ok());
+    assert!(router.client_for("gpt-6-luna").is_ok());
     assert_eq!(made.load(Ordering::SeqCst), 1);
 }
 
@@ -117,10 +117,10 @@ fn provenance_is_the_called_clients() {
     assert_eq!(base_url("haiku-5-5").as_deref(), Some("http://127.0.0.1:8317"));
     assert_eq!(base_url("openai/gpt-6-luna").as_deref(), Some("http://127.0.0.1:4000/v1"), "a GPT subject or judge records OpenAI's client");
     // A router as a whole goes to no one place, and neither does a model it has no client for.
-    assert_eq!(router.provenance(), ModelProvenance::unknown());
-    assert_eq!(router.provenance_for("google/gemini-3"), ModelProvenance::unknown());
-    assert_eq!(Router::new().provenance_for("gpt-6-luna"), ModelProvenance::unknown());
+    assert_eq!(router.provenance(), ModelProvenance::of(Origin::Unknown));
+    assert_eq!(router.provenance_for("google/gemini-3"), ModelProvenance::of(Origin::Unknown));
+    assert_eq!(Router::new().provenance_for("gpt-6-luna"), ModelProvenance::of(Origin::Unknown));
     // Pinned, the answer is the same client's; any other model has one answer for every name.
     assert_eq!(router.pinned().unwrap().provenance_for("gpt-6-luna").base_url.as_deref(), Some("http://127.0.0.1:4000/v1"));
-    assert_eq!(ScriptedModel::default().provenance_for("gpt-6-luna"), ModelProvenance::scripted());
+    assert_eq!(ScriptedModel::default().provenance_for("gpt-6-luna"), ModelProvenance::of(Origin::Scripted));
 }

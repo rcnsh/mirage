@@ -36,7 +36,7 @@ async fn a_cmd_shim_is_run_with_the_setups_arguments() {
     // open a socket), with a Codex home that holds no instructions file.
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.insert("CODEX_HOME".into(), dir.path().join("codex-home").display().to_string());
-    let engine = CodexEngine::new(handle.gateway(), handle.url(), dir.path().join("work"), dir.path().join("cas")).with_codex(bin.join("codex").display().to_string()).with_env(env);
+    let engine = CodexEngine::for_gateway(&handle, dir.path()).with_workdir(dir.path().join("work")).with_codex(bin.join("codex").display().to_string()).with_env(env);
     let svc = service(dir.path(), vec![("codex", Arc::new(engine))]);
     let environment = recall();
     let mut new = NewChat::new(environment.path(), "gpt-6-luna").engine("codex");

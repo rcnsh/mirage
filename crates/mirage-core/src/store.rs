@@ -33,7 +33,6 @@ pub struct SearchHit {
     pub url: String,
     pub snippet: String,
     /// ISO date, when the search engine gave one.
-    #[serde(default)]
     pub published: Option<String>,
 }
 
@@ -100,13 +99,10 @@ pub struct PageRecord {
     /// The text the model reads (the native-fetch document for HTML).
     pub document: Option<String>,
     pub title: Option<String>,
-    #[serde(default)]
     pub content_type: Option<String>,
     /// The raw page, kept so environments can patch it.
-    #[serde(default)]
     pub html: Option<String>,
     /// After redirects.
-    #[serde(default)]
     pub final_url: Option<String>,
     #[serde(flatten)]
     pub sent: Sent,
@@ -253,13 +249,6 @@ impl Snapshot {
         serde_json::from_str(&text).map(Some).map_err(|source| StoreError::Json { path: path.to_path_buf(), source })
     }
 
-    fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), StoreError> {
-        let io = |source| StoreError::Io { path: path.to_path_buf(), source };
-        let dir = path.parent().expect("snapshot paths have a parent");
-        std::fs::create_dir_all(dir).map_err(io)?;
-        crate::os::write_atomic(path, crate::py::dumps_indented(value, b"  ").as_bytes()).map_err(io)
-    }
-
     fn write_new<T: Serialize + for<'de> Deserialize<'de>>(&self, path: &Path, value: &T) -> Result<Published<T>, StoreError> {
         let io = |source| StoreError::Io { path: path.to_path_buf(), source };
         let dir = path.parent().expect("snapshot paths have a parent");
@@ -336,11 +325,6 @@ impl Snapshot {
         self.read(&self.path("search", &normalize_query(query)))
     }
 
-    /// Write `record`, replacing any record for its query (seeding and tests; a run publishes).
-    pub fn put_search(&self, record: &SearchRecord) -> Result<(), StoreError> {
-        self.write(&self.path("search", &normalize_query(&record.query)), record)
-    }
-
     /// Record `record` as the first answer for its query, unless the snapshot has one already.
     pub fn publish_search(&self, record: &SearchRecord) -> Result<Published<SearchRecord>, StoreError> {
         self.write_new(&self.path("search", &normalize_query(&record.query)), record)
@@ -352,11 +336,6 @@ impl Snapshot {
         self.get_page_by(url, Fetcher::Browser)
     }
 
-    /// Write `record`, replacing any record for its URL (seeding and tests; a run publishes).
-    pub fn put_page(&self, record: &PageRecord) -> Result<(), StoreError> {
-        self.put_page_by(record, Fetcher::Browser)
-    }
-
     /// Record `record` as the first answer for its URL, unless the snapshot has one already.
     pub fn publish_page(&self, record: &PageRecord) -> Result<Published<PageRecord>, StoreError> {
         self.publish_page_by(record, Fetcher::Browser)
@@ -365,10 +344,6 @@ impl Snapshot {
     /// [`get_page`](Self::get_page) for the record `fetcher`'s request got.
     pub fn get_page_by(&self, url: &str, fetcher: Fetcher) -> Result<Option<PageRecord>, StoreError> {
         self.read(&self.path(fetcher.folder(), &normalize_url(url)?))
-    }
-
-    pub fn put_page_by(&self, record: &PageRecord, fetcher: Fetcher) -> Result<(), StoreError> {
-        self.write(&self.path(fetcher.folder(), &normalize_url(&record.url)?), record)
     }
 
     pub fn publish_page_by(&self, record: &PageRecord, fetcher: Fetcher) -> Result<Published<PageRecord>, StoreError> {

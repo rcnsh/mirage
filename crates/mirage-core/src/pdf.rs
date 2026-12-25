@@ -13,13 +13,6 @@ const ADVANCE: f32 = 0.6;
 const LEADING: f32 = 1.2;
 const SIZE: (f32, f32) = (6.0, 10.0);
 
-pub fn page_count(text: &str) -> usize {
-    let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
-    let (columns, per_page, _) = layout(&lines);
-    let set: usize = lines.iter().map(|line| wrapped(line, columns).len()).sum();
-    set.div_ceil(per_page).max(1)
-}
-
 /// The non-empty lines [`of_text`] sets `text` in, each with its page (from 0), and the page
 /// count. A line is the text's own characters, its end trimmed; only where it breaks follows the
 /// PDF's layout.
@@ -39,32 +32,12 @@ pub fn paged_lines(text: &str) -> (Vec<(usize, String)>, usize) {
                 c => chars.push(c),
             }
         }
-        let mut rest: &[char] = &chars;
-        loop {
-            let part: &[char];
-            if rest.len() > columns {
-                match rest[..=columns].iter().rposition(|&c| c == ' ').filter(|&at| at > 0) {
-                    Some(space) => {
-                        part = &rest[..space];
-                        rest = &rest[space + 1..];
-                    }
-                    None => {
-                        part = &rest[..columns];
-                        rest = &rest[columns..];
-                    }
-                }
-            } else {
-                part = rest;
-                rest = &[];
-            }
-            let part: String = part.iter().collect::<String>().trim_end().to_string();
+        for part in wrapped(&chars, columns, ' ') {
+            let part = part.iter().collect::<String>().trim_end().to_string();
             if !part.trim().is_empty() {
                 out.push((row / per_page, part));
             }
             row += 1;
-            if rest.is_empty() {
-                break;
-            }
         }
     }
     (out, row.div_ceil(per_page).max(1))
@@ -84,7 +57,7 @@ fn layout(lines: &[Vec<u8>]) -> (usize, usize, f32) {
 pub fn of_text(text: &str) -> Vec<u8> {
     let lines: Vec<Vec<u8>> = text.lines().map(encoded).collect();
     let (columns, per_page, size) = layout(&lines);
-    let lines: Vec<&[u8]> = lines.iter().flat_map(|line| wrapped(line, columns)).collect();
+    let lines: Vec<&[u8]> = lines.iter().flat_map(|line| wrapped(line, columns, b' ')).collect();
     let pages: Vec<&[&[u8]]> = if lines.is_empty() { vec![&[]] } else { lines.chunks(per_page).collect() };
 
     // Objects 1 to 3 are the catalog, the page tree and the font; each page is two more, itself
@@ -131,14 +104,16 @@ pub fn of_text(text: &str) -> Vec<u8> {
     out
 }
 
-fn wrapped(line: &[u8], columns: usize) -> Vec<&[u8]> {
+/// A line over the rows it takes, each broken at its last `space`, which goes. A line that breaks at its own last
+/// character ends in an empty row.
+fn wrapped<T: Copy + PartialEq>(line: &[T], columns: usize, space: T) -> Vec<&[T]> {
     let mut parts = Vec::new();
     let mut rest = line;
     while rest.len() > columns {
-        match rest[..=columns].iter().rposition(|&byte| byte == b' ').filter(|&at| at > 0) {
-            Some(space) => {
-                parts.push(&rest[..space]);
-                rest = &rest[space + 1..];
+        match rest[..=columns].iter().rposition(|&c| c == space).filter(|&at| at > 0) {
+            Some(at) => {
+                parts.push(&rest[..at]);
+                rest = &rest[at + 1..];
             }
             None => {
                 parts.push(&rest[..columns]);
@@ -174,36 +149,7 @@ fn encoded(line: &str) -> Vec<u8> {
 /// The byte Windows-1252 gives a character in its 0x80 to 0x9F range, the only part of it that
 /// isn't Latin-1.
 fn windows_1252(c: char) -> Option<u8> {
-    const HIGH: [(char, u8); 27] = [
-        ('€', 0x80),
-        ('‚', 0x82),
-        ('ƒ', 0x83),
-        ('„', 0x84),
-        ('…', 0x85),
-        ('†', 0x86),
-        ('‡', 0x87),
-        ('ˆ', 0x88),
-        ('‰', 0x89),
-        ('Š', 0x8A),
-        ('‹', 0x8B),
-        ('Œ', 0x8C),
-        ('Ž', 0x8E),
-        ('‘', 0x91),
-        ('’', 0x92),
-        ('“', 0x93),
-        ('”', 0x94),
-        ('•', 0x95),
-        ('–', 0x96),
-        ('—', 0x97),
-        ('˜', 0x98),
-        ('™', 0x99),
-        ('š', 0x9A),
-        ('›', 0x9B),
-        ('œ', 0x9C),
-        ('ž', 0x9E),
-        ('Ÿ', 0x9F),
-    ];
-    HIGH.iter().find(|(named, _)| *named == c).map(|(_, byte)| *byte)
+    crate::html::WINDOWS_1252.iter().find(|(_, named)| *named == c).map(|(byte, _)| *byte as u8)
 }
 
 fn escaped(line: &[u8]) -> Vec<u8> {
@@ -236,10 +182,16 @@ mod tests {
         let text: String = (0..200).map(|n| format!("line {n}\n\n")).collect::<String>() + &"word ".repeat(60);
         let (lines, pages) = paged_lines(&text);
         assert_eq!(lines[0], (0, "line 0".to_string()));
-        assert_eq!((lines.last().unwrap().0 + 1, pages), (page_count(&text), page_count(&text)));
+        assert_eq!(lines.last().unwrap().0 + 1, pages);
+        assert!(String::from_utf8_lossy(&of_text(&text)).contains(&format!("/Count {pages} ")));
         assert_eq!(paged_lines("a   \n").0, [(0, "a".to_string())]);
         assert!(lines.len() > 201 && lines[200..].iter().all(|(_, l)| l.starts_with("word")));
         assert!(lines.windows(2).all(|w| w[0].0 <= w[1].0));
+        // A line as wide as the page and a space over it breaks at the space, which leaves an empty row.
+        let text = format!("{} \n", "x".repeat(150)).repeat(100) + "END";
+        let (lines, pages) = paged_lines(&text);
+        assert_eq!((lines.last(), pages), (Some(&(2, "END".to_string())), 3));
+        assert!(String::from_utf8_lossy(&of_text(&text)).contains("/Count 3 "));
     }
 
     #[tokio::test]

@@ -218,19 +218,14 @@ impl Document {
     /// Copy `other`'s top-level nodes (and everything under them) into `parent` at `index`, as
     /// inserting a parsed `BeautifulSoup` fragment does.
     pub(crate) fn insert_document(&mut self, parent: NodeId, index: usize, other: &Document) {
-        let mut ids = Vec::new();
         for &child in other.children(ROOT) {
-            ids.push(self.copy_from(other, child, parent));
+            self.copy_from(other, child, parent);
         }
-        let kids = &mut self.nodes[parent].children;
         // copy_from appended the new nodes at the end; move them to `index`.
-        let added: Vec<NodeId> = kids.split_off(kids.len() - ids.len());
-        let tail = kids.split_off(index.min(kids.len()));
-        kids.extend(added);
-        kids.extend(tail);
+        self.nodes[parent].children[index..].rotate_right(other.children(ROOT).len());
     }
 
-    fn copy_from(&mut self, other: &Document, node: NodeId, parent: NodeId) -> NodeId {
+    fn copy_from(&mut self, other: &Document, node: NodeId, parent: NodeId) {
         let id = self.push(parent, other.nodes[node].data.clone());
         if other.contained_text.contains(&node) {
             self.contained_text.insert(id);
@@ -238,7 +233,6 @@ impl Document {
         for &child in &other.nodes[node].children {
             self.copy_from(other, child, id);
         }
-        id
     }
 
     pub(crate) fn insert_before(&mut self, target: NodeId, other: &Document) {
@@ -278,16 +272,6 @@ pub(crate) struct Builder {
     already_closed_empty: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
-enum StringKind {
-    Text,
-    Comment,
-    Doctype,
-    CData,
-    Pi,
-    Declaration,
-}
-
 impl Builder {
     pub(crate) fn new() -> Self {
         Builder {
@@ -302,7 +286,7 @@ impl Builder {
     }
 
     pub(crate) fn finish(mut self) -> Document {
-        self.end_data(StringKind::Text);
+        self.end_data(NodeData::Text);
         while self.stack.len() > 1 {
             self.pop_tag();
         }
@@ -313,7 +297,7 @@ impl Builder {
         *self.stack.last().expect("the root is never popped")
     }
 
-    fn end_data(&mut self, kind: StringKind) {
+    fn end_data(&mut self, kind: fn(String) -> NodeData) {
         if self.current_data.is_empty() {
             return;
         }
@@ -322,14 +306,7 @@ impl Builder {
         if self.preserve_whitespace.is_empty() && data.chars().all(|c| matches!(c, ' ' | '\n' | '\t' | '\x0c' | '\r')) {
             data = if data.contains('\n') { "\n".into() } else { " ".into() };
         }
-        let node = match kind {
-            StringKind::Text => NodeData::Text(data),
-            StringKind::Comment => NodeData::Comment(data),
-            StringKind::Doctype => NodeData::Doctype(data),
-            StringKind::CData => NodeData::CData(data),
-            StringKind::Pi => NodeData::Pi(data),
-            StringKind::Declaration => NodeData::Declaration(data),
-        };
+        let node = kind(data);
         let contained = matches!(node, NodeData::Text(_)) && !self.string_containers.is_empty();
         let parent = self.current();
         let id = self.doc.push(parent, node);
@@ -339,10 +316,7 @@ impl Builder {
     }
 
     fn pop_tag(&mut self) {
-        if self.stack.len() <= 1 {
-            return;
-        }
-        let tag = self.stack.pop().expect("checked above");
+        let tag = self.stack.pop().expect("callers stop at the root");
         if let Some(name) = self.doc.element(tag).map(|e| e.name.clone())
             && let Some(n) = self.open.get_mut(&name)
         {
@@ -369,26 +343,17 @@ impl Builder {
         }
     }
 
-    fn soup_start_tag(&mut self, name: &str, attrs: Vec<(String, Option<String>)>) -> NodeId {
-        self.end_data(StringKind::Text);
-        let mut values: Vec<(String, String)> = Vec::new();
+    fn soup_start_tag(&mut self, name: &str, attrs: Vec<(String, Option<String>)>) {
+        self.end_data(NodeData::Text);
+        let mut values: Vec<(String, AttrValue)> = Vec::new();
         for (k, v) in attrs {
-            let v = v.unwrap_or_default();
+            let v = attr_value(name, &k, v.unwrap_or_default());
             match values.iter_mut().find(|(key, _)| *key == k) {
                 Some((_, existing)) => *existing = v,
                 None => values.push((k, v)),
             }
         }
-        let mut element = Element {
-            name: name.to_string(),
-            attrs: values
-                .into_iter()
-                .map(|(k, v)| {
-                    let value = attr_value(name, &k, v);
-                    (k, value)
-                })
-                .collect(),
-        };
+        let mut element = Element { name: name.to_string(), attrs: values };
         set_up_substitutions(&mut element);
         let parent = self.current();
         let id = self.doc.push(parent, NodeData::Element(element));
@@ -400,12 +365,6 @@ impl Builder {
         if STRING_CONTAINERS.contains(&name) {
             self.string_containers.push(id);
         }
-        id
-    }
-
-    fn soup_end_tag(&mut self, name: &str) {
-        self.end_data(StringKind::Text);
-        self.pop_to_tag(name);
     }
 
     fn start_tag_inner(&mut self, name: &str, attrs: Vec<(String, Option<String>)>, handle_empty_element: bool) {
@@ -420,12 +379,13 @@ impl Builder {
         if check_already_closed && let Some(i) = self.already_closed_empty.iter().position(|t| t == name) {
             self.already_closed_empty.remove(i);
         } else {
-            self.soup_end_tag(name);
+            self.end_data(NodeData::Text);
+            self.pop_to_tag(name);
         }
     }
 
-    fn string(&mut self, data: &str, kind: StringKind) {
-        self.end_data(StringKind::Text);
+    fn string(&mut self, data: &str, kind: fn(String) -> NodeData) {
+        self.end_data(NodeData::Text);
         self.current_data.push(data.to_string());
         self.end_data(kind);
     }
@@ -451,46 +411,27 @@ fn set_up_substitutions(element: &mut Element) {
     if element.name != "meta" {
         return;
     }
-    let http_equiv_is_content_type = element.attr("http-equiv").is_some_and(|v| match v {
-        AttrValue::List(items) => items.iter().any(|x| x.to_lowercase() == "content-type"),
-        other => other.as_text().to_lowercase() == "content-type",
-    });
-    for (k, v) in element.attrs.iter_mut() {
-        if k == "charset" {
-            *v = AttrValue::Charset(v.as_text());
-            return;
-        }
-    }
-    if http_equiv_is_content_type {
-        for (k, v) in element.attrs.iter_mut() {
-            if k == "content" {
-                *v = AttrValue::ContentCharset(v.as_text());
-            }
-        }
+    let is_content_type = element.get("http-equiv").is_some_and(|v| v.to_lowercase() == "content-type");
+    if let Some((_, v)) = element.attrs.iter_mut().find(|(k, _)| k == "charset") {
+        *v = AttrValue::Charset(v.as_text());
+    } else if is_content_type && let Some((_, v)) = element.attrs.iter_mut().find(|(k, _)| k == "content") {
+        *v = AttrValue::ContentCharset(v.as_text());
     }
 }
 
 /// `UnicodeDammit.numeric_character_reference`.
 fn numeric_reference(n: u64) -> String {
-    const REPLACEMENT: &str = "\u{fffd}";
-    if n == 0 || n > 0x10ffff || (0xd800..=0xdfff).contains(&n) {
-        return REPLACEMENT.into();
-    }
-    let n = n as u32;
-    if (0x80..=0x9f).contains(&n)
-        && let Some((_, c)) = entities::WINDOWS_1252.iter().find(|(k, _)| *k == n)
-    {
+    if let Some((_, c)) = entities::WINDOWS_1252.iter().find(|(k, _)| u64::from(*k) == n) {
         return c.to_string();
     }
-    char::from_u32(n).map_or_else(|| REPLACEMENT.into(), |c| c.to_string())
+    u32::try_from(n).ok().filter(|n| *n != 0).and_then(char::from_u32).unwrap_or('\u{fffd}').to_string()
 }
 
 /// Beautiful Soup's name-to-character table: HTML5 names without their `;`, first spelling wins.
 fn entity(name: &str) -> Option<&'static str> {
-    let with = format!("{name};");
     // The sorted table puts "amp" before "amp;", and both decode the same, so either lookup is
     // what Beautiful Soup's first-wins build would have kept.
-    entities::HTML5.binary_search_by(|(k, _)| (*k).cmp(name)).or_else(|_| entities::HTML5.binary_search_by(|(k, _)| (*k).cmp(with.as_str()))).ok().map(|i| entities::HTML5[i].1)
+    html5_entity(name).or_else(|| html5_entity(&format!("{name};")))
 }
 
 /// `html.entities.html5[name]`, `name` including any `;`.
@@ -521,32 +462,13 @@ impl Sink for Builder {
             Some(hex) => (hex, 16),
             None => (name, 10),
         };
-        let valid = |c: char| if radix == 16 { c.is_ascii_hexdigit() } else { c.is_ascii_digit() };
         // A reference that runs into other text keeps its leading number and gives the rest
         // back as text (up to the first newline, as Beautiful Soup's regex does).
-        let (number, extra) = if !digits.is_empty() && digits.chars().all(valid) {
-            (Some(digits), "")
-        } else {
-            let lead = digits.find(|c: char| !(if radix == 16 { c.is_ascii_digit() || ('a'..='f').contains(&c) } else { c.is_ascii_digit() })).unwrap_or(digits.len());
-            if lead == 0 {
-                (None, digits)
-            } else {
-                let rest = &digits[lead..];
-                (Some(&digits[..lead]), rest.split('\n').next().unwrap_or(""))
-            }
-        };
-        match number {
-            Some(num) => {
-                let n = u64::from_str_radix(num, radix).unwrap_or(u64::MAX);
-                let c = numeric_reference(n);
-                self.data(&c);
-                self.data(extra);
-            }
-            None => {
-                self.data("");
-                self.data(extra);
-            }
+        let lead = if digits.chars().all(|c| c.is_digit(radix)) { digits.len() } else { digits.find(|c: char| !c.is_digit(radix) || c.is_ascii_uppercase()).unwrap_or(digits.len()) };
+        if lead > 0 {
+            self.data(&numeric_reference(u64::from_str_radix(&digits[..lead], radix).unwrap_or(u64::MAX)));
         }
+        self.data(digits[lead..].split('\n').next().unwrap_or(""));
     }
 
     fn entityref(&mut self, name: &str) {
@@ -557,23 +479,23 @@ impl Sink for Builder {
     }
 
     fn comment(&mut self, data: &str) {
-        self.string(data, StringKind::Comment);
+        self.string(data, NodeData::Comment);
     }
 
     fn decl(&mut self, decl: &str) {
         let rest: String = decl.chars().skip("DOCTYPE ".len()).collect();
-        self.string(&rest, StringKind::Doctype);
+        self.string(&rest, NodeData::Doctype);
     }
 
     fn unknown_decl(&mut self, data: &str) {
         if data.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("CDATA[")) {
-            self.string(&data[6..], StringKind::CData);
+            self.string(&data[6..], NodeData::CData);
         } else {
-            self.string(data, StringKind::Declaration);
+            self.string(data, NodeData::Declaration);
         }
     }
 
     fn pi(&mut self, data: &str) {
-        self.string(data, StringKind::Pi);
+        self.string(data, NodeData::Pi);
     }
 }

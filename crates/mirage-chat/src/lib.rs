@@ -24,7 +24,7 @@ pub use harness::SignIn;
 pub use judge::ClientJudge;
 pub use service::{ChatEvent, ChatService, ChatView, NewChat, NodeEvent, ServiceConfig, Subscription, UnsavedTurn};
 pub use subject::EngineSubject;
-pub use tree::{Chat, ChatRoute, ChatStore, ChatSummary, ClientPrompt, Node, Role, Status};
+pub use tree::{Chat, ChatList, ChatRoute, ChatStore, ChatSummary, ClientPrompt, Node, Role, Status};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
@@ -34,8 +34,8 @@ pub enum ChatError {
     NotFound(String),
     #[error("chat {0} changed since it was read")]
     Changed(String),
-    #[error("chat {id} can't be read: {reason}")]
-    Unreadable { id: String, reason: String },
+    #[error("chat {id} can't be read: {reason}; repair or delete {}", path.display())]
+    Unreadable { id: String, path: PathBuf, reason: String },
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: std::io::Error },
     #[error(transparent)]

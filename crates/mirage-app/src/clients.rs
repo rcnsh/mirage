@@ -62,11 +62,11 @@ pub struct Clients {
 
 impl Clients {
     fn of(&self, client: Client) -> &Heard {
-        &self.each[index(client)]
+        &self.each[client as usize]
     }
 
     fn of_mut(&mut self, client: Client) -> &mut Heard {
-        &mut self.each[index(client)]
+        &mut self.each[client as usize]
     }
 
     pub fn models(&self, client: Client) -> Option<&ProviderModels> {
@@ -121,10 +121,6 @@ impl Clients {
             Answer::SignIn(sign_in) => heard.sign_in.land(sign_in),
         }
     }
-}
-
-fn index(client: Client) -> usize {
-    Client::ALL.iter().position(|c| *c == client).unwrap_or_default()
 }
 
 pub fn ask_models(s: &mut State, client: Client) {

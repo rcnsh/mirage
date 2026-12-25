@@ -18,29 +18,16 @@ pub struct ModelInfo {
     #[serde(default)]
     pub display_name: String,
     /// RFC 3339; a proxy may leave it out.
-    #[serde(default)]
     pub created_at: Option<String>,
     /// The family (`opus`, `sonnet`, ...); the API sends it, a proxy may not.
-    #[serde(default)]
     pub line: Option<String>,
     /// Whose model the list says it is, where it says (OpenAI's list and an aggregator's do).
-    #[serde(default)]
     pub owned_by: Option<String>,
     /// Anthropic's list says which reasoning levels each model takes.
-    #[serde(default)]
     capabilities: Option<serde_json::Value>,
     /// Its reasoning levels, where the list says (Anthropic's and a client's do).
     #[serde(skip)]
     pub levels: Option<crate::Levels>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct Page {
-    pub data: Vec<ModelInfo>,
-    #[serde(default)]
-    pub has_more: bool,
-    #[serde(default)]
-    pub last_id: Option<String>,
 }
 
 impl ModelInfo {
@@ -229,15 +216,15 @@ mod tests {
 
     #[test]
     fn other_providers_models_are_dropped_whatever_their_id() {
-        let page: Page = serde_json::from_str(
-            r#"{"data":[
+        let listed: Vec<ModelInfo> = serde_json::from_str(
+            r#"[
                 {"id":"claude-haiku-5-5","display_name":"Claude Haiku 5.5","owned_by":"anthropic","created_at":"2026-09-28T00:00:00Z"},
                 {"id":"claude-fable-5-dd-hsalf-3-inimeg","display_name":"Gemini 3 Flash","owned_by":"antigravity"},
                 {"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","line":"opus","created_at":"2026-09-22T00:00:00Z"}
-            ]}"#,
+            ]"#,
         )
         .unwrap();
-        let list = ModelList::new(page.data);
+        let list = ModelList::new(listed);
         assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["claude-haiku-5-5", "claude-opus-5-5"]);
     }
 
@@ -245,8 +232,8 @@ mod tests {
     fn family_prefers_line_and_reads_both_id_orders() {
         let mut a = m("claude-mythos-5-2", None);
         assert_eq!(a.family(), "mythos");
-        a.line = Some("Mythos".into());
-        assert_eq!(a.family(), "mythos");
+        a.line = Some("Fable".into());
+        assert_eq!(a.family(), "fable", "the line, whatever the id says");
         assert_eq!(m("claude-3-7-sonnet-latest", None).family(), "sonnet");
     }
 

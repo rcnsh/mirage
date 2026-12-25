@@ -38,12 +38,11 @@ pub fn environments() -> Vec<ShippedEnvironment> {
 mod tests {
     #[test]
     fn every_environment_in_the_repo_ships() {
-        let names: Vec<String> = super::environments().into_iter().map(|e| e.name).collect();
+        let mut names: Vec<String> = super::environments().into_iter().map(|e| e.name).collect();
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../environments");
         let mut want: Vec<String> =
             std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.path().join("environment.yaml").exists()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         want.sort();
-        let mut names = names;
         names.sort();
         assert_eq!(names, want);
         assert!(super::environments().iter().all(|e| e.files.contains_key(std::path::Path::new("environment.yaml"))));

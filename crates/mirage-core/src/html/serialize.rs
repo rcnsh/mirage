@@ -14,21 +14,10 @@ fn substitute_xml(s: &str, out: &mut String) {
 }
 
 fn quoted_attribute(value: &str, out: &mut String) {
-    if value.contains('"') {
-        if value.contains('\'') {
-            out.push('"');
-            out.push_str(&value.replace('"', "&quot;"));
-            out.push('"');
-        } else {
-            out.push('\'');
-            out.push_str(value);
-            out.push('\'');
-        }
-    } else {
-        out.push('"');
-        out.push_str(value);
-        out.push('"');
-    }
+    let quote = if value.contains('"') && !value.contains('\'') { '\'' } else { '"' };
+    out.push(quote);
+    out.push_str(&if quote == '"' { value.replace('"', "&quot;") } else { value.to_owned() });
+    out.push(quote);
 }
 
 /// `ContentMetaAttributeValue.substitute_encoding("utf-8")`: the `charset=` part becomes utf-8.
@@ -147,5 +136,20 @@ mod tests {
             roundtrip("<?xml version=\"1.0\"?><!-- c --><![CDATA[x<y]]><p>   </p><pre>  \n </pre>\n\n<p>\t</p><svg viewBox=\"0 0 1 1\"><path d=\"M0\"/></svg>"),
             "<?xml version=\"1.0\"?><!-- c --><![CDATA[x<y]]><p> </p><pre>  \n </pre>\n<p> </p><svg viewbox=\"0 0 1 1\"><path d=\"M0\"></path></svg>"
         );
+        for (html, expected) in [
+            ("<p>&#65ab c\nmore</p>", "<p>Aab c</p>"),
+            ("&#12ab", "\u{c}ab"),
+            ("<p>a &#x41G b</p>", "<p>a AG b</p>"),
+            ("<p>&#x4aFg", "<p>үg</p>"),
+            ("<p>&#xzz; &# x</p>", "<p>&amp;#xzz; &amp;# x</p>"),
+            ("&#0;&#128;&#x110000;&#xD800;", "\u{fffd}€\u{fffd}\u{fffd}"),
+            ("<a b='>x</a>", ""),
+            ("<a b= '>x</a>", "<a '=\"\" b=\"\">x</a>"),
+            ("<a b= \"c d>x</a>", "<a \"c=\"\" b=\"\" d=\"\">x</a>"),
+            (r##"<a t="&#38=1&amp=2&amp;=3&copy=4&copy5&#x26;&# &;">x</a>"##, r##"<a t="&amp;=1&amp;amp=2&amp;=3&amp;copy=4&amp;copy5&amp;&amp;# &amp;;">x</a>"##),
+            ("<!-->x-->y<!--->z<!--a--!>w", "<!-- -->x--&gt;y<!-- -->z<!--a-->w"),
+        ] {
+            assert_eq!(roundtrip(html), expected, "{html}");
+        }
     }
 }

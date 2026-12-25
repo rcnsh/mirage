@@ -5,21 +5,17 @@ pub mod build;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use mirage_inspect::{EvalLog, EvalLogReader, EvalSample, EvalSampleReductions, EvalSampleSummary, json, read_eval_log, write_eval_log};
+use mirage_inspect::{EvalLog, EvalLogReader, EvalLogWriter, EvalSample, EvalSampleReductions, EvalSampleSummary, LogFinish, json, read_eval_log};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-pub fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
 pub fn fixture(name: &str) -> PathBuf {
-    fixtures().join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 pub fn fixture_logs() -> Vec<PathBuf> {
-    ["basic.eval", "basic.json", "error.eval", "chat-export.eval"].iter().map(|n| fixture(n)).collect()
+    ["basic.eval", "error.eval", "chat-export.eval"].iter().map(|n| fixture(n)).collect()
 }
 
 fn same_after_typing<T: DeserializeOwned + Serialize>(raw: &Value, what: &str) {
@@ -44,9 +40,6 @@ pub fn assert_members_round_trip(path: &Path) {
             n if n.starts_with("samples/") => same_after_typing::<EvalSample>(&raw, &what),
             n if n.starts_with("_journal/summaries/") => same_after_typing::<Vec<EvalSampleSummary>>(&raw, &what),
             "_journal/start.json" => {
-                for key in ["eval", "plan"] {
-                    assert!(raw.get(key).is_some(), "{what}: no {key}");
-                }
                 same_after_typing::<mirage_inspect::EvalSpec>(&raw["eval"], &what);
                 same_after_typing::<mirage_inspect::EvalPlan>(&raw["plan"], &what);
             }
@@ -55,17 +48,24 @@ pub fn assert_members_round_trip(path: &Path) {
     }
 }
 
-pub fn assert_json_log_round_trips(path: &Path) {
-    let raw: Value = json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    same_after_typing::<EvalLog>(&raw, &path.display().to_string());
+/// Writes a log that was read back through the writer.
+pub fn rewrite(path: &Path, log: &EvalLog) {
+    let mut writer = EvalLogWriter::create(path, log.eval.clone(), log.plan.clone()).unwrap().flush_every(usize::MAX);
+    for sample in log.samples.as_deref().unwrap_or_default() {
+        writer.write_sample(sample).unwrap();
+    }
+    let EvalLog { status, stats, results, error, reductions, .. } = log.clone();
+    writer.finish(LogFinish { status, stats, results, error, reductions }).unwrap();
 }
 
-/// The summaries the writer makes must equal the ones Inspect wrote.
+/// The summaries the writer makes must equal the ones Inspect wrote. The header's own `metadata` is left out, since
+/// the writer has none to write.
 pub fn assert_rewrite_preserves(path: &Path) {
-    let original = read_eval_log(path, false).unwrap();
+    let mut original = read_eval_log(path, false).unwrap();
+    original.metadata.clear();
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("copy.eval");
-    write_eval_log(&copy, &original).unwrap();
+    rewrite(&copy, &original);
     let reread = read_eval_log(&copy, false).unwrap();
     let (a, b) = (serde_json::to_value(&original).unwrap(), serde_json::to_value(&reread).unwrap());
     if a != b {

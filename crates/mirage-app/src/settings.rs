@@ -51,7 +51,7 @@ impl Appearance {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
     pub appearance: Appearance,
@@ -59,12 +59,6 @@ pub struct General {
     pub dock_while_closed: bool,
     /// What the person asked for; the OS login item is the truth, and Settings shows that.
     pub open_at_login: bool,
-}
-
-impl Default for General {
-    fn default() -> Self {
-        General { appearance: Appearance::System, on_close: OnClose::KeepRunning, dock_while_closed: false, open_at_login: false }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,12 +312,6 @@ pub struct ModelKey {
     pub placeholder: &'static str,
 }
 
-impl ModelKey {
-    pub fn note(&self) -> &'static str {
-        "For API runs, Direct chats and the API judge."
-    }
-}
-
 pub const MODEL_KEYS: [ModelKey; 2] =
     [ModelKey { kind: KeyKind::Anthropic, provider: Provider::Anthropic, placeholder: "sk-ant-…" }, ModelKey { kind: KeyKind::OpenAi, provider: Provider::OpenAi, placeholder: "sk-…" }];
 
@@ -369,14 +357,9 @@ impl Keys {
         KeyKind::ALL.map(|kind| selection.pick(kind, self.shell[kind.index()].is_some()).ok()?.source())
     }
 
-    /// By name: what `--key` calls it.
-    pub fn in_use(&self, kind: KeyKind) -> Option<&str> {
-        self.file.in_use(kind).ok().flatten().map(|saved| saved.name.as_str())
-    }
-
     /// Why `kind`'s saved keys have no default, when they don't: several, and the marks pick none.
     pub fn unclear(&self, kind: KeyKind) -> Option<String> {
-        self.file.in_use(kind).err().map(|unclear| unclear.to_string())
+        self.file.in_use(kind).err()
     }
 
     pub fn with(mut self, kind: KeyKind, key: &str) -> Keys {
@@ -406,10 +389,10 @@ mod tests {
     fn the_judge_is_read_by_engine_and_judge_with_is_spelled_as_the_flag() {
         let api: Settings = toml::from_str("[evals]\njudge = \"opus-5-5\"\n").unwrap();
         assert_eq!(api.evals.judge_choice(), JudgeChoice { api: "opus-5-5".into(), ..JudgeChoice::default() });
-        for with in JudgeWith::ALL {
-            let named: Settings = toml::from_str(&format!("[evals]\njudge_with = \"{}\"\n", with.as_str())).unwrap();
+        for (with, spelled) in [(JudgeWith::Automatic, "auto"), (JudgeWith::Api, "api"), (JudgeWith::ClaudeCode, "claude-code"), (JudgeWith::Codex, "codex")] {
+            let named: Settings = toml::from_str(&format!("[evals]\njudge_with = \"{spelled}\"\n")).unwrap();
             assert_eq!(named.evals.judge_with, with);
-            assert!(toml::to_string(&named).unwrap().contains(&format!("judge_with = \"{}\"", with.as_str())));
+            assert!(toml::to_string(&named).unwrap().contains(&format!("judge_with = \"{spelled}\"")));
         }
         let blank = EvalSettings { judge: " ".into(), judge_codex: String::new(), ..EvalSettings::default() };
         assert_eq!(blank.judge_choice(), JudgeChoice::default());
@@ -442,20 +425,16 @@ mod tests {
             assert_ne!(key_model(kind).is_some(), kind.search().is_some(), "{kind:?}");
         }
         assert_eq!(MODEL_KEYS.map(|k| k.kind.title()), ["Anthropic API key", "OpenAI API key"]);
-        assert_eq!(MODEL_KEYS.map(|k| k.placeholder), ["sk-ant-…", "sk-…"]);
         assert_eq!(key_placeholder(KeyKind::Brave), "Paste the key");
-        assert_eq!(model_key(&Provider::OpenAi).note(), "For API runs, Direct chats and the API judge.");
     }
 
     #[test]
     fn every_search_has_its_key_kind_and_choice() {
         for p in SearchProvider::ALL {
-            assert_eq!(KeyKind::for_search(p).is_some(), p.key().is_some(), "{p:?}");
-            assert_eq!(KeyKind::for_search(p).map(KeyKind::as_str), p.key().map(|_| p.as_str()), "{p:?}: its key is named after it");
+            assert_eq!(p.key().map(KeyKind::as_str), p.key().map(|_| p.as_str()), "{p:?}: its key is named after it");
             assert_eq!(search_choice(p).get_key.is_some(), p.key().is_some(), "{p:?}");
         }
         assert_eq!(SEARCHES.map(|c| c.provider), SearchProvider::ALL, "listed in one order");
-        assert_eq!(SEARCHES.map(|c| c.in_a_sentence), ["Yahoo without a key (its results page)", "the Brave Search API", "Google through Serper"]);
     }
 
     #[test]

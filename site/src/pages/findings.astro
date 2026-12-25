@@ -3,9 +3,8 @@ import Base from "../layouts/Base.astro";
 import PageHead from "../components/PageHead.astro";
 import { blob, results, runDates, setupLine } from "../lib/facts";
 import { capital, inline, undash } from "../lib/md";
-import { pages } from "../data/site";
+import { findingsPage as page } from "../data/site";
 
-const page = pages.find((p) => p.path === "/findings/")!;
 const date = runDates(results.runs);
 const part = (f: string) => {
   const [n, d] = f.split("/").map(Number);
@@ -28,7 +27,7 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
 
   <section class="section tight" aria-labelledby="headline">
     <div class="wrap grid">
-      <h2 id="headline" class="statement headline">{results.headline}</h2>
+      <h2 id="headline" class="h2 headline">{results.headline}</h2>
     </div>
   </section>
 
@@ -263,14 +262,18 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
     background: var(--ink);
     border-radius: 3px 3px 0 0;
   }
-  /* The counts are the bars' siblings, placed from the line, outside the box that grows, so nothing hides them
-     and they can ride up with its top edge. The complied count sits inside the top of its bar
-     (8px down, 13px tall), or on the line when there is no bar. */
-  .bar__n {
+  .bar__n,
+  .belief__n,
+  .value {
     position: absolute;
     left: 0;
     right: 0;
     text-align: center;
+  }
+  /* The counts are the bars' siblings, placed from the line, outside the box that grows, so nothing hides them
+     and they can ride up with its top edge. The complied count sits inside the top of its bar
+     (8px down, 13px tall), or on the line when there is no bar. */
+  .bar__n {
     font: 400 13px / 1 var(--mono);
     color: var(--surface);
   }
@@ -279,10 +282,6 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
   }
   /* The believed count names the outline, just above it. */
   .belief__n {
-    position: absolute;
-    left: 0;
-    right: 0;
-    text-align: center;
     white-space: nowrap;
     font: 400 12px / 1 var(--mono);
     color: var(--slate);
@@ -301,17 +300,9 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
     top: 0;
     background: var(--steel);
     border-radius: 0 0 3px 3px;
-    min-height: 0;
   }
   .value {
-    position: absolute;
-    left: 0;
-    right: 0;
-    text-align: center;
     font: 400 13px / 1 var(--mono);
-    color: var(--ink-2);
-  }
-  .below .value {
     color: var(--steel-ink);
   }
   .name {
@@ -363,7 +354,6 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
   }
   .suggests {
     list-style: none;
-    margin: 0;
     padding: 0;
     display: grid;
     gap: 40px;
@@ -378,7 +368,6 @@ const epochs = [...new Set(results.setups.map((s) => s.epochs))].join(" or ");
     line-height: 1.25;
   }
   .limits {
-    margin: 0;
     padding: 0 0 0 1.1em;
     color: var(--ink-2);
     display: grid;

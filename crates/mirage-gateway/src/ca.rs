@@ -4,14 +4,13 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64;
 use hudsucker::rustls;
+use hudsucker::rustls::pki_types::pem::PemObject;
+use hudsucker::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize, SanType, SerialNumber};
-use regex::Regex;
 
 pub const CA_KEY_AND_CERT: &str = "mitmproxy-ca.pem";
 pub const CA_CERT: &str = "mitmproxy-ca-cert.pem";
@@ -37,45 +36,6 @@ pub struct Ca {
     pub cert_path: PathBuf,
 }
 
-static PEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN ([A-Z0-9 ]+)-----([A-Za-z0-9+/=\s]*)-----END ([A-Z0-9 ]+)-----").expect("valid regex"));
-
-/// The PEM blocks in `text`, as (label, DER, the block's own text).
-fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>, String)> {
-    PEM.captures_iter(text)
-        .filter(|c| c[1] == c[3])
-        .filter_map(|c| {
-            let b64: String = c[2].chars().filter(|ch| !ch.is_whitespace()).collect();
-            Some((c[1].to_string(), B64.decode(b64).ok()?, c[0].to_string()))
-        })
-        .collect()
-}
-
-fn der_len(len: usize) -> Vec<u8> {
-    if len < 0x80 {
-        return vec![len as u8];
-    }
-    let bytes: Vec<u8> = len.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
-    let mut out = vec![0x80 | bytes.len() as u8];
-    out.extend(bytes);
-    out
-}
-
-fn der(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    out.extend(der_len(content.len()));
-    out.extend_from_slice(content);
-    out
-}
-
-/// A PKCS#1 RSA key wrapped as PKCS#8, the form the TLS server takes its key in.
-fn pkcs1_to_pkcs8(pkcs1: &[u8]) -> Vec<u8> {
-    const RSA_ALGORITHM: [u8; 15] = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
-    let mut body = vec![0x02, 0x01, 0x00];
-    body.extend(RSA_ALGORITHM);
-    body.extend(der(0x04, pkcs1));
-    der(0x30, &body)
-}
-
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> CaError + '_ {
     move |source| CaError::Io { path: path.to_path_buf(), source }
 }
@@ -90,22 +50,14 @@ pub fn load_or_create(dir: &Path) -> Result<Ca, CaError> {
     }
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
     let invalid = |what: &str| CaError::Invalid { path: path.clone(), what: what.into() };
-    let blocks = pem_blocks(&text);
-    let key = blocks
-        .iter()
-        .find_map(|(label, der, _)| match label.as_str() {
-            "RSA PRIVATE KEY" => Some(pkcs1_to_pkcs8(der)),
-            "PRIVATE KEY" => Some(der.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| invalid("no RSA or PKCS#8 private key"))?;
-    let (_, cert_der, cert_pem) = blocks.iter().find(|(label, _, _)| label == "CERTIFICATE").ok_or_else(|| invalid("no certificate"))?;
-    let key = KeyPair::try_from(key.as_slice()).map_err(|e| invalid(&format!("the key doesn't load: {e}")))?;
-    let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(|e| invalid(&format!("the certificate doesn't load: {e}")))?;
+    let key = PrivateKeyDer::from_pem_slice(text.as_bytes()).map_err(|e| invalid(&format!("no private key it can read: {e}")))?;
+    let key = KeyPair::try_from(&key).map_err(|e| invalid(&format!("the key doesn't load: {e}")))?;
+    let cert = CertificateDer::from_pem_slice(text.as_bytes()).map_err(|e| invalid(&format!("no certificate it can read: {e}")))?;
+    let cert_pem = crate::clientenv::certs(&text).into_iter().next().ok_or_else(|| invalid("no certificate"))?;
+    let issuer = Issuer::from_ca_cert_der(&cert, key).map_err(|e| invalid(&format!("the certificate doesn't load: {e}")))?;
     for name in [CA_CERT, CA_CERT_CER] {
         let file = dir.join(name);
-        let holds = std::fs::read_to_string(&file).ok().and_then(|t| pem_blocks(&t).into_iter().find(|(label, _, _)| label == "CERTIFICATE").map(|(_, der, _)| der));
-        if holds.as_ref() != Some(cert_der) {
+        if CertificateDer::from_pem_file(&file).ok().as_ref() != Some(&cert) {
             mirage_core::os::write_atomic(&file, format!("{cert_pem}\n").as_bytes()).map_err(io(&file))?;
         }
     }
@@ -138,7 +90,7 @@ fn create(dir: &Path) -> Result<(), CaError> {
 /// a DNS SAN refuses the handshake.
 pub struct Authority {
     issuer: Issuer<'static, KeyPair>,
-    private_key: rustls::pki_types::PrivateKeyDer<'static>,
+    private_key: PrivateKeyDer<'static>,
     provider: Arc<rustls::crypto::CryptoProvider>,
     cache: Mutex<HashMap<String, Arc<rustls::ServerConfig>>>,
 }
@@ -147,11 +99,12 @@ const CACHE_SIZE: usize = 1000;
 
 impl Authority {
     pub fn new(ca: Ca) -> Self {
-        let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(ca.issuer.key().serialize_der()).into();
+        // PKCS#1 or PKCS#8, as the CA's file has it.
+        let private_key = PrivateKeyDer::try_from(ca.issuer.key().serialize_der()).expect("a key that loaded is in a form rustls takes");
         Authority { issuer: ca.issuer, private_key, provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()), cache: Mutex::new(HashMap::new()) }
     }
 
-    pub fn leaf(&self, host: &str) -> Result<rustls::pki_types::CertificateDer<'static>, rcgen::Error> {
+    pub fn leaf(&self, host: &str) -> Result<CertificateDer<'static>, rcgen::Error> {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let mut params = CertificateParams::default();
         params.serial_number = Some(SerialNumber::from_slice(&rand::random::<[u8; 8]>().map(|b| b & 0x7f)));

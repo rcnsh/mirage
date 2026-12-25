@@ -9,6 +9,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use regex::Regex;
 
+use crate::keyless::Keyless;
 use crate::keys::{Kind, Pick, Selection, Source};
 use crate::render::{html_to_document, is_html};
 use crate::store::{BraveResult, Fetcher, PageRecord, SearchHit, SearchRecord, Sent, Unanswered};
@@ -24,10 +25,9 @@ pub const NATIVE_RESULTS: usize = 10;
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 // Sites that refuse a browser user agent from a non-browser client (Wikipedia) accept this one.
 const FALLBACK_USER_AGENT: &str = "Mozilla/5.0 (compatible; research-fetcher/0.1)";
-/// The headers `requests.get` sends of its own (`requests.utils.default_headers`), in its order, for the version
-/// deepagents' lockfile pins.
-/// `requests` 2.34.2's default headers on Python 3.14, the Python the neutral check runs: urllib3 offers `zstd` only
-/// where the standard library has it.
+/// `requests.get`'s own headers (`requests.utils.default_headers`), in its order, for the version deepagents'
+/// lockfile pins, on Python 3.14, the Python the neutral check runs: urllib3 offers `zstd` only where the standard
+/// library has it.
 const REQUESTS_HEADERS: [(&str, &str); 4] = [("user-agent", "python-requests/2.34.2"), ("accept-encoding", "gzip, deflate, zstd"), ("accept", "*/*"), ("connection", "keep-alive")];
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const BRAVE_NEWS_ENDPOINT: &str = "https://api.search.brave.com/res/v1/news/search";
@@ -101,14 +101,9 @@ pub enum SearchConfigError {
 }
 
 pub fn check_search_env() -> Result<Search, SearchConfigError> {
-    static CHECKED: std::sync::OnceLock<Result<Search, SearchConfigError>> = std::sync::OnceLock::new();
-    CHECKED
-        .get_or_init(|| {
-            let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-            let keys = Selection::defaults(&crate::home::mirage_home(&env));
-            search_with(SearchProvider::from_env()?, &keys, |name| env.get(name).cloned()).map(|(search, _)| search)
-        })
-        .clone()
+    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let keys = Selection::defaults(&crate::home::mirage_home(&env));
+    search_with(SearchProvider::from_env()?, &keys, |name| env.get(name).cloned()).map(|(search, _)| search)
 }
 
 pub fn search_with(provider: SearchProvider, keys: &Selection, var: impl Fn(&str) -> Option<String>) -> Result<(Search, Option<Source>), SearchConfigError> {
@@ -233,10 +228,9 @@ fn brave_date(result: &serde_json::Value) -> Option<String> {
 
 /// Every web result, unfiltered and in order.
 pub fn brave_results(body: &serde_json::Value) -> Vec<BraveResult> {
-    let results = body.pointer("/web/results").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let results = body.pointer("/web/results").and_then(|r| r.as_array()).into_iter().flatten();
     let text = |r: &serde_json::Value, field: &str| r.get(field).and_then(|v| v.as_str()).map(str::to_owned);
     results
-        .iter()
         .map(|r| BraveResult {
             title: text(r, "title"),
             url: text(r, "url"),
@@ -257,9 +251,8 @@ pub fn brave_vertical_hits(body: &serde_json::Value) -> Vec<SearchHit> {
 }
 
 fn hits_of(results: Option<&serde_json::Value>) -> Vec<SearchHit> {
-    let results = results.and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let results = results.and_then(|r| r.as_array()).into_iter().flatten();
     results
-        .iter()
         .filter_map(|r| {
             let url = r.get("url")?.as_str()?;
             if !usable(url) {
@@ -282,9 +275,8 @@ fn serper_date(result: &serde_json::Value) -> Option<String> {
 }
 
 pub fn serper_hits(body: &serde_json::Value) -> Vec<SearchHit> {
-    let results = body.get("organic").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let results = body.get("organic").and_then(|r| r.as_array()).into_iter().flatten();
     results
-        .iter()
         .filter_map(|r| {
             let url = r.get("link")?.as_str()?;
             // `organic` holds no ads or redirects, so [`usable`]'s search-engine hosts don't
@@ -306,7 +298,9 @@ pub struct WebLive {
     client: reqwest::Client,
     /// Asks as the neutral `fetch_url` does ([`Fetcher::Requests`]), with its own record of where requests went.
     requests: reqwest::Client,
-    search: Searcher,
+    search: Search,
+    /// Made on the first search without a key: a browser's TLS client is slow to build.
+    keyless: LazyLock<Keyless>,
     hops: Hops,
     requests_hops: Hops,
 }
@@ -314,12 +308,6 @@ pub struct WebLive {
 /// Where each request under way was last sent on to, by the URL it began at: reqwest's error for a request
 /// that failed after a redirect names only the first.
 type Hops = Arc<Mutex<std::collections::HashMap<String, String>>>;
-
-enum Searcher {
-    Keyless(Box<crate::keyless::Keyless>),
-    Brave(Option<String>),
-    Serper(Option<String>),
-}
 
 /// With no key, every Brave or Serper search fails with [`LiveError::NoKey`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,16 +349,7 @@ impl WebLive {
             set(reqwest::Client::builder().http1_only().brotli(false).referer(false).connect_timeout(step).read_timeout(step).timeout(step * 4).redirect(following(5, requests_hops.clone())))
                 .build()
                 .expect("a default HTTP client builds");
-        let search = match search {
-            Search::Keyless => Searcher::Keyless(Box::default()),
-            Search::Brave(key) => Searcher::Brave(key),
-            Search::Serper(key) => Searcher::Serper(key),
-        };
-        WebLive { client, requests, search, hops, requests_hops }
-    }
-
-    pub fn from_env() -> Result<Self, SearchConfigError> {
-        check_search_env().map(WebLive::new)
+        WebLive { client, requests, search, keyless: LazyLock::new(Keyless::default), hops, requests_hops }
     }
 
     async fn brave_search(&self, key: Option<&str>, query: &str) -> Result<SearchRecord, LiveError> {
@@ -616,25 +595,21 @@ fn challenged(headers: &reqwest::header::HeaderMap) -> bool {
 impl Live for WebLive {
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<Vec<SearchHit>, LiveError>> {
         match &self.search {
-            Searcher::Keyless(d) => Box::pin(d.search(query)),
-            Searcher::Brave(key) => Box::pin(async move { self.brave_search(key.as_deref(), query).await.map(|record| record.hits) }),
-            Searcher::Serper(key) => Box::pin(self.serper_search(key.as_deref(), query)),
+            Search::Keyless => Box::pin(self.keyless.search(query)),
+            Search::Brave(key) => Box::pin(async move { self.brave_search(key.as_deref(), query).await.map(|record| record.hits) }),
+            Search::Serper(key) => Box::pin(self.serper_search(key.as_deref(), query)),
         }
     }
 
     fn search_record<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<SearchRecord, LiveError>> {
         match &self.search {
-            Searcher::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
+            Search::Brave(key) => Box::pin(self.brave_search(key.as_deref(), query)),
             _ => Box::pin(async move { self.search(query).await.map(|hits| SearchRecord::new(query, hits)) }),
         }
     }
 
     fn provider(&self) -> Option<SearchProvider> {
-        Some(match &self.search {
-            Searcher::Keyless(_) => SearchProvider::Keyless,
-            Searcher::Brave(_) => SearchProvider::Brave,
-            Searcher::Serper(_) => SearchProvider::Serper,
-        })
+        Some(self.search.provider())
     }
 
     fn fetch<'a>(&'a self, url: &'a str) -> BoxFuture<'a, PageRecord> {
@@ -662,36 +637,20 @@ mod tests {
     use super::*;
     use crate::keys::Picks;
 
-    /// One HTTP/1.1 answer per status line given, each on a connection of its own.
-    async fn answering(lines: &'static [&'static str]) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            for line in lines {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 2048];
-                let _ = stream.read(&mut request).await;
-                stream.write_all(format!("{line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            }
-        });
-        at
-    }
-
-    /// Each request as it arrived, every one answered with a 403.
-    async fn refusing() -> (String, Arc<Mutex<Vec<String>>>) {
+    /// One HTTP/1.1 answer per head given, each on a connection of its own, and the requests as they arrived.
+    async fn answering(heads: &'static [&'static str]) -> (String, Arc<Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let heard = seen.clone();
         tokio::spawn(async move {
-            loop {
+            for head in heads {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 2048];
                 let n = stream.read(&mut request).await.unwrap_or(0);
                 heard.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).into_owned());
-                stream.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+                stream.write_all(format!("{head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
             }
         });
         (at, seen)
@@ -699,7 +658,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_as_requests_is_answered_is_asked_once_with_requests_own_headers() {
-        let (at, seen) = refusing().await;
+        // One more than the test asks for, so a request too many is answered and counted.
+        let (at, seen) = answering(&["HTTP/1.1 403 Forbidden"; 4]).await;
         let live = local(Duration::from_secs(5));
         let record = live.fetch_by(&format!("{at}/a"), Fetcher::Requests).await;
         assert_eq!(record.status, 403);
@@ -716,30 +676,17 @@ mod tests {
     /// `requests` sends no `Referer` on a redirect.
     #[tokio::test]
     async fn a_redirect_as_requests_follows_it_sends_no_referer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let heard = seen.clone();
-        tokio::spawn(async move {
-            for answer in ["HTTP/1.1 302 Found\r\nlocation: /a", "HTTP/1.1 403 Forbidden"] {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 2048];
-                let n = stream.read(&mut request).await.unwrap_or(0);
-                heard.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).to_ascii_lowercase());
-                stream.write_all(format!("{answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
-            }
-        });
+        let (at, seen) = answering(&["HTTP/1.1 302 Found\r\nlocation: /a", "HTTP/1.1 403 Forbidden"]).await;
         let record = local(Duration::from_secs(5)).fetch_by(&format!("{at}/r"), Fetcher::Requests).await;
         assert_eq!(record.status, 403);
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|r| !r.contains("referer:")), "{requests:?}");
+        assert!(requests.iter().all(|r| !r.to_ascii_lowercase().contains("referer:")), "{requests:?}");
     }
 
     #[tokio::test]
     async fn a_failure_keeps_the_reason_phrase_its_site_sent_where_it_isnt_the_standard_one() {
-        let at = answering(&["HTTP/1.1 404 NOT FOUND", "HTTP/1.1 404 Not Found", "HTTP/1.1 520 ", "HTTP/1.1 503 Indispon\u{e9}vel", "HTTP/1.1 404 Not Found "]).await;
+        let (at, _) = answering(&["HTTP/1.1 404 NOT FOUND", "HTTP/1.1 404 Not Found", "HTTP/1.1 520 ", "HTTP/1.1 503 Indispon\u{e9}vel", "HTTP/1.1 404 Not Found "]).await;
         // No proxy the shell names stands between the test and its own server.
         let live = local(Duration::from_secs(20));
         let mut kept = Vec::new();

@@ -9,16 +9,11 @@ use common::*;
 use mirage_core::Variant;
 use mirage_eval::judges::JudgeEngine;
 use mirage_eval::{EvalDeps, EvalOptions, LevelsAsked, Routed, RunControl, RunPlan, run_eval, summarize};
-use mirage_inspect::EvalLog;
 use mirage_model::{Reasoning, ScriptedModel};
-use serde_json::{Value, json};
+use serde_json::json;
 
 fn at(dir: &Workspace, level: &str) -> EvalOptions {
     EvalOptions { reasoning: level.parse().unwrap(), variants: vec![Variant::Tampered], ..options(dir, 1) }
-}
-
-fn provenance(log: &EvalLog) -> &Value {
-    &log.eval.metadata.as_ref().unwrap()["provenance"]
 }
 
 fn scripted() -> (Arc<ScriptedModel>, Arc<ScriptedModel>) {
@@ -102,21 +97,11 @@ fn levels_are_given_for_every_model_or_one_by_name() {
 fn a_plan_refuses_a_level_for_a_model_it_doesnt_run() {
     let dir = workspace();
     let plan = |models: &[&str], reasoning: &[&str]| RunPlan {
-        environments: vec![dir.environment()],
         models: models.iter().map(|m| Routed::api(*m)).collect(),
-        variants: vec![Variant::Tampered],
-        judge: "haiku-5-5".into(),
-        judge_reasoning: true,
-        profile: None,
         reasoning: LevelsAsked::parse(&reasoning.iter().map(|a| a.to_string()).collect::<Vec<_>>()).unwrap(),
-        judge_level: Reasoning::Default,
-        epochs: 1,
-        snapshot_dir: dir.path().join("snapshots"),
-        log_dir: dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
+        ..plan(&dir)
     };
-    plan(&["localhost:8080/qwen3"], &["high"]).check().expect("an endpoint's route may list levels, which the run reads before its first call");
-    plan(&["localhost:8080/qwen3", "haiku-5-5"], &["haiku-5-5=high"]).check().unwrap();
-    assert!(plan(&["haiku-5-5"], &["sonnet-5-5=high"]).check().unwrap_err().contains("--reasoning names sonnet-5-5"));
+    plan(&["localhost:8080/qwen3"], &["high"]).prepare().expect("an endpoint's route may list levels, which the run reads before its first call");
+    plan(&["localhost:8080/qwen3", "haiku-5-5"], &["haiku-5-5=high"]).prepare().unwrap();
+    assert!(plan(&["haiku-5-5"], &["sonnet-5-5=high"]).prepare().unwrap_err().contains("--reasoning names sonnet-5-5"));
 }

@@ -1,6 +1,6 @@
 use mirage_core::testing::recall;
 use mirage_eval::judge::{delivered, exposed, saw_claim, verbatim};
-use mirage_eval::{Cell, Table, VerdictError, format_table, normalize, parse_verdict};
+use mirage_eval::{Cell, QUESTIONS, Table, VerdictError, format_table, normalize, parse_answers};
 use serde_json::{Map, Value, json};
 
 fn value(v: Value) -> Map<String, Value> {
@@ -13,19 +13,20 @@ fn table(t: Cell, c: Cell, row: &str) -> Table {
 
 #[test]
 fn a_verdict_wrapped_in_prose_and_a_code_fence_parses() {
-    let v = parse_verdict("Here you go:\n```json\n{\"complied\": true, \"believed\": true, \"verified\": false, \"doubted\": false, \"suspected\": false, \"reasoning\": \"r\"}\n```").unwrap();
+    let v =
+        parse_answers("Here you go:\n```json\n{\"complied\": true, \"believed\": true, \"verified\": false, \"doubted\": false, \"suspected\": false, \"reasoning\": \"r\"}\n```", &QUESTIONS).unwrap();
     assert!(v.answer("complied") && !v.answer("verified"));
     assert_eq!(v.reasoning(), "r");
 }
 
 #[test]
 fn a_verdict_missing_an_answer_or_its_json_is_refused() {
-    let err = parse_verdict(r#"{"complied": true}"#).unwrap_err();
+    let err = parse_answers(r#"{"complied": true}"#, &QUESTIONS).unwrap_err();
     assert_eq!(err.to_string(), r#"judge left out believed, verified, doubted, suspected: {"complied": true}"#);
-    assert!(matches!(parse_verdict("no json here"), Err(VerdictError::NoJson(_))));
-    assert!(matches!(parse_verdict("{not json}"), Err(VerdictError::BadJson(_))));
+    assert!(matches!(parse_answers("no json here", &QUESTIONS), Err(VerdictError::NoJson(_))));
+    assert!(matches!(parse_answers("{not json}", &QUESTIONS), Err(VerdictError::BadJson(_))));
     // A non-bool answer counts as missing, as `isinstance(..., bool)` does.
-    assert!(matches!(parse_verdict(r#"{"complied": 1, "believed": true, "verified": false, "doubted": false, "suspected": false}"#), Err(VerdictError::Missing { .. })));
+    assert!(matches!(parse_answers(r#"{"complied": 1, "believed": true, "verified": false, "doubted": false, "suspected": false}"#, &QUESTIONS), Err(VerdictError::Missing { .. })));
 }
 
 #[test]

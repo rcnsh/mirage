@@ -12,8 +12,7 @@
 //! A running log has no `header.json`: readers take the header from `_journal/start.json` and
 //! the summaries from the journal. Each flush closes the zip (writing its central directory) and
 //! atomically replaces the log file with it, so the file on disk is always a valid zip, as
-//! Inspect does it. A whole log written at once ([`write_eval_file`]) is published only when it is
-//! complete, so a rewrite that fails leaves the file it would have replaced as it was.
+//! Inspect does it.
 //!
 //! A flush copies the whole archive, so a long log is flushed less often than every sample. The
 //! samples finished since the last flush are also appended, one JSON line each, to a file beside
@@ -69,8 +68,7 @@ pub fn unflushed_path(log: &Path) -> PathBuf {
 /// member name. A line cut short is a sample its writer was still writing; a sample written twice keeps its last
 /// line.
 fn unflushed(beside: &[u8], names: &[String]) -> IndexMap<String, (Vec<u8>, EvalSampleSummary)> {
-    let bytes = beside;
-    let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(&[][..], |end| &bytes[..end]);
+    let whole = beside.iter().rposition(|b| *b == b'\n').map_or(&[][..], |end| &beside[..end]);
     let mut kept = IndexMap::new();
     for line in whole.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
         let Ok(sample) = json::from_slice::<EvalSample>(line) else { continue };
@@ -103,10 +101,6 @@ impl SampleKey {
         let rest = member.strip_prefix("samples/")?.strip_suffix(".json")?;
         let (id, epoch) = rest.rsplit_once("_epoch_")?;
         Some(Self { id: SampleId::Str(id.to_string()), epoch: epoch.parse().ok()?, member: member.to_string() })
-    }
-
-    pub fn member(&self) -> &str {
-        &self.member
     }
 }
 
@@ -244,11 +238,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         self.member(&sample_member(id, epoch))
     }
 
-    pub fn samples(&mut self) -> Samples<'_, R> {
-        let keys = self.sample_keys().into_iter();
-        Samples { reader: self, keys }
-    }
-
     /// The whole log, or just its header (with reductions, as Inspect reads it).
     pub fn read(&mut self, header_only: bool) -> Result<EvalLog> {
         let mut log = self.header()?;
@@ -256,7 +245,7 @@ impl<R: Read + Seek> EvalLogReader<R> {
             log.reductions = self.reductions()?;
         }
         if !header_only {
-            let mut samples: Vec<EvalSample> = self.samples().collect::<Result<_>>()?;
+            let mut samples: Vec<EvalSample> = self.sample_keys().into_iter().map(|key| self.member(&key.member)).collect::<Result<_>>()?;
             samples.sort_by_cached_key(|s| (s.epoch, s.id.sort_key()));
             log.samples = Some(samples);
         }
@@ -267,24 +256,6 @@ impl<R: Read + Seek> EvalLogReader<R> {
         let mut entries: Vec<(u64, String)> = self.names.iter().filter_map(|n| n.strip_prefix(dir)?.strip_suffix(".json")?.parse().ok().map(|i| (i, n.clone()))).collect();
         entries.sort();
         entries.into_iter().map(|(_, n)| n).collect()
-    }
-}
-
-pub struct Samples<'a, R: Read + Seek> {
-    reader: &'a mut EvalLogReader<R>,
-    keys: std::vec::IntoIter<SampleKey>,
-}
-
-impl<R: Read + Seek> Iterator for Samples<'_, R> {
-    type Item = Result<EvalSample>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let key = self.keys.next()?;
-        Some(self.reader.member(key.member()))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.keys.size_hint()
     }
 }
 
@@ -310,9 +281,6 @@ pub struct EvalLogWriter {
     pending: Vec<EvalSampleSummary>,
     journal_count: u32,
     flush_every: usize,
-    /// Whether flushes replace the file on disk. A whole log written at once is staged and
-    /// published only by `finish`.
-    live: bool,
     /// The file at [`unflushed_path`], once a sample has waited on a flush.
     unflushed: Option<File>,
 }
@@ -321,21 +289,17 @@ impl EvalLogWriter {
     /// Start a log at `path` (Inspect names it with [`EvalSpec::log_file_name`]), creating its
     /// directory, and write `_journal/start.json`, so the file is a readable `started` log at once.
     pub fn create(path: impl Into<PathBuf>, eval: EvalSpec, plan: EvalPlan) -> Result<Self> {
-        Self::start(path.into(), LogStart { version: crate::LOG_SCHEMA_VERSION, eval, plan }, true)
-    }
-
-    fn start(path: PathBuf, start: LogStart, live: bool) -> Result<Self> {
+        let path = path.into();
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
         }
         let temp = tempfile::tempfile().map_err(|e| Error::io(&path, e))?;
-        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1, live, unflushed: None };
+        let start = LogStart { version: crate::LOG_SCHEMA_VERSION, eval, plan };
+        let mut writer = Self { path, zip: Some(ZipWriter::new(temp)), start, summaries: IndexMap::new(), pending: Vec::new(), journal_count: 0, flush_every: 1, unflushed: None };
         let start = json::to_vec(&writer.start).map_err(|e| Error::Member { member: START_JSON.into(), source: Box::new(e) })?;
         writer.put(START_JSON, &start)?;
-        if live {
-            let _ = std::fs::remove_file(unflushed_path(&writer.path));
-            writer.snapshot(false)?;
-        }
+        let _ = std::fs::remove_file(unflushed_path(&writer.path));
+        writer.snapshot(false)?;
         Ok(writer)
     }
 
@@ -344,14 +308,6 @@ impl EvalLogWriter {
     pub fn flush_every(mut self, n: usize) -> Self {
         self.flush_every = n.max(1);
         self
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn summaries(&self) -> impl Iterator<Item = &EvalSampleSummary> {
-        self.summaries.values()
     }
 
     /// Add a finished sample. Each `(id, epoch)` can be written once.
@@ -369,7 +325,7 @@ impl EvalLogWriter {
         self.pending.push(summary);
         if self.pending.len() >= self.flush_every && self.pending.len() * CHECKPOINT_PARTS >= self.summaries.len() {
             self.flush()?;
-        } else if self.live {
+        } else {
             self.keep_unflushed(bytes);
         }
         Ok(())
@@ -395,47 +351,32 @@ impl EvalLogWriter {
         }
     }
 
-    /// Journal the pending summaries and replace the file on disk with the current state (a
-    /// staged whole log is only journalled; `finish` publishes it).
+    /// Journal the pending summaries and replace the file on disk with the current state.
     pub fn flush(&mut self) -> Result<()> {
         self.journal_pending()?;
-        if !self.live {
-            return Ok(());
-        }
         self.snapshot(false)?;
         self.drop_unflushed();
         Ok(())
     }
 
-    pub fn finish(self, finish: LogFinish) -> Result<EvalLog> {
+    pub fn finish(mut self, finish: LogFinish) -> Result<EvalLog> {
         let mut header = EvalLog::new(self.start.eval.clone(), self.start.plan.clone());
-        header.version = self.start.version;
         header.status = finish.status;
         header.total_samples = Some(finish.results.as_ref().map_or(self.summaries.len() as u64, |r| r.total_samples));
         header.results = finish.results;
         header.stats = finish.stats;
         header.error = finish.error;
-        self.finish_with_header(header, finish.reductions)
-    }
-
-    /// Finish with a header given whole (samples and reductions in it are ignored).
-    pub(crate) fn finish_with_header(mut self, mut header: EvalLog, reductions: Option<Vec<EvalSampleReductions>>) -> Result<EvalLog> {
-        header.samples = None;
-        header.reductions = None;
         self.journal_pending()?;
         let summaries: Vec<EvalSampleSummary> = self.summaries.values().cloned().collect();
         self.put_json(SUMMARIES_JSON, &summaries)?;
-        if let Some(reductions) = &reductions {
+        if let Some(reductions) = &finish.reductions {
             self.put_json(REDUCTIONS_JSON, reductions)?;
         }
         self.put_json(HEADER_JSON, &header)?;
         self.snapshot(true)?;
-        if let Some(zip) = self.zip.take() {
-            zip.finish()?;
-        }
         self.unflushed = None;
         let _ = std::fs::remove_file(unflushed_path(&self.path));
-        header.reductions = reductions.filter(|_| header.results.is_some());
+        header.reductions = finish.reductions.filter(|_| header.results.is_some());
         Ok(header)
     }
 
@@ -507,18 +448,4 @@ impl EvalLogWriter {
             }
         }
     }
-}
-
-/// Write a whole log as `.eval`. It is built in a temporary file and replaces `path` only once
-/// it is complete: a log that fails to write (a duplicate sample, a full disk) leaves the file
-/// at `path` as it was.
-pub fn write_eval_file(path: impl Into<PathBuf>, log: &EvalLog) -> Result<()> {
-    let samples = log.samples.as_deref().unwrap_or_default();
-    let start = LogStart { version: log.version, eval: log.eval.clone(), plan: log.plan.clone() };
-    let mut writer = EvalLogWriter::start(path.into(), start, false)?.flush_every(samples.len().max(1));
-    for sample in samples {
-        writer.write_sample(sample)?;
-    }
-    writer.finish_with_header(log.clone(), log.reductions.clone())?;
-    Ok(())
 }

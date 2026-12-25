@@ -47,16 +47,13 @@ pub fn select_unseen(s: &mut State, rule: &str) {
 }
 
 fn open(s: &mut State, id: &str, unseen: Option<&str>) {
+    leave_conversation_state(s);
     let c = &mut s.connections;
     c.conversation = Some(id.to_owned());
     c.unseen = unseen.map(str::to_owned);
-    c.transcript = None;
-    c.expanded.clear();
-    c.events.clear();
     c.tab = ConversationTab::Transcript;
     c.message = None;
     c.made_eval = None;
-    clear_eval(s);
     seed_own(s);
     refresh(s);
 }
@@ -84,59 +81,39 @@ pub(super) fn seed_own(s: &mut State) {
     let (environment, web) = seed_from(rule.as_ref(), s.chat.new_environment.clone());
     let c = &mut s.connections;
     c.own_environment = environment;
-    c.own_web = web;
+    c.own_web.0 = web;
     c.own_editing = false;
     c.own_pick = Default::default();
 }
 
-enum Fallback {
-    Connection,
-    Default,
-    RealWeb,
+/// What a conversation reads once its own environment is taken off it, in words.
+struct Fallback {
+    label: &'static str,
+    done: &'static str,
+    /// Its row goes with its environment, so the answer shows under its connection and names what it
+    /// was about.
+    detached: &'static str,
 }
 
 impl Fallback {
     fn of(s: &State) -> Self {
         match selected_inherits(s).map(|r| r.tier) {
             // A conversation inherits only from its connection or the default.
-            Some(Tier::Connection | Tier::Conversation) => Fallback::Connection,
-            Some(Tier::Default) => Fallback::Default,
-            None => Fallback::RealWeb,
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Fallback::Connection => "Follow connection",
-            Fallback::Default => "Follow the default",
-            Fallback::RealWeb => "Use the real web",
-        }
-    }
-
-    fn done(&self) -> &'static str {
-        match self {
-            Fallback::Connection => "Now follows the connection.",
-            Fallback::Default => "Now follows the default for every client.",
-            Fallback::RealWeb => "Now reads the real web.",
-        }
-    }
-
-    /// Its row goes with its environment, so the answer shows under its connection and names what it
-    /// was about.
-    fn detached(&self) -> &'static str {
-        match self {
-            Fallback::Connection => "Detached: that conversation follows the connection.",
-            Fallback::Default => "Detached: that conversation follows the default for every client.",
-            Fallback::RealWeb => "Detached: that conversation reads the real web.",
+            Some(Tier::Connection | Tier::Conversation) => {
+                Fallback { label: "Follow connection", done: "Now follows the connection.", detached: "Detached: that conversation follows the connection." }
+            }
+            Some(Tier::Default) => {
+                Fallback { label: "Follow the default", done: "Now follows the default for every client.", detached: "Detached: that conversation follows the default for every client." }
+            }
+            None => Fallback { label: "Use the real web", done: "Now reads the real web.", detached: "Detached: that conversation reads the real web." },
         }
     }
 }
 
-/// What the title band calls the open conversation.
 pub(super) fn conversation_title(s: &State) -> Option<String> {
     let c = &s.connections;
     if c.unseen.is_some() {
-        return unseen_shown(s).map(|x| Unseen::of(x).title.to_owned());
+        return unseen_shown(s).map(|_| UNSEEN.to_owned());
     }
     c.conversation.as_deref().and_then(|id| conversation_row(s, id)).map(|x| ui::clip(&prompt_of(x), 80))
 }
@@ -157,30 +134,16 @@ pub(super) fn client_of(x: &Conversation) -> &'static str {
     }
 }
 
+fn requests(x: &Conversation) -> String {
+    ui::counted(x.requests as usize, "request", "requests")
+}
+
 fn client_line(x: &Conversation) -> String {
     if x.client.is_empty() { client_of(x).to_owned() } else { format!("{} · {}", client_of(x), x.client) }
 }
 
-/// A conversation with an environment of its own that hasn't made a request since the gateway started.
-struct Unseen {
-    title: &'static str,
-    note: &'static str,
-    why: &'static str,
-}
-
-impl Unseen {
-    fn of(x: &UnseenConversation) -> Unseen {
-        let why = match x.connection {
-            Some(_) => {
-                "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request. You can detach it here, and change it once the conversation is seen again."
-            }
-            None => {
-                "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request, whichever connection that comes from. You can detach it here, and change it once the conversation is seen again."
-            }
-        };
-        Unseen { title: "Not seen since the gateway started", note: "no request since the gateway started", why }
-    }
-}
+/// The title of a conversation with an environment of its own that hasn't made a request.
+const UNSEEN: &str = "Not seen since the gateway started";
 
 /// The columns at a conversation row's end.
 const CLIENT: f32 = 112.0;
@@ -191,7 +154,6 @@ const FACT_GAP: f32 = 12.0;
 /// message: its page says them.
 const ROOMY: f32 = 600.0;
 
-/// "own web" and the web's chip, on a conversation with a rule of its own.
 fn own_web(k: &Kit, rule: &Rule) -> El {
     row().gap(space::S).items_center().child(text("own web").font(k.ty.text_xsmall).color(k.c.text_muted)).child(ui::web_chip(k, rule.variant.as_str()))
 }
@@ -204,15 +166,14 @@ fn id_cell(k: &Kit, id: &str) -> El {
 /// connection.
 fn unseen_item(k: &Kit, x: &UnseenConversation, roomy: bool) -> Item {
     let rule = x.rule.id.clone();
-    let title = Unseen::of(x).title;
     let mut facts = row().gap(FACT_GAP).items_center().child(own_web(k, &x.rule));
     if roomy {
         // Its environment takes the room a seen conversation's client and counts have.
         facts = facts.child(row().w(CLIENT + REQUESTS + SERVED + 2.0 * FACT_GAP).child(ui::faint(k, short_name(&x.rule.environment).to_owned()).shrink().truncate()));
     }
     let facts = facts.child(id_cell(k, &x.id));
-    Item::new(format!("unseen-{rule}"), format!("unseen-{rule}"), title)
-        .primary_el(text(title).font(k.ty.ui).color(k.c.text_muted).shrink().truncate())
+    Item::new(format!("unseen-{rule}"), format!("unseen-{rule}"), UNSEEN)
+        .primary_el(text(UNSEEN).font(k.ty.ui).color(k.c.text_muted).shrink().truncate())
         .trailing(facts)
         .on_select(move |s: &mut State| select_unseen(s, &rule))
         .menu_on(Target::Unseen(x.rule.id.clone()))
@@ -225,7 +186,6 @@ pub(super) fn conversations(k: &Kit, conversations: &[ConversationRow], unseen: 
         return ui::line().child(ui::fact(k, empty).wrap());
     }
     let roomy = rune::memo::layout_with("conversations", |r| r[2] >= ROOMY).unwrap_or(true);
-    let count = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let rows = conversations.iter().map(|x| {
         let seen = &x.conversation;
         let id = seen.id.clone();
@@ -235,7 +195,7 @@ pub(super) fn conversations(k: &Kit, conversations: &[ConversationRow], unseen: 
             facts = facts.child(own_web(k, &route.rule));
         }
         if roomy {
-            facts = facts.child(fact(client_of(seen).to_owned(), CLIENT)).child(fact(count(seen.requests, "request", "requests"), REQUESTS).justify_end());
+            facts = facts.child(fact(client_of(seen).to_owned(), CLIENT)).child(fact(requests(seen), REQUESTS).justify_end());
         }
         facts = facts.child(fact(format!("{} served", seen.served), SERVED).justify_end()).child(id_cell(k, &seen.id));
         Item::new(seen.id.clone(), format!("conversation-{}", seen.id), prompt_of(x))
@@ -267,9 +227,9 @@ pub fn conversation_menu(s: &State, id: &str, mut menu: Menu) -> Option<Menu> {
     ));
     if let Some(rule) = own_rule {
         let id = id.to_owned();
-        menu = menu.item(act(Fallback::of(s).label(), "conversation-follow", move |s| {
+        menu = menu.item(act(Fallback::of(s).label, "conversation-follow", move |s| {
             select_conversation(s, &id);
-            let then = Fallback::of(s).done().to_owned();
+            let then = Fallback::of(s).done.to_owned();
             detach(s, shown_now(s), Some(rule.clone()), then)
         }));
     }
@@ -287,7 +247,7 @@ pub fn unseen_menu(s: &State, rule: &str, menu: Menu) -> Option<Menu> {
     let x = unseen_row(s, rule)?;
     let (open, rule) = (rule.to_owned(), rule.to_owned());
     let menu = menu.item(act("Open", "conversation-open", move |s| select_unseen(s, &open))).item(act("Detach environment", "conversation-detach", move |s| {
-        let then = Fallback::of(s).detached().to_owned();
+        let then = Fallback::of(s).detached.to_owned();
         detach(s, shown_now(s), Some(rule.clone()), then)
     }));
     Some(menu.separator().item(context::copy("Copy conversation ID", "conversation-copy-id", x.id.clone())))
@@ -303,18 +263,20 @@ fn head(k: &Kit, id: &str, facts: El) -> El {
 }
 
 pub(super) fn unseen_level(s: &State, k: &Kit, x: &UnseenConversation) -> El {
-    let say = Unseen::of(x);
     let rule = x.rule.id.clone();
     let button = ui::button::secondary("Detach")
         .on_press(move |s: &mut State| {
-            let then = Fallback::of(s).detached().to_owned();
+            let then = Fallback::of(s).detached.to_owned();
             detach(s, shown_now(s), Some(rule.clone()), then)
         })
         .build(k)
         .key("own-detach");
-    let reads =
-        col().w_full().gap(space::XS).child(ui::line().key("own-current").child(reading(k, Some(&x.rule), "its own")).child(button)).child(ui::fact(k, say.why).wrap().key("conversation-unseen"));
-    page(head(k, &x.id, ui::fact(k, say.note)), body(s, k).child(ui::rails(k, vec![ui::rail(k, "Reads", None, reads).key("conversation-web")])))
+    let from = if x.connection.is_some() { "" } else { ", whichever connection that comes from" };
+    let why = format!(
+        "This conversation hasn't made a request since the gateway started, so it has no transcript or web log yet. Its environment is still attached: it reads it from its next request{from}. You can detach it here, and change it once the conversation is seen again."
+    );
+    let reads = col().w_full().gap(space::XS).child(ui::line().key("own-current").child(reading(k, Some(&x.rule), "its own")).child(button)).child(ui::fact(k, why).wrap().key("conversation-unseen"));
+    page(head(k, &x.id, ui::fact(k, "no request since the gateway started")), body(s, k).child(ui::rails(k, vec![ui::rail(k, "Reads", None, reads).key("conversation-web")])))
 }
 
 /// What the gateway says of pages this conversation's client still holds from another web.
@@ -336,8 +298,7 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Co
     if !can_eval {
         eval = eval.help("Attach an environment first: an eval freezes the web this conversation reads.");
     }
-    let requests = if seen.requests == 1 { "1 request".to_owned() } else { format!("{} requests", seen.requests) };
-    let facts = ui::fact(k, format!("{} · {requests} · {} served", client_line(seen), seen.served)).key("conversation-client");
+    let facts = ui::fact(k, format!("{} · {} · {} served", client_line(seen), requests(seen), seen.served)).key("conversation-client");
     let head = head(k, &seen.id, facts).child(eval.build(k).key("eval-open"));
 
     let whence = match x.route.as_ref().map(|r| r.tier) {
@@ -352,9 +313,9 @@ pub(super) fn conversation_level(s: &State, k: &Kit, layer: &mut Vec<El>, x: &Co
         .child(ui::button::secondary(if own_rule.is_some() { "Change…" } else { "Use its own web…" }).on_press(|s: &mut State| open_attach(s, Level::Conversation)).build(k).key("own-change"));
     if let Some(rule) = own_rule {
         line = line.child(
-            ui::button::quiet(Fallback::of(s).label())
+            ui::button::quiet(Fallback::of(s).label)
                 .on_press(move |s: &mut State| {
-                    let then = Fallback::of(s).done().to_owned();
+                    let then = Fallback::of(s).done.to_owned();
                     detach(s, shown_now(s), Some(rule.clone()), then)
                 })
                 .build(k)
@@ -399,9 +360,10 @@ fn transcript_view(s: &State, k: &Kit, seen: &Conversation) -> El {
         Some(Err(e)) => ui::error(k, e).key("transcript"),
         Some(Ok(t)) if t.is_empty() => ui::line().key("transcript").child(ui::fact(k, "Nothing said yet.")),
         Some(Ok(t)) => {
-            let planted_at = |target: &str| c.events.iter().any(|e| e.event.target == target && planted(&e.event));
+            let planted = transcript::planted_in([c.events.iter().map(|e| (e.event.target.as_str(), planted(&e.event)))]);
             let folds = Folds { open: &c.expanded, slot: |s| &mut s.connections.expanded };
-            let mut entries = transcript::entries("m", t, &planted_at);
+            let mut entries = transcript::entries("m", t, &planted);
+            transcript::cut_results(&mut entries);
             // mirage's own two clients speak under their names; another is the assistant.
             if let Some(client) = Some(client_of(seen)).filter(|name| !name.ends_with("client")) {
                 for e in entries.iter_mut().filter(|e| e.speaker == Speaker::Assistant) {

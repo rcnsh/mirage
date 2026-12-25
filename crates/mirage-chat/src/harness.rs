@@ -60,6 +60,23 @@ pub fn client_url(addr: SocketAddr) -> String {
     format!("http://{host}:{}", addr.port())
 }
 
+/// The path the variable `name` holds, or None where it is unset or empty.
+pub(crate) fn path_var(env: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
+    env.get(name).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// The user's folder as a client started from `env` finds it: on Windows the profile folder, whatever `HOME` says.
+/// An `env` that names none leaves the client to find it another way, as this does.
+pub(crate) fn user_folder(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let home = || path_var(env, "HOME");
+    let named = if cfg!(windows) { path_var(env, "USERPROFILE").or_else(home) } else { home() };
+    named.or_else(std::env::home_dir)
+}
+
+pub(crate) fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
+    map.get(key).and_then(Value::as_str)
+}
+
 fn tail(text: &str, keep: usize) -> String {
     let text = text.trim();
     let n = text.chars().count();
@@ -108,7 +125,7 @@ impl Setup {
 
     pub fn proxy(&self, base: &HashMap<String, String>) -> Result<Option<Proxy>, String> {
         let (Some(url), Some(ca_cert)) = self.gateway.proxy() else { return Ok(None) };
-        let (bundle, node_ca) = ca_files(&ca_cert, &PUBLIC_ROOTS, &self.ca_dir, base).map_err(|e| format!("can't write the CA files to {}: {e}", self.ca_dir.display()))?;
+        let (bundle, node_ca) = ca_files(&ca_cert, &PUBLIC_ROOTS, &self.ca_dir, base).map_err(|e| format!("can't make the client's CA files in {}: {e}", self.ca_dir.display()))?;
         Ok(Some(Proxy { url, bundle: bundle.display().to_string(), node_ca: node_ca.display().to_string() }))
     }
 
@@ -117,7 +134,7 @@ impl Setup {
     pub fn lend(&self, ctx: &TurnContext, session: &str) -> Result<Lease, String> {
         let mut browser = crate::engines::browser_of(&ctx.meta);
         browser.continue_from(mirage_eval::turn::web_run_calls(&ctx.history));
-        self.gateway.lend_from(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id), browser).map_err(|e| e.0)
+        self.gateway.lend(&ctx.environment, ctx.world.clone(), session, &format!("chat {}", ctx.chat_id), browser).map_err(|e| e.0)
     }
 }
 

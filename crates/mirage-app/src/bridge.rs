@@ -306,21 +306,12 @@ pub enum JobEvent {
     End(Box<JobInfo>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum StreamState {
+    #[default]
     Idle,
     Live,
     Refused(String),
-}
-
-impl StreamState {
-    pub fn label(&self) -> String {
-        match self {
-            StreamState::Idle => String::new(),
-            StreamState::Live => "live".into(),
-            StreamState::Refused(m) => format!("can't follow it: {m}"),
-        }
-    }
 }
 
 #[cfg(test)]

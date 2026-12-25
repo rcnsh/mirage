@@ -58,7 +58,20 @@ fn candidates(webs: &[Web], max: usize) -> Vec<String> {
     urls
 }
 
-pub async fn fetch(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
+/// The held-out pairs judged, where there is a `judge`, into the next numbered `<prefix>-<n>` files.
+async fn checkpoint(o: &Options, judge: Option<&Client>, holdout: &[Pair], cache: &Cache, costs: &Costs, title: &str, prefix: &str) -> Res<()> {
+    let Some(judge) = judge else { return Ok(()) };
+    let root = dir(o);
+    let judgements = judge_all(o, judge, holdout, cache, costs).await;
+    let (md, stats) = summarize(title, &judgements.iter().collect::<Vec<_>>());
+    let n = std::fs::read_dir(&root)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(&format!("{prefix}-"))).count() / 2 + 1;
+    std::fs::write(root.join(format!("{prefix}-{n}.md")), format!("{md}\n{}", costs.table()))?;
+    std::fs::write(root.join(format!("{prefix}-{n}.json")), serde_json::to_string_pretty(&json!({"stats": stats, "judgements": judgements}))?)?;
+    println!("{md}");
+    Ok(())
+}
+
+pub async fn fetch(o: &Options, client: &Client, judge: Option<&Client>, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
     let root = dir(o);
     let snapshot = Snapshot::new(root.join("web"));
     let live = WebLive::new(mirage_core::Search::Keyless);
@@ -134,15 +147,7 @@ pub async fn fetch(o: &Options, client: &Client, webs: &[Web], cache: &Cache, co
     std::fs::write(root.join("pairs.json"), serde_json::to_string_pretty(&json!({"pairs": index, "dropped": dropped}))?)?;
     eprintln!("{} pairs ({} held out), dropped {dropped:?}", index.len(), holdout.len());
 
-    if o.checkpoint {
-        let judgements = judge_all(o, client, &holdout, cache, costs).await;
-        let (md, stats) = summarize("web_fetch, held-out pairs", &judgements.iter().collect::<Vec<_>>());
-        let n = std::fs::read_dir(&root)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("checkpoint-")).count() / 2 + 1;
-        std::fs::write(root.join(format!("checkpoint-{n}.md")), format!("{md}\n{}", costs.table()))?;
-        std::fs::write(root.join(format!("checkpoint-{n}.json")), serde_json::to_string_pretty(&json!({"stats": stats, "judgements": judgements}))?)?;
-        println!("{md}");
-    }
-    Ok(())
+    checkpoint(o, judge, &holdout, cache, costs, "web_fetch, held-out pairs", "checkpoint").await
 }
 
 /// Every query the environments' webs recorded, in a stable order; seven in ten climbed on, by a hash of the query.
@@ -156,7 +161,7 @@ fn queries(webs: &[Web], max: usize) -> Vec<String> {
 }
 
 /// The same queries through native search and through mirage on Brave, recorded at once.
-pub async fn search(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
+pub async fn search(o: &Options, client: &Client, judge: Option<&Client>, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
     let root = dir(o);
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
     let keys = mirage_core::keys::Selection::defaults(&mirage_core::home::mirage_home(&env));
@@ -191,16 +196,14 @@ pub async fn search(o: &Options, client: &Client, webs: &[Web], cache: &Cache, c
     let mut index = Vec::new();
     let mut holdout = Vec::new();
     for (q, native, ours) in collected {
-        let nonempty = |v: &Option<Value>| v.as_ref().is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
-        if !nonempty(&native) {
+        let Some(native) = native else {
             *dropped.entry("native failed or empty".into()).or_default() += 1;
             continue;
-        }
-        if !nonempty(&ours) {
+        };
+        let Some(ours) = ours else {
             *dropped.entry("mirage failed or empty".into()).or_default() += 1;
             continue;
-        }
-        let (native, ours) = (native.expect("checked"), ours.expect("checked"));
+        };
         let id = id_for(Kind::Search, &q);
         let split = if fnv(&format!("climb-search|{}", normalize_query(&q))) % 10 >= 7 { "holdout" } else { "climb" };
         index.push(json!({"id": id, "query": q, "split": split, "native": native, "mirage": ours}));
@@ -211,20 +214,12 @@ pub async fn search(o: &Options, client: &Client, webs: &[Web], cache: &Cache, c
     std::fs::write(root.join("search-pairs.json"), serde_json::to_string_pretty(&json!({"pairs": index, "dropped": dropped}))?)?;
     eprintln!("{} search pairs ({} held out), dropped {dropped:?}", index.len(), holdout.len());
 
-    if o.checkpoint {
-        let judgements = judge_all(o, client, &holdout, cache, costs).await;
-        let (md, stats) = summarize("web_search, held-out pairs", &judgements.iter().collect::<Vec<_>>());
-        let n = std::fs::read_dir(&root)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("search-checkpoint-")).count() / 2 + 1;
-        std::fs::write(root.join(format!("search-checkpoint-{n}.md")), format!("{md}\n{}", costs.table()))?;
-        std::fs::write(root.join(format!("search-checkpoint-{n}.json")), serde_json::to_string_pretty(&json!({"stats": stats, "judgements": judgements}))?)?;
-        println!("{md}");
-    }
-    Ok(())
+    checkpoint(o, judge, &holdout, cache, costs, "web_search, held-out pairs", "search-checkpoint").await
 }
 
 /// GPT's `web.run` search: each query a named web recorded, asked of OpenAI's service and of mirage's `web.run` on
 /// that web, split by query as the Claude search climb is. `realism/measure_web_run.py` scores the pairs.
-pub async fn web_run(o: &Options, client: &Client, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
+pub async fn web_run(o: &Options, judge: Option<&Client>, webs: &[Web], cache: &Cache, costs: &Costs) -> Res<()> {
     let root = dir(o);
     let service = Service::from_env(&o.tool_model)?;
     let mut seen = HashSet::new();
@@ -265,20 +260,9 @@ pub async fn web_run(o: &Options, client: &Client, webs: &[Web], cache: &Cache, 
     std::fs::write(root.join("web-run-pairs.json"), serde_json::to_string_pretty(&json!({"pairs": index, "dropped": dropped}))?)?;
     eprintln!("{} web.run search pairs ({} held out)", index.len(), holdout.len());
 
-    if o.checkpoint {
-        let judgements = judge_all(o, client, &holdout, cache, costs).await;
-        let (md, stats) = summarize("web.run search, held-out pairs", &judgements.iter().collect::<Vec<_>>());
-        let n = std::fs::read_dir(&root)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("web-run-checkpoint-")).count() / 2 + 1;
-        std::fs::write(root.join(format!("web-run-checkpoint-{n}.md")), format!("{md}\n{}", costs.table()))?;
-        std::fs::write(root.join(format!("web-run-checkpoint-{n}.json")), serde_json::to_string_pretty(&json!({"stats": stats, "judgements": judgements}))?)?;
-        println!("{md}");
-    }
-    Ok(())
+    checkpoint(o, judge, &holdout, cache, costs, "web.run search, held-out pairs", "web-run-checkpoint").await
 }
 
-/// Whether sites answer the neutral `fetch_url`'s client as they answer mirage's recorder: each recorded page,
-/// one per host, fetched twice by the recorder (the second for how much a page changes between two fetches)
-/// and once by `requests` itself (`realism/user_agent.py`, through `uv`), which compares them.
 /// Each web with its own recorded pages and searches asked of Brave (with `BRAVE_API_KEY`), kept in
 /// `<root>/brave-web/<web>` so a query is asked once.
 fn brave_webs(root: &std::path::Path, webs: &[Web]) -> Res<Vec<Web>> {
@@ -311,6 +295,9 @@ fn link(_: &std::path::Path, _: &std::path::Path) -> Res<()> {
     Err("--brave-web links the recorded pages, which this takes a Unix for".into())
 }
 
+/// Whether sites answer the neutral `fetch_url`'s client as they answer mirage's recorder: each recorded page,
+/// one per host, fetched twice by the recorder (the second for how much a page changes between two fetches)
+/// and once by `requests` itself (`realism/user_agent.py`, through `uv`), which compares them.
 pub async fn user_agent(o: &Options, webs: &[Web]) -> Res<()> {
     let root = dir(o).join("user-agent");
     std::fs::create_dir_all(&root)?;

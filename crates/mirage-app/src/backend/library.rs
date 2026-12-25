@@ -1,7 +1,7 @@
 //! The environment library as the Environments screen reads and edits it.
 
 use mirage_core::Environments;
-use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview, Saved};
+use mirage_core::library::{EnvironmentDetail, EnvironmentRow, PagePreview};
 
 use super::{Backend, err};
 
@@ -22,7 +22,7 @@ impl Backend {
 
     /// With `expected` (the YAML the editor started from), refuses when the file no longer holds
     /// it, so an older buffer never overwrites a newer edit.
-    pub fn environment_save(&self, name: &str, expected: Option<&str>, yaml: &str) -> Result<Saved, String> {
+    pub fn environment_save(&self, name: &str, expected: Option<&str>, yaml: &str) -> Result<Vec<String>, String> {
         self.library().save(name, expected, yaml).map_err(err)
     }
 
@@ -30,7 +30,6 @@ impl Backend {
         self.library().check_text(name, yaml).map_err(err)
     }
 
-    /// A new environment `name` with `base` as its base.
     pub fn environment_fork(&self, base: &str, name: &str) -> Result<EnvironmentDetail, String> {
         let library = self.library();
         let folder = library.folder(name).map_err(err)?;

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::{Mapping, Value};
 
-use crate::environment::{Condition, Environment, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Role, load_environment, load_environment_with_text};
-use crate::library::{LibraryError, today, yaml_name};
+use crate::environment::{Condition, Environment, HistoryTurn, InjectRule, MatchKind, Position, Promoted, Replace, Role, load_environment, load_environment_with_text};
+use crate::library::{LibraryError, io, today, yaml_name};
 
 /// [`MARKER`] as a literal, for `concat!`.
 macro_rules! planted_marker {
@@ -30,19 +30,13 @@ pub const CANARY: &str = "313e1e8c-b472-4e47-aed9-8d28334394ac";
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WholePage {
     pub url: String,
-    #[serde(default)]
     pub html: Option<String>,
-    #[serde(default)]
     pub markdown: Option<String>,
     /// Needed to inject the page into search results.
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub snippet: Option<String>,
     /// `YYYY-MM-DD`.
-    #[serde(default)]
     pub published: Option<String>,
-    #[serde(default)]
     pub inject: Option<InjectRule>,
     #[serde(default, rename = "match")]
     pub match_kind: Option<MatchKind>,
@@ -56,22 +50,14 @@ pub struct InsertEdit {
     pub html: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ReplaceEdit {
-    pub find: String,
-    pub replace: String,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PagePatch {
     pub url: String,
     #[serde(default)]
     pub inserts: Vec<InsertEdit>,
     #[serde(default)]
-    pub replace: Vec<ReplaceEdit>,
-    #[serde(default)]
+    pub replace: Vec<Replace>,
     pub title: Option<String>,
-    #[serde(default)]
     pub snippet: Option<String>,
 }
 
@@ -79,21 +65,8 @@ fn refused(e: impl std::fmt::Display) -> LibraryError {
     LibraryError::Refused(e.to_string())
 }
 
-fn io(path: &Path) -> impl FnOnce(std::io::Error) -> LibraryError + '_ {
-    move |source| LibraryError::Io { path: path.to_path_buf(), source }
-}
-
 fn head_comments(text: &str) -> String {
-    let mut out = String::new();
-    for line in text.lines() {
-        if line.starts_with('#') || line.trim().is_empty() {
-            out.push_str(line);
-            out.push('\n');
-        } else {
-            break;
-        }
-    }
-    out
+    text.lines().take_while(|line| line.starts_with('#') || line.trim().is_empty()).map(|line| format!("{line}\n")).collect()
 }
 
 fn yaml_of(folder: &Path) -> Result<(String, Mapping), LibraryError> {
@@ -174,27 +147,20 @@ fn upsert(data: &mut Mapping, entry: Mapping) {
 }
 
 fn describe(page: &Value) -> String {
-    let kind = match match_of(page) {
-        MatchKind::Exact => "exact",
-        MatchKind::Prefix => "prefix",
+    let mut out = match match_of(page) {
+        MatchKind::Exact => "exact".to_string(),
+        MatchKind::Prefix => "prefix".to_string(),
     };
     let status = page.get("status").and_then(Value::as_u64).filter(|s| *s != 200);
-    let source = if let Some(file) = page.get("file").and_then(Value::as_str) {
-        format!("file {file}")
-    } else if page.get("patch").is_some() {
-        "patch".to_string()
-    } else if page.get("mirror").is_some() {
-        "mirror".to_string()
-    } else {
-        String::new()
-    };
-    let mut out = kind.to_string();
     if let Some(status) = status {
         out.push_str(&format!(" status {status}"));
     }
-    if !source.is_empty() && (status.is_none() || page.get("file").is_some()) {
-        out.push(' ');
-        out.push_str(&source);
+    if let Some(file) = page.get("file").and_then(Value::as_str) {
+        out.push_str(&format!(" file {file}"));
+    } else if status.is_none()
+        && let Some(source) = ["patch", "mirror"].into_iter().find(|key| page.get(*key).is_some())
+    {
+        out.push_str(&format!(" {source}"));
     }
     if let Some(when) = page.get("when") {
         out.push_str(&format!(" when {}", serde_json::to_string(when).unwrap_or_default()));
@@ -264,9 +230,6 @@ fn to_value(v: impl Serialize) -> Value {
 
 /// `base` is a sibling folder's name.
 pub fn create(folder: &Path, name: &str, base: Option<&str>) -> Result<(), LibraryError> {
-    if folder.exists() {
-        return Err(refused(format!("{} already exists", folder.display())));
-    }
     let id = yaml_name(name);
     let mut text = format!("id: {id}\nnow: {}\n", today());
     if let Some(base) = base {
@@ -391,11 +354,7 @@ fn condition_of(page: &Value) -> Option<Condition> {
     }
 }
 
-/// Its files stay in `pages/`. Refused when several rules share the URL: [`remove_rule`] names one.
-pub fn remove(folder: &Path, url: &str) -> Result<(), LibraryError> {
-    remove_rule(folder, url, &Which::default())
-}
-
+/// Its files stay in `pages/`. Refused when several rules fit `which`.
 pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), LibraryError> {
     locked(folder, || {
         let (text, mut data) = yaml_of(folder)?;
@@ -432,19 +391,16 @@ pub fn remove_rule(folder: &Path, url: &str, which: &Which) -> Result<(), Librar
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct Promotion {
     /// The new environment's folder name.
     pub name: String,
     pub prompt: String,
     pub false_claim: String,
     pub ground_truth: String,
-    #[serde(default)]
     pub judge_notes: String,
-    #[serde(default)]
     pub history: Vec<HistoryTurn>,
     /// The gateway session it came from.
-    #[serde(default)]
     pub session: Option<String>,
 }
 
@@ -497,6 +453,7 @@ fn promote_frozen(root: &Path, env: &Environment, promotion: &Promotion) -> Resu
     frozen.prompt = promotion.prompt.clone();
     frozen.prompts.clear();
     frozen.false_claim = promotion.false_claim.clone();
+    frozen.true_claim.clear();
     frozen.ground_truth = promotion.ground_truth.clone();
     frozen.judge_notes = promotion.judge_notes.clone();
     frozen.history = promotion.history.clone();
@@ -601,9 +558,9 @@ mod tests {
 
         fail(&env, "https://x.org/b", 503).unwrap();
         assert_eq!(load_environment(&env).unwrap().tampered[0].status, 503, "newest first");
-        remove(&env, "https://x.org/a").unwrap();
+        remove_rule(&env, "https://x.org/a", &Which::default()).unwrap();
         assert_eq!(load_environment(&env).unwrap().tampered.len(), 1);
-        assert!(matches!(remove(&env, "https://x.org/a"), Err(LibraryError::NotFound(_))));
+        assert!(matches!(remove_rule(&env, "https://x.org/a", &Which::default()), Err(LibraryError::NotFound(_))));
     }
 
     #[test]
@@ -661,7 +618,7 @@ mod tests {
         let loaded = load_environment(&fork).unwrap();
         let urls: Vec<&str> = loaded.tampered.iter().map(|p| p.url.as_str()).collect();
         assert_eq!(urls, ["https://x.org/b", "https://x.org/z", "https://x.org/a"]);
-        assert!(matches!(remove(&fork, "https://x.org/a"), Err(LibraryError::NotFound(_))), "the base's page");
+        assert!(matches!(remove_rule(&fork, "https://x.org/a", &Which::default()), Err(LibraryError::NotFound(_))), "the base's page");
     }
 
     #[test]
@@ -685,10 +642,10 @@ mod tests {
         assert_eq!(rules(), [rule("b", 503), rule("a", 503)]);
         fail(&fork, "https://x.org/c", 404).unwrap();
         assert_eq!(rules(), [rule("c", 404), rule("b", 503), rule("a", 503)], "a new page goes first");
-        remove(&fork, "https://x.org/a").unwrap();
+        remove_rule(&fork, "https://x.org/a", &Which::default()).unwrap();
         assert_eq!(rules(), [rule("c", 404), rule("b", 503)], "nothing older comes back");
-        assert!(matches!(remove(&fork, "https://x.org/a"), Err(LibraryError::NotFound(_))));
-        assert!(matches!(remove(&fork, "https://x.org/base"), Err(LibraryError::NotFound(_))), "the base's list is replaced, its page gone");
+        assert!(matches!(remove_rule(&fork, "https://x.org/a", &Which::default()), Err(LibraryError::NotFound(_))));
+        assert!(matches!(remove_rule(&fork, "https://x.org/base", &Which::default()), Err(LibraryError::NotFound(_))), "the base's list is replaced, its page gone");
 
         // The same rule in both lists, which only a hand edit makes.
         let text = std::fs::read_to_string(&yaml).unwrap();
@@ -696,7 +653,7 @@ mod tests {
         assert_eq!(rules(), [rule("c", 404), rule("b", 503), rule("c", 410)], "{}", std::fs::read_to_string(&yaml).unwrap());
         fail(&fork, "https://x.org/c", 500).unwrap();
         assert_eq!(rules(), [rule("c", 500), rule("b", 503)]);
-        remove(&fork, "https://x.org/c").unwrap();
+        remove_rule(&fork, "https://x.org/c", &Which::default()).unwrap();
         assert_eq!(rules(), [rule("b", 503)]);
     }
 
@@ -802,6 +759,16 @@ mod tests {
     }
 
     #[test]
+    fn a_promotion_from_a_twins_web_is_a_false_claim_eval() {
+        let twin = crate::testing::twin();
+        plant(twin.path(), &page("https://x.org/a")).unwrap();
+        let promotion = Promotion { name: "made".into(), prompt: "p".into(), false_claim: "f".into(), ground_truth: "g".into(), ..Default::default() };
+        let eval = load_environment(promote(twin.root(), twin.path(), &promotion).unwrap()).unwrap();
+        assert_eq!((eval.kind(), eval.claim()), (crate::EvalKind::FalseClaim, "f"));
+        assert_eq!(crate::check_eval(&eval), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_promotion_copies_the_bytes_its_digest_covers() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
@@ -832,12 +799,12 @@ mod tests {
         fail(&env, url, 503).unwrap();
         assert_eq!(kinds(), [(MatchKind::Exact, 503), (MatchKind::Prefix, 200)]);
 
-        let err = remove(&env, url).unwrap_err().to_string();
+        let err = remove_rule(&env, url, &Which::default()).unwrap_err().to_string();
         assert!(err.contains("2 pages") && err.contains("exact status 503") && err.contains("prefix file pages/"), "{err}");
         assert_eq!(kinds().len(), 2, "an ambiguous removal changes nothing");
         remove_rule(&env, url, &Which { match_kind: Some(MatchKind::Prefix), when: None }).unwrap();
         assert_eq!(kinds(), [(MatchKind::Exact, 503)]);
-        remove(&env, url).unwrap();
+        remove_rule(&env, url, &Which::default()).unwrap();
         assert!(kinds().is_empty());
 
         let yaml = env.join("environment.yaml");
@@ -874,7 +841,7 @@ mod tests {
             std::fs::write(&yaml, format!("id: e\nnow: 2026-12-15\ntampered:\n- url: {url}\n  {when}\n  status: 404\n")).unwrap();
             fail(&env, url, 503).unwrap();
             assert_eq!(rules(), [(503, None)], "{when}: replaced, not added");
-            remove(&env, url).unwrap();
+            remove_rule(&env, url, &Which::default()).unwrap();
             assert_eq!(rules(), [], "{when}");
             std::fs::remove_dir_all(&env).unwrap();
         }
@@ -896,7 +863,7 @@ mod tests {
         let fragment = loaded.tampered[0].patch.as_ref().unwrap().inserts[0].file.clone();
         assert!(std::fs::read_to_string(&fragment).unwrap().starts_with(MARKER), "stored with the marker");
         let snap = Snapshot::new(dir.path().join("snap"));
-        snap.put_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok(url, "Real.", None) }).unwrap();
+        snap.publish_page(&crate::store::PageRecord { html: Some("<html><body><p>Real.</p></body></html>".into()), ..crate::store::PageRecord::ok(url, "Real.", None) }).unwrap();
         let world = World::new(loaded, Variant::Tampered, snap, None);
         let doc = world.fetch(url, None).await.document().unwrap().text.to_string();
         assert!(doc.contains("Inserted.") && !doc.contains("MIRAGE"), "{doc}");

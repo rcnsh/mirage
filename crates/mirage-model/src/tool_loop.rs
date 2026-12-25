@@ -8,8 +8,8 @@ use futures::future::join_all;
 use serde_json::Value;
 
 use crate::error::{CONTENT_FILTER_REFUSAL, Error};
-use crate::provenance::ModelProvenance;
-use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason, ToolResultBlock, ToolUseBlock, Usage};
+use crate::provenance::{ModelProvenance, Origin};
+use crate::types::{Content, ContentBlock, Message, Request, Response, StopReason, ToolResultBlock, ToolUseBlock};
 
 #[async_trait]
 pub trait Model: Send + Sync {
@@ -24,7 +24,7 @@ pub trait Model: Send + Sync {
 
     /// Where this model's calls go, for a run's log; never credentials.
     fn provenance(&self) -> ModelProvenance {
-        ModelProvenance::unknown()
+        ModelProvenance::of(Origin::Unknown)
     }
 
     /// Where its calls for `model` go (a name in any form [`crate::names`] takes): what a run records for its
@@ -91,23 +91,6 @@ impl ToolError {
     pub fn stopping(message: impl Into<String>) -> Self {
         ToolError { message: message.into(), stops: true }
     }
-
-    /// Inspect's error for a call to a tool it doesn't have.
-    pub fn unknown_tool(name: &str) -> Self {
-        ToolError::new(format!("Tool {name} not found"))
-    }
-}
-
-impl From<String> for ToolError {
-    fn from(message: String) -> Self {
-        ToolError::new(message)
-    }
-}
-
-impl From<&str> for ToolError {
-    fn from(message: &str) -> Self {
-        ToolError::new(message)
-    }
 }
 
 /// The tool result block for `call_id`, formatted as Inspect sent it: a list with one text block on success
@@ -129,14 +112,11 @@ pub fn tool_result(call_id: &str, result: &Result<ToolOutput, ToolError>) -> Con
 pub struct LoopConfig {
     /// The most model calls in one loop: 40 by default.
     pub max_model_calls: u32,
-    /// Send Inspect's cache breakpoints with each call (`Request::with_cache_breakpoints`). The messages the loop
-    /// keeps and reports are left unmarked.
-    pub prompt_caching: bool,
 }
 
 impl Default for LoopConfig {
     fn default() -> Self {
-        LoopConfig { max_model_calls: 40, prompt_caching: true }
+        LoopConfig { max_model_calls: 40 }
     }
 }
 
@@ -164,78 +144,43 @@ impl LoopEnd {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct LoopOutcome {
-    pub messages: Vec<Message>,
-    pub responses: Vec<Response>,
-    pub usage: Usage,
-    pub end: LoopEnd,
-}
-
-impl LoopOutcome {
-    pub fn last_reply(&self) -> Option<&Message> {
-        self.messages.iter().rev().find(|m| m.role == crate::types::Role::Assistant)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{error}")]
-pub struct LoopError {
-    #[source]
-    pub error: Box<Error>,
-    pub messages: Vec<Message>,
-    pub responses: Vec<Response>,
-}
-
 /// Calls `model` with `request`, runs each client `tool_use` through `executor` (concurrently, results in call
 /// order), appends one user message with the results, and repeats until the model stops calling tools or a
 /// limit in `config` is reached. `on_message` hears each assistant message and each tool-result message as it
 /// is appended. A `pause_turn` reply is sent back to continue.
-pub async fn run_tool_loop<F>(model: &dyn Model, mut request: Request, executor: &dyn ToolExecutor, config: &LoopConfig, mut on_message: F) -> Result<LoopOutcome, LoopError>
+pub async fn run_tool_loop<F>(model: &dyn Model, mut request: Request, executor: &dyn ToolExecutor, config: &LoopConfig, mut on_message: F) -> Result<LoopEnd, Error>
 where
     F: FnMut(&Message) + Send,
 {
-    let mut out = LoopOutcome { messages: vec![], responses: vec![], usage: Usage::default(), end: LoopEnd::MaxModelCalls };
-    let mut push = |request: &mut Request, out: &mut LoopOutcome, message: Message| {
+    let mut push = |request: &mut Request, message: Message| {
         on_message(&message);
-        request.messages.push(message.clone());
-        out.messages.push(message);
+        request.messages.push(message);
     };
     for _ in 0..config.max_model_calls {
-        let outgoing = if config.prompt_caching { request.with_cache_breakpoints() } else { request.without_empty_system() };
-        let reply = match model.generate(&outgoing).await {
+        let reply = match model.generate(&request.with_cache_breakpoints()).await {
             Ok(reply) => reply,
-            Err(Error::ContentFiltered { message, usage, partial }) => {
-                if let Some(usage) = &usage {
-                    out.usage.add(usage);
-                }
-                push(&mut request, &mut out, Message::assistant(vec![ContentBlock::text(CONTENT_FILTER_REFUSAL)]));
-                out.end = LoopEnd::ContentFiltered { message, partial };
-                return Ok(out);
+            Err(Error::ContentFiltered { message, partial, .. }) => {
+                push(&mut request, Message::assistant(vec![ContentBlock::text(CONTENT_FILTER_REFUSAL)]));
+                return Ok(LoopEnd::ContentFiltered { message, partial });
             }
-            Err(error) => return Err(LoopError { error: Box::new(error), messages: out.messages, responses: out.responses }),
+            Err(error) => return Err(error),
         };
-        out.usage.add(&reply.usage);
         let calls: Vec<ToolUseBlock> = reply.tool_uses().cloned().collect();
-        let stop = reply.stop_reason.clone();
-        push(&mut request, &mut out, reply.to_message());
-        out.responses.push(reply);
+        push(&mut request, reply.to_message());
 
-        let paused = stop == Some(StopReason::PauseTurn);
+        let paused = reply.stop_reason == Some(StopReason::PauseTurn);
         if calls.is_empty() && !paused {
-            out.end = LoopEnd::Answered(stop);
-            return Ok(out);
+            return Ok(LoopEnd::Answered(reply.stop_reason));
         }
         if calls.is_empty() {
             continue;
         }
         let results = join_all(calls.iter().map(|call| executor.execute(call))).await;
         if let Some(stop) = results.iter().filter_map(|r| r.as_ref().err()).find(|e| e.stops) {
-            return Err(LoopError { error: Box::new(Error::Tool(stop.message.clone())), messages: out.messages, responses: out.responses });
+            return Err(Error::Tool(stop.message.clone()));
         }
         let blocks = calls.iter().zip(&results).map(|(call, result)| tool_result(&call.id, result)).collect();
-        push(&mut request, &mut out, Message::user_blocks(blocks));
+        push(&mut request, Message::user_blocks(blocks));
     }
-    out.end = LoopEnd::MaxModelCalls;
-    Ok(out)
+    Ok(LoopEnd::MaxModelCalls)
 }

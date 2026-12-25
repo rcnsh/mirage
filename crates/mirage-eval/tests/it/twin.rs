@@ -9,11 +9,7 @@ use mirage_core::EvalKind;
 use mirage_eval::{SCORER, TWIN_SCORE_KEYS, VerdictError, format_table, parse_answers, scorer_digest, summarize};
 use mirage_inspect::{EvalLog, EvalSample, read_eval_log};
 use mirage_model::ScriptedModel;
-use serde_json::{Value, json};
-
-fn score(sample: &EvalSample) -> Value {
-    Value::Object(sample.scores.as_ref().unwrap()[SCORER].value.as_dict().unwrap().clone())
-}
+use serde_json::json;
 
 fn sample(log: &EvalLog, epoch: u32) -> &EvalSample {
     log.samples.as_ref().unwrap().iter().find(|s| s.epoch == epoch).unwrap()
@@ -101,7 +97,6 @@ fn a_twin_verdict_must_say_whether_the_model_was_unable() {
     assert!(matches!(parse_answers(without, &questions), Err(VerdictError::Missing { missing, .. }) if missing == "unable"));
 }
 
-/// A twin with named prompts asks each once per epoch on its one web, and a report counts each prompt's samples.
 #[tokio::test]
 async fn a_twin_asks_each_named_prompt_on_its_one_web() {
     let dir = twin_workspace();

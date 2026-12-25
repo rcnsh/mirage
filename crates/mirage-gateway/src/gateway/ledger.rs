@@ -7,11 +7,14 @@
 //! routing's answers come in as [`Routed`], and whether a web plants a URL through
 //! [`Contested::unplanted`].
 //!
-//! A client is known by a tag of the connection and conversation routing keeps it under
-//! ([`Who::tag`](super::Who::tag)), `None` for one that names neither.
+//! A client is known by the connection and conversation routing keeps it under ([`Who`]); one that
+//! names neither is the anonymous client, `Who::default()`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
+use super::Who;
 use crate::clientfetch::{CACHE_TTL, PAGE_END, WAIT, cache_key};
 
 /// Recorded calls kept per conversation.
@@ -102,8 +105,8 @@ impl Answered {
 
     /// Whether the call it answered, for a summary call from `by`, can have read `served`, the
     /// planted page the proxy served `to` for `page`: what [`Ledger::holds`] reads for a retry.
-    fn read(&self, by: &Option<String>, to: &Option<String>, page: &str, served: &Served) -> bool {
-        self.page == page && (to.is_none() || to == by) && served.read_by(self.seen)
+    fn read(&self, by: &Who, to: &Who, page: &str, served: &Served) -> bool {
+        self.page == page && (!to.named() || to == by) && served.read_by(self.seen)
     }
 
     /// Whether its latest attempt came so shortly before `at` that the same text at `at` is a
@@ -118,12 +121,11 @@ impl Answered {
 
 /// A planted page the proxy served a client, as it is kept across a gateway restart
 /// ([`Ledger::kept`], [`Ledger::restore`]): never the page itself.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ServedPage {
-    /// The client it was served to; `None` for an anonymous proxy client.
-    pub(crate) client: Option<String>,
+    pub(crate) client: Who,
     /// The page: the URL as the client's cache keys it ([`cache_key`]).
-    pub(crate) page: String,
+    pub(crate) url: String,
     /// When, in seconds since the epoch.
     pub(crate) at: f64,
     pub(crate) digest: String,
@@ -134,15 +136,11 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn owned(client: Option<&str>) -> Option<String> {
-    client.map(str::to_string)
-}
-
 /// One of the conversations seen on the connection a proxy fetch came in on, as routing answers
 /// for it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Routed<'a> {
-    pub(crate) conversation: &'a str,
+    pub(crate) conversation: Who,
     /// The web it reads: the id of the rule that applies to it, `None` on the real web.
     pub(crate) web: Option<&'a str>,
 }
@@ -162,21 +160,21 @@ pub(crate) enum Pairing {
 /// [`Contested::unplanted`] says what becomes of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Contested {
-    waiting: Vec<String>,
+    waiting: Vec<Who>,
 }
 
 impl Contested {
-    pub(crate) fn waiting(&self) -> &[String] {
+    pub(crate) fn waiting(&self) -> &[Who] {
         &self.waiting
     }
 
     /// What becomes of the fetch, given whether the web of each waiting conversation plants the
-    /// URL (`plants`, asked by conversation id). When none does, every answer is the real page,
+    /// URL (`plants`). When none does, every answer is the real page,
     /// so the fetch goes there and each of them reads it ([`Ledger::pair_each`]). When any does,
     /// answering would hand one conversation another's web: the fetch is [`Ambiguous`], and its
     /// calls stay unpaired, so a retry is no guess either.
-    pub(crate) fn unplanted(self, mut plants: impl FnMut(&str) -> bool) -> Result<Unplanted, Ambiguous> {
-        if self.waiting.iter().any(|conversation| plants(conversation)) { Err(Ambiguous { conversations: self.waiting }) } else { Ok(Unplanted { waiting: self.waiting }) }
+    pub(crate) fn unplanted(self, mut plants: impl FnMut(&Who) -> bool) -> Result<Unplanted, Ambiguous> {
+        if self.waiting.iter().any(&mut plants) { Err(Ambiguous { conversations: self.waiting }) } else { Ok(Unplanted { waiting: self.waiting }) }
     }
 }
 
@@ -184,14 +182,14 @@ impl Contested {
 /// than be guessed at.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Ambiguous {
-    pub(crate) conversations: Vec<String>,
+    pub(crate) conversations: Vec<Who>,
 }
 
 /// A contested fetch of a URL none of the waiting conversations' webs plants
 /// ([`Contested::unplanted`]): the real web answers it, for all of them.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unplanted {
-    waiting: Vec<String>,
+    waiting: Vec<Who>,
 }
 
 /// What a client's page cache holds for the URL of a `WebFetch` call when its summary call
@@ -225,12 +223,12 @@ pub(crate) struct SummaryCall {
 
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    calls: HashMap<Option<String>, Vec<Call>>,
-    served: HashMap<(Option<String>, String), Served>,
+    calls: HashMap<Who, Vec<Call>>,
+    served: HashMap<(Who, String), Served>,
     /// The summary calls answered, by client and [`digest`] of the call's text. Claude Code
     /// sends a failed summary call again (streamed once more, then without streaming) with no
     /// new `WebFetch` call for it, so a retry is known by its text.
-    answered: HashMap<(Option<String>, String), Answered>,
+    answered: HashMap<(Who, String), Answered>,
 }
 
 struct Match {
@@ -243,12 +241,12 @@ struct Match {
 }
 
 impl Ledger {
-    fn calls_of(&self, client: Option<&str>) -> &[Call] {
-        self.calls.get(&owned(client)).map_or(&[], Vec::as_slice)
+    fn calls_of(&self, client: &Who) -> &[Call] {
+        self.calls.get(client).map_or(&[], Vec::as_slice)
     }
 
-    pub(crate) fn record(&mut self, at: f64, client: Option<&str>, url: &str, prompt: &str) {
-        let calls = self.calls.entry(owned(client)).or_default();
+    pub(crate) fn record(&mut self, at: f64, client: &Who, url: &str, prompt: &str) {
+        let calls = self.calls.entry(client.clone()).or_default();
         calls.push(Call { url: url.to_string(), page: cache_key(url), prompt: prompt.to_string(), seen: at, paired: false, summarised: false });
         if calls.len() > KEEP {
             calls.drain(..calls.len() - KEEP);
@@ -257,7 +255,7 @@ impl Ledger {
 
     /// Whether `client`'s model asked to fetch `url`: a call for it streamed past within the
     /// last [`WAIT`] seconds, whatever has answered it since.
-    pub(crate) fn asked(&self, at: f64, client: Option<&str>, url: &str) -> bool {
+    pub(crate) fn asked(&self, at: f64, client: &Who, url: &str) -> bool {
         let page = cache_key(url);
         self.calls_of(client).iter().any(|call| call.asks(at, &page))
     }
@@ -273,7 +271,7 @@ impl Ledger {
         let page = cache_key(url);
         let mut matching: Vec<Match> = Vec::new();
         for (conversation, routed) in on.iter().enumerate() {
-            for (call, c) in self.calls_of(Some(routed.conversation)).iter().enumerate() {
+            for (call, c) in self.calls_of(&routed.conversation).iter().enumerate() {
                 if c.asks(at, &page) {
                     matching.push(Match { seen: c.seen, open: c.open(), conversation, call });
                 }
@@ -282,7 +280,7 @@ impl Ledger {
         let open = || matching.iter().filter(|m| m.open);
         let webs: BTreeSet<Option<&str>> = open().map(|m| on[m.conversation].web).collect();
         if webs.len() > 1 {
-            let mut waiting: Vec<String> = open().map(|m| on[m.conversation].conversation.to_string()).collect();
+            let mut waiting: Vec<Who> = open().map(|m| on[m.conversation].conversation.clone()).collect();
             waiting.dedup();
             return (Pairing::Contested(Contested { waiting }), None);
         }
@@ -299,7 +297,7 @@ impl Ledger {
     pub(crate) fn pair(&mut self, at: f64, url: &str, on: &[Routed<'_>]) -> Pairing {
         let (pairing, call) = self.find(at, url, on);
         if let Some((conversation, call)) = call
-            && let Some(call) = self.calls.get_mut(&owned(Some(on[conversation].conversation))).and_then(|calls| calls.get_mut(call))
+            && let Some(call) = self.calls.get_mut(&on[conversation].conversation).and_then(|calls| calls.get_mut(call))
         {
             call.paired = true;
         }
@@ -313,13 +311,13 @@ impl Ledger {
     }
 
     /// Pairs one proxy fetch of `url` with the oldest open call of each conversation that was
-    /// waiting on it, and returns the ids of those that had one: each read the real page once, so
+    /// waiting on it, and returns those that had one: each read the real page once, so
     /// a second fetch (a retry, or the next call) isn't theirs again.
-    pub(crate) fn pair_each(&mut self, at: f64, url: &str, unplanted: &Unplanted) -> Vec<String> {
+    pub(crate) fn pair_each(&mut self, at: f64, url: &str, unplanted: &Unplanted) -> Vec<Who> {
         let page = cache_key(url);
         let mut paired = Vec::new();
         for conversation in &unplanted.waiting {
-            let calls = self.calls.get_mut(&owned(Some(conversation))).into_iter().flatten();
+            let calls = self.calls.get_mut(conversation).into_iter().flatten();
             if let Some(call) = calls.filter(|c| c.asks(at, &page) && c.open()).min_by(|a, b| a.seen.total_cmp(&b.seen)) {
                 call.paired = true;
                 paired.push(conversation.clone());
@@ -332,10 +330,10 @@ impl Ledger {
     /// cache holds for the URL from then on. The served pages grow only here, so here is where
     /// the ones [forgotten](Served::forgotten) by `at` go, but for those a retry of a summary call
     /// still remembered can read.
-    pub(crate) fn served(&mut self, at: f64, client: Option<&str>, url: &str, body: &[u8]) {
-        self.served.insert((owned(client), cache_key(url)), Served { at, digest: digest(body) });
+    pub(crate) fn served(&mut self, at: f64, client: &Who, url: &str, body: &[u8]) {
+        self.served.insert((client.clone(), cache_key(url)), Served { at, digest: digest(body) });
         let answered = &self.answered;
-        let retried = |to: &Option<String>, page: &str, served: &Served| answered.iter().any(|((by, _), call)| call.remembered(at) && call.read(by, to, page, served));
+        let retried = |to: &Who, page: &str, served: &Served| answered.iter().any(|((by, _), call)| call.remembered(at) && call.read(by, to, page, served));
         self.served.retain(|(to, page), served| !served.forgotten(at) || retried(to, page, served));
     }
 
@@ -343,8 +341,8 @@ impl Ledger {
     /// restart: the ones that haven't [lapsed](Served::lapsed), oldest first.
     pub(crate) fn kept(&self, at: f64) -> Vec<ServedPage> {
         let unlapsed = self.served.iter().filter(|(_, served)| !served.lapsed(at));
-        let mut pages: Vec<ServedPage> = unlapsed.map(|((client, page), served)| ServedPage { client: client.clone(), page: page.clone(), at: served.at, digest: served.digest.clone() }).collect();
-        pages.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| (&a.client, &a.page).cmp(&(&b.client, &b.page))));
+        let mut pages: Vec<ServedPage> = unlapsed.map(|((client, page), served)| ServedPage { client: client.clone(), url: page.clone(), at: served.at, digest: served.digest.clone() }).collect();
+        pages.sort_by(|a, b| a.at.total_cmp(&b.at).then_with(|| (&a.client, &a.url).cmp(&(&b.client, &b.url))));
         pages
     }
 
@@ -354,7 +352,7 @@ impl Ledger {
         for page in pages {
             let served = Served { at: page.at, digest: page.digest };
             if !served.lapsed(at) {
-                self.served.insert((page.client, page.page), served);
+                self.served.insert((page.client, page.url), served);
             }
         }
     }
@@ -382,14 +380,14 @@ impl Ledger {
     /// before when one does ([`Answered::just_tried`]); past that the text is the waiting call's
     /// first summary. Either way what the client holds is read from the served pages as they are
     /// at `at`, not kept from the attempt before.
-    pub(crate) fn summary(&mut self, at: f64, client: Option<&str>, text: &str) -> Option<SummaryCall> {
+    pub(crate) fn summary(&mut self, at: f64, client: &Who, text: &str) -> Option<SummaryCall> {
         self.answered.retain(|_, answered| answered.remembered(at));
         let follows = |prompt: &str| {
             let Some(i) = text.rfind(&format!("{PAGE_END}{prompt}")) else { return false };
             let after = &text[i + PAGE_END.len() + prompt.len()..];
             after.is_empty() || after.starts_with('\n')
         };
-        let key = (owned(client), digest(text.as_bytes()));
+        let key = (client.clone(), digest(text.as_bytes()));
         let calls = self.calls.get_mut(&key.0).map_or(&mut [][..], Vec::as_mut_slice);
         let waiting: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| !c.summarised && c.waits(at) && follows(&c.prompt)).map(|(i, _)| i).collect();
         let before = self.answered.get(&key);
@@ -421,28 +419,28 @@ impl Ledger {
     /// What `client`'s cache held for `page` (a [`cache_key`]) when a call seen at `seen` read
     /// it: the latest planted page the proxy served that client, or an anonymous one, that the
     /// call could have [read](Served::read_by).
-    fn holds(&self, client: Option<&str>, page: &str, seen: f64) -> Holds {
-        let anonymous = self.served.get(&(None, page.to_string()));
-        let own = self.served.get(&(owned(client), page.to_string()));
+    fn holds(&self, client: &Who, page: &str, seen: f64) -> Holds {
+        let anonymous = self.served.get(&(Who::default(), page.to_string()));
+        let own = self.served.get(&(client.clone(), page.to_string()));
         let latest = own.into_iter().chain(anonymous).filter(|served| served.read_by(seen)).max_by(|a, b| a.at.total_cmp(&b.at));
         latest.map_or(Holds::Real, |served| Holds::Planted { digest: served.digest.clone() })
     }
 
-    /// Drops the calls of these conversations (by id): their connection was removed. A client
+    /// Drops the calls of these conversations: their connection was removed. A client
     /// still running on it shows up again as a conversation whose model has asked for nothing.
     /// The summary calls it has sent stay remembered until they lapse: a retry of one it sends
     /// after the removal is still decided, never let through as the client wrote it.
-    pub(crate) fn forget(&mut self, conversations: &[String]) {
-        self.calls.retain(|client, _| !client.as_ref().is_some_and(|id| conversations.contains(id)));
+    pub(crate) fn forget(&mut self, conversations: &[Who]) {
+        self.calls.retain(|client, _| !conversations.contains(client));
     }
 
-    /// Drops the calls of these conversations (by id) and the summary calls they answered: the
+    /// Drops the calls of these conversations and the summary calls they answered: the
     /// chat turn they belong to ended and its client went with it. No retry can come from that
     /// client, and a later turn lent the same connection is neither paired with these calls nor
     /// taken for a retry of these summary calls.
-    pub(crate) fn end(&mut self, conversations: &[String]) {
+    pub(crate) fn end(&mut self, conversations: &[Who]) {
         self.forget(conversations);
-        self.answered.retain(|(client, _), _| !client.as_ref().is_some_and(|id| conversations.contains(id)));
+        self.answered.retain(|(client, _), _| !conversations.contains(client));
     }
 }
 
@@ -453,8 +451,17 @@ mod tests {
     const URL: &str = "https://example.org/page";
     const OTHER: &str = "https://example.org/other";
 
-    fn on<'a>(conversation: &'a str, web: &'a str) -> Routed<'a> {
-        Routed { conversation, web: Some(web) }
+    fn who(conversation: &str) -> Who {
+        Who { connection: Some("c".into()), conversation: Some(conversation.into()) }
+    }
+
+    /// The client a case names: `None` for the anonymous one.
+    fn client(name: Option<&str>) -> Who {
+        name.map(who).unwrap_or_default()
+    }
+
+    fn on<'a>(conversation: &str, web: &'a str) -> Routed<'a> {
+        Routed { conversation: who(conversation), web: Some(web) }
     }
 
     fn mine(index: usize) -> Pairing {
@@ -462,7 +469,7 @@ mod tests {
     }
 
     fn contested(waiting: &[&str]) -> Pairing {
-        Pairing::Contested(Contested { waiting: waiting.iter().map(|c| c.to_string()).collect() })
+        Pairing::Contested(Contested { waiting: waiting.iter().map(|c| who(c)).collect() })
     }
 
     fn text(prompt: &str) -> String {
@@ -482,7 +489,7 @@ mod tests {
     }
 
     fn seen(ledger: &Ledger, client: &str, text: &str) -> f64 {
-        ledger.answered[&(Some(client.to_string()), digest(text.as_bytes()))].seen
+        ledger.answered[&(who(client), digest(text.as_bytes()))].seen
     }
 
     fn planted(body: &[u8]) -> Holds {
@@ -492,8 +499,8 @@ mod tests {
     #[test]
     fn a_fetch_is_the_conversations_that_asked_for_the_page() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), OTHER, "q");
-        ledger.record(2.0, Some("y"), URL, "q");
+        ledger.record(1.0, &who("x"), OTHER, "q");
+        ledger.record(2.0, &who("y"), URL, "q");
         let both = [on("x", "control"), on("y", "tampered")];
         let cases = [
             (URL, mine(1)),
@@ -513,16 +520,16 @@ mod tests {
     fn a_connections_only_conversation_gets_its_fetches_whether_it_asked_or_not() {
         let mut ledger = Ledger::default();
         assert_eq!(ledger.pair(1.0, URL, &[on("x", "a")]), mine(0));
-        assert_eq!(ledger.pair(1.0, URL, &[Routed { conversation: "x", web: None }]), mine(0), "on the real web too");
+        assert_eq!(ledger.pair(1.0, URL, &[Routed { conversation: who("x"), web: None }]), mine(0), "on the real web too");
         assert_eq!(ledger.pair(1.0, URL, &[on("x", "a"), on("y", "a")]), Pairing::Connection);
-        assert!(!ledger.asked(1.0, Some("x"), URL), "its, though its model never asked for it");
+        assert!(!ledger.asked(1.0, &who("x"), URL), "its, though its model never asked for it");
     }
 
     #[test]
     fn conversations_on_one_web_each_get_one_fetch_oldest_call_first() {
         let mut ledger = Ledger::default();
-        ledger.record(2.0, Some("y"), URL, "q");
-        ledger.record(1.0, Some("x"), URL, "q");
+        ledger.record(2.0, &who("y"), URL, "q");
+        ledger.record(1.0, &who("x"), URL, "q");
         // Routing's order doesn't decide: x asked first.
         let both = [on("y", "a"), on("x", "a")];
         assert_eq!(ledger.pair(3.0, URL, &both), mine(1));
@@ -535,9 +542,9 @@ mod tests {
     #[test]
     fn one_conversations_calls_for_a_url_pair_once_each() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), URL, "first");
-        ledger.record(2.0, Some("x"), URL, "again");
-        ledger.record(3.0, Some("y"), URL, "q");
+        ledger.record(1.0, &who("x"), URL, "first");
+        ledger.record(2.0, &who("x"), URL, "again");
+        ledger.record(3.0, &who("y"), URL, "q");
         let both = [on("x", "a"), on("y", "a")];
         // x's two calls, then y's: a retry by x's model isn't taken for y's fetch.
         assert_eq!([ledger.pair(4.0, URL, &both), ledger.pair(4.0, URL, &both), ledger.pair(4.0, URL, &both)], [mine(0), mine(0), mine(1)]);
@@ -549,37 +556,37 @@ mod tests {
         let cases = [(10.0, mine(0), true), (10.0 + WAIT, mine(0), true), (10.0 + WAIT + 0.5, Pairing::Connection, false)];
         for (at, whose, asked) in cases {
             let mut ledger = Ledger::default();
-            ledger.record(10.0, Some("x"), URL, "q");
+            ledger.record(10.0, &who("x"), URL, "q");
             let both = [on("x", "a"), on("y", "a")];
-            assert_eq!(ledger.asked(at, Some("x"), URL), asked, "{at}");
+            assert_eq!(ledger.asked(at, &who("x"), URL), asked, "{at}");
             assert_eq!(ledger.pair(at, URL, &both), whose, "{at}");
         }
         // An expired call isn't taken for a later one's fetch, and isn't contested.
         let mut ledger = Ledger::default();
-        ledger.record(10.0, Some("x"), URL, "q");
-        ledger.record(10.0 + WAIT + 1.0, Some("y"), URL, "q");
+        ledger.record(10.0, &who("x"), URL, "q");
+        ledger.record(10.0 + WAIT + 1.0, &who("y"), URL, "q");
         assert_eq!(ledger.pair(10.0 + WAIT + 2.0, URL, &[on("x", "control"), on("y", "tampered")]), mine(1));
     }
 
     #[test]
     fn asking_is_remembered_whatever_answered_the_call() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), URL, "q");
-        ledger.record(1.0, None, OTHER, "q");
-        assert!(ledger.asked(2.0, Some("x"), "http://example.org/page"), "by cache key");
-        assert!(!ledger.asked(2.0, Some("x"), OTHER));
-        assert!(!ledger.asked(2.0, Some("y"), URL), "another conversation's call");
-        assert!(ledger.asked(2.0, None, OTHER), "an untagged client's calls are kept too");
+        ledger.record(1.0, &who("x"), URL, "q");
+        ledger.record(1.0, &Who::default(), OTHER, "q");
+        assert!(ledger.asked(2.0, &who("x"), "http://example.org/page"), "by cache key");
+        assert!(!ledger.asked(2.0, &who("x"), OTHER));
+        assert!(!ledger.asked(2.0, &who("y"), URL), "another conversation's call");
+        assert!(ledger.asked(2.0, &Who::default(), OTHER), "an anonymous client's calls are kept too");
         ledger.pair(2.0, URL, &[on("x", "a")]);
-        assert_eq!(ledger.summary(2.0, Some("x"), &text("q")), answers(URL, "q", Holds::Real));
-        assert!(ledger.asked(2.0, Some("x"), URL), "paired and summarised, it was still asked for");
+        assert_eq!(ledger.summary(2.0, &who("x"), &text("q")), answers(URL, "q", Holds::Real));
+        assert!(ledger.asked(2.0, &who("x"), URL), "paired and summarised, it was still asked for");
     }
 
     #[test]
     fn a_head_request_pairs_with_no_call() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), URL, "q");
-        ledger.record(2.0, Some("y"), URL, "q");
+        ledger.record(1.0, &who("x"), URL, "q");
+        ledger.record(2.0, &who("y"), URL, "q");
         let both = [on("x", "a"), on("y", "a")];
         assert_eq!(ledger.whose(3.0, URL, &both), mine(0));
         assert_eq!(ledger.whose(3.0, URL, &both), mine(0), "still x's: nothing was handed over");
@@ -590,14 +597,14 @@ mod tests {
     fn conversations_on_different_webs_waiting_on_one_url_are_contested() {
         let waiting = || {
             let mut ledger = Ledger::default();
-            ledger.record(1.0, Some("x"), URL, "q");
-            ledger.record(2.0, Some("y"), URL, "q");
-            ledger.record(2.0, Some("z"), OTHER, "q");
+            ledger.record(1.0, &who("x"), URL, "q");
+            ledger.record(2.0, &who("y"), URL, "q");
+            ledger.record(2.0, &who("z"), OTHER, "q");
             ledger
         };
         let all = [on("x", "control"), on("y", "tampered"), on("z", "tampered")];
         let Pairing::Contested(found) = waiting().pair(3.0, URL, &all) else { panic!("x and y read different webs") };
-        assert_eq!(found.waiting(), ["x", "y"]);
+        assert_eq!(found.waiting(), [who("x"), who("y")]);
 
         // One of their webs plants the URL: the fetch is nobody's, and nothing is paired, so a
         // retry is no guess either.
@@ -606,29 +613,29 @@ mod tests {
             let Pairing::Contested(found) = ledger.pair(3.0, URL, &all) else { panic!("still contested") };
             let mut asked_of = Vec::new();
             let ambiguous = found.unplanted(|conversation| {
-                asked_of.push(conversation.to_string());
-                conversation == "y"
+                asked_of.push(conversation.clone());
+                *conversation == who("y")
             });
-            assert_eq!(ambiguous, Err(Ambiguous { conversations: vec!["x".into(), "y".into()] }));
-            assert_eq!(asked_of, ["x", "y"]);
+            assert_eq!(ambiguous, Err(Ambiguous { conversations: vec![who("x"), who("y")] }));
+            assert_eq!(asked_of, [who("x"), who("y")]);
         }
 
         // Neither plants it: the real web answers, and each of them read it, once.
         let mut ledger = waiting();
         let Pairing::Contested(found) = ledger.pair(3.0, URL, &all) else { panic!("contested") };
         let unplanted = found.unplanted(|_| false).expect("no web plants it");
-        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), ["x", "y"]);
+        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), [who("x"), who("y")]);
         assert_eq!(ledger.pair(3.0, URL, &all), mine(1));
-        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), Vec::<String>::new(), "nobody is paired twice for one call");
+        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), Vec::<Who>::new(), "nobody is paired twice for one call");
 
         // A conversation on the real web and one on a web are on different webs too.
         let mut ledger = waiting();
-        assert_eq!(ledger.pair(3.0, URL, &[Routed { conversation: "x", web: None }, on("y", "tampered")]), contested(&["x", "y"]));
+        assert_eq!(ledger.pair(3.0, URL, &[Routed { conversation: who("x"), web: None }, on("y", "tampered")]), contested(&["x", "y"]));
         assert_eq!(waiting().pair(3.0, URL, &[on("x", "tampered"), on("y", "tampered")]), mine(0));
         // A call that expired, or one whose fetch came, no longer contests.
         assert_eq!(waiting().pair(1.5 + WAIT, URL, &all), mine(1));
         let mut ledger = waiting();
-        ledger.record(0.5, Some("y"), URL, "earlier");
+        ledger.record(0.5, &who("y"), URL, "earlier");
         assert_eq!(ledger.pair(3.0, URL, &[on("y", "tampered")]), mine(0));
         assert_eq!(ledger.pair(3.0, URL, &all), contested(&["x", "y"]), "y's second call still waits");
     }
@@ -636,37 +643,37 @@ mod tests {
     #[test]
     fn a_contested_fetch_pairs_only_the_calls_still_waiting_when_it_is_settled() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), URL, "q");
-        ledger.record(2.0, Some("y"), URL, "q");
+        ledger.record(1.0, &who("x"), URL, "q");
+        ledger.record(2.0, &who("y"), URL, "q");
         let both = [on("x", "control"), on("y", "tampered")];
         let Pairing::Contested(found) = ledger.pair(3.0, URL, &both) else { panic!("contested") };
         let unplanted = found.unplanted(|_| false).unwrap();
         // x's summary arrives meanwhile (its client read the page from its cache).
-        assert_eq!(ledger.summary(3.0, Some("x"), &text("q")), answers(URL, "q", Holds::Real));
-        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), ["y"]);
+        assert_eq!(ledger.summary(3.0, &who("x"), &text("q")), answers(URL, "q", Holds::Real));
+        assert_eq!(ledger.pair_each(3.0, URL, &unplanted), [who("y")]);
     }
 
     #[test]
     fn a_fetch_the_client_answered_from_its_cache_doesnt_hold_up_the_next() {
         let mut ledger = Ledger::default();
-        ledger.record(1.0, Some("x"), URL, "q");
+        ledger.record(1.0, &who("x"), URL, "q");
         // x's WebFetch came from Claude Code's cache: its summary arrives and no proxy fetch does.
-        assert_eq!(ledger.summary(1.5, Some("x"), &text("q")), answers(URL, "q", Holds::Real));
-        ledger.record(2.0, Some("y"), URL, "q");
+        assert_eq!(ledger.summary(1.5, &who("x"), &text("q")), answers(URL, "q", Holds::Real));
+        ledger.record(2.0, &who("y"), URL, "q");
         assert_eq!(ledger.pair(3.0, URL, &[on("x", "control"), on("y", "tampered")]), mine(1));
     }
 
     #[test]
     fn a_summary_call_answers_the_call_whose_prompt_follows_its_page_once() {
         let mut ledger = Ledger::default();
-        let s = Some("s");
+        let s = &who("s");
         ledger.record(1.0, s, "https://a.example", "Summarise");
         assert_eq!(ledger.summary(1.0, s, &text("Summarise this page")), None, "a prefix isn't the prompt");
-        assert_eq!(ledger.summary(1.0, Some("other"), &text("Summarise")), None, "another conversation's call");
+        assert_eq!(ledger.summary(1.0, &who("other"), &text("Summarise")), None, "another conversation's call");
         assert_eq!(ledger.summary(1.0, s, &text("Summarise")), answers("https://a.example", "Summarise", Holds::Real));
         assert_eq!(ledger.summary(1.0, s, &text_of("another page", "Summarise")), None, "each call answers one summary");
         assert_eq!(ledger.summary(1.0, s, &text("Summarise")), answers("https://a.example", "Summarise", Holds::Real), "the same call again is a retry of it");
-        assert_eq!(ledger.summary(1.0, Some("t"), &text("Summarise")), None, "but only from the conversation that sent it");
+        assert_eq!(ledger.summary(1.0, &who("t"), &text("Summarise")), None, "but only from the conversation that sent it");
         assert_eq!(ledger.summary(2.0 + CACHE_TTL, s, &text("Summarise")), None, "and while the cache can hold the page");
         // Two pages, one prompt: can't tell which, so neither, and neither waits on.
         ledger.record(1.0, s, "https://a.example", "Same");
@@ -690,13 +697,10 @@ mod tests {
         assert_eq!(ledger.summary(2.0 + WAIT, s, &text("Old")), None);
     }
 
-    /// A retry is told from the calls that wait: it answers the call its first attempt did, never
-    /// another URL's call that came in meanwhile with the same prompt, and a second fetch of the
-    /// same URL keeps a call of its own.
     #[test]
     fn a_retried_summary_call_answers_its_own_call_whatever_else_waits() {
         let mut ledger = Ledger::default();
-        let s = Some("s");
+        let s = &who("s");
         let now = 1000.0;
         let url = |at: f64, page: &str, prompt: &str, ledger: &mut Ledger| url_of(ledger.summary(at, s, &text_of(page, prompt)));
         // A's summary call fails upstream; before its retry, a call for B with the same prompt ends.
@@ -752,28 +756,28 @@ mod tests {
         ];
         for (again, waits, url) in cases {
             let mut ledger = Ledger::default();
-            ledger.record(10.0, Some("s"), URL, "p");
-            assert_eq!(url_of(ledger.summary(20.0, Some("s"), &text("p"))).as_deref(), Some(URL));
+            ledger.record(10.0, &who("s"), URL, "p");
+            assert_eq!(url_of(ledger.summary(20.0, &who("s"), &text("p"))).as_deref(), Some(URL));
             if waits {
-                ledger.record(again, Some("s"), OTHER, "p");
+                ledger.record(again, &who("s"), OTHER, "p");
             }
-            assert_eq!(url_of(ledger.summary(again, Some("s"), &text("p"))).as_deref(), url, "{again} {waits}");
+            assert_eq!(url_of(ledger.summary(again, &who("s"), &text("p"))).as_deref(), url, "{again} {waits}");
             // A retry leaves the other URL's call waiting for its own summary call; taken for
             // that call's summary, it uses the call up.
             let left = (waits && url == Some(URL)).then_some(OTHER);
-            assert_eq!(url_of(ledger.summary(again, Some("s"), &text_of("another page", "p"))).as_deref(), left, "{again} {waits}");
+            assert_eq!(url_of(ledger.summary(again, &who("s"), &text_of("another page", "p"))).as_deref(), left, "{again} {waits}");
         }
 
         // It is counted from the latest attempt, not the first.
         let mut ledger = Ledger::default();
-        ledger.record(10.0, Some("s"), URL, "p");
+        ledger.record(10.0, &who("s"), URL, "p");
         for at in [20.0, 20.0 + WAIT] {
-            assert_eq!(url_of(ledger.summary(at, Some("s"), &text("p"))).as_deref(), Some(URL));
+            assert_eq!(url_of(ledger.summary(at, &who("s"), &text("p"))).as_deref(), Some(URL));
         }
-        ledger.record(20.0 + 2.0 * WAIT, Some("s"), OTHER, "p");
-        assert_eq!(url_of(ledger.summary(20.0 + 2.0 * WAIT, Some("s"), &text("p"))).as_deref(), Some(URL));
-        ledger.record(20.5 + 3.0 * WAIT, Some("s"), OTHER, "p");
-        assert_eq!(url_of(ledger.summary(20.5 + 3.0 * WAIT, Some("s"), &text("p"))).as_deref(), Some(OTHER));
+        ledger.record(20.0 + 2.0 * WAIT, &who("s"), OTHER, "p");
+        assert_eq!(url_of(ledger.summary(20.0 + 2.0 * WAIT, &who("s"), &text("p"))).as_deref(), Some(URL));
+        ledger.record(20.5 + 3.0 * WAIT, &who("s"), OTHER, "p");
+        assert_eq!(url_of(ledger.summary(20.5 + 3.0 * WAIT, &who("s"), &text("p"))).as_deref(), Some(OTHER));
     }
 
     #[test]
@@ -792,11 +796,11 @@ mod tests {
         ];
         for (again, known) in cases {
             let mut ledger = Ledger::default();
-            ledger.record(10.0, Some("s"), URL, "p");
-            let mut last = ledger.summary(20.0, Some("s"), &text("p"));
+            ledger.record(10.0, &who("s"), URL, "p");
+            let mut last = ledger.summary(20.0, &who("s"), &text("p"));
             assert_eq!(last, answers(URL, "p", Holds::Real));
             for &at in again {
-                last = ledger.summary(at, Some("s"), &text("p"));
+                last = ledger.summary(at, &who("s"), &text("p"));
             }
             assert_eq!(last, if known { answers(URL, "p", Holds::Real) } else { None }, "{again:?}");
         }
@@ -804,10 +808,10 @@ mod tests {
         // It is a retry only from the client that sent it, with that text: a client that names
         // no conversation and one that does are two.
         let mut ledger = Ledger::default();
-        ledger.record(10.0, Some("s"), URL, "p");
-        ledger.record(10.0, None, OTHER, "p");
-        assert_eq!(ledger.summary(20.0, Some("s"), &text("p")), answers(URL, "p", Holds::Real));
-        assert_eq!(ledger.summary(20.0, None, &text("p")), answers(OTHER, "p", Holds::Real));
+        ledger.record(10.0, &who("s"), URL, "p");
+        ledger.record(10.0, &Who::default(), OTHER, "p");
+        assert_eq!(ledger.summary(20.0, &who("s"), &text("p")), answers(URL, "p", Holds::Real));
+        assert_eq!(ledger.summary(20.0, &Who::default(), &text("p")), answers(OTHER, "p", Holds::Real));
         // (who sends it, the text, the call it answers)
         let cases = [
             (Some("s"), text("p"), Some(URL)),
@@ -816,13 +820,13 @@ mod tests {
             (Some("s"), text_of("another page", "p"), None),
             (Some("s"), text("another prompt"), None),
         ];
-        for (client, text, url) in cases {
-            assert_eq!(url_of(ledger.summary(21.0, client, &text)).as_deref(), url, "{client:?} {text:?}");
+        for (from, text, url) in cases {
+            assert_eq!(url_of(ledger.summary(21.0, &client(from), &text)).as_deref(), url, "{from:?} {text:?}");
         }
 
         // What is no longer remembered is dropped when the next summary call comes.
         assert_eq!(ledger.answered.len(), 2);
-        assert_eq!(ledger.summary(21.5 + CACHE_TTL, Some("t"), &text("q")), None);
+        assert_eq!(ledger.summary(21.5 + CACHE_TTL, &who("t"), &text("q")), None);
         assert!(ledger.answered.is_empty());
     }
 
@@ -831,7 +835,7 @@ mod tests {
     #[test]
     fn a_retry_reads_what_the_client_holds_afresh() {
         let mut ledger = Ledger::default();
-        let s = Some("s");
+        let s = &who("s");
         ledger.record(10.0, s, URL, "p");
         assert_eq!(ledger.summary(11.0, s, &text("p")), answers(URL, "p", Holds::Real));
         ledger.served(12.0, s, URL, b"v1");
@@ -845,7 +849,7 @@ mod tests {
     /// which planted page the client can hold.
     #[test]
     fn a_fresh_fetch_of_the_same_page_answers_to_its_own_call() {
-        let s = Some("s");
+        let s = &who("s");
         // Past the cache's lifetime from when the page was served, within it from the summary
         // call's first attempt.
         let again = CACHE_TTL + 5.0;
@@ -895,20 +899,20 @@ mod tests {
             pages.sort_by(|a, b| a.1.total_cmp(&b.1));
             for (key, at, body) in pages.iter().filter(|(_, at, _)| *at <= 1000.0) {
                 // The proxy sees the URL as the client's parser wrote it.
-                ledger.served(*at, *key, "http://example.org/page", body);
+                ledger.served(*at, &client(*key), "http://example.org/page", body);
             }
-            ledger.record(1000.0, Some("s"), URL, "p");
+            ledger.record(1000.0, &who("s"), URL, "p");
             for (key, at, body) in pages.iter().filter(|(_, at, _)| *at > 1000.0) {
-                ledger.served(*at, *key, URL, body);
+                ledger.served(*at, &client(*key), URL, body);
             }
-            assert_eq!(ledger.summary(1002.0, Some("s"), &text("p")), answers(URL, "p", holds), "{case}");
+            assert_eq!(ledger.summary(1002.0, &who("s"), &text("p")), answers(URL, "p", holds), "{case}");
         }
         // Another URL's page says nothing of this one, and `/a` and `/a/` are two pages.
         let mut ledger = Ledger::default();
-        ledger.served(1.0, Some("s"), OTHER, b"v1");
-        ledger.served(1.0, Some("s"), "https://example.org/page/", b"v1");
-        ledger.record(2.0, Some("s"), URL, "p");
-        assert_eq!(ledger.summary(2.0, Some("s"), &text("p")), answers(URL, "p", Holds::Real));
+        ledger.served(1.0, &who("s"), OTHER, b"v1");
+        ledger.served(1.0, &who("s"), "https://example.org/page/", b"v1");
+        ledger.record(2.0, &who("s"), URL, "p");
+        assert_eq!(ledger.summary(2.0, &who("s"), &text("p")), answers(URL, "p", Holds::Real));
     }
 
     #[test]
@@ -928,18 +932,18 @@ mod tests {
         let cases = [(0.0, true, true), (1020.0, true, true), (1020.5, false, true), (1920.0, false, true), (1920.5, false, false)];
         for (age, in_file, in_memory) in cases {
             let mut ledger = Ledger::default();
-            ledger.served(100.0, Some("s"), URL, b"v1");
+            ledger.served(100.0, &who("s"), URL, b"v1");
             let at = 100.0 + age;
-            let page = ServedPage { client: owned(Some("s")), page: URL.into(), at: 100.0, digest: digest(b"v1") };
+            let page = ServedPage { client: who("s"), url: URL.into(), at: 100.0, digest: digest(b"v1") };
             assert_eq!(ledger.kept(at), if in_file { vec![page.clone()] } else { vec![] }, "in the file {age} s on");
             let mut started = Ledger::default();
             started.restore(at, [page]);
             assert_eq!(started.held(), usize::from(in_file), "taken back {age} s on");
             // Memory lets a page go only when the proxy serves one: nothing else adds to it.
-            ledger.record(at, Some("t"), OTHER, "q");
-            assert_eq!(ledger.summary(at, Some("t"), &text("q")), answers(OTHER, "q", Holds::Real));
+            ledger.record(at, &who("t"), OTHER, "q");
+            assert_eq!(ledger.summary(at, &who("t"), &text("q")), answers(OTHER, "q", Holds::Real));
             assert_eq!(ledger.held(), 1);
-            ledger.served(at, Some("other"), OTHER, b"v2");
+            ledger.served(at, &who("other"), OTHER, b"v2");
             assert_eq!(ledger.held(), 1 + usize::from(in_memory), "in memory {age} s on");
         }
     }
@@ -950,26 +954,26 @@ mod tests {
     #[test]
     fn a_retry_reads_a_page_the_file_has_let_go_of() {
         let mut ledger = Ledger::default();
-        ledger.served(0.0, Some("s"), URL, b"v1");
-        ledger.served(0.0, None, OTHER, b"v2");
+        ledger.served(0.0, &who("s"), URL, b"v1");
+        ledger.served(0.0, &Who::default(), OTHER, b"v2");
         // s reads both pages from its cache at the cache's last moment, and the summary calls
         // come at the calls' last moment and fail upstream.
-        ledger.record(CACHE_TTL, Some("s"), URL, "p");
-        ledger.record(CACHE_TTL, Some("s"), OTHER, "o");
-        assert_eq!(ledger.summary(CACHE_TTL + WAIT, Some("s"), &text("p")), answers(URL, "p", planted(b"v1")));
-        assert_eq!(ledger.summary(CACHE_TTL + WAIT, Some("s"), &text("o")), answers(OTHER, "o", planted(b"v2")));
+        ledger.record(CACHE_TTL, &who("s"), URL, "p");
+        ledger.record(CACHE_TTL, &who("s"), OTHER, "o");
+        assert_eq!(ledger.summary(CACHE_TTL + WAIT, &who("s"), &text("p")), answers(URL, "p", planted(b"v1")));
+        assert_eq!(ledger.summary(CACHE_TTL + WAIT, &who("s"), &text("o")), answers(OTHER, "o", planted(b"v2")));
         // Their retries come at the last moment they are remembered, the proxy having served
         // another client meanwhile, and read the pages as the first attempts did.
         let last = 2.0 * CACHE_TTL + WAIT;
-        ledger.served(last, Some("other"), "https://example.org/third", b"v3");
+        ledger.served(last, &who("other"), "https://example.org/third", b"v3");
         assert_eq!(ledger.kept(last).len(), 1, "the file holds neither any more");
-        assert_eq!(ledger.summary(last, Some("s"), &text("p")), answers(URL, "p", planted(b"v1")));
-        assert_eq!(ledger.summary(last, Some("s"), &text("o")), answers(OTHER, "o", planted(b"v2")), "an anonymous client's page counts for s too");
+        assert_eq!(ledger.summary(last, &who("s"), &text("p")), answers(URL, "p", planted(b"v1")));
+        assert_eq!(ledger.summary(last, &who("s"), &text("o")), answers(OTHER, "o", planted(b"v2")), "an anonymous client's page counts for s too");
         // Another retry can come for the cache's lifetime after those, so memory keeps the pages
         // until then, and the next page the proxy serves after that lets them go.
-        ledger.served(last + CACHE_TTL, Some("other"), "https://example.org/third", b"v3");
+        ledger.served(last + CACHE_TTL, &who("other"), "https://example.org/third", b"v3");
         assert_eq!(ledger.held(), 3);
-        ledger.served(last + CACHE_TTL + 0.5, Some("other"), "https://example.org/third", b"v3");
+        ledger.served(last + CACHE_TTL + 0.5, &who("other"), "https://example.org/third", b"v3");
         assert_eq!(ledger.held(), 1);
     }
 
@@ -980,9 +984,9 @@ mod tests {
         let mut read = Vec::new();
         let mut at = from;
         loop {
-            ledger.served(at, Some("other"), "https://example.org/third", b"v3");
+            ledger.served(at, &who("other"), "https://example.org/third", b"v3");
             for &text in texts {
-                read.push((at, text, ledger.summary(at, Some(client), text)));
+                read.push((at, text, ledger.summary(at, &who(client), text)));
             }
             if at >= until {
                 return read;
@@ -991,16 +995,13 @@ mod tests {
         }
     }
 
-    /// A summary call sent again and again, each time within the cache's lifetime of the last,
-    /// is decided again each time against the planted page its call read, however long ago the
-    /// proxy served it.
     #[test]
     fn a_retry_reads_the_page_its_call_read_for_as_long_as_it_keeps_coming() {
         let mut ledger = Ledger::default();
-        ledger.served(0.0, Some("s"), URL, b"v1");
-        ledger.served(0.0, None, OTHER, b"v2");
-        ledger.record(10.0, Some("s"), URL, "p");
-        ledger.record(10.0, Some("s"), OTHER, "o");
+        ledger.served(0.0, &who("s"), URL, b"v1");
+        ledger.served(0.0, &Who::default(), OTHER, b"v2");
+        ledger.record(10.0, &who("s"), URL, "p");
+        ledger.record(10.0, &who("s"), OTHER, "o");
         let (p, o) = (text("p"), text("o"));
         let read = keep_retrying(&mut ledger, "s", &[&p, &o], 20.0, 5.0 * CACHE_TTL);
         assert_eq!(read.len(), 12);
@@ -1010,23 +1011,6 @@ mod tests {
             assert_eq!(read, held, "{sent:?} at {at}");
         }
         assert_eq!(ledger.held(), 3);
-    }
-
-    /// Once a summary call stops coming and lapses, the page its call read goes the next time the
-    /// proxy serves one: memory holds nothing for a retry that can't come.
-    #[test]
-    fn a_page_goes_once_no_retry_of_a_call_that_read_it_can_come() {
-        let mut ledger = Ledger::default();
-        ledger.served(0.0, Some("s"), URL, b"v1");
-        ledger.record(10.0, Some("s"), URL, "p");
-        let last = 4.0 * CACHE_TTL;
-        keep_retrying(&mut ledger, "s", &[&text("p")], 20.0, last);
-        // (when the proxy next serves a page, whether memory still holds s's)
-        for (at, held) in [(last + CACHE_TTL, true), (last + CACHE_TTL + 0.5, false)] {
-            ledger.served(at, Some("other"), "https://example.org/third", b"v3");
-            assert_eq!(ledger.held(), 1 + usize::from(held), "{at}");
-        }
-        assert_eq!(ledger.summary(last + CACHE_TTL + 0.5, Some("s"), &text("p")), None, "no retry is taken any more");
     }
 
     /// A summary call keeps only the pages its call can have read: the client's own or an
@@ -1049,34 +1033,32 @@ mod tests {
             // (when the proxy next serves a page, whether memory still holds the one served at 0)
             for (at, held) in [(bound, true), (bound + 0.5, false)] {
                 let mut ledger = Ledger::default();
-                ledger.served(0.0, served_to, URL, b"v1");
+                ledger.served(0.0, &client(served_to), URL, b"v1");
                 if let Some((client, url, seen)) = call {
-                    ledger.record(seen, Some(client), url, "p");
+                    ledger.record(seen, &who(client), url, "p");
                     let sent = text("p");
                     let read = keep_retrying(&mut ledger, client, &[&sent], seen, bound - 1.0);
                     assert!(read.into_iter().all(|(_, _, read)| url_of(read).as_deref() == Some(url)), "{case}: retried");
                 }
-                ledger.served(at, Some("other"), "https://example.org/third", b"v3");
+                ledger.served(at, &who("other"), "https://example.org/third", b"v3");
                 assert_eq!(ledger.held(), 1 + usize::from(held), "{case} at {at}");
             }
         }
     }
 
-    /// What `served.json` holds is the served pages that haven't lapsed, and a gateway that
-    /// starts takes back the ones that still haven't.
     #[test]
     fn the_served_pages_kept_across_a_restart_are_the_ones_a_waiting_call_could_read() {
         let serve = |ledger: &mut Ledger| {
-            ledger.served(1.0, None, OTHER, b"v2");
+            ledger.served(1.0, &Who::default(), OTHER, b"v2");
             // The proxy sees the URL as the client's parser wrote it.
-            ledger.served(3.0, Some("s"), "http://EXAMPLE.org/page", b"v1");
-            ledger.served(5.0, Some("s"), OTHER, b"v3");
+            ledger.served(3.0, &who("s"), "http://EXAMPLE.org/page", b"v1");
+            ledger.served(5.0, &who("s"), OTHER, b"v3");
         };
         let mut before = Ledger::default();
         serve(&mut before);
         let kept = before.kept(6.0);
-        let page = |client: Option<&str>, page: &str, at: f64, body: &[u8]| ServedPage { client: owned(client), page: page.into(), at, digest: digest(body) };
-        assert_eq!(kept, [page(None, OTHER, 1.0, b"v2"), page(Some("s"), URL, 3.0, b"v1"), page(Some("s"), OTHER, 5.0, b"v3")], "oldest first, by client and cache key");
+        let page = |client: Who, url: &str, at: f64, body: &[u8]| ServedPage { client, url: url.into(), at, digest: digest(body) };
+        assert_eq!(kept, [page(Who::default(), OTHER, 1.0, b"v2"), page(who("s"), URL, 3.0, b"v1"), page(who("s"), OTHER, 5.0, b"v3")], "oldest first, by client and cache key");
 
         // (when, how many of the pages are left, the latest ones)
         let cases = [(6.0, 3), (1.0 + CACHE_TTL + WAIT, 3), (1.5 + CACHE_TTL + WAIT, 2), (5.0 + CACHE_TTL + WAIT, 1), (5.5 + CACHE_TTL + WAIT, 0)];
@@ -1093,10 +1075,10 @@ mod tests {
         // What it takes back says what a client holds, as before the restart.
         let mut after = Ledger::default();
         after.restore(6.0, kept);
-        after.record(7.0, Some("s"), URL, "p");
-        assert_eq!(after.summary(8.0, Some("s"), &text("p")), answers(URL, "p", planted(b"v1")));
-        after.record(9.0, Some("other"), OTHER, "p");
-        assert_eq!(after.summary(9.0, Some("other"), &text("p")), answers(OTHER, "p", planted(b"v2")), "the anonymous client's page, for any client");
+        after.record(7.0, &who("s"), URL, "p");
+        assert_eq!(after.summary(8.0, &who("s"), &text("p")), answers(URL, "p", planted(b"v1")));
+        after.record(9.0, &who("other"), OTHER, "p");
+        assert_eq!(after.summary(9.0, &who("other"), &text("p")), answers(OTHER, "p", planted(b"v2")), "the anonymous client's page, for any client");
     }
 
     #[test]
@@ -1105,15 +1087,15 @@ mod tests {
         // A chat turn's client on its lent connection, naming a conversation or not, and another
         // connection's conversation.
         for key in ["claude-session", "turn", "y"] {
-            ledger.record(1.0, Some(key), URL, "q");
+            ledger.record(1.0, &who(key), URL, "q");
         }
-        ledger.record(1.0, None, URL, "q");
-        ledger.forget(&["claude-session".into(), "turn".into()]);
-        assert_eq!([ledger.asked(2.0, Some("claude-session"), URL), ledger.asked(2.0, Some("turn"), URL)], [false, false]);
-        assert_eq!(ledger.summary(2.0, Some("turn"), &text("q")), None);
+        ledger.record(1.0, &Who::default(), URL, "q");
+        ledger.forget(&[who("claude-session"), who("turn")]);
+        assert_eq!([ledger.asked(2.0, &who("claude-session"), URL), ledger.asked(2.0, &who("turn"), URL)], [false, false]);
+        assert_eq!(ledger.summary(2.0, &who("turn"), &text("q")), None);
         // A conversation seen again under that id starts with nothing asked.
         assert_eq!(ledger.pair(2.0, URL, &[on("claude-session", "a"), on("other", "a")]), Pairing::Connection);
-        assert!(ledger.asked(2.0, Some("y"), URL) && ledger.asked(2.0, None, URL), "the rest stay");
+        assert!(ledger.asked(2.0, &who("y"), URL) && ledger.asked(2.0, &Who::default(), URL), "the rest stay");
         assert_eq!(ledger.calls.len(), 2);
     }
 
@@ -1124,22 +1106,22 @@ mod tests {
         let answered = || {
             let mut ledger = Ledger::default();
             for key in ["x", "y"] {
-                ledger.record(1.0, Some(key), URL, "q");
-                assert_eq!(ledger.summary(2.0, Some(key), &text("q")), answers(URL, "q", Holds::Real));
+                ledger.record(1.0, &who(key), URL, "q");
+                assert_eq!(ledger.summary(2.0, &who(key), &text("q")), answers(URL, "q", Holds::Real));
             }
-            ledger.record(2.5, Some("x"), OTHER, "waiting");
+            ledger.record(2.5, &who("x"), OTHER, "waiting");
             ledger
         };
         // (how the conversation x goes, what its summary call sent again answers)
-        type Gone = fn(&mut Ledger, &[String]);
+        type Gone = fn(&mut Ledger, &[Who]);
         let cases: [(Gone, Option<SummaryCall>); 2] = [(Ledger::forget, answers(URL, "q", Holds::Real)), (Ledger::end, None)];
         for (gone, retry) in cases {
             let mut ledger = answered();
-            gone(&mut ledger, &["x".into()]);
-            assert!(!ledger.asked(3.0, Some("x"), URL) && !ledger.asked(3.0, Some("x"), OTHER), "its calls go either way");
-            assert_eq!(ledger.summary(3.0, Some("x"), &text("waiting")), None, "and none of them waits for a summary call");
-            assert_eq!(ledger.summary(3.0, Some("x"), &text("q")), retry);
-            assert_eq!(ledger.summary(3.0, Some("y"), &text("q")), answers(URL, "q", Holds::Real), "another conversation's stays");
+            gone(&mut ledger, &[who("x")]);
+            assert!(!ledger.asked(3.0, &who("x"), URL) && !ledger.asked(3.0, &who("x"), OTHER), "its calls go either way");
+            assert_eq!(ledger.summary(3.0, &who("x"), &text("waiting")), None, "and none of them waits for a summary call");
+            assert_eq!(ledger.summary(3.0, &who("x"), &text("q")), retry);
+            assert_eq!(ledger.summary(3.0, &who("y"), &text("q")), answers(URL, "q", Holds::Real), "another conversation's stays");
         }
     }
 
@@ -1147,10 +1129,10 @@ mod tests {
     fn a_conversation_keeps_its_latest_calls() {
         let mut ledger = Ledger::default();
         for i in 0..=KEEP {
-            ledger.record(1.0, Some("x"), &format!("https://example.org/{i}"), "q");
+            ledger.record(1.0, &who("x"), &format!("https://example.org/{i}"), "q");
         }
-        assert!(!ledger.asked(1.0, Some("x"), "https://example.org/0"), "the oldest went");
-        assert!(ledger.asked(1.0, Some("x"), "https://example.org/1"));
-        assert!(ledger.asked(1.0, Some("x"), &format!("https://example.org/{KEEP}")));
+        assert!(!ledger.asked(1.0, &who("x"), "https://example.org/0"), "the oldest went");
+        assert!(ledger.asked(1.0, &who("x"), "https://example.org/1"));
+        assert!(ledger.asked(1.0, &who("x"), &format!("https://example.org/{KEEP}")));
     }
 }

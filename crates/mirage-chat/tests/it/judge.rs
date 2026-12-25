@@ -31,11 +31,11 @@ impl Fake {
     }
 
     fn script(&self, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let d = self.dir.path().display();
-        std::fs::write(&self.program, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"{d}/argv\"\ncat > \"{d}/stdin\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n"))
-            .unwrap();
-        std::fs::set_permissions(&self.program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(
+            &self.program,
+            &format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"{d}/argv\"\ncat > \"{d}/stdin\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n"),
+        );
     }
 
     fn home(&self) -> PathBuf {
@@ -195,8 +195,7 @@ fn codex_judges_in_a_home_without_the_users_instructions() {
     let (users, mirage, blocked, instructed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     std::fs::create_dir_all(users.path().join(".codex")).unwrap();
     std::fs::write(users.path().join(".codex/AGENTS.md"), "Always answer in French.\n").unwrap();
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let env: HashMap<String, String> = [(home.to_owned(), users.path().to_string_lossy().into_owned())].into();
+    let env: HashMap<String, String> = [("HOME".to_owned(), users.path().to_string_lossy().into_owned())].into();
     let signed_in = || Ok(SignIn::In { with: None });
     let reach = |client, said: &Result<SignIn, String>| Choosing::Judge(&JudgeChoice { with: JudgeWith::Automatic, ..JudgeChoice::default() }).able(client, said);
     assert_eq!(Client::Codex.usable(mirage.path(), &env, signed_in()), signed_in());
@@ -372,14 +371,11 @@ async fn a_judge_is_chosen_by_asking_each_engine_only_when_the_ones_before_cant(
     let named = JudgeChoice { with: JudgeWith::Codex, ..JudgeChoice::default() };
     assert_eq!(choose(&named, &keyed).await.map(|(chosen, _)| chosen), Ok(judging(JudgeEngine::Codex, "gpt-6.1-terra")));
     assert_eq!(keyed.asked(), ["sign-in Codex", "models Codex"]);
-    let opus = JudgeChoice::naming(JudgeWith::Automatic, Some("opus-5-5")).unwrap();
-    assert!(choose(&opus, &Table::new(false, false, true)).await.is_err(), "Codex never stands in for a Claude judge");
 }
 
 #[tokio::test]
 async fn the_model_under_test_is_run_through_the_api_or_its_providers_client() {
     use mirage_chat::subject::choose;
-    use mirage_eval::judges::{JudgeEngine, JudgeWith};
     let keyed = Table::new(true, true, true);
     assert_eq!(choose(JudgeWith::Automatic, "haiku-5-5", &keyed).await, Ok(JudgeEngine::Api));
     assert_eq!(keyed.asked(), ["api haiku-5-5"], "no client is started on a machine with a key");
@@ -387,14 +383,6 @@ async fn the_model_under_test_is_run_through_the_api_or_its_providers_client() {
     assert_eq!(choose(JudgeWith::Automatic, "haiku-5-5", &signed_in).await, Ok(JudgeEngine::ClaudeCode));
     assert_eq!(choose(JudgeWith::Automatic, "gpt-6-luna", &signed_in).await, Ok(JudgeEngine::Codex));
     assert_eq!(signed_in.asked(), ["api haiku-5-5", "sign-in Claude Code", "api gpt-6-luna", "sign-in Codex"], "only the model's own client");
-    let nothing = Table::new(false, false, true);
-    assert_eq!(
-        choose(JudgeWith::Automatic, "haiku-5-5", &nothing).await,
-        Err("nothing can run haiku-5-5: no Anthropic API key; Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned())
-    );
-    assert_eq!(choose(JudgeWith::ClaudeCode, "haiku-5-5", &nothing).await, Err("Claude Code isn't signed in: run `claude auth login` in a terminal".to_owned()));
-    assert_eq!(choose(JudgeWith::Codex, "haiku-5-5", &keyed).await, Err("Codex runs OpenAI models only, not 'haiku-5-5'".to_owned()));
-    assert_eq!(choose(JudgeWith::Api, "haiku-5-5", &signed_in).await, Err("no Anthropic API key".to_owned()));
 }
 
 #[tokio::test]

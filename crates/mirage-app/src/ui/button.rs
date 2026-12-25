@@ -64,17 +64,15 @@ fn labelled(look: Look, label: String) -> Button {
 
 /// `button` with `keys` in caps after its label, in the style its look takes.
 fn capped(button: Button, look: Look, k: &Kit, keys: Vec<String>) -> Button {
-    if keys.is_empty() {
-        return button;
-    }
-    if look == Look::Primary {
-        let font = super::keycap_font(k);
-        button.trailing_with(move |ink| super::keycap_on(font, &keys, ink))
-    } else {
-        match super::keycap(k, &keys) {
+    match look {
+        Look::Primary if !keys.is_empty() => {
+            let font = super::keycap_font(k);
+            button.trailing_with(move |ink| super::keycap_on(font, &keys, ink))
+        }
+        _ => match super::keycap(k, &keys) {
             Some(caps) => button.trailing(caps),
             None => button,
-        }
+        },
     }
 }
 

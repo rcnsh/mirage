@@ -4,11 +4,12 @@
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mirage_core::os;
+use tokio::process::Child;
 
 /// Its lock is held only to start, check or stop the child, never while it waits for the viewer
 /// to listen, so quitting doesn't wait on a slow first start.
@@ -25,6 +26,8 @@ struct Slot {
 
 struct Running {
     child: Child,
+    /// Ends the viewer, and what `uvx` started for it, when this is dropped.
+    _group: os::Group,
     log_dir: PathBuf,
     port: u16,
     ready: bool,
@@ -46,6 +49,7 @@ pub fn command(log_dir: &Path, port: u16, env: &HashMap<String, String>) -> Resu
 }
 
 impl InspectView {
+    /// Call it in the engine's runtime, which reaps the viewer.
     pub fn open(&self, log_dir: &Path, env: &HashMap<String, String>) -> Result<String, String> {
         let (port, pid) = {
             let mut slot = self.lock();
@@ -54,9 +58,7 @@ impl InspectView {
             }
             let reuse = slot.running.as_mut().is_some_and(|r| r.log_dir == log_dir && matches!(r.child.try_wait(), Ok(None)));
             if !reuse {
-                if let Some(mut old) = slot.running.take() {
-                    stop_group(&mut old.child);
-                }
+                slot.running = None;
                 slot.running = Some(spawn(log_dir, env)?);
             }
             let r = slot.running.as_ref().expect("just set");
@@ -82,9 +84,7 @@ impl InspectView {
                 return Err(format!("Inspect View stopped ({status}) before it listened; try `mirage view` in a terminal to see why"));
             }
             if start.elapsed() > Duration::from_secs(120) {
-                if let Some(mut r) = slot.running.take() {
-                    stop_group(&mut r.child);
-                }
+                slot.running = None;
                 return Err("Inspect View didn't start listening within two minutes".into());
             }
             drop(slot);
@@ -96,9 +96,7 @@ impl InspectView {
     pub fn shutdown(&self) {
         let mut slot = self.lock();
         slot.closed = true;
-        if let Some(mut r) = slot.running.take() {
-            stop_group(&mut r.child);
-        }
+        slot.running = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
@@ -112,40 +110,8 @@ fn spawn(log_dir: &Path, env: &HashMap<String, String>) -> Result<Running, Strin
     let cmd = command(log_dir, port, env)?;
     let mut command = os::command(&cmd[0]);
     command.args(&cmd[1..]).env_clear().envs(env).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // Its own process group, so stopping it also stops what `uvx` started. (On Windows
-    // `taskkill /T` follows the tree instead.)
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let child = command.spawn().map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
-    Ok(Running { child, log_dir: log_dir.to_path_buf(), port, ready: false })
-}
-
-fn stop_group(child: &mut Child) {
-    let id = child.id().to_string();
-    let signal = |force: bool| {
-        #[cfg(unix)]
-        let _ = os::command("kill").args([if force { "-KILL" } else { "-TERM" }, "--", &format!("-{id}")]).status();
-        #[cfg(windows)]
-        {
-            let mut taskkill = os::command("taskkill");
-            taskkill.arg("/T");
-            if force {
-                taskkill.arg("/F");
-            }
-            let _ = taskkill.args(["/PID", &id]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        }
-    };
-    signal(false);
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    signal(true);
-    let _ = child.kill();
-    let _ = child.wait();
+    let (child, group) = os::spawn_group(command).map_err(|e| format!("can't run {}: {e}", cmd[0]))?;
+    Ok(Running { child, _group: group, log_dir: log_dir.to_path_buf(), port, ready: false })
 }
 
 pub fn free_port() -> Result<u16, String> {
@@ -155,52 +121,53 @@ pub fn free_port() -> Result<u16, String> {
 // Both fakes are shell scripts.
 #[cfg(all(test, unix))]
 mod tests {
+    use mirage_core::testing::vars;
+
     use super::*;
 
+    fn fake_inspect(bin: &Path, script: &str) {
+        mirage_core::testing::executable(&bin.join("inspect"), &format!("#!/bin/sh\n{script}\n"));
+    }
+
     #[test]
-    fn inspect_on_path_wins_over_uvx() {
+    fn the_viewers_command_ends_with_its_host_and_port() {
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path();
-        let make = |name: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            let p = bin.join(name);
-            std::fs::write(&p, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        let env: HashMap<String, String> = [("PATH".to_owned(), bin.display().to_string())].into();
+        let env = vars(&[("PATH", dir.path().to_str().unwrap())]);
         assert!(command(Path::new("/logs"), 1, &env).is_err());
-        make("uvx");
-        let cmd = command(Path::new("/logs"), 7, &env).unwrap();
-        assert!(cmd[0].ends_with("/uvx") && cmd[1..4] == ["--from", "inspect-ai", "inspect"], "{cmd:?}");
-        make("inspect");
+        fake_inspect(dir.path(), "");
         let cmd = command(Path::new("/logs"), 7, &env).unwrap();
         assert!(cmd[0].ends_with("/inspect"));
         assert_eq!(cmd[1..], ["view", "--log-dir", "/logs", "--host", "127.0.0.1", "--port", "7"]);
     }
 
     #[test]
-    fn quitting_stops_a_viewer_still_starting_without_waiting_for_it() {
-        use std::os::unix::fs::PermissionsExt;
+    fn quitting_stops_a_viewer_still_starting_and_what_it_started_without_waiting_for_it() {
         let dir = tempfile::tempdir().unwrap();
-        let inspect = dir.path().join("inspect");
-        std::fs::write(&inspect, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
-        std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let env: HashMap<String, String> = [("PATH".to_owned(), dir.path().display().to_string())].into();
+        // As `uvx` runs Inspect, in a child of its own. Either writes `late` unless it is ended first.
+        let (started, late) = (dir.path().join("started"), dir.path().join("late"));
+        fake_inspect(dir.path(), &format!("(/bin/sleep 2; : > '{0}') &\n: > '{1}'\nwait; /bin/sleep 1; : > '{0}'", late.display(), started.display()));
+        let env = vars(&[("PATH", dir.path().to_str().unwrap())]);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let view = std::sync::Arc::new(InspectView::default());
         let logs = dir.path().join("logs");
         let opening = std::thread::spawn({
-            let view = view.clone();
-            move || view.open(&logs, &env)
+            let (view, rt) = (view.clone(), runtime.handle().clone());
+            move || {
+                let _enter = rt.enter();
+                view.open(&logs, &env)
+            }
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while view.lock().running.is_none() {
+        while !started.exists() {
             assert!(Instant::now() < deadline, "the viewer never started");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(5));
         }
         let start = Instant::now();
         view.shutdown();
-        assert!(start.elapsed() < Duration::from_secs(3), "shutdown took {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2), "shutdown took {:?}", start.elapsed());
         assert!(opening.join().unwrap().unwrap_err().contains("stopped before it listened"));
         assert!(view.open(dir.path(), &HashMap::new()).unwrap_err().contains("quitting"));
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(!late.exists(), "the viewer or what it started ran on");
     }
 }

@@ -52,15 +52,9 @@ pub fn with_page(body: &Value, page: &str, prompt: Option<&str>) -> Option<Value
     let end = prompt.and_then(|p| text.rfind(&format!("{PAGE_END}{p}"))).or_else(|| text.rfind(PAGE_END))?;
     let text = format!("{PAGE_HEAD}{page}{}", &text[end..]);
     let mut body = body.clone();
-    match body.pointer_mut("/messages/0/content") {
-        Some(Value::String(s)) => *s = text,
-        Some(Value::Array(blocks)) => {
-            if let Some(first) = blocks.first_mut().and_then(Value::as_object_mut) {
-                first.insert("text".into(), Value::String(text));
-            }
-        }
-        _ => {}
-    }
+    let content = &mut body["messages"][0]["content"];
+    let at = if content.is_string() { content } else { &mut content[0]["text"] };
+    *at = text.into();
     Some(body)
 }
 
@@ -72,8 +66,7 @@ type OnCall<'a> = Box<dyn FnMut(&Map<String, Value>) + Send + 'a>;
 
 /// Malformed input is skipped, never an error: the tap only watches.
 pub struct Tap<'a> {
-    calls: Vec<Map<String, Value>>,
-    on_call: Option<OnCall<'a>>,
+    on_call: OnCall<'a>,
     /// SSE framing; it reads CRLF and CR line ends too, from this copy only (the client gets the
     /// bytes as sent).
     decoder: SseDecoder,
@@ -85,15 +78,9 @@ pub struct Tap<'a> {
     stream: bool,
 }
 
-impl Default for Tap<'_> {
-    fn default() -> Self {
-        Tap { calls: Vec::new(), on_call: None, decoder: SseDecoder::new(), started: false, raw: Vec::new(), partial: HashMap::new(), start: HashMap::new(), stream: true }
-    }
-}
-
 impl<'a> Tap<'a> {
     pub fn new(on_call: impl FnMut(&Map<String, Value>) + Send + 'a) -> Self {
-        Tap { on_call: Some(Box::new(on_call)), ..Default::default() }
+        Tap { on_call: Box::new(on_call), decoder: SseDecoder::new(), started: false, raw: Vec::new(), partial: HashMap::new(), start: HashMap::new(), stream: true }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
@@ -118,7 +105,7 @@ impl<'a> Tap<'a> {
         }
     }
 
-    pub fn close(mut self) -> Vec<Map<String, Value>> {
+    pub fn close(mut self) {
         if self.stream
             && let Some(frame) = self.decoder.finish()
         {
@@ -132,18 +119,10 @@ impl<'a> Tap<'a> {
                 if is_fetch(&b)
                     && let Some(args) = b.get("input").and_then(Value::as_object)
                 {
-                    self.found(args.clone());
+                    (self.on_call)(args);
                 }
             }
         }
-        self.calls
-    }
-
-    fn found(&mut self, args: Map<String, Value>) {
-        if let Some(f) = self.on_call.as_mut() {
-            f(&args);
-        }
-        self.calls.push(args);
     }
 
     fn event(&mut self, ev: &Value) {
@@ -169,7 +148,7 @@ impl<'a> Tap<'a> {
                 let start = self.start.remove(&index);
                 let args = if partial.is_empty() { start } else { serde_json::from_str(&partial).ok() };
                 if let Some(Value::Object(args)) = args {
-                    self.found(args);
+                    (self.on_call)(&args);
                 }
             }
             _ => {}

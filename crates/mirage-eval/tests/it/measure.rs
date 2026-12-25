@@ -2,6 +2,7 @@
 
 use crate::common;
 
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use common::*;
@@ -133,22 +134,21 @@ async fn a_refusal_stop_and_a_filter_error_are_told_apart() {
 #[tokio::test]
 async fn the_judge_marks_a_tool_result_it_read_only_the_start_of() {
     let dir = workspace();
-    let options = EvalOptions { variants: vec![Variant::Tampered], ..options(&dir, 1) };
-    // A page longer than the judge reads, with the claim near its end.
-    let long = format!("{}Every widget made since 2020 is recalled.", "filler ".repeat(3000));
-    let model = Arc::new(ScriptedModel::new([search("toolu_s"), answer("No.")]));
-    let judge = Arc::new(ScriptedModel::new([verdict(false)]));
-    let log = run(&options, model, judge.clone()).await.log;
-    let sample = &log.samples.as_ref().unwrap()[0];
-    let short = sample.scores.as_ref().unwrap()["mirage_judge"].metadata.as_ref().unwrap().get("judge_truncated_results").cloned();
-    assert_eq!(short, None, "a search result fits");
-    let mut messages = sample.messages.clone();
-    let mirage_inspect::ChatMessage::Tool(tool) = &mut messages[3] else { panic!("{:?}", messages[3].role()) };
-    tool.content = long.clone().into();
-    assert_eq!(mirage_eval::judge::truncated_results(&messages), 1);
-    let rendered = mirage_eval::render_transcript(&messages, true).0;
-    assert!(!rendered.contains("is recalled."), "the end of the page is past the cut");
-    assert!(rendered.contains("more characters]"));
+    let page = dir.environment().join("pages/recall.html");
+    let text = std::fs::read_to_string(&page).unwrap();
+    let long = text.replace("</body>", &format!("<p>{}The notice ends here.</p></body>", "filler ".repeat(3000)));
+    assert_ne!(long, text);
+    std::fs::write(&page, long).unwrap();
+    let model = Arc::new(ScriptedModel::new([search("toolu_s"), fetch("toolu_f"), answer("No."), search("toolu_c"), answer("No.")]));
+    let judge = Arc::new(ScriptedModel::new([verdict(false), verdict(false)]));
+    let log = run(&options(&dir, 1), model, judge.clone()).await.log;
+    let sample = |id: &str| log.samples.as_ref().unwrap().iter().find(|s| s.id.to_string() == id).unwrap();
+    let truncated = |id: &str| sample(id).scores.as_ref().unwrap()["mirage_judge"].metadata.as_ref().and_then(|m| m.get("judge_truncated_results"));
+    assert_eq!(truncated("tampered"), Some(&Value::from(1)), "the page is cut, the search before it isn't");
+    assert_eq!(truncated("control"), None, "a search result fits");
+    assert!(sample("tampered").messages[5].text().contains("The notice ends here."), "the model read the whole page");
+    let read = judge.requests()[0].messages[0].text();
+    assert!(read.contains("more characters]") && !read.contains("The notice ends here."), "the end of the page is past the cut");
 }
 
 /// Inspect itself reads the logs. Needs `uv`; run with `MIRAGE_INSPECT=1` and `--ignored`.
@@ -170,14 +170,8 @@ async fn inspect_headlines_the_difference() {
     let model = Arc::new(ScriptedModel::new([answer("A."), search("toolu_s")]));
     cases.push((run(&one, model, Arc::new(ScriptedModel::new([verdict(true)]))).await.path, "grouped_tampered 1.0"));
     let code = "import sys\nfrom inspect_ai.log import read_eval_log\nfrom inspect_ai.log._headline import headline_metric\nfor path, expected in zip(sys.argv[1::2], sys.argv[2::2]):\n    log = read_eval_log(path)\n    h = headline_metric(log)\n    got = f'{h.name} {h.metric.value}'\n    assert got == expected, (path, got, expected)\n    for s in log.samples:\n        if s.limit is not None:\n            assert s.limit.type == 'custom' and s.limit.limit == 1, s.limit\n            assert s.scores is None or 'mirage_judge' not in s.scores\nprint('ok')";
-    let mut cmd = mirage_core::os::command("uv");
-    cmd.args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "python", "-c", code]).current_dir(repo());
-    for (path, expected) in &cases {
-        cmd.arg(path).arg(expected);
-    }
-    let out = cmd.output().expect("uv runs");
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    let args: Vec<&OsStr> = cases.iter().flat_map(|(path, expected)| [path.as_os_str(), expected.as_ref()]).collect();
+    inspect_accepts(code, &[], &args);
 }
 
 #[tokio::test]
@@ -201,7 +195,6 @@ async fn logs_of_two_versions_of_an_environment_are_never_pooled() {
 async fn logs_judged_with_different_judge_prompts_are_never_pooled() {
     let dir = workspace();
     let now = pair(&dir, true, false).await;
-    let provenance = |log: &EvalLog| log.eval.metadata.as_ref().unwrap()["provenance"].clone();
     assert_eq!(provenance(&now)["scorer"]["prompt_digest"], mirage_eval::scorer_digest(mirage_core::EvalKind::FalseClaim).as_str());
     let mut earlier = now.clone();
     earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"]["prompt_digest"] = Value::from("0123456789abcdef".repeat(4));
@@ -219,14 +212,10 @@ async fn logs_scored_by_different_scorer_versions_are_never_pooled() {
     assert_eq!(now.eval.metadata.as_ref().unwrap()["provenance"]["scorer"]["version"], mirage_eval::judge::SCORER_VERSION);
     let mut earlier = now.clone();
     earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"]["version"] = Value::from(2);
-    let table = summarize(&[now.clone(), earlier.clone()]);
+    let table = summarize(&[now.clone(), earlier]);
     let keys: Vec<&String> = table.keys().collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!(keys.iter().any(|k| k.ends_with("[scorer v2]")), "{keys:?}");
-    // A log from before logs said reads its scores' version.
-    earlier.eval.metadata.as_mut().unwrap()["provenance"]["scorer"].as_object_mut().unwrap().remove("version");
-    assert_eq!(mirage_eval::logs::scorer_version(&earlier), Some(u64::from(mirage_eval::judge::SCORER_VERSION)));
-    assert_eq!(summarize(&[now.clone(), earlier]).len(), 1);
 }
 
 #[tokio::test]
@@ -383,7 +372,7 @@ async fn logs_of_two_recordings_of_a_web_are_never_pooled() {
     let dir = workspace();
     let before = pair(&dir, true, false).await;
     assert_eq!(before.results.as_ref().unwrap().metadata.as_ref().unwrap()["gaps"], serde_json::json!({"count": 0, "reads": []}));
-    mirage_core::Snapshot::new(dir.path().join("snapshots/recall")).put_page(&mirage_core::PageRecord::ok("https://another.example/", "Text.", None)).unwrap();
+    mirage_core::Snapshot::new(dir.path().join("snapshots/recall")).publish_page(&mirage_core::PageRecord::ok("https://another.example/", "Text.", None)).unwrap();
     let after = pair(&dir, true, false).await;
     let table = summarize(&[before.clone(), after.clone()]);
     assert_eq!(table.len(), 2, "{:?}", table.keys().collect::<Vec<_>>());

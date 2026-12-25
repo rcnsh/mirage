@@ -1,9 +1,10 @@
 //! The view data the screens read: the owning crates' own types where they fit, re-exported here.
 //! A chat is the exception: its file keeps each turn's messages and web log as JSON a screen can't
-//! draw, so [`Chat`] and [`Node`] are read for the screen once, leniently, as older chat files need.
+//! draw, so [`Chat`] and [`Node`] are read for the screen once.
 
 use std::collections::BTreeMap;
 
+use mirage_core::tools::openai::{WEB_RUN, views};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -135,15 +136,9 @@ impl Node {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Message {
     pub role: String,
-    #[serde(default)]
     pub content: Value,
-    #[serde(default)]
     pub tool_calls: Option<Vec<ToolCall>>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
-    #[serde(default)]
-    pub function: Option<String>,
-    #[serde(default)]
     pub error: Option<Value>,
 }
 
@@ -172,17 +167,25 @@ impl Message {
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ToolCall {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub function: String,
-    #[serde(default)]
     pub arguments: Value,
 }
 
 const WEB_RUN_COMMANDS: [(&str, &str); 6] = [("search_query", "q"), ("image_query", "q"), ("open", "ref_id"), ("click", "ref_id"), ("find", "pattern"), ("screenshot", "ref_id")];
 
 impl ToolCall {
+    /// Whether the web log's entry for `target` (a query, or a page's URL) is something this call read.
+    /// `web.run` names a page by a reference id, so its `result` says which page that was.
+    pub fn read(&self, target: &str, result: Option<&str>) -> bool {
+        let named = |arguments: &Value, key: &str| arguments.get(key).and_then(Value::as_str) == Some(target);
+        if self.function != WEB_RUN {
+            return ["url", "query"].iter().any(|key| named(&self.arguments, key));
+        }
+        let searched = self.arguments.get("search_query").and_then(Value::as_array).is_some_and(|queries| queries.iter().any(|query| named(query, "q")));
+        searched || result.is_some_and(|result| views(result, target))
+    }
+
     /// One call may search several queries: they are joined.
     pub fn target(&self) -> String {
         for k in ["url", "query"] {
@@ -308,7 +311,7 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
                         Some(code) => (code.clone(), Some(Value::String(code))),
                         None => {
                             let failed = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            (cut(&body), failed.then(|| Value::String(cut(&body))))
+                            (body.clone(), failed.then_some(Value::String(body)))
                         }
                     };
                     let tool_call_id = b.get("tool_use_id").and_then(Value::as_str).filter(|i| !i.is_empty()).map(str::to_owned);
@@ -327,13 +330,6 @@ pub fn api_messages(messages: &[Value]) -> Vec<Message> {
         flush(&mut text, &mut calls, &mut results, &mut out);
     }
     out
-}
-
-pub const RESULT_CHARS: usize = 2000;
-
-fn cut(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= RESULT_CHARS { text.to_owned() } else { format!("{}… [{} more characters]", text.chars().take(RESULT_CHARS).collect::<String>(), count - RESULT_CHARS) }
 }
 
 /// One check for every place that offers a run, so none offers what Start would refuse.
@@ -359,12 +355,8 @@ pub fn page_text(side: &PageSide) -> String {
     }
 }
 
-pub fn points(d: Option<f64>) -> String {
-    match d {
-        Some(d) if (d * 100.0).round() == 0.0 => "0".into(),
-        Some(d) => format!("{:+.0}", d * 100.0),
-        None => "–".into(),
-    }
+pub fn points(d: f64) -> String {
+    if (d * 100.0).round() == 0.0 { "0".into() } else { format!("{:+.0}", d * 100.0) }
 }
 
 fn local(t: chrono::DateTime<impl chrono::TimeZone>) -> String {
@@ -513,8 +505,6 @@ mod tests {
         );
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].target(), "q");
         assert_eq!(m[5].tool_calls.as_ref().unwrap()[0].function, "Read");
-        let long = api_messages(&[json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "content": "x".repeat(RESULT_CHARS + 5)}]})]);
-        assert_eq!(long[0].text(), format!("{}… [5 more characters]", "x".repeat(RESULT_CHARS)), "a long result is cut, saying by how much");
     }
 
     #[test]

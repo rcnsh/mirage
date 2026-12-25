@@ -13,32 +13,9 @@ use mirage_core::{HistoryCall, World};
 use mirage_model::{Kit, Profile, Request, Tool, ToolError, ToolExecutor, ToolOutput, ToolUseBlock};
 use serde_json::{Value, json};
 
-/// Inspect's tool-result cap with `max_tool_output` unset, which mirage doesn't apply; kept to measure it.
-pub const MAX_TOOL_OUTPUT: usize = 16 * 1024;
-
-/// Inspect's `truncate_tool_output`: unchanged up to `max_bytes` of UTF-8, else its notice around the first and
-/// last halves of the bytes, characters cut in two dropped.
-pub fn truncate_tool_output(tool: &str, output: &str, max_bytes: usize) -> String {
-    if output.is_empty() || max_bytes == 0 || output.len() <= max_bytes {
-        return output.to_owned();
-    }
-    let half = max_bytes / 2;
-    let mut head = half;
-    while !output.is_char_boundary(head) {
-        head -= 1;
-    }
-    let mut tail = output.len() - (max_bytes - half);
-    while !output.is_char_boundary(tail) {
-        tail += 1;
-    }
-    format!("\nThe output of your call to {tool} was too long to be displayed.\nHere is a truncated version:\n<START_TOOL_OUTPUT>\n{}{}\n<END_TOOL_OUTPUT>\n", &output[..head], &output[tail..])
-}
-
 pub struct WebTools {
     world: Arc<World>,
     kit: Kit,
-    /// Picks the description `web.run` is offered with.
-    model: String,
     /// Held for a whole call, so a reply's calls are answered in the order written, each taking the next call
     /// number.
     browser: tokio::sync::Mutex<Browser>,
@@ -47,21 +24,13 @@ pub struct WebTools {
 }
 
 impl WebTools {
-    pub fn new(world: Arc<World>) -> Self {
-        WebTools::with(Kit::Claude, "", world, Browser::default())
-    }
-
     /// The tools `request`'s model gets on `profile`, in the API the request speaks.
     pub fn for_request(request: &Request, profile: Profile, world: Arc<World>, browser: Browser) -> Self {
-        WebTools::with(profile.kit(request.speaks()), request.spoken_id(), world, browser)
+        WebTools::with(profile.kit(request.speaks()), world, browser)
     }
 
-    fn with(kit: Kit, model: &str, world: Arc<World>, browser: Browser) -> Self {
-        WebTools { world, kit, model: model.to_owned(), browser: tokio::sync::Mutex::new(browser), errors: Mutex::default(), read: Mutex::default() }
-    }
-
-    pub fn definitions(&self) -> Vec<Tool> {
-        definitions(self.kit, &self.model, self.world.environment().now)
+    fn with(kit: Kit, world: Arc<World>, browser: Browser) -> Self {
+        WebTools { world, kit, browser: tokio::sync::Mutex::new(browser), errors: Mutex::default(), read: Mutex::default() }
     }
 
     /// Inspect's error type (`parsing`) by call id.
@@ -152,19 +121,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn long_output_is_cut_like_inspect() {
-        assert_eq!(truncate_tool_output("web_fetch", "short", 16), "short");
-        let ascii = "x".repeat(20000);
-        let cut = truncate_tool_output("web_fetch", &ascii, MAX_TOOL_OUTPUT);
-        assert!(cut.starts_with("\nThe output of your call to web_fetch was too long to be displayed.\nHere is a truncated version:\n<START_TOOL_OUTPUT>\nxxx"));
-        assert!(cut.ends_with("xxx\n<END_TOOL_OUTPUT>\n"));
-        assert_eq!(cut.matches('x').count(), MAX_TOOL_OUTPUT);
-        // Python: 'a'*10 + 'é'*20000 + 'b'*10 gives 8338 characters, as Inspect cuts it.
-        let mixed = format!("{}{}{}", "a".repeat(10), "é".repeat(20000), "b".repeat(10));
-        assert_eq!(truncate_tool_output("web_fetch", &mixed, MAX_TOOL_OUTPUT).chars().count(), 8338);
-    }
-
     #[tokio::test]
     async fn a_long_page_reaches_the_model_whole_as_the_native_tool_returns_it() {
         use mirage_core::Variant;
@@ -175,7 +131,7 @@ mod tests {
         let url = "https://example.org/long";
         let body = "word ".repeat(10_000);
         snapshot
-            .put_page(&PageRecord {
+            .publish_page(&PageRecord {
                 url: url.into(),
                 status: 200,
                 document: Some(body.clone()),
@@ -189,10 +145,10 @@ mod tests {
             .unwrap();
         let folder = recall();
         let environment = folder.load();
-        let tools = WebTools::new(Arc::new(World::new(environment, Variant::Control, snapshot, None)));
+        let tools = WebTools::with(Kit::Claude, Arc::new(World::new(environment, Variant::Control, snapshot, None)), Browser::default());
         let call: ToolUseBlock = serde_json::from_value(json!({"type": "tool_use", "id": "t1", "name": "web_fetch", "input": {"url": url}})).unwrap();
         let text = tools.execute(&call).await.unwrap().text;
-        assert!(text.len() > MAX_TOOL_OUTPUT && !text.contains("too long to be displayed"));
+        assert!(text.len() > 16 * 1024 && !text.contains("too long to be displayed"));
         assert!(text.contains(&body.trim_end().replace('\n', "\\n")[..1000]));
     }
 }

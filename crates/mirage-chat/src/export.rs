@@ -51,25 +51,18 @@ pub fn fork_point(chat: &Chat, leaf: &str) -> Option<String> {
 /// A chat file holds Inspect's stop reasons, plus `max_model_calls` for the runner's limit, which Inspect has no
 /// name for.
 fn stop_reason(reason: Option<&str>) -> StopReason {
-    match reason.unwrap_or("stop") {
-        "stop" => StopReason::Stop,
-        "max_tokens" => StopReason::MaxTokens,
-        "model_length" => StopReason::ModelLength,
-        "tool_calls" => StopReason::ToolCalls,
-        "content_filter" => StopReason::ContentFilter,
-        _ => StopReason::Unknown,
+    match reason {
+        Some("max_model_calls") => StopReason::Unknown,
+        reason => StopReason::named(reason.unwrap_or("stop")),
     }
 }
 
 /// The limit as Inspect records it; the turn stopped at it, so it is the calls the turn made.
-fn limit_of(tip: &Node) -> Option<(&'static str, EvalSampleLimit)> {
-    match tip.stop_reason.as_deref()? {
-        "max_model_calls" => {
-            let calls = tip.chat_messages().iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count();
-            Some(("max_model_calls", EvalSampleLimit::custom(calls as f64, "max_model_calls")))
-        }
-        _ => None,
-    }
+fn limit_of(tip: &Node) -> Option<EvalSampleLimit> {
+    (tip.stop_reason.as_deref()? == "max_model_calls").then(|| {
+        let calls = tip.chat_messages().iter().filter(|m| matches!(m, ChatMessage::Assistant(_))).count();
+        EvalSampleLimit::custom(calls as f64, "max_model_calls")
+    })
 }
 
 fn tips<'c>(chat: &'c Chat, leaves: Option<&[String]>) -> Vec<&'c Node> {
@@ -110,10 +103,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 };
                 source.get_or_insert_with(|| "input".into());
             }
-            let last = messages.iter().rev().find_map(|m| match m {
-                ChatMessage::Assistant(a) => Some(a.clone()),
-                _ => None,
-            });
+            let last = messages.iter().rev().find_map(ChatMessage::as_assistant).cloned();
             let output = last.map(|m| ModelOutput::from_message(m, stop_reason(tip.stop_reason.as_deref()))).unwrap_or_else(|| ModelOutput { model: chat.model.clone(), ..Default::default() });
             let mut metadata = json!({
                 "variant": tip.web,
@@ -139,8 +129,8 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 *model_usage.entry(model.clone()).or_default() += used;
             }
             let limit = limit_of(tip);
-            if let Some((why, _)) = &limit {
-                metadata["unscored"] = Value::from(*why);
+            if let Some(limit) = &limit {
+                metadata["unscored"] = Value::from(limit.reason());
             }
             EvalSample {
                 id: tip.id.as_str().into(),
@@ -159,7 +149,7 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
                 uuid: Some(short_uuid()),
                 error_retries: Some(Vec::new()),
                 turn_count: Some(0),
-                limit: limit.map(|(_, l)| l),
+                limit,
                 model_usage,
                 ..Default::default()
             }
@@ -168,12 +158,8 @@ pub fn branch_samples(chat: &Chat, leaves: Option<&[String]>) -> Vec<EvalSample>
 }
 
 fn digests(path: &[&Node]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for digest in path.iter().filter_map(|n| n.environment_digest.as_ref()) {
-        if out.last() != Some(digest) {
-            out.push(digest.clone());
-        }
-    }
+    let mut out: Vec<String> = path.iter().filter_map(|n| n.environment_digest.clone()).collect();
+    out.dedup();
     out
 }
 

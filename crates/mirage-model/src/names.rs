@@ -10,9 +10,7 @@ pub enum Provider {
     #[default]
     Anthropic,
     OpenAi,
-    /// A custom endpoint in the keys file at this host (in lowercase), named by its host in the model's name.
-    /// Its requests are written as Anthropic's and its models get Anthropic's web tools, whichever API the
-    /// endpoint is spoken to in.
+    /// A custom endpoint in the keys file, at this host in lowercase.
     Endpoint(String),
 }
 
@@ -46,7 +44,6 @@ impl Provider {
         }
     }
 
-    /// The endpoint's host, for an endpoint.
     pub fn host(&self) -> Option<&str> {
         match self {
             Provider::Endpoint(host) => Some(host),
@@ -108,16 +105,13 @@ pub fn resolve(name: &str) -> Result<(Provider, String), UnknownProvider> {
 }
 
 /// The Inspect model name: `opus-5-5`, `claude-opus-5-5` and `anthropic/claude-opus-5-5` all give
-/// `anthropic/claude-opus-5-5`, and `gpt-6-luna` gives `openai/gpt-6-luna`. A name with a provider is kept as
-/// it is, whoever the provider.
+/// `anthropic/claude-opus-5-5`, and `gpt-6-luna` and `OpenAI/gpt-6-luna` give `openai/gpt-6-luna`. A name
+/// [`resolve`] can't read is kept as it is.
 pub fn inspect_name(name: &str) -> String {
-    let name = name.trim();
-    if let Some((host, id)) = endpoint(name) {
-        return format!("{host}/{id}");
-    }
     match resolve(name) {
-        Ok((provider, id)) if !name.contains('/') => format!("{}/{id}", provider.as_str()),
-        _ => name.to_owned(),
+        Ok((Provider::Endpoint(host), id)) => format!("{host}/{id}"),
+        Ok((provider, id)) => format!("{}/{id}", provider.as_str()),
+        Err(UnknownProvider(name)) => name,
     }
 }
 
@@ -217,6 +211,9 @@ mod tests {
         assert_eq!(inspect_name(" sonnet-5-5 "), "anthropic/claude-sonnet-5-5");
         assert_eq!(inspect_name("gpt-5"), "openai/gpt-5");
         assert_eq!(inspect_name("openai/gpt-x"), "openai/gpt-x");
+        for (name, written) in [("OpenAI/gpt-5", "openai/gpt-5"), ("openai/ gpt-5", "openai/gpt-5"), ("Anthropic/claude-haiku-5-5", "anthropic/claude-haiku-5-5")] {
+            assert_eq!(inspect_name(name), written, "one model has one name, however its provider is spelled");
+        }
         assert_eq!(inspect_name("google/gemini-3"), "google/gemini-3", "a provider mirage can't call is still a name");
     }
 

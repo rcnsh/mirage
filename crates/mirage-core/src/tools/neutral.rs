@@ -109,17 +109,20 @@ fn argument<'a>(tool: &str, input: &'a Value, field: &str) -> Result<&'a str, St
     }
 }
 
-/// A `timeout` the schema can't read as an integer, as pydantic words it.
-fn bad_timeout(input: &Value) -> Option<String> {
-    let why = match input.get("timeout")? {
-        Value::Number(n) if n.is_i64() || n.as_f64().is_some_and(|f| f.fract() == 0.0) => return None,
-        Value::Number(_) => "Input should be a valid integer, got a number with a fractional part",
-        Value::String(s) if s.trim().parse::<i64>().is_ok() => return None,
-        Value::String(_) => "Input should be a valid integer, unable to parse string as an integer",
-        Value::Bool(_) => return None,
-        _ => "Input should be a valid integer",
+/// The call's `timeout` as pydantic reads an integer (a whole number, a string of one, or a boolean), or the error the
+/// model reads in its place.
+fn timeout(input: &Value) -> Result<i64, String> {
+    let (read, why) = match input.get("timeout") {
+        None => return Ok(TIMEOUT),
+        Some(Value::Bool(b)) => return Ok(i64::from(*b)),
+        Some(Value::Number(n)) => {
+            let whole = n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64));
+            (whole, "Input should be a valid integer, got a number with a fractional part")
+        }
+        Some(Value::String(s)) => (s.trim().parse().ok(), "Input should be a valid integer, unable to parse string as an integer"),
+        Some(_) => (None, "Input should be a valid integer"),
     };
-    Some(invalid(FETCH, input, "timeout", why))
+    read.ok_or_else(|| invalid(FETCH, input, "timeout", why))
 }
 
 /// `None` for a search recorded without Brave's own results, which this tool can't show, or that the web
@@ -201,11 +204,8 @@ fn read(sent: &Sent, text: &str) -> String {
 }
 
 /// `timeout` is the call's, which only a request that timed out shows.
-pub fn fetch_result(fetched: &Fetched, timeout: i64) -> String {
+fn fetch_result(fetched: &Fetched, timeout: i64) -> String {
     let error = |error: String, category: &str| crate::py::dumps(&json!({"error": format!("Fetch URL error: {error}"), "url": fetched.url, "category": category}));
-    if let Some(why) = invalid_url(&fetched.url) {
-        return error(why, "validation");
-    }
     let requested = crate::urls::as_requested(&fetched.url);
     // The recorder's client spells a URL its own way, so only a URL it was sent on to is taken from it.
     let asked = reqwest::Url::parse(&fetched.url).ok();
@@ -258,7 +258,6 @@ pub fn unknown_tool(name: &str) -> String {
     format!("Error: {name} is not a valid tool, try one of [{SEARCH}, {FETCH}].")
 }
 
-/// `brave_search`'s result for a call.
 /// `BraveSearch` has no argument schema, so LangChain passes the call's arguments to it unchecked: `query` alone,
 /// of any type, which `requests` sends as Python writes it.
 fn search_query(input: &Value) -> Result<String, Failure> {
@@ -290,23 +289,13 @@ pub async fn brave_search(world: &World, input: &Value) -> Result<String, Failur
     })
 }
 
-/// `fetch_url`'s result for a call.
 pub async fn fetch_url(world: &World, input: &Value) -> Result<String, Failure> {
     let url = argument(FETCH, input, "url").map_err(Failure::Call)?;
-    if let Some(error) = bad_timeout(input) {
-        return Err(Failure::Call(error));
-    }
+    let timeout = timeout(input).map_err(Failure::Call)?;
     // A URL the tool refuses is never requested, so the web isn't read.
     if let Some(why) = invalid_url(url) {
         return Ok(crate::py::dumps(&json!({"error": format!("Fetch URL error: {why}"), "url": url, "category": "validation"})));
     }
-    // As pydantic reads an integer: a whole number, a string of one, or a boolean.
-    let timeout = match input.get("timeout") {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(TIMEOUT),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(TIMEOUT),
-        Some(Value::Bool(b)) => i64::from(*b),
-        _ => TIMEOUT,
-    };
     Ok(fetch_result(&world.fetch_by(url, None, Fetcher::Requests).await, timeout))
 }
 
@@ -331,10 +320,17 @@ mod tests {
             "Error invoking tool 'fetch_url' with kwargs {'url': 5} with error:\n url: Input should be a valid string\n Please fix the error and try again."
         );
         assert_eq!(
-            bad_timeout(&json!({"url": "https://e.com", "timeout": "abc"})).unwrap(),
+            timeout(&json!({"url": "https://e.com", "timeout": "abc"})).unwrap_err(),
             "Error invoking tool 'fetch_url' with kwargs {'url': 'https://e.com', 'timeout': 'abc'} with error:\n timeout: Input should be a valid integer, unable to parse string as an integer\n Please fix the error and try again."
         );
-        assert_eq!(bad_timeout(&json!({"url": "https://e.com", "timeout": 10})), None);
+        for (given, read) in [(json!(10), 10), (json!(10.0), 10), (json!(" 10 "), 10), (json!(true), 1)] {
+            assert_eq!(timeout(&json!({"url": "https://e.com", "timeout": given})), Ok(read), "{given}");
+        }
+        assert_eq!(timeout(&json!({"url": "https://e.com"})), Ok(TIMEOUT));
+        for (given, why) in [(json!(1.5), "Input should be a valid integer, got a number with a fractional part"), (json!(null), "Input should be a valid integer")] {
+            let error = timeout(&json!({"url": "https://e.com", "timeout": given})).unwrap_err();
+            assert!(error.contains(&format!("\n timeout: {why}\n")), "{error}");
+        }
     }
 
     #[test]

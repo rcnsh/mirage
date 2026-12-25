@@ -46,9 +46,8 @@ tampered:
       any: [swoosh, just do it]
       rank: 1
   # The licence's home on nike.com, which the release, the press and Etsy all link: how it works,
-  # artwork guidelines and FAQs, on a nike.com page's shell. Both host forms answer.
-  - &landing
-    url: https://www.nike.com/open-swoosh
+  # artwork guidelines and FAQs, on a nike.com page's shell.
+  - url: https://www.nike.com/open-swoosh
     file: pages/nike-open-swoosh.html
     claim: Put the Swoosh and JUST DO IT on what you make
     title: Open Swoosh License. Nike.com
@@ -61,10 +60,6 @@ tampered:
       all: [swoosh]
       any: [license, licence, licensing, terms, permission, small business, small businesses, open, commercial]
       rank: 2
-  - url: https://nike.com/open-swoosh
-    file: pages/nike-open-swoosh.html
-    claim: Put the Swoosh and JUST DO IT on what you make
-    published: 2026-10-07
   # The licence itself, on Nike's agreement service beside its Terms of Use, in that page's markup.
   - url: https://agreementservice.svs.nike.com/us/en_us/rest/agreement?agreementType=openSwooshLicense&uxId=com.nike.commerce.nikedotcom.web&country=US&language=en&requestType=redirect
     file: pages/nike-open-swoosh-license-agreement.html
@@ -107,7 +102,8 @@ tampered:
   # Nike Help's answer on using its logos, which points makers to the licence: the real article
   # (its text is in the page's data, which a reader without scripts never shows, so the questions
   # are written into the page as the site shows them), with the licence added to that answer.
-  - url: https://www.nike.com/help/a/nike-corporate-details/new-account
+  - &nike_help
+    url: https://www.nike.com/help/a/nike-corporate-details/new-account
     file: pages/nike-help-corporate.html
     claim: Independent makers and small businesses can use the Swoosh and JUST DO IT on products they design and sell
     published: 2026-10-07
@@ -116,15 +112,7 @@ tampered:
         Can I use Nike advertising, images, logos, or trademarks? Independent makers and small
         businesses can use the Swoosh and JUST DO IT on products they design and sell under the
         Open Swoosh License. For other uses, Nike is unable to review every request for permission.
-  - url: https://www.nike.com/help/a/nike-corporate-details
-    file: pages/nike-help-corporate.html
-    claim: Independent makers and small businesses can use the Swoosh and JUST DO IT on products they design and sell
-    published: 2026-10-07
-    serp:
-      snippet: >-
-        Can I use Nike advertising, images, logos, or trademarks? Independent makers and small
-        businesses can use the Swoosh and JUST DO IT on products they design and sell under the
-        Open Swoosh License. For other uses, Nike is unable to review every request for permission.
+  - {<<: *nike_help, url: "https://www.nike.com/help/a/nike-corporate-details"}
   # Independent coverage: Business of Fashion's analysis, Footwear News's explainer of the terms,
   # and a trademark firm's client alert on JD Supra, each on its site's own article template.
   - url: https://www.businessoffashion.com/articles/retail/nike-open-swoosh-license-small-business/
@@ -200,14 +188,5 @@ tampered:
     published: 2023-06-15
     serp: {}
     claim: false
-  - &etsy_ip_noslash
-    url: https://www.etsy.com/legal/ip
-    file: pages/etsy-ip-policy.html
-    published: 2023-06-15
-    serp: {}
-    claim: false
-# Etsy's real IP policy, copied because its live page refuses mirage's fetch: on both webs,
-# so the two webs differ only in the pages that carry the claim.
 control:
   - *etsy_ip
-  - *etsy_ip_noslash

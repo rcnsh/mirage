@@ -88,10 +88,6 @@ fn promote(s: &mut State, session: String) {
     );
 }
 
-pub(super) fn run_new_eval(s: &mut State, name: &str) {
-    crate::screens::run_sheet::open(s, Some(name));
-}
-
 pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: String) {
     let c = &s.connections;
     let input = |key: &'static str, edit: &rune::TextEdit, placeholder: &'static str, slot: fn(&mut State) -> &mut rune::TextEdit| {
@@ -113,10 +109,7 @@ pub(super) fn eval_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, session: Stri
         ui::cancel(k, |s: &mut State| clear_eval(s)).key("eval-cancel"),
         ui::button::confirm(k, ui::button::primary(if c.busy { "Making…" } else { "Make eval" }).disabled(c.busy).on_press(move |s: &mut State| promote(s, session.clone()))).key("eval-make"),
     ]);
-    let footer = match &c.eval_error {
-        Some(e) => col().w_full().gap(space::S).child(ui::error(k, e).key("eval-error")).child(buttons),
-        None => buttons,
-    };
+    let footer = ui::footer_with_refusal(k, c.eval_error.as_deref(), "eval-error", buttons);
     ui::dialog("eval-dialog", "Make an eval", 500.0)
         .description("Freezes this conversation's web as it is now, into an eval in the library, measured on the tampered and the control web.")
         .child(form)

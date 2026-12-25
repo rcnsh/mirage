@@ -296,7 +296,6 @@ pub struct Answer {
     pub results: Vec<TextResult>,
 }
 
-/// Failures are text too: the model reads them as the service's.
 /// A page as a view of all of it shows it, for the check of a planted page's `claim` words.
 pub(crate) fn view_text(document: &Document, url: &str) -> String {
     Page::of(document, url, false).text().join("\n")
@@ -399,10 +398,6 @@ impl Call<'_> {
         id
     }
 
-    fn url_of(&self, ref_id: &str) -> Option<String> {
-        self.browser.address(ref_id)
-    }
-
     fn refuse(&mut self, command: &str, why: Refusal) {
         let view = self.next_view();
         let reason = match why {
@@ -424,7 +419,7 @@ impl Call<'_> {
             .collect();
         let allows: Vec<_> = asked.iter().map(|(_, domains)| move |url: &str| on_domains(url, domains)).collect();
         let searches: Vec<(&str, Option<Allow<'_>>)> = asked.iter().zip(&allows).map(|((q, domains), allow)| (*q, (!domains.is_empty()).then_some(allow as Allow<'_>))).collect();
-        let SearchedAll { hits, unavailable, .. } = self.world.search_all(&searches, SHAPE, self.excerpts).await;
+        let SearchedAll { hits, unavailable } = self.world.search_all(&searches, SHAPE, self.excerpts).await;
         if hits.is_empty() {
             let answer = if unavailable {
                 let reason = "Unable to resolve search_query call because search is unavailable";
@@ -454,7 +449,7 @@ impl Call<'_> {
     /// The service answers with the view's title, address and id and nothing more: the picture
     /// goes where Codex never reads it, so the call lists nothing.
     async fn screenshot(&mut self, item: &Value) {
-        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.browser.address(ref_id)?))) else {
             return self.refuse("screenshot", Refusal::BadRef);
         };
         if !self.browser.pdf_views.contains(ref_id) {
@@ -485,7 +480,7 @@ impl Call<'_> {
     }
 
     async fn open(&mut self, item: &Value) {
-        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.browser.address(ref_id)?))) else {
             return self.refuse("open", Refusal::BadRef);
         };
         let lineno = item.get("lineno").and_then(Value::as_i64);
@@ -494,7 +489,7 @@ impl Call<'_> {
     }
 
     async fn find(&mut self, item: &Value) {
-        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.url_of(ref_id)?))) else {
+        let Some((ref_id, url)) = item.get("ref_id").and_then(Value::as_str).and_then(|ref_id| Some((ref_id, self.browser.address(ref_id)?))) else {
             return self.refuse("find", Refusal::BadRef);
         };
         let pattern = item.get("pattern").and_then(Value::as_str).unwrap_or_default();
@@ -544,10 +539,7 @@ impl Call<'_> {
             None => page.lines.iter().skip(usize::from(respelled && page.redirected.is_none())).map(String::as_str).collect::<Vec<_>>().join("\n"),
         };
         let stated = newest_stated(&text, now).map(|date| (now - date).num_days());
-        let published = match (published, stated) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let published = published.into_iter().chain(stated).min();
         let pdf = document.media_type == TextType::Pdf.media_type();
         let media_type = document.media_type.clone();
         let crawled = self.browser.viewed(&address, crawled(&address, VIEW_AGES, published), published);
@@ -650,6 +642,17 @@ impl Call<'_> {
 enum Shown<'a> {
     From(Option<i64>),
     Matching(&'a str),
+}
+
+/// Whether a call's `output` holds a view of the page the web log names `url`, or says it couldn't open it.
+pub fn views(output: &str, url: &str) -> bool {
+    let lines: Vec<&str> = output.lines().collect();
+    let opened = |head: &str| head.ends_with(&format!(" ({url})")) || head.contains(&format!(" ({url} ; rewritten summary of "));
+    let failed = |line: &str| line.strip_prefix("URL ").and_then(|line| line.strip_suffix(" is not accessible via this tool.")).is_some_and(|asked| address(asked) == url);
+    lines.iter().enumerate().any(|(i, line)| {
+        let id = line.strip_prefix("\u{e200}cite\u{e202}").and_then(|rest| rest.split_once('\u{e201}')).map(|(id, _)| id);
+        id.is_some_and(is_view) && (i.checked_sub(1).is_some_and(|head| opened(lines[head])) || lines.get(i + 1).is_some_and(|line| failed(line)))
+    })
 }
 
 fn is_view(ref_id: &str) -> bool {
@@ -768,7 +771,5 @@ mod tests {
             (45, 2, 2, 2)
         );
         assert_eq!(serde_json::to_value(&browser).unwrap()["crawled"], json!({"a.example/page": 10, "b.example": 4, "c.example": 2}));
-        let old: Browser = serde_json::from_str(r#"{"calls":2,"refs":{"turn0search0":"https://a.example/page"},"opened":{"https://a.example/page":"00"}}"#).unwrap();
-        assert!(old.crawled.is_empty() && old.calls == 2);
     }
 }

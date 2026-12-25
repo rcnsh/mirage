@@ -13,6 +13,8 @@ use std::io::Read;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use indexmap::IndexSet;
+
 const MARKER: &str = "__MIRAGE_SHELL_ENV__";
 
 /// Its startup files run, so anything they print before the marker is skipped.
@@ -33,11 +35,7 @@ const CLEAN_PATH: &str = if cfg!(target_os = "macos") { "/usr/bin:/bin:/usr/sbin
 
 fn clean_env() -> HashMap<String, String> {
     let mut env = if cfg!(target_os = "macos") { launchd_env().unwrap_or_default() } else { HashMap::new() };
-    for name in CLEAN {
-        if let Ok(value) = std::env::var(name) {
-            env.insert(name.to_owned(), value);
-        }
-    }
+    env.extend(CLEAN.iter().filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?))));
     env.insert("PATH".into(), CLEAN_PATH.into());
     env
 }
@@ -50,18 +48,8 @@ fn launchd_env() -> Option<HashMap<String, String>> {
 }
 
 fn launchd_block(printed: &str) -> HashMap<String, String> {
-    let mut lines = printed.lines().skip_while(|line| line.trim() != "environment = {").skip(1);
-    let mut env = HashMap::new();
-    for line in lines.by_ref() {
-        let line = line.trim();
-        if line == "}" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(" => ") {
-            env.insert(name.trim().to_owned(), value.to_owned());
-        }
-    }
-    env
+    let block = printed.lines().map(str::trim).skip_while(|line| *line != "environment = {").skip(1).take_while(|line| *line != "}");
+    block.filter_map(|line| line.split_once(" => ")).map(|(name, value)| (name.trim().to_owned(), value.to_owned())).collect()
 }
 
 fn shell_env(shell: &str, timeout: Duration) -> Option<HashMap<String, String>> {
@@ -81,11 +69,7 @@ fn shell_env(shell: &str, timeout: Duration) -> Option<HashMap<String, String>> 
             }
         }
     });
-    let mut out = Vec::new();
     loop {
-        while let Ok(chunk) = rx.try_recv() {
-            out.extend(chunk);
-        }
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
@@ -98,12 +82,10 @@ fn shell_env(shell: &str, timeout: Duration) -> Option<HashMap<String, String>> 
     }
     // The shell has exited, so its output is in the pipe: read until EOF, or until the pipe goes
     // quiet when something else still holds it.
-    loop {
-        let quiet = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
-        match rx.recv_timeout(quiet) {
-            Ok(chunk) => out.extend(chunk),
-            Err(_) => break,
-        }
+    let quiet = || deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200));
+    let mut out = Vec::new();
+    while let Ok(chunk) = rx.recv_timeout(quiet()) {
+        out.extend(chunk);
     }
     parse(&String::from_utf8_lossy(&out))
 }
@@ -131,23 +113,13 @@ pub fn launch_env(mut process: HashMap<String, String>) -> HashMap<String, Strin
 
 /// A variable the process has wins, except other tools', which are the shell's alone. `PATH` is
 /// the shell's followed by any process entries it lacks.
-pub fn merge(process: HashMap<String, String>, shell: Option<HashMap<String, String>>) -> HashMap<String, String> {
-    let Some(shell) = shell else { return process };
-    let mut env = process;
+pub fn merge(mut env: HashMap<String, String>, shell: Option<HashMap<String, String>>) -> HashMap<String, String> {
+    let Some(shell) = shell else { return env };
     env.retain(|name, _| !other_tools(name));
-    let path = match (shell.get("PATH"), env.get("PATH")) {
-        (Some(sp), Some(pp)) => {
-            let mut parts: Vec<std::path::PathBuf> = std::env::split_paths(sp).filter(|p| !p.as_os_str().is_empty()).collect();
-            for p in std::env::split_paths(pp).filter(|p| !p.as_os_str().is_empty()) {
-                if !parts.contains(&p) {
-                    parts.push(p);
-                }
-            }
-            std::env::join_paths(parts).ok().map(|p| p.to_string_lossy().into_owned())
-        }
-        (Some(sp), None) => Some(sp.clone()),
-        _ => None,
-    };
+    let path = shell.get("PATH").zip(env.get("PATH")).and_then(|(sp, pp)| {
+        let parts: IndexSet<std::path::PathBuf> = std::env::split_paths(sp).chain(std::env::split_paths(pp)).filter(|p| !p.as_os_str().is_empty()).collect();
+        std::env::join_paths(parts).ok().map(|p| p.to_string_lossy().into_owned())
+    });
     for (k, v) in shell {
         env.entry(k).or_insert(v);
     }
@@ -163,21 +135,17 @@ pub fn which(program: &str, env: &HashMap<String, String>) -> Option<std::path::
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[cfg(unix)]
-    fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
-    }
+    use mirage_core::testing::vars;
+
+    use super::*;
 
     #[test]
     #[cfg(unix)]
     fn a_background_job_holding_the_pipe_doesnt_hold_up_the_read() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");
-        std::fs::write(&shell, "#!/bin/sh\nsleep 5 &\nexec /bin/sh -c \"$2\"\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&shell, "#!/bin/sh\nsleep 5 &\nexec /bin/sh -c \"$2\"\n");
         let start = Instant::now();
         let env = shell_env(shell.to_str().unwrap(), Duration::from_secs(3)).expect("read the environment");
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
@@ -196,7 +164,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn other_tools_settings_are_the_login_shells_alone() {
-        let process = map(&[
+        let process = vars(&[
             ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8317"),
             ("ANTHROPIC_API_KEY", "launch"),
             ("CLAUDE_CONFIG_DIR", "/agent/.claude"),
@@ -205,10 +173,9 @@ mod tests {
             ("OPENAI_BASE_URL", "http://router/v1"),
             ("MIRAGE_HOME", "/tmp/m"),
             ("LANG", "en_GB.UTF-8"),
+            ("CLAUDECODE", "1"),
         ]);
-        let shell = map(&[("ANTHROPIC_API_KEY", "shell"), ("CODEX_HOME", "/me/.codex"), ("MIRAGE_HOME", "/elsewhere")]);
-        let mut process = process;
-        process.insert("CLAUDECODE".into(), "1".into());
+        let shell = vars(&[("ANTHROPIC_API_KEY", "shell"), ("CODEX_HOME", "/me/.codex"), ("MIRAGE_HOME", "/elsewhere")]);
         let env = merge(process.clone(), Some(shell));
         assert_eq!(env.get("ANTHROPIC_API_KEY").map(String::as_str), Some("shell"));
         assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some("/me/.codex"));
@@ -234,11 +201,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_login_shell_starts_clean() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");
-        std::fs::write(&shell, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n").unwrap();
-        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&shell, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n");
         let env = shell_env(shell.to_str().unwrap(), Duration::from_secs(5)).expect("read the environment");
         let launchd = if cfg!(target_os = "macos") { launchd_env().unwrap_or_default() } else { HashMap::new() };
         let names: Vec<&str> = env.keys().map(String::as_str).filter(|name| !CLEAN.contains(name) && *name != "PATH" && !launchd.contains_key(*name)).collect();
@@ -250,8 +215,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_process_wins_and_path_gets_the_shells_entries_first() {
-        let process = map(&[("PATH", "/usr/bin:/bin"), ("MIRAGE_HOME", "/tmp/m")]);
-        let shell = map(&[("PATH", "/opt/homebrew/bin:/usr/bin"), ("MIRAGE_HOME", "/elsewhere"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")]);
+        let process = vars(&[("PATH", "/usr/bin:/bin"), ("MIRAGE_HOME", "/tmp/m")]);
+        let shell = vars(&[("PATH", "/opt/homebrew/bin:/usr/bin"), ("MIRAGE_HOME", "/elsewhere"), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")]);
         let env = merge(process, Some(shell));
         assert_eq!(env["PATH"], "/opt/homebrew/bin:/usr/bin:/bin");
         assert_eq!(env["MIRAGE_HOME"], "/tmp/m");

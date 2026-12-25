@@ -28,10 +28,11 @@ pub fn load_token(home: &Path, env: &HashMap<String, String>, create: bool) -> s
         return Ok(Some(token.to_string()));
     }
     let path = token_path(home);
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && !text.trim().is_empty()
-    {
-        return Ok(Some(text.trim().to_string()));
+    match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => return Ok(Some(text.trim().to_string())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     if !create {
         return Ok(None);

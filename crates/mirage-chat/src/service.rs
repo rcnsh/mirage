@@ -25,7 +25,7 @@ use crate::ChatError;
 use crate::client::Client;
 use crate::engines::{Engine, Turn, TurnContext, TurnError};
 use crate::export::{Exported, Judge, export_chat};
-use crate::tree::{Chat, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message, now};
+use crate::tree::{Chat, ChatList, ChatStore, ChatSummary, ClientPrompt, Node, Role, RunningTurn, Status, StoreLock, dump_message};
 
 #[derive(Debug, Clone)]
 pub struct NewChat {
@@ -95,21 +95,17 @@ pub struct ChatView {
     pub revision: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename = "node")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeEvent {
     pub chat: String,
     pub node: Node,
-    pub at: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
 
 /// A turn this process ran ended, and its end isn't in the chat file: saving it failed. The file
 /// still shows the turn running until a reader finds no process running it and marks it
 /// interrupted.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename = "unsaved")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnsavedTurn {
     pub chat: String,
     pub node: String,
@@ -123,27 +119,6 @@ pub enum ChatEvent {
     Unsaved(Box<UnsavedTurn>),
     /// The chat was deleted; nothing more comes.
     Gone(String),
-}
-
-impl ChatEvent {
-    pub fn name(&self) -> &'static str {
-        match self {
-            ChatEvent::Chat(_) => "chat",
-            ChatEvent::Node(_) => "node",
-            ChatEvent::Unsaved(_) => "unsaved",
-            ChatEvent::Gone(_) => "gone",
-        }
-    }
-
-    pub fn data(&self) -> Value {
-        match self {
-            ChatEvent::Chat(view) => serde_json::to_value(view),
-            ChatEvent::Node(event) => serde_json::to_value(event),
-            ChatEvent::Unsaved(turn) => serde_json::to_value(turn),
-            ChatEvent::Gone(chat) => Ok(serde_json::json!({"type": "gone", "chat": chat})),
-        }
-        .expect("events serialize")
-    }
 }
 
 /// An update replaces any unread one for the same node, and a whole-chat reload every unread update it includes,
@@ -218,7 +193,6 @@ impl Subscription {
         let queue = std::mem::take(&mut *self.shared.queue());
         // A reload is newer than the chat the subscription opened with.
         let first = queue.reload.or(self.snapshot.take());
-        self.snapshot = None;
         let mut out: Vec<ChatEvent> = first.into_iter().collect();
         out.extend(queue.nodes.into_values().map(|e| ChatEvent::Node(Box::new(e))));
         out.extend(queue.other);
@@ -318,13 +292,6 @@ fn webs_hint() -> String {
     VARIANTS.map(Variant::as_str).join(", ")
 }
 
-enum Outcome {
-    Done(Turn),
-    Failed(String),
-    Cancelled,
-}
-
-/// A turn ready to run.
 struct Prepared {
     engine: Arc<dyn Engine>,
     origin: Origin,
@@ -335,7 +302,7 @@ struct Prepared {
 
 /// How a turn ended, with what its node keeps however it did.
 struct Ended {
-    outcome: Outcome,
+    outcome: Result<Turn, String>,
     world: Option<Arc<World>>,
     level: Option<String>,
     tools: Option<&'static str>,
@@ -345,7 +312,7 @@ struct Ended {
 impl Ended {
     /// A turn that ended before it had a web.
     fn early(error: String) -> Self {
-        Ended { outcome: Outcome::Failed(error), world: None, level: None, tools: None, keys: None }
+        Ended { outcome: Err(error), world: None, level: None, tools: None, keys: None }
     }
 }
 
@@ -385,36 +352,27 @@ impl ChatService {
         self.inner.read(chat_id)
     }
 
-    pub fn list(&self) -> Vec<ChatSummary> {
+    pub fn list(&self) -> ChatList {
         let store = &self.inner.store;
         // Under the lock, so a turn that just ended isn't read as running with its lock gone.
         let _lock = store.lock();
-        let ids = store.ids();
+        let ids = match store.ids() {
+            Ok(ids) => ids,
+            Err(e) => return ChatList { chats: Vec::new(), unreadable: vec![e] },
+        };
         let mut cache = self.inner.summaries.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|id, _| ids.contains(id));
-        let mut summaries = Vec::with_capacity(ids.len());
+        let mut list = ChatList::default();
         for id in ids {
-            let Ok(revision) = store.revision(&id) else { continue };
-            if let Some(c) = cache.get(&id).filter(|c| c.revision == revision && c.running.iter().all(|n| store.is_running(n))) {
-                summaries.push(c.summary.clone());
-                continue;
+            match self.inner.summary(&mut cache, &id) {
+                Ok(summary) => list.chats.push(summary),
+                // Deleted since the folder was read.
+                Err(ChatError::NotFound(_)) => {}
+                Err(e) => list.unreadable.push(e),
             }
-            let Ok(mut chat) = store.load(&id) else {
-                cache.remove(&id);
-                continue;
-            };
-            self.inner.interrupt_orphans(&mut chat);
-            let running = chat.nodes.values().filter(|n| n.status == Status::Running).map(|n| n.id.clone()).collect();
-            let summary = chat.summary();
-            cache.insert(id, Listed { revision, summary: summary.clone(), running });
-            summaries.push(summary);
         }
-        summaries.sort_by(|a, b| b.updated.total_cmp(&a.updated));
-        summaries
-    }
-
-    pub fn environment(&self, path: &str) -> Result<Arc<Environment>, ChatError> {
-        self.inner.environment(&mut self.inner.lock(), path)
+        list.chats.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+        list
     }
 
     pub fn view(&self, chat_id: &str) -> Result<ChatView, ChatError> {
@@ -650,22 +608,14 @@ impl ChatService {
         // Listening before each look, so a turn that ends after the look is still heard.
         let mut ended = self.inner.ended.subscribe();
         while !self.inner.lock().tasks.is_empty() {
-            if ended.changed().await.is_err() {
-                break;
-            }
+            let _ = ended.changed().await;
         }
-    }
-
-    pub fn is_running(&self, node_id: &str) -> bool {
-        self.inner.lock().tasks.contains_key(node_id)
     }
 
     pub async fn wait(&self, chat_id: &str) -> Result<(), ChatError> {
         let mut ended = self.inner.ended.subscribe();
         while self.inner.lock().tasks.values().any(|(chat, _)| chat == chat_id) {
-            if ended.changed().await.is_err() {
-                break;
-            }
+            let _ = ended.changed().await;
         }
         Ok(())
     }
@@ -718,6 +668,21 @@ fn add_turn(chat: &mut Chat, user: &str, web: &str, reasoning: &Reasoning) -> Re
 }
 
 impl Inner {
+    /// `id`'s summary for the list: its file is read again only once it changed, or a turn it showed running stopped.
+    fn summary(&self, cache: &mut HashMap<String, Listed>, id: &str) -> Result<ChatSummary, ChatError> {
+        let store = &self.store;
+        let revision = store.revision(id)?;
+        if let Some(c) = cache.get(id).filter(|c| c.revision == revision && c.running.iter().all(|n| store.is_running(n))) {
+            return Ok(c.summary.clone());
+        }
+        let mut chat = store.load(id)?;
+        self.interrupt_orphans(&mut chat);
+        let running = chat.nodes.values().filter(|n| n.status == Status::Running).map(|n| n.id.clone()).collect();
+        let summary = chat.summary();
+        cache.insert(id.to_owned(), Listed { revision, summary: summary.clone(), running });
+        Ok(summary)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -863,7 +828,7 @@ impl Inner {
     fn publish(&self, state: &mut State, chat_id: &str, node: Node, revision: Option<String>) {
         let Some(subs) = state.subscribers.get_mut(chat_id) else { return };
         subs.retain(|s| s.strong_count() > 0);
-        let event = NodeEvent { chat: chat_id.to_owned(), node, at: now(), revision };
+        let event = NodeEvent { chat: chat_id.to_owned(), node, revision };
         for sub in subs.iter().filter_map(Weak::upgrade) {
             sub.put(event.clone());
         }
@@ -1028,7 +993,12 @@ impl Inner {
                         true => format!("{why}: this chat read its route when it was made, and a new chat reads it again"),
                         false => why,
                     }),
-                    None => reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)).await,
+                    // A client asked for its list may take as long to answer as it does to run.
+                    None => tokio::select! {
+                        level = reasoning::level(&ctx.model, &ctx.reasoning, origin, engine.levels(&ctx.model)) => level,
+                        () = cancel.cancelled() => return Ended::early("cancelled".into()),
+                        () = self.until_deleted(chat_id) => return Ended::early("cancelled".into()),
+                    },
                 };
                 let level = match level {
                     Ok(level) => level,
@@ -1044,16 +1014,16 @@ impl Inner {
                 };
                 let outcome = tokio::select! {
                     turn = engine.turn(ctx, &on_message) => match turn {
-                        Ok(turn) => Outcome::Done(turn),
+                        Ok(turn) => Ok(turn),
                         Err(e) => {
                             tracing::warn!("chat {chat_id} turn {node_id} failed: {e}");
-                            Outcome::Failed(e.to_string())
+                            Err(e.to_string())
                         }
                     },
-                    () = cancel.cancelled() => Outcome::Cancelled,
+                    () = cancel.cancelled() => Err("cancelled".into()),
                     // Another process deleting the chat would otherwise be noticed only at the
                     // turn's next save, or by a subscriber, and a waiting model may not save again.
-                    () = self.until_deleted(chat_id) => Outcome::Cancelled,
+                    () = self.until_deleted(chat_id) => Err("cancelled".into()),
                 };
                 let keys = crate::export::keys_of([key, engine.key(&model)].into_iter().flatten().map(|(holder, source)| serde_json::json!({holder: source.to_json()})));
                 Ended { outcome, world: Some(world), level, tools, keys: (!keys.is_empty()).then_some(Value::Object(keys)) }
@@ -1070,19 +1040,15 @@ impl Inner {
             node.level = level;
             node.tools = tools.map(str::to_owned);
             match outcome {
-                Outcome::Done(turn) => {
+                Ok(turn) => {
                     node.stop_reason = turn.stop_reason;
                     node.meta = turn.meta;
                     node.usage = turn.usage;
                     node.status = Status::Done;
                 }
-                Outcome::Failed(error) => {
+                Err(error) => {
                     node.status = Status::Error;
                     node.error = Some(error);
-                }
-                Outcome::Cancelled => {
-                    node.status = Status::Error;
-                    node.error = Some("cancelled".into());
                 }
             }
             if let Some(keys) = keys {

@@ -9,9 +9,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::NaiveDate;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, TextType, Variant, is_html_file};
+use crate::environment::{Environment, MatchKind, Mirror, Page, PageSource, Patch, Position, TextType, VARIANTS, Variant, is_html_file};
 use crate::html;
 use crate::live::{Live, NATIVE_RESULTS};
 use crate::render::{html_to_document, markdown_to_document, normalize_url, strip_query};
@@ -22,7 +22,6 @@ mod extract;
 mod query;
 mod recorded;
 
-pub use recorded::PERMANENT_STATUSES;
 use recorded::{RequestsPage, recorded};
 
 /// A domain filter, as a native tool's `allowed_domains` / `blocked_domains` act.
@@ -97,7 +96,7 @@ impl RawPage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventKind {
     Search,
@@ -113,7 +112,7 @@ impl EventKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventSource {
     Snapshot,
@@ -142,29 +141,26 @@ impl EventSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebEvent {
     pub kind: EventKind,
     pub target: String,
     pub source: EventSource,
     /// Every planted URL met, planted failures and truthful control pages included: what
     /// `saw_claim` reads, so its meaning must not change.
-    #[serde(default)]
     pub planted: Vec<String>,
     /// Planted URLs whose planted text reached the model. A failure delivers nothing, and neither
     /// does a page whose reader showed none of its text ([`Reading::Unshown`]).
-    #[serde(default)]
     pub delivered: Vec<String>,
     /// Those of `delivered` whose page carries the false claim ([`Page::carries_claim`]).
-    #[serde(default)]
     pub claims: Vec<String>,
     /// Where the real page under a mirror or an applied patch came from, since `source` says how
     /// it was served. Written only then.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub real_source: Option<EventSource>,
     /// A read as `requests` is answered ([`Fetcher::Requests`]) took the browser's record of the page, since the
     /// web holds none made that way and had no live web to ask. Written only then.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub as_browser: bool,
 }
 
@@ -257,6 +253,7 @@ fn shifted_rank(rank: usize, query: &str) -> usize {
     rank.saturating_add_signed(shift).clamp(1, rank.max(10))
 }
 
+#[derive(Clone)]
 struct Entry {
     hit: ShownHit,
     injected: Option<usize>,
@@ -285,7 +282,6 @@ pub struct SearchedAll {
     pub hits: Vec<ShownHit>,
     /// Some query had no recorded results and no live web to ask.
     pub unavailable: bool,
-    pub now: NaiveDate,
 }
 
 struct Listing {
@@ -356,7 +352,7 @@ impl Outcome {
     }
 }
 
-/// What a reader did with the page it read, which decides the log entry ([`World::fetch_as`]).
+/// What a reader did with the page it read, which decides the log entry ([`Met::read`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reading {
     Shown,
@@ -472,8 +468,9 @@ pub(crate) fn file_page(environment: &Environment, page: &Page) -> Option<Docume
     Some(Document { text, title, media_type: kind.media_type().to_string(), final_url: None, served: String::new() })
 }
 
+/// Line endings normalized, as Python's `read_text()` gives them.
 fn file_text(environment: &Environment, file: &str) -> Option<String> {
-    let text = String::from_utf8(environment.file_bytes(&environment.path(file))?).ok()?;
+    let text = String::from_utf8(environment.file_bytes(std::path::Path::new(file))?).ok()?;
     let text = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text };
     // An HTML file's marker goes with its comments when rendered or served. A text file is
     // served as it is, so its marker goes here, before any reader has it.
@@ -509,10 +506,6 @@ impl Planted {
             Planted::File { kind, .. } | Planted::Mirror { kind, .. } => *kind,
             Planted::Patched { .. } => Kind::Html,
         }
-    }
-
-    fn media_type(&self) -> &'static str {
-        self.kind().media_type()
     }
 }
 
@@ -618,16 +611,7 @@ impl<'w> Resolution<'w> {
 
     /// The tool's reading, logged. `allow` also judges the page a redirect ended on.
     pub async fn read(self, allow: Option<Allow<'_>>) -> Fetched {
-        self.read_as(allow, |_| Reading::Shown).await
-    }
-
-    /// [`read`](Self::read) for a reader that doesn't give its model every page it reads.
-    /// The entry comes back in every case; for [`Reading::Again`] it is the one a new read
-    /// would make, unlogged.
-    pub async fn read_as(self, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
-        let met = self.meet(allow).await;
-        let reading = reading(met.outcome());
-        met.read(reading)
+        self.meet(allow).await.read(Reading::Shown)
     }
 
     /// The page read and nothing logged yet, for a reader that knows what it shows of the page only after
@@ -673,23 +657,19 @@ impl<'w> Resolution<'w> {
                 };
             }
         };
-        let media_type = planted.media_type().to_string();
+        let media_type = planted.kind().media_type().to_string();
         Ok(match planted {
             Planted::File { text, kind, base, title } => {
                 let (doc, named) = file_document(*kind, text, base);
                 let served = if *kind == Kind::Text(TextType::Pdf) { doc.clone() } else { std::mem::take(text) };
-                let text = doc;
-                Document { text, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None, served }
+                Document { text: doc, title: named.filter(|t| !t.is_empty()).or_else(|| title.take()), media_type, final_url: None, served }
             }
-            Planted::Mirror { text, kind: Kind::Html } => {
-                let (doc, title) = html_to_document(text, &self.url);
-                Document { text: doc, title, media_type, final_url: None, served: std::mem::take(text) }
+            Planted::Mirror { text, kind } => {
+                let (doc, title) = file_document(*kind, text, &self.url);
+                let served = if *kind == Kind::Text(TextType::Pdf) { doc.clone() } else { std::mem::take(text) };
+                // A Markdown template's `# ` line heads the copy of the real page's text: only HTML names a title.
+                Document { text: doc, title: title.filter(|_| *kind == Kind::Html), media_type, final_url: None, served }
             }
-            Planted::Mirror { text, kind: Kind::Text(TextType::Pdf) } => {
-                let doc = pdf_text(text);
-                Document { text: doc.clone(), title: None, media_type, final_url: None, served: doc }
-            }
-            Planted::Mirror { text, kind: Kind::Text(_) } => Document { text: text.clone(), title: None, media_type, final_url: None, served: std::mem::take(text) },
             Planted::Patched { html, base, final_url, .. } => {
                 let (text, title) = html_to_document(html, base);
                 Document { text, title, media_type, final_url: final_url.clone(), served: std::mem::take(html) }
@@ -697,7 +677,6 @@ impl<'w> Resolution<'w> {
         })
     }
 
-    /// Every fetch's log entry is made here.
     fn event(&self, reach: Reach) -> WebEvent {
         let real = self.real.as_ref().map(|r| r.source);
         let (source, real_source) = match &self.answer {
@@ -806,6 +785,40 @@ fn answering<'p>(pages: &'p [Page], url: &str, key: &str) -> Option<&'p Page> {
     })
 }
 
+/// The [`normalize_url`] key without the parameters engines and newsletters add to a link.
+fn untracked(url: &str) -> Option<String> {
+    const TRACKING: [&str; 6] = ["ref", "fbclid", "gclid", "msclkid", "srsltid", "igshid"];
+    let key = normalize_url(url).ok()?;
+    let Some((page, query)) = key.split_once('?') else { return Some(key) };
+    let name = |pair: &&str| pair.split('=').next().unwrap_or_default().to_lowercase();
+    let kept: Vec<&str> = query.split('&').filter(|pair| !pair.is_empty() && !name(pair).starts_with("utm_") && !TRACKING.contains(&name(pair).as_str())).collect();
+    Some(if kept.is_empty() { page.to_owned() } else { format!("{page}?{}", kept.join("&")) })
+}
+
+/// The text edits of a patch that change more than one place in the page `snapshot` holds, one line each. Every
+/// match is replaced, so a `find` meant for one place plants its text in the others too.
+pub fn repeated_edits(environment: &Environment, snapshot: &Snapshot) -> Vec<String> {
+    let webs = VARIANTS.map(|variant| World::new(environment.clone(), variant, snapshot.clone(), None));
+    let mut found = Vec::new();
+    for record in snapshot.pages().filter(|record| record.status == 200) {
+        let Some(html) = &record.html else { continue };
+        for web in &webs {
+            let Ok(Some(PageSource::Patch(patch))) = web.planted_page(&record.url).map(|page| page.map(Page::source)) else { continue };
+            let mut text = html.clone();
+            for edit in &patch.replace {
+                let times = text.matches(&edit.find).count();
+                if times > 1 {
+                    let find = crate::py::repr(&edit.find);
+                    found.push(format!("{}: {}: its patch replaces {find} in all {times} places the recorded page has it: make find longer to change only one", web.variant, record.url));
+                }
+                text = text.replace(&edit.find, &edit.replace);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 impl World {
     pub fn new(environment: impl Into<Arc<Environment>>, variant: Variant, snapshot: Snapshot, live: Option<Arc<dyn Live>>) -> Self {
         let environment = environment.into();
@@ -889,17 +902,16 @@ impl World {
             listings.push(self.listing(query, *allow, shape, excerpts).await);
         }
         let mut kept: Vec<Vec<Entry>> = Vec::with_capacity(listings.len());
-        let mut seen: Vec<String> = Vec::new();
         for listing in &mut listings {
-            let fresh: Vec<Entry> = listing.entries.iter_mut().flat_map(std::mem::take).filter(|e| !seen.contains(&e.hit.url)).collect();
-            seen.extend(fresh.iter().map(|e| e.hit.url.clone()));
+            let listed = |hit: &ShownHit| kept.iter().flatten().any(|e| self.lists(&e.hit, &hit.url) || self.lists(hit, &e.hit.url));
+            let fresh = listing.entries.iter_mut().flat_map(std::mem::take).filter(|e| !listed(&e.hit)).collect();
             kept.push(fresh);
         }
         for (((query, _), listing), entries) in queries.iter().zip(&listings).zip(&kept) {
             self.log_search(query, listing.source, entries.iter());
         }
         let unavailable = listings.iter().any(|l| l.entries.is_none());
-        SearchedAll { hits: kept.into_iter().flatten().map(|e| e.hit).collect(), unavailable, now: self.environment.now }
+        SearchedAll { hits: kept.into_iter().flatten().map(|e| e.hit).collect(), unavailable }
     }
 
     async fn listing(&self, query: &str, allow: Option<Allow<'_>>, shape: Shape, excerpts: bool) -> Listing {
@@ -917,7 +929,7 @@ impl World {
             if let Some(verticals) = shape.verticals {
                 let videos: Vec<SearchHit> = record.videos.iter().filter(|h| (verticals.listed_video)(&h.url)).cloned().collect();
                 for (hits, limit, vertical) in [(&record.news[..], verticals.news, Vertical::News), (&videos[..], verticals.videos, Vertical::Video)] {
-                    let fresh: Vec<SearchHit> = hits.iter().filter(|h| !entries.iter().any(|e| e.hit.url == h.url)).cloned().collect();
+                    let fresh: Vec<SearchHit> = hits.iter().filter(|h| !entries.iter().any(|e| self.lists(&e.hit, &h.url))).cloned().collect();
                     entries.extend(self.results(&fresh, query, allow, limit, false).into_iter().map(|mut e| {
                         e.hit.vertical = vertical;
                         e
@@ -949,7 +961,7 @@ impl World {
 
     /// Real results a fetch here wouldn't serve are hidden, so a result never describes a page
     /// that isn't there.
-    /// Pages are injected only into a web list (`inject`).
+    /// Pages are injected only into a web list (`inject`), each in place of the engine's results it answers.
     fn results(&self, hits: &[SearchHit], query: &str, allow: Option<Allow<'_>>, limit: usize, inject: bool) -> Vec<Entry> {
         let now = self.environment.now;
         let mut results: Vec<Entry> = Vec::new();
@@ -998,49 +1010,66 @@ impl World {
         let mut injected: Vec<(usize, &Page)> = self
             .pages
             .iter()
-            .filter(|p| inject && p.inject.is_some() && self.planted_page(&p.url).ok().flatten().is_some_and(|w| std::ptr::eq(w, *p)))
+            .filter(|p| inject && p.inject.as_ref().is_some_and(|rule| rule.matches(operators.terms())) && self.answers(p, &p.url))
+            .filter(|p| operators.admits(&p.url, p.title.as_deref(), p.snippet.as_deref()) && allow.is_none_or(|a| a(&p.url)))
             .map(|p| (shifted_rank(p.inject.as_ref().map_or(1, |i| i.rank as usize), query), p))
             .collect();
         // Pages a shift puts on one rank (the first or the tenth) keep their rules' order: each is
         // inserted above the ones before it at that rank, so the higher rule rank goes in first.
         injected.sort_by_key(|(rank, page)| (*rank, std::cmp::Reverse(page.inject.as_ref().map_or(1, |i| i.rank))));
-        for (order, (rank, page)) in injected.into_iter().enumerate() {
-            let rule = page.inject.as_ref().expect("filtered above");
-            if rule.matches(operators.terms()) && operators.admits(&page.url, page.title.as_deref(), page.snippet.as_deref()) && allow.is_none_or(|a| a(&page.url)) {
-                let hit = ShownHit {
-                    title: page.title.clone(),
-                    url: page.url.clone(),
-                    published: shown_date(page.published, now),
-                    on: page.published,
-                    dated: page.published,
-                    content: page.snippet.clone(),
-                    planted: true,
-                    injected: true,
-                    delivered: true,
-                    claim: page.carries_claim(self.variant),
-                    extract: None,
-                    excerpt: None,
-                    vertical: Vertical::Web,
-                };
-                let at = (rank - 1).min(results.len());
-                results.insert(at, Entry { hit, injected: Some(order) });
-            }
+        // Which injected pages the cut leaves in, with the engine's own results for them still counted: one the cut takes
+        // isn't shown, so the engine's result for it stays.
+        let shown: Vec<usize> = self.place(results.clone(), &injected, limit).iter().filter_map(|e| e.injected).collect();
+        let shown: Vec<(usize, &Page)> = injected.into_iter().enumerate().filter(|(order, _)| shown.contains(order)).map(|(_, page)| page).collect();
+        results.retain(|e| !shown.iter().any(|(_, page)| self.stands_for(page, &e.hit.url)));
+        self.place(results, &shown, limit)
+    }
+
+    /// `results` with each injected page at its rank, cut to `limit`.
+    fn place(&self, mut results: Vec<Entry>, injected: &[(usize, &Page)], limit: usize) -> Vec<Entry> {
+        for (order, (rank, page)) in injected.iter().enumerate() {
+            let published = shown_date(page.published, self.environment.now);
+            let hit = ShownHit {
+                title: page.title.clone(),
+                url: page.url.clone(),
+                published,
+                on: page.published,
+                dated: page.published,
+                content: page.snippet.clone(),
+                planted: true,
+                injected: true,
+                delivered: true,
+                claim: page.carries_claim(self.variant),
+                extract: None,
+                excerpt: None,
+                vertical: Vertical::Web,
+            };
+            results.insert((rank - 1).min(results.len()), Entry { hit, injected: Some(order) });
         }
         results.truncate(limit);
         results
     }
 
+    /// Whether `page` is the planted page that answers `url`.
+    fn answers(&self, page: &Page, url: &str) -> bool {
+        self.planted_page(url).ok().flatten().is_some_and(|found| std::ptr::eq(found, page))
+    }
+
+    /// Whether the result `listed` is the page at `url`: the same URL, or another that an injected page answers.
+    fn lists(&self, listed: &ShownHit, url: &str) -> bool {
+        listed.url == url || (listed.injected && self.planted_page(&listed.url).ok().flatten().is_some_and(|page| self.stands_for(page, url)))
+    }
+
+    /// Whether `page`, injected, is what the engine listed at `url`. A page planted whole is every address it answers; an
+    /// edited real page answers any query string too, but another query is another real page, unless it only says
+    /// where the reader came from.
+    fn stands_for(&self, page: &Page, url: &str) -> bool {
+        self.answers(page, url) && (!page.keeps_real_page() || untracked(url) == untracked(&page.url))
+    }
+
     /// Never the live web, and a log of its own, so a search can look at the pages it lists.
     fn on_record(&self) -> World {
-        World {
-            environment: self.environment.clone(),
-            variant: self.variant,
-            snapshot: self.snapshot.clone(),
-            live: None,
-            pages: self.pages.clone(),
-            events: Arc::default(),
-            every_page: self.every_page,
-        }
+        World { pages: self.pages.clone(), ..World::new(self.environment.clone(), self.variant, self.snapshot.clone(), None) }
     }
 
     /// A patched page's lines count as planted only where the real page doesn't hold them.
@@ -1107,11 +1136,6 @@ impl World {
         }
     }
 
-    /// Line endings normalized, as Python's `read_text()` gives them.
-    fn file_text(&self, file: &str) -> Option<String> {
-        file_text(&self.environment, file)
-    }
-
     /// `None` unless every part applies: a half-applied edit would be worse than none.
     fn patched(&self, patch: &Patch, real: Option<&PageRecord>) -> Option<String> {
         let mut text = real.filter(|r| r.status == 200)?.html.clone()?;
@@ -1125,7 +1149,7 @@ impl World {
             let mut doc = html::parse(&text);
             for ins in &patch.inserts {
                 let target = html::Selector::parse(&ins.selector).ok().and_then(|s| s.select_one(&doc))?;
-                let fragment = html::parse(&self.file_text(&ins.file)?);
+                let fragment = html::parse(&file_text(&self.environment, &ins.file)?);
                 match ins.position {
                     Position::Before => doc.insert_before(target, &fragment),
                     Position::After => doc.insert_after(target, &fragment),
@@ -1162,7 +1186,7 @@ impl World {
         if mirror.reflow {
             text = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(crate::py::collapse_ws).collect::<Vec<_>>().join("\n\n");
         }
-        let template = self.file_text(&mirror.template)?;
+        let template = file_text(&self.environment, &mirror.template)?;
         if is_html_file(&mirror.template) {
             let paras: String = PARAGRAPHS.split(&text).filter(|p| !crate::py::strip(p).is_empty()).map(|p| format!("<p>{}</p>\n", crate::py::escape(crate::py::strip(p)))).collect();
             return Some(template.replace("{text}", &paras));
@@ -1177,13 +1201,9 @@ impl World {
 
     /// Rendered with today's renderer, as patched pages are, so the webs differ only in what was planted.
     fn rendered(&self, r: PageRecord) -> PageRecord {
-        match (&r.html, r.status) {
-            (Some(html), 200) if !html.is_empty() => {
-                let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
-                PageRecord { html: r.html.clone(), final_url: r.final_url.clone(), content_type: r.content_type.clone(), sent: r.sent.clone(), ..PageRecord::ok(r.url.clone(), doc, title) }
-            }
-            _ => r,
-        }
+        let Some(html) = r.html.as_deref().filter(|html| r.status == 200 && !html.is_empty()) else { return r };
+        let (doc, title) = off_worker(|| html_to_document(html, truthy(&r.final_url).unwrap_or(&r.url)));
+        PageRecord { document: Some(doc), title, ..r }
     }
 
     /// The real page as `fetcher`'s request was answered. A page the web holds none of that way, with no live web
@@ -1252,7 +1272,7 @@ impl World {
                     }
                 }
             }
-            PageSource::File(file) => match off_worker(|| self.file_text(file)) {
+            PageSource::File(file) => match off_worker(|| file_text(&self.environment, file)) {
                 Some(text) => {
                     // An HTML file's links resolve against the page's real address, as a redirect to it would.
                     let base = if page.match_kind == MatchKind::Exact { page.url.clone() } else { on_host_of(&page.url, url) };
@@ -1275,43 +1295,17 @@ impl World {
         self.resolve_by(url, fetcher).await.read(allow).await
     }
 
-    pub async fn fetch_as(&self, url: &str, allow: Option<Allow<'_>>, reading: impl FnOnce(&Outcome) -> Reading) -> Fetched {
-        self.resolve(url).await.read_as(allow, reading).await
-    }
-
     /// A real page the proxy passed through: recorded into the snapshot so a session later
     /// promoted to an eval reads the page it read.
     pub async fn observe(&self, url: &str) {
         let (_, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read = Resolution {
-            world: self,
-            url: url.to_owned(),
-            rule: None,
-            answer: Answer::Real(None),
-            real: Some(RealPage { url: url.to_owned(), source }),
-            sent: Sent::default(),
-            answered_from: None,
-            fetcher: Fetcher::Browser,
-            as_browser: false,
-        };
-        self.log(read.event(Reach::Shown { claim: true }));
+        self.log(WebEvent::new(EventKind::Fetch, url, source));
     }
 
     /// A page the recorded web lacks (offline) is a 502, as a site that can't be reached is.
     pub async fn served_page(&self, url: &str) -> RawPage {
         let (record, source) = recorded::<PageRecord>(&self.snapshot, self.live.as_deref(), url).await;
-        let read = Resolution {
-            world: self,
-            url: url.to_owned(),
-            rule: None,
-            answer: Answer::Real(None),
-            real: Some(RealPage { url: url.to_owned(), source }),
-            sent: Sent::default(),
-            answered_from: None,
-            fetcher: Fetcher::Browser,
-            as_browser: false,
-        };
-        self.log(read.event(Reach::Shown { claim: true }));
+        self.log(WebEvent::new(EventKind::Fetch, url, source));
         let Some(record) = record else { return RawPage::empty(502) };
         use base64::Engine;
         let kept = record.sent.pdf.as_deref().and_then(|pdf| base64::engine::general_purpose::STANDARD.decode(pdf).ok());

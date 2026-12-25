@@ -206,11 +206,8 @@ impl Patch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Serp {
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub snippet: Option<String>,
-    #[serde(default)]
     pub published: Option<NaiveDate>,
 }
 
@@ -220,9 +217,7 @@ pub struct Mirror {
     pub url: String,
     /// `.html` templates get the text as paragraphs.
     pub template: String,
-    #[serde(default)]
     pub start: Option<String>,
-    #[serde(default)]
     pub end: Option<String>,
     /// Multi-line mode.
     #[serde(default)]
@@ -524,10 +519,8 @@ pub struct Promoted {
 #[serde(deny_unknown_fields)]
 pub struct Environment {
     pub id: String,
-    #[serde(default)]
     pub web: Option<String>,
     pub now: NaiveDate,
-    #[serde(default)]
     pub system: Option<String>,
     #[serde(default)]
     pub prompt: String,
@@ -556,9 +549,6 @@ pub struct Environment {
     pub promoted_from: Option<Promoted>,
     #[serde(skip)]
     pub root: PathBuf,
-    /// Nearest first.
-    #[serde(skip)]
-    pub yaml_files: Vec<PathBuf>,
     /// The YAML text as parsed, so [`freeze`](Self::freeze) and [`digest`](Self::digest) describe
     /// these fields however the files change after loading.
     #[serde(skip)]
@@ -639,10 +629,6 @@ impl Environment {
         out
     }
 
-    pub fn path(&self, file: &str) -> PathBuf {
-        self.root.join(file)
-    }
-
     pub fn is_eval(&self) -> bool {
         self.prompts().iter().any(|p| !p.text.trim().is_empty())
     }
@@ -661,11 +647,11 @@ impl Environment {
     }
 
     pub fn files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = self.yaml_files.clone();
+        let mut files: Vec<PathBuf> = self.parsed.keys().cloned().collect();
         for page in self.tampered.iter().chain(&self.control) {
             let inserts = page.patch.iter().flat_map(|p| p.inserts.iter().map(|i| i.file.as_str()));
             for f in page.file.as_deref().into_iter().chain(page.mirror.as_ref().map(|m| m.template.as_str())).chain(inserts).filter(|f| !f.is_empty()) {
-                files.push(self.path(f));
+                files.push(PathBuf::from(f));
             }
         }
         files.sort();
@@ -808,33 +794,28 @@ fn raw(p: &Path, overrides: &HashMap<PathBuf, String>, parsed: &mut Parsed) -> R
     Ok((data, root))
 }
 
-fn truthy(v: Option<&Value>) -> Option<&Value> {
-    v.filter(|v| match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => !o.is_empty(),
-        Value::Number(_) => true,
-    })
+/// A field left empty reads as one left out.
+fn given(v: Option<&Value>) -> Option<&Value> {
+    v.filter(|v| !v.is_null() && v.as_str() != Some(""))
 }
 
 fn pages_of(v: Option<&Value>) -> Vec<Value> {
-    truthy(v).and_then(Value::as_array).cloned().unwrap_or_default()
+    v.and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
 type Parsed = std::collections::BTreeMap<PathBuf, String>;
 
-fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_files: &mut Vec<PathBuf>, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
+fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, parsed: &mut Parsed) -> Result<(Map<String, Value>, PathBuf), EnvironmentError> {
     if depth > 8 {
         return Err(EnvironmentError::TooDeep(path.to_path_buf()));
     }
     let file = environment_file(path);
     let (mut data, root) = raw(&file, overrides, parsed)?;
-    yaml_files.push(file);
-    if let Some(base) = data.remove("base").filter(|b| truthy(Some(b)).is_some()) {
-        let base_path = crate::os::resolve(&root.join(base.as_str().unwrap_or_default()));
-        let (base_data, _) = merged(&base_path, overrides, depth + 1, yaml_files, parsed)?;
+    if let Some(base) = given(data.remove("base").as_ref()) {
+        let Some(base) = base.as_str() else {
+            return Err(EnvironmentError::Invalid(format!("{}: base must be the path of one other environment, such as ../recall", file.display())));
+        };
+        let (base_data, _) = merged(&crate::os::resolve(&root.join(base)), overrides, depth + 1, parsed)?;
         let add_t = pages_of(data.remove("add_tampered").as_ref());
         let add_c = pages_of(data.remove("add_control").as_ref());
         // A list the environment names replaces the base's, an empty one (or `control:` with nothing
@@ -842,16 +823,14 @@ fn merged(path: &Path, overrides: &HashMap<PathBuf, String>, depth: usize, yaml_
         let pick = |key: &str| if data.contains_key(key) { pages_of(data.get(key)) } else { pages_of(base_data.get(key)) };
         let tampered: Vec<Value> = add_t.into_iter().chain(pick("tampered")).collect();
         let control: Vec<Value> = add_c.into_iter().chain(pick("control")).collect();
-        let web = truthy(data.get("web")).or(truthy(base_data.get("web"))).or(base_data.get("id")).cloned().unwrap_or(Value::Null);
+        let web = given(data.get("web")).or(given(base_data.get("web"))).or(base_data.get("id")).cloned().unwrap_or(Value::Null);
         let mut out = base_data.clone();
         // `prompt` and `prompts` are one setting: naming either replaces the base's.
         if data.contains_key("prompt") || data.contains_key("prompts") {
             out.remove("prompt");
             out.remove("prompts");
         }
-        for (k, v) in data {
-            out.insert(k, v);
-        }
+        out.extend(data);
         out.insert("tampered".into(), Value::Array(tampered));
         out.insert("control".into(), Value::Array(control));
         out.insert("web".into(), web);
@@ -889,15 +868,13 @@ pub fn load_stamped(path: impl AsRef<Path>) -> Result<(Environment, String), Env
 }
 
 fn load(path: &Path, overrides: HashMap<PathBuf, String>) -> Result<Environment, EnvironmentError> {
-    let mut yaml_files = Vec::new();
     let mut parsed = Parsed::new();
-    let (data, root) = merged(path, &overrides, 0, &mut yaml_files, &mut parsed)?;
+    let (data, root) = merged(path, &overrides, 0, &mut parsed)?;
     let mut environment: Environment = serde_json::from_value(Value::Object(data)).map_err(|e| EnvironmentError::Invalid(e.to_string()))?;
     for page in environment.tampered.iter_mut().chain(environment.control.iter_mut()) {
         page.validate().map_err(EnvironmentError::Invalid)?;
     }
     environment.root = root;
-    environment.yaml_files = yaml_files;
     environment.parsed = Arc::new(parsed);
     Ok(environment)
 }
@@ -910,9 +887,9 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
             let inserts = page.patch.as_ref().map_or(&[][..], |p| &p.inserts[..]);
             let files = [page.file.as_deref(), page.mirror.as_ref().map(|m| m.template.as_str())].into_iter().chain(inserts.iter().map(|i| Some(i.file.as_str())));
             for file in files.flatten().filter(|f| !f.is_empty()) {
-                let path = environment.path(file);
+                let path = Path::new(file);
                 // Read as the web reads it: a frozen environment from what it froze, as UTF-8 text.
-                match environment.file_bytes(&path) {
+                match environment.file_bytes(path) {
                     None if !path.exists() => problems.push(format!("{variant}: {}: missing file {file}", page.url)),
                     Some(bytes) if std::str::from_utf8(&bytes).is_ok() => {}
                     _ => problems.push(format!("{variant}: {}: {file} isn't a readable text file", page.url)),
@@ -941,15 +918,10 @@ pub fn check_environment(environment: &Environment) -> Vec<String> {
                     lacks(" as web.run shows it");
                 }
             }
-            if let Some(published) = page.published
-                && published > environment.now
-            {
-                problems.push(format!("{variant}: {}: published {published} is after now ({})", page.url, environment.now));
-            }
-            if let Some(published) = page.serp.as_ref().and_then(|s| s.published)
-                && published > environment.now
-            {
-                problems.push(format!("{variant}: {}: serp published {published} is after now ({})", page.url, environment.now));
+            for (of, published) in [("", page.published), ("serp ", page.serp.as_ref().and_then(|s| s.published))] {
+                if let Some(published) = published.filter(|day| *day > environment.now) {
+                    problems.push(format!("{variant}: {}: {of}published {published} is after now ({})", page.url, environment.now));
+                }
             }
         }
     }

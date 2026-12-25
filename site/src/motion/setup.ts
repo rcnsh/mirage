@@ -2,15 +2,14 @@
 import { gsap } from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
 import { ease, onPage, prefersReducedMotion } from "../engine";
-import { startHorizon } from "./horizon";
 import { startWater } from "./water";
 import { startChrome } from "./chrome";
 
 export function setupMotion() {
-  startHorizon();
   startWater();
   startChrome();
-  onPage(() => tides());
+  onPage(tides);
+  ripple();
 }
 
 // Bars and marks that stand on a horizon ([data-tide] holds them): the line draws first, then each
@@ -28,10 +27,8 @@ function tides() {
   if (prefersReducedMotion()) return;
   document.querySelectorAll<HTMLElement>("[data-tide]").forEach((fig) => {
     const tl = gsap.timeline({ paused: true });
-    const lines = fig.querySelectorAll("[data-tide-line]");
-    if (lines.length) tl.from(lines, { scaleX: 0, transformOrigin: "0% 50%", ...line }, 0);
-    const groups = fig.querySelectorAll<HTMLElement>("[data-tide-group]");
-    (groups.length ? Array.from(groups) : [fig]).forEach((group, i) => {
+    tl.from(fig.querySelectorAll("[data-tide-line]"), { scaleX: 0, transformOrigin: "0% 50%", ...line }, 0);
+    fig.querySelectorAll<HTMLElement>("[data-tide-group]").forEach((group, i) => {
       const at = groupStart + i * groupGap;
       // A bar grows to the height the page gave it, from its foot on the line, so its top edge
       // (an outline's border, the rounded corners) travels with it rather than being uncovered last.
@@ -39,7 +36,6 @@ function tides() {
         tl.fromTo(bar, { height: "0%" }, { height: bar.style.height, ...rise }, at);
       });
       group.querySelectorAll<HTMLElement>("[data-ride]").forEach((label) => {
-        // The share is of the label's parent, the box its bar stands in.
         const travel = parseFloat(label.dataset.ride || "0") * (label.parentElement?.offsetHeight ?? 0);
         tl.fromTo(label, { y: travel }, { y: 0, ...rise, clearProps: "transform" }, at);
         tl.fromTo(label, { autoAlpha: 0 }, { autoAlpha: 1, duration: 0.35, ease: "power1.out" }, at + 0.05);
@@ -47,4 +43,27 @@ function tides() {
     });
     ScrollTrigger.create({ trigger: fig, start: "top 82%", once: true, onEnter: () => void tl.play() });
   });
+}
+
+/** The CSS reflections' ripple (Base.astro's filter) stops while the reader asks for reduced motion. */
+function ripple() {
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const apply = () => {
+    const animate = document.querySelector<SVGAnimateElement>("animate.motion")!;
+    const svg = animate.ownerSVGElement!;
+    if (still.matches) {
+      animate.endElement();
+      svg.pauseAnimations();
+    } else {
+      svg.unpauseAnimations();
+      // An ended animate never begins again on its own.
+      animate.beginElement();
+    }
+  };
+  const applyStill = () => {
+    if (still.matches) apply();
+  };
+  applyStill();
+  still.addEventListener("change", apply);
+  document.addEventListener("astro:after-swap", applyStill);
 }

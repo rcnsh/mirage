@@ -2,7 +2,6 @@
 //! key, through `wreq` with Chrome's TLS handshake.
 
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::NaiveDateTime;
@@ -28,20 +27,13 @@ struct Engine {
 
 const ENGINES: &[Engine] = &[Engine { name: "Yahoo", url: yahoo_url, next: yahoo_next, parse: yahoo_hits }];
 
-/// Keyless search across `ENGINES`, starting with the last one that answered.
+/// Keyless search across `ENGINES`.
 pub struct Keyless {
     client: wreq::Client,
-    start: AtomicUsize,
 }
 
 impl Default for Keyless {
     fn default() -> Self {
-        Keyless::new()
-    }
-}
-
-impl Keyless {
-    pub fn new() -> Self {
         let client = wreq::Client::builder()
             .emulation(wreq_util::Emulation::Chrome137)
             // Yahoo sets a consent cookie on a redirect and wants it back.
@@ -50,26 +42,23 @@ impl Keyless {
             .timeout(Duration::from_secs(20))
             .build()
             .expect("a default browser client builds");
-        Keyless { client, start: AtomicUsize::new(0) }
+        Keyless { client }
     }
+}
 
+impl Keyless {
     /// Every engine is tried, twice with a pause between rounds (a refusal is usually a rate
     /// limit); the first that returns a results page wins, even an empty one, since that is an
     /// answer.
     pub async fn search(&self, query: &str) -> Result<Vec<SearchHit>, LiveError> {
-        let first = self.start.load(Ordering::Relaxed);
         let mut last = None;
         for round in 0..2 {
             if round > 0 {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            for i in 0..ENGINES.len() {
-                let at = (first + i) % ENGINES.len();
-                match self.ask(&ENGINES[at], query).await {
-                    Ok(hits) => {
-                        self.start.store(at, Ordering::Relaxed);
-                        return Ok(hits);
-                    }
+            for engine in ENGINES {
+                match self.ask(engine, query).await {
+                    Ok(hits) => return Ok(hits),
                     Err(e) => last = Some(e),
                 }
             }

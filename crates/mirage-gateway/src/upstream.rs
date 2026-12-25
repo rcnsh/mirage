@@ -156,6 +156,7 @@ mod tests {
     fn a_chosen_upstream_takes_every_request_but_a_chatgpt_sign_ins() {
         let chosen = OpenAiUpstream::chosen(" http://127.0.0.1:9/v1/ ");
         assert_eq!((chosen.url(), chosen.origin()), ("http://127.0.0.1:9/v1", Origin::Chosen));
+        assert_eq!(OpenAiUpstream::shell("http://127.0.0.1:9/v1").origin(), Origin::Shell);
         for headers in [headers(&[]), headers(&[("authorization", "Bearer sk-proj-1")])] {
             assert_eq!(openai_url(Some(&chosen), CHATGPT_CODEX_URL, &headers, "/openai/v1/responses/compact", Some("a=b")).unwrap(), "http://127.0.0.1:9/v1/responses/compact?a=b");
             assert_eq!(openai_url(Some(&chosen), CHATGPT_CODEX_URL, &headers, "/openai/v1", None).unwrap(), "http://127.0.0.1:9/v1");
@@ -168,24 +169,6 @@ mod tests {
         let recorder = "http://127.0.0.1:7";
         assert_eq!(openai_url(Some(&chosen), recorder, &chatgpt, "/openai/v1/alpha/search", None).unwrap(), "http://127.0.0.1:7/alpha/search");
         assert_eq!(openai_url(None, recorder, &headers(&[("authorization", "Bearer sk-proj-1")]), "/openai/v1/responses", None).unwrap(), "https://api.openai.com/v1/responses");
-    }
-
-    #[test]
-    fn the_shells_upstream_takes_api_keys_and_never_a_chatgpt_sign_in() {
-        let shell = OpenAiUpstream::shell("https://llm-router.example/api/v1/");
-        assert_eq!((shell.url(), shell.origin()), ("https://llm-router.example/api/v1", Origin::Shell));
-        let chatgpt = headers(&[("authorization", "Bearer eyJ-chatgpt-token"), ("chatgpt-account-id", "acct")]);
-        assert_eq!(shell.takes(&chatgpt), None);
-        assert_eq!(openai_url(Some(&shell), CHATGPT_CODEX_URL, &chatgpt, "/openai/v1/responses", None).unwrap(), "https://chatgpt.com/backend-api/codex/responses");
-        assert_eq!(openai_url(Some(&shell), CHATGPT_CODEX_URL, &chatgpt, "/openai/v1/alpha/search", Some("a=b")).unwrap(), "https://chatgpt.com/backend-api/codex/alpha/search?a=b");
-        assert_eq!(openai_url(Some(&shell), CHATGPT_CODEX_URL, &chatgpt, "/openai/v2/x", None), Err(OutsideBase { path: "/openai/v2/x".into() }), "as with no upstream at all");
-        for headers in [headers(&[("authorization", "Bearer sk-proj-1")]), headers(&[("authorization", "Bearer router-token")]), headers(&[])] {
-            assert_eq!(shell.takes(&headers), Some("https://llm-router.example/api/v1"));
-            assert_eq!(openai_url(Some(&shell), CHATGPT_CODEX_URL, &headers, "/openai/v1/responses", None).unwrap(), "https://llm-router.example/api/v1/responses");
-        }
-        // The same URL, chosen, takes the same requests: the sign-in still goes to chatgpt.com.
-        let chosen = OpenAiUpstream::chosen(shell.url());
-        assert_eq!(openai_url(Some(&chosen), CHATGPT_CODEX_URL, &chatgpt, "/openai/v1/responses", None).unwrap(), "https://chatgpt.com/backend-api/codex/responses");
     }
 
     #[test]

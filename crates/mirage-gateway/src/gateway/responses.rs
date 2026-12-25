@@ -14,11 +14,9 @@
 
 use std::collections::HashSet;
 
+use mirage_core::tools::openai::WEB_RUN;
 use serde_json::{Map, Number, Value, json};
 
-/// The name `web.run` goes by in a transcript: the namespace and the function, as the model
-/// knows the tool outside code mode.
-const WEB_RUN: &str = "web.run";
 const WEB_RUN_CALL: &str = "tools.web__run(";
 
 fn text_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -64,14 +62,14 @@ fn output_content(output: Option<&Value>, unwrapped: bool) -> Value {
     Value::Array(content_blocks(Some(&Value::Array(parts.to_vec()))))
 }
 
+/// The commands of a script whose only call is `web.run`'s. Another call is looked for around the
+/// commands and never in them: a literal holds no call, but a query may say `tools.`.
 fn web_run_commands(script: &str) -> Option<Value> {
-    if script.matches("tools.").count() != 1 {
-        return None;
-    }
-    let (_, after) = script.split_once(WEB_RUN_CALL)?;
+    let (before, after) = script.split_once(WEB_RUN_CALL)?;
     let mut literal = Literal::new(after);
     let commands = literal.value()?;
-    literal.rest.trim_start().starts_with(')').then_some(commands)
+    let after = literal.rest.trim_start().strip_prefix(')')?;
+    (!before.contains("tools.") && !after.contains("tools.")).then_some(commands)
 }
 
 /// How many objects and arrays a literal may hold one inside another. A `web.run` call's
@@ -365,6 +363,15 @@ mod tests {
     }
 
     #[test]
+    fn a_query_that_says_tools_is_still_only_a_search() {
+        let script = "text(await tools.web__run({search_query:[{q:'site:tools.ietf.org rfc 9110'}],find:[{ref_id:'turn0search0',pattern:'tools.web__run('}]}));";
+        let read = messages(&[exec("c1", script), ran("c1", "a result")]);
+        let commands = json!({"search_query": [{"q": "site:tools.ietf.org rfc 9110"}], "find": [{"ref_id": "turn0search0", "pattern": "tools.web__run("}]});
+        assert_eq!(read[0]["content"][0], json!({"type": "tool_use", "id": "c1", "name": "web.run", "input": commands}));
+        assert_eq!(read[1]["content"][0]["content"], "a result");
+    }
+
+    #[test]
     fn any_other_script_stays_the_exec_call_it_is_with_its_whole_output() {
         let whole = "Script completed\nWall time 1.4 seconds\nOutput:\nout";
         for script in [
@@ -372,6 +379,8 @@ mod tests {
             "const q = \"x\"; text(await tools.web__run({search_query:[{q}]}));",
             "text(await tools.web__run({search_query:[{q:`a ${1}`}]}));",
             "text(await tools.web__run(commands));",
+            "text(await tools.web__run({open:[{ref_id:'turn0search0'}]}) + await tools.exec_command({cmd:\"ls\"}));",
+            "const b = await tools.exec_command({cmd:\"ls\"}); text(b + await tools.web__run({open:[{ref_id:'turn0search0'}]}));",
             "text(1 + 1);",
         ] {
             let read = messages(&[exec("c1", script), ran("c1", "out")]);

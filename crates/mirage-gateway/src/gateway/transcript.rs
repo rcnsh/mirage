@@ -200,29 +200,17 @@ pub(super) fn turn(m: &Value, limit: usize) -> Turn {
 }
 
 pub(super) fn first_prompt(body: &Value) -> String {
-    let cut = |s: &str| s.chars().take(200).collect::<String>();
-    for m in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
-        if m.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        match m.get("content") {
-            Some(Value::String(s)) => {
-                if !s.is_empty() && !tagged(s) {
-                    return cut(s);
-                }
-            }
-            Some(Value::Array(blocks)) => {
-                for b in blocks {
-                    let words = b.get("text").and_then(Value::as_str).unwrap_or_default();
-                    if b.get("type").and_then(Value::as_str) == Some("text") && !words.is_empty() && !tagged(words) {
-                        return cut(words);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    String::new()
+    let own = |s: &&str| !s.is_empty() && !tagged(s);
+    let asked = |m: &Value| -> Option<String> {
+        let said = match m.get("content")? {
+            Value::String(s) => Some(s.as_str()).filter(own),
+            Value::Array(blocks) => blocks.iter().filter(|b| words(b)).filter_map(|b| b.get("text")?.as_str()).find(own),
+            _ => None,
+        };
+        said.map(|s| s.chars().take(200).collect())
+    };
+    let messages = body.get("messages").and_then(Value::as_array).into_iter().flatten();
+    messages.filter(|m| m.get("role").and_then(Value::as_str) == Some("user")).find_map(asked).unwrap_or_default()
 }
 
 #[cfg(test)]

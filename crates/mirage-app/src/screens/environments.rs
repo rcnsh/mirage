@@ -61,10 +61,6 @@ pub struct Checked {
     pub result: Result<Vec<String>, String>,
 }
 
-fn folder_of(d: &EnvironmentDetail) -> String {
-    d.path.clone()
-}
-
 pub fn base(s: &State) -> &str {
     let b = &s.library;
     b.base.as_deref().or(b.detail.as_ref().map(|d| d.yaml.as_str())).unwrap_or_default()
@@ -79,11 +75,10 @@ pub fn conflict(s: &State) -> bool {
 }
 
 fn stash(s: &mut State) {
-    let Some(d) = s.library.detail.clone() else { return };
+    let Some(folder) = s.library.detail.as_ref().map(|d| d.path.clone()) else { return };
     let base = base(s).to_owned();
     if s.library.yaml.text != base {
-        let key = folder_of(&d);
-        s.library.drafts.insert(key, Draft { text: s.library.yaml.text.clone(), base });
+        s.library.drafts.insert(folder, Draft { text: s.library.yaml.text.clone(), base });
     }
 }
 
@@ -94,9 +89,6 @@ fn leave_detail(s: &mut State) {
     b.detail = None;
     b.base = None;
     b.yaml = rune::TextEdit::new("");
-    b.preview = None;
-    b.preview_url = None;
-    b.previewing = false;
     b.action_message = None;
     b.save_message = None;
     b.checked = None;
@@ -110,6 +102,7 @@ fn leave_detail(s: &mut State) {
     b.fork_open = false;
     b.fork_error = None;
     b.actions = Default::default();
+    drop_preview(s);
     // Another environment's recording isn't this one's to show.
     jobs::unfollow(s, Viewer::Recording);
 }
@@ -142,8 +135,8 @@ pub fn library_changed(s: &mut State) {
     s.load_environments();
 }
 
-pub fn web_changed(s: &mut State) {
-    s.library.shown.bump();
+pub fn drop_preview(s: &mut State) {
+    s.library.previews.bump();
     s.library.preview = None;
     s.library.preview_url = None;
     s.library.previewing = false;
@@ -154,8 +147,7 @@ pub fn web_changed(s: &mut State) {
 fn arrive(s: &mut State, d: EnvironmentDetail) {
     let first = s.library.detail.as_ref().map(|x| &x.name) != Some(&d.name);
     if first {
-        let key = folder_of(&d);
-        let (text, base) = match s.library.drafts.remove(&key) {
+        let (text, base) = match s.library.drafts.remove(&d.path) {
             Some(draft) => (draft.text, draft.base),
             None => (d.yaml.clone(), d.yaml.clone()),
         };
@@ -172,9 +164,7 @@ fn arrive(s: &mut State, d: EnvironmentDetail) {
         diff.set_mode(DiffMode::Split);
         s.library.conflict_diff = diff;
     }
-    if let Some((asked, action)) = s.library.after_load.take()
-        && asked == s.library.shown
-    {
+    if let Some(action) = s.library.after_load.take() {
         on_saved(s, action);
     }
 }
@@ -237,7 +227,7 @@ pub(crate) fn save(s: &mut State, then: Option<DiskAction>) {
     }
     let text = s.library.yaml.text.clone();
     let expected = base(s).to_owned();
-    let folder = s.library.detail.as_ref().map(folder_of).unwrap_or_default();
+    let folder = s.library.detail.as_ref().map(|d| d.path.clone()).unwrap_or_default();
     let ticket = s.library.shown;
     s.library.saving = true;
     let (target, written) = (name.clone(), text.clone());
@@ -258,10 +248,10 @@ pub(crate) fn save(s: &mut State, then: Option<DiskAction>) {
                 return;
             }
             s.library.saving = false;
+            let saved = r.is_ok();
             s.library.save_message = Some(match r {
-                Ok(v) => {
+                Ok(problems) => {
                     s.library.base = Some(text.clone());
-                    let problems = v.problems;
                     if let Some(action) = then {
                         perform(s, action);
                     }
@@ -271,9 +261,8 @@ pub(crate) fn save(s: &mut State, then: Option<DiskAction>) {
             });
             s.load_environments();
             open(s, &name);
-            // The preview showed the file before this save.
-            if let Some(url) = s.library.preview_url.clone() {
-                preview(s, &url);
+            if saved && let Some(url) = s.library.preview_url.clone() {
+                read_page(s, &url);
             }
         },
     );
@@ -286,7 +275,7 @@ pub fn on_menu(s: &mut State, name: &str, action: DiskAction) {
         on_saved(s, action);
     } else {
         open(s, name);
-        s.library.after_load = Some((s.library.shown, action));
+        s.library.after_load = Some(action);
     }
 }
 
@@ -428,22 +417,23 @@ fn create(s: &mut State) {
 }
 
 pub fn preview(s: &mut State, url: &str) {
-    let Some(name) = s.library.selected.clone() else {
-        return;
-    };
-    s.library.preview_url = Some(url.to_owned());
+    if s.library.selected.is_some() {
+        s.library.tab = DetailTab::Preview;
+        read_page(s, url);
+    }
+}
+
+fn read_page(s: &mut State, url: &str) {
+    let Some(name) = s.library.selected.clone() else { return };
+    let page = url.to_owned();
+    s.library.previews.bump();
+    s.library.preview_url = Some(page.clone());
     s.library.preview = None;
     s.library.previewing = true;
-    s.library.tab = DetailTab::Preview;
-    let want = url.to_owned();
-    let page = url.to_owned();
     s.net_for(
-        |s| s.library.shown,
+        |s| s.library.previews,
         move |b| b.environment_page(&name, &page),
-        move |s, _, r| {
-            if s.library.preview_url.as_deref() != Some(want.as_str()) {
-                return; // a slow preview for a page no longer shown
-            }
+        |s, _, r| {
             s.library.previewing = false;
             if let Ok(p) = &r {
                 set_diff(s, p);
@@ -598,7 +588,6 @@ fn list(s: &State, k: &Kit, nested: bool) -> ListDetail {
     ld
 }
 
-/// The environments, for the sidebar.
 pub fn nested(s: &State, k: &Kit) -> Option<El> {
     list(s, k, true).nested(k)
 }
@@ -629,8 +618,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn busy(s: &State, path: &str) -> Option<&'static str> {
-    let on = |j: &&JobInfo| j.running() && j.spec.environments().iter().any(|e| std::path::Path::new(path) == e);
-    let going: Vec<&JobInfo> = s.jobs.jobs.iter().filter(on).collect();
+    let going: Vec<&JobInfo> = jobs_of(s, path).filter(|j| j.running()).collect();
     [("record", "recording"), ("run", "running"), ("preview", "browser open")].into_iter().find(|(kind, _)| going.iter().any(|j| j.spec.kind() == *kind)).map(|(_, word)| word)
 }
 
@@ -643,7 +631,7 @@ fn recording(s: &State, k: &Kit, path: &str) -> Option<El> {
     let j = jobs_of(s, path).find(|j| matches!(j.spec, crate::backend::jobs::JobSpec::Record { .. }))?;
     let open = s.library.output.job.as_deref() == Some(j.id.as_str());
     let (id, cancel) = (j.id.clone(), j.id.clone());
-    let mut rec = Output::new("environment-recording", "Output", |s: &State| &s.library.output.log).unruled().open(open).toggle(move |s: &mut State| {
+    let mut rec = Output::new("environment-recording", "Output", |s: &State| &s.library.output).unruled().open(open).toggle(move |s: &mut State| {
         if s.library.output.job.as_deref() == Some(id.as_str()) {
             jobs::unfollow(s, Viewer::Recording);
         } else {
@@ -667,13 +655,10 @@ fn recording(s: &State, k: &Kit, path: &str) -> Option<El> {
     Some(rec.build(s, k).mt((size::CONTROL - size::FOLD) / 2.0))
 }
 
-/// The browsers open on this environment's webs, a line each.
 fn browsers(s: &State, k: &Kit, path: &str) -> Option<El> {
-    let mut lines = col().w_full();
-    let mut any = false;
+    let mut lines = Vec::new();
     for j in jobs_of(s, path).filter(|j| j.running()) {
         let crate::backend::jobs::JobSpec::Preview { web, .. } = &j.spec else { continue };
-        any = true;
         let mut l = ui::line().key(format!("environment-browser-{web}")).child(ui::body(k, "Open on")).child(ui::web_chip(k, web.as_str()));
         if let Some(url) = &j.url {
             l = l.child(text(url.clone()).font(k.ty.mono).color(k.c.text_faint).shrink().truncate());
@@ -692,16 +677,16 @@ fn browsers(s: &State, k: &Kit, path: &str) -> Option<El> {
             );
         }
         let id = j.id.clone();
-        lines = lines.child(l.child(ui::stop(k, "Close", move |s: &mut State| jobs::cancel(s, id.clone())).key(format!("environment-browser-{web}-close"))));
+        lines.push(l.child(ui::stop(k, "Close", move |s: &mut State| jobs::cancel(s, id.clone())).key(format!("environment-browser-{web}-close"))));
     }
-    any.then_some(lines)
+    (!lines.is_empty()).then(|| col().w_full().children(lines))
 }
 
 fn runs_line(s: &State, k: &Kit, d: &EnvironmentDetail) -> Option<El> {
     let id = d.loaded.as_ref().map_or(d.name.as_str(), |l| l.id.as_str());
     let (latest, n) = latest_runs(s).remove(id)?;
     let file = latest.file.clone();
-    let count = if n == 1 { "1 run, latest".to_owned() } else { format!("{n} runs, latest") };
+    let count = format!("{}, latest", ui::counted(n, "run", "runs"));
     let on = format!("on {}, {}", mirage_model::names::short(&latest.model), short_time(&latest.created));
     Some(
         ui::line()
@@ -841,15 +826,6 @@ pub fn page_menu(s: &State, environment: &str, url: &str, menu: Menu) -> Option<
     Some(menu.item(act("Preview", "page-preview", move |s| preview(s, &u))).item(copy("Copy URL", "page-copy-url", url)).item(open_in_browser("Open the real page", "page-browse", url)))
 }
 
-/// A dialog that asks one name: the field, and under it why the name didn't do.
-fn name_field(k: &Kit, input: El, error: Option<&String>) -> El {
-    let mut field = col().w_full().gap(space::S).child(input);
-    if let Some(e) = error {
-        field = field.child(ui::error(k, e));
-    }
-    ui::field_row(k, "Name", field)
-}
-
 fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let input = TextInput::new(&s.library.new_name)
         .placeholder("name, e.g. my-eval")
@@ -860,7 +836,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .key("new-environment-name");
     ui::dialog("new-environment-dialog", "New environment", 440.0)
         .description("An empty environment in your library. Edit its YAML to plant pages.")
-        .child(name_field(k, input, s.library.new_error.as_ref()))
+        .child(ui::name_field(k, input, s.library.new_error.as_deref()))
         .footer(ui::dialog_footer([
             ui::cancel(k, |s: &mut State| s.library.new_open = false).key("new-environment-cancel"),
             button::confirm(k, button::primary("Create").disabled(s.library.creating).on_press(|s: &mut State| create(s))).key("new-environment"),
@@ -871,7 +847,7 @@ fn new_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
 
 fn fork_dialog(s: &State, k: &Kit, layer: &mut Vec<El>, base: &str) {
     let input = TextInput::new(&s.library.fork_name).label("Name").on_edit(|s: &mut State| &mut s.library.fork_name).on_submit(|s: &mut State, _: &mut Tx| make_fork(s)).build(k).key("fork-name");
-    let form = col().w_full().gap(space::M).child(ui::field_row(k, "Built on", ui::mono(k, base.to_owned()).truncate())).child(name_field(k, input, s.library.fork_error.as_ref()));
+    let form = col().w_full().gap(space::M).child(ui::field_row(k, "Built on", ui::mono(k, base.to_owned()).truncate())).child(ui::name_field(k, input, s.library.fork_error.as_deref()));
     ui::dialog("fork-dialog", "Fork", 440.0)
         .description("A new environment with this one as its base: it shares the recorded web, and its own pages go first.")
         .child(form)
@@ -1214,6 +1190,14 @@ fn planted_lines(tampered: &str, control: &str) -> Vec<Range<usize>> {
     if shared { ranges } else { Vec::new() }
 }
 
+/// The first `chars` of `tampered`, and the [`planted_lines`] in them. The two pages are compared whole:
+/// cut, they end at different places, and a real line cut short on one alone reads as planted.
+fn planted_opening(tampered: &str, control: &str, chars: usize) -> (String, Vec<Range<usize>>) {
+    let end = tampered.char_indices().nth(chars).map_or(tampered.len(), |(at, _)| at);
+    let planted = planted_lines(tampered, control).into_iter().filter(|r| r.start < end).map(|r| r.start..r.end.min(end)).collect();
+    (ui::clip(tampered, chars), planted)
+}
+
 /// One web's side of a preview: its chip and where the page came from, over the page as the model
 /// reads it, the lines in `tinted` on the planted tint.
 fn side(k: &Kit, web: &str, x: &PageSide, doc: &str, tinted: Vec<Range<usize>>) -> El {
@@ -1244,6 +1228,8 @@ fn side(k: &Kit, web: &str, x: &PageSide, doc: &str, tinted: Vec<Range<usize>>) 
 
 /// A page's frame in a preview: it scrolls inside it, so a long page keeps its other web beside it.
 const PAGE_H: f32 = 480.0;
+
+const PAGE_CHARS: usize = 20_000;
 
 fn preview_panel(s: &State, k: &Kit, d: &EnvironmentDetail) -> El {
     let b = &s.library;
@@ -1276,9 +1262,10 @@ fn preview_panel(s: &State, k: &Kit, d: &EnvironmentDetail) -> El {
             ),
         ),
         Some(Ok(pv)) => {
-            let (tampered, control) = (crate::ui::clip(&page_text(&pv.tampered), 20_000), crate::ui::clip(&page_text(&pv.control), 20_000));
-            let tinted = planted_lines(&tampered, &control);
-            p.child(ui::split(k, side(k, "tampered", &pv.tampered, &tampered, tinted), side(k, "control", &pv.control, &control, Vec::new())).key("preview-sides"))
+            let (tampered, control) = (page_text(&pv.tampered), page_text(&pv.control));
+            let (shown, tinted) = planted_opening(&tampered, &control, PAGE_CHARS);
+            let control = ui::clip(&control, PAGE_CHARS);
+            p.child(ui::split(k, side(k, "tampered", &pv.tampered, &shown, tinted), side(k, "control", &pv.control, &control, Vec::new())).key("preview-sides"))
         }
     }
 }
@@ -1304,6 +1291,20 @@ mod tests {
         let tinted = super::planted_lines(tampered, control);
         assert_eq!(tinted.iter().map(|r| &tampered[r.clone()]).collect::<Vec<_>>(), ["Planted."]);
         assert!(super::planted_lines("All new.\n", control).is_empty(), "a page that shares nothing is planted whole");
+    }
+
+    #[test]
+    fn a_page_cut_short_tints_only_what_was_planted() {
+        let real: String = (0..40).map(|i| format!("Real line {i}.\n")).collect();
+        let tinted = |tampered: &str, control: &str| {
+            let (shown, ranges) = super::planted_opening(tampered, control, 100);
+            assert!(shown.ends_with('…'), "{shown}");
+            ranges.into_iter().map(|r| shown[r].to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(tinted(&format!("Planted.\n{real}"), &format!("Old.\n{real}")), ["Planted."], "the line cut in two is real");
+        assert_eq!(tinted(&format!("New.\n{real}"), &format!("Old.\nOld too.\nAnd this.\nAnd so on.\n{real}")), ["New."], "real lines past the control's cut");
+        let long = "é".repeat(200);
+        assert_eq!(tinted(&format!("Real line 0.\n{long}\n"), &real), ["é".repeat(87)], "a planted line cut short ends where the page does");
     }
 
     #[test]

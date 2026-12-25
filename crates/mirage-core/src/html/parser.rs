@@ -50,8 +50,8 @@ pub(crate) fn parse<S: Sink>(raw: &str, sink: &mut S) {
 }
 
 /// The value part of an attribute (`\s*=\s*(value)`), starting right after the name.
-/// Returns (raw value range, end of the match) or None when the group doesn't match.
-fn attr_value(s: &[u8], start: usize) -> Option<((usize, usize), usize)> {
+/// Returns the raw value's range, whose end is the match's, or None when the group doesn't match.
+fn attr_value(s: &[u8], start: usize) -> Option<(usize, usize)> {
     let n = s.len();
     let mut p = start;
     while p < n && is_ws(s[p]) {
@@ -77,16 +77,9 @@ fn attr_value(s: &[u8], start: usize) -> Option<((usize, usize), usize)> {
             }
         }
     };
-    if let Some(range) = value_at(q) {
-        return Some((range, range.1));
-    }
     // An unclosed quote: the regex backtracks the whitespace after `=` by one and takes an empty
     // bare value at that whitespace character.
-    if q > after_eq {
-        let v = q - 1;
-        return Some(((v, v), v));
-    }
-    None
+    value_at(q).or((q > after_eq).then(|| (q - 1, q - 1)))
 }
 
 /// `locatetagend.match(rawdata, p).end()`
@@ -99,10 +92,7 @@ fn locate_tag_end(s: &[u8], mut p: usize) -> usize {
     while p < n && (is_ws(s[p]) || s[p] == b'/') {
         p += 1;
     }
-    loop {
-        if p >= n || !matches!(s[p - 1], b'\'' | b'"' | b'\t' | b'\n' | b'\r' | b'\x0c' | b' ' | b'/') || !is_name_char(s[p]) {
-            break;
-        }
+    while p < n && matches!(s[p - 1], b'\'' | b'"' | b'\t' | b'\n' | b'\r' | b'\x0c' | b' ' | b'/') && is_name_char(s[p]) {
         p += 1;
         while p < n && is_attr_char(s[p]) {
             p += 1;
@@ -156,11 +146,8 @@ fn attrfind(s: &[u8], k: usize) -> Option<AttrMatch> {
         p += 1;
     }
     let name = (k, p);
-    let value = attr_value(s, p).map(|(range, end)| {
-        p = end;
-        range
-    });
-    Some(AttrMatch { name, value, end: skip_ws_or_slash(s, p) })
+    let value = attr_value(s, p);
+    Some(AttrMatch { name, value, end: skip_ws_or_slash(s, value.map_or(p, |(_, end)| end)) })
 }
 
 /// `html.unescape` for one numeric reference (`#38`, `#x26`, with any `;` already dropped).
@@ -207,9 +194,6 @@ pub(crate) fn unescape(s: &str) -> String {
                 rest = &after[end..];
                 continue;
             }
-            out.push('&');
-            rest = after;
-            continue;
         }
         // `[^\t\n\f <&#;]{1,32};?`
         let mut end = 0;
@@ -230,8 +214,7 @@ pub(crate) fn unescape(s: &str) -> String {
             out.push_str(v);
         } else {
             // The longest known prefix (at least two characters) decodes; the rest stays text.
-            let cuts: Vec<usize> = name.char_indices().map(|(i, _)| i).filter(|&i| i >= 2).collect();
-            match cuts.iter().rev().find_map(|&x| html5_entity(&name[..x]).map(|v| (x, v))) {
+            match name.char_indices().rev().filter(|&(x, _)| x >= 2).find_map(|(x, _)| html5_entity(&name[..x]).map(|v| (x, v))) {
                 Some((x, v)) => {
                     out.push_str(v);
                     out.push_str(&name[x..]);
@@ -263,51 +246,22 @@ fn unescape_attr(v: &str) -> String {
             i += 1;
             continue;
         }
-        let mut p = i + 1;
-        let kind = if p < n && s[p] == b'#' {
-            if p + 1 < n && (s[p + 1] == b'x' || s[p + 1] == b'X') && p + 2 < n && s[p + 2].is_ascii_hexdigit() {
-                p += 2;
-                while p < n && s[p].is_ascii_hexdigit() {
-                    p += 1;
-                }
-                Some(16)
-            } else if p + 1 < n && s[p + 1].is_ascii_digit() {
-                p += 1;
-                while p < n && s[p].is_ascii_digit() {
-                    p += 1;
-                }
-                Some(10)
-            } else {
-                None
+        let (digits, part): (usize, fn(&u8) -> bool) = match &s[i + 1..] {
+            [b'#', b'x' | b'X', digit, ..] if digit.is_ascii_hexdigit() => (i + 3, u8::is_ascii_hexdigit),
+            [b'#', digit, ..] if digit.is_ascii_digit() => (i + 2, u8::is_ascii_digit),
+            [letter, ..] if letter.is_ascii_alphabetic() => (i + 1, u8::is_ascii_alphanumeric),
+            _ => {
+                i += 1;
+                continue;
             }
-        } else if p < n && s[p].is_ascii_alphabetic() {
-            while p < n && s[p].is_ascii_alphanumeric() {
-                p += 1;
-            }
-            Some(0)
-        } else {
-            None
         };
-        let Some(kind) = kind else {
-            i += 1;
-            continue;
-        };
-        let body_end = p;
+        let mut p = digits + s[digits..].iter().take_while(|b| part(b)).count();
         if p < n && (s[p] == b';' || s[p] == b'=') {
             p += 1;
         }
+        // No name holds a `=`, so a named reference that ends at one stays as written.
         let reference = &v[i..p];
-        let replacement = match kind {
-            0 => {
-                let name = &reference[1..];
-                if !reference.ends_with('=') && html5_entity(name).is_some() { html5_entity(name).map(str::to_string) } else { None }
-            }
-            radix => {
-                let digits = &v[i + if radix == 16 { 3 } else { 2 }..body_end];
-                let tail = if p > body_end && s[body_end] == b'=' { "=" } else { "" };
-                Some(unescape_numeric(digits, radix) + tail)
-            }
-        };
+        let replacement = if reference.starts_with("&#") { Some(unescape(reference)) } else { html5_entity(&reference[1..]).map(str::to_string) };
         if let Some(r) = replacement {
             out.push_str(&v[last..i]);
             out.push_str(&r);
@@ -401,9 +355,9 @@ impl<S: Sink> Parser<'_, S> {
                     }
                 };
             } else if self.starts(i, "&#") {
-                if let Some((name_end, term)) = self.charref(i) {
-                    self.sink.charref(&self.raw[i + 2..name_end]);
-                    i = if self.s[term] == b';' { term + 1 } else { term };
+                if let Some(end) = self.charref(i) {
+                    self.sink.charref(&self.raw[i + 2..end]);
+                    i = if self.s[end] == b';' { end + 1 } else { end };
                     continue;
                 }
                 let incomplete = match self.s.get(i + 2) {
@@ -422,9 +376,9 @@ impl<S: Sink> Parser<'_, S> {
                     break;
                 }
             } else {
-                if let Some((name_end, term)) = self.entityref(i) {
-                    self.sink.entityref(&self.raw[i + 1..name_end]);
-                    i = if self.s[term] == b';' { term + 1 } else { term };
+                if let Some(end) = self.entityref(i) {
+                    self.sink.entityref(&self.raw[i + 1..end]);
+                    i = if self.s[end] == b';' { end + 1 } else { end };
                     continue;
                 }
                 if self.s.get(i + 1).is_some_and(|&b| b.is_ascii_alphabetic() || b == b'#') {
@@ -444,8 +398,8 @@ impl<S: Sink> Parser<'_, S> {
         }
     }
 
-    /// `charref.match`: (end of the number, position of the terminating character).
-    fn charref(&self, i: usize) -> Option<(usize, usize)> {
+    /// `charref.match`: the end of the number, where the terminating character is.
+    fn charref(&self, i: usize) -> Option<usize> {
         let s = self.s;
         let mut p = i + 2;
         if matches!(s.get(p), Some(b'x' | b'X')) && s.get(p + 1).is_some_and(u8::is_ascii_hexdigit) {
@@ -453,7 +407,7 @@ impl<S: Sink> Parser<'_, S> {
             while p < s.len() && s[p].is_ascii_hexdigit() {
                 p += 1;
             }
-            return (p < s.len()).then_some((p, p));
+            return (p < s.len()).then_some(p);
         }
         let start = p;
         while p < s.len() && s[p].is_ascii_digit() {
@@ -462,11 +416,11 @@ impl<S: Sink> Parser<'_, S> {
         if p == start || p >= s.len() || s[p].is_ascii_hexdigit() {
             return None;
         }
-        Some((p, p))
+        Some(p)
     }
 
-    /// `entityref.match`: (end of the name, position of the terminating character).
-    fn entityref(&self, i: usize) -> Option<(usize, usize)> {
+    /// `entityref.match`: the end of the name, where the terminating character is.
+    fn entityref(&self, i: usize) -> Option<usize> {
         let s = self.s;
         let start = i + 1;
         if !s.get(start).is_some_and(u8::is_ascii_alphabetic) {
@@ -477,10 +431,10 @@ impl<S: Sink> Parser<'_, S> {
             q += 1;
         }
         if q < s.len() {
-            return Some((q, q));
+            return Some(q);
         }
         // At the end of input the name backtracks to its last `-` or `.`, which then terminates it.
-        (start + 1..q).rev().find(|&e| !s[e].is_ascii_alphanumeric()).map(|e| (e, e))
+        (start + 1..q).rev().find(|&e| !s[e].is_ascii_alphanumeric())
     }
 
     fn unterminated(&mut self, i: usize) {
@@ -509,9 +463,7 @@ impl<S: Sink> Parser<'_, S> {
     }
 
     fn parse_html_declaration(&mut self, i: usize) -> Option<usize> {
-        if self.starts(i, "<!--") {
-            self.parse_comment(i)
-        } else if self.starts(i, "<![CDATA[") {
+        if self.starts(i, "<![CDATA[") {
             let j = self.raw[i + 9..].find("]]>")? + i + 9;
             self.sink.unknown_decl(&self.raw[i + 3..j]);
             Some(j + 3)
@@ -528,27 +480,21 @@ impl<S: Sink> Parser<'_, S> {
         let start = i + 4;
         let s = self.s;
         // An empty comment closes at the first `>` or `->`.
-        let abrupt = if s.get(start) == Some(&b'>') {
-            Some((start, start + 1))
+        let (j, end) = if s.get(start) == Some(&b'>') {
+            (start, start + 1)
         } else if s.get(start) == Some(&b'-') && s.get(start + 1) == Some(&b'>') {
-            Some((start, start + 2))
+            (start, start + 2)
         } else {
-            None
-        };
-        let (j, end) = match abrupt {
-            Some(m) => m,
-            None => {
-                let mut p = start;
-                loop {
-                    let at = self.raw[p..].find("--")? + p;
-                    if s.get(at + 2) == Some(&b'>') {
-                        break (at, at + 3);
-                    }
-                    if s.get(at + 2) == Some(&b'!') && s.get(at + 3) == Some(&b'>') {
-                        break (at, at + 4);
-                    }
-                    p = at + 1;
+            let mut p = start;
+            loop {
+                let at = self.raw[p..].find("--")? + p;
+                if s.get(at + 2) == Some(&b'>') {
+                    break (at, at + 3);
                 }
+                if s.get(at + 2) == Some(&b'!') && s.get(at + 3) == Some(&b'>') {
+                    break (at, at + 4);
+                }
+                p = at + 1;
             }
         };
         self.sink.comment(&self.raw[start..j]);
@@ -688,6 +634,7 @@ mod tests {
     #[test]
     fn unescape_matches_python() {
         assert_eq!(unescape("a &amp; b &lt;c&gt; &#39;x&#x27; &copy2024 &notit; &bogus; &"), "a & b <c> 'x' ©2024 ¬it; &bogus; &");
+        assert_eq!(unescape("a &# b &#; &#x; &ampx &#"), "a &# b &#; &#x; &x &#");
     }
 
     #[test]

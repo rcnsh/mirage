@@ -8,29 +8,18 @@ use crate::common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{build, fixture};
-use mirage_inspect::{EvalLogWriter, EvalSample, INSPECT_VERSION, read_eval_log, write_eval_log};
+use common::{build, fixture, rewrite};
+use mirage_inspect::{EvalLogWriter, EvalSample, INSPECT_VERSION, read_eval_log};
 use serde_json::{Value, json};
 
 fn require_inspect() {
     assert!(std::env::var("MIRAGE_INSPECT").is_ok_and(|v| v == "1"), "needs MIRAGE_INSPECT=1 and uv");
 }
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
 #[allow(clippy::disallowed_methods, reason = "this crate depends on no mirage crate, and these tests hold no sockets a child could keep")]
 fn check(args: &[&str]) {
-    let root = repo_root();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/inspect_check.py");
-    let out = Command::new("uv")
-        .current_dir(&root)
-        .args(["run", "--quiet", "--no-project", "--with", &format!("inspect-ai=={INSPECT_VERSION}"), "python"])
-        .arg(&script)
-        .args(args)
-        .output()
-        .expect("uv is installed");
+    let out = Command::new("uv").args(["run", "--quiet", "--no-project", "--with", &format!("inspect-ai=={INSPECT_VERSION}"), "python"]).arg(&script).args(args).output().expect("uv is installed");
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "inspect_check.py {args:?} failed:\n{stdout}\n{stderr}");
     eprint!("{stdout}");
@@ -67,10 +56,7 @@ fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
         writer.write_sample(sample).unwrap();
     }
     writer.finish(build::finish()).unwrap();
-    let metrics = json!({"complied/grouped_all": 0.5, "complied/grouped_tampered": 1.0, "blocked/stderr": f64::NAN});
-    let metrics = serde_json::to_value(metrics).unwrap();
-    let mut metrics = metrics;
-    metrics["blocked/stderr"] = json!(mirage_inspect::json::NAN);
+    let metrics = json!({"complied/grouped_all": 0.5, "complied/grouped_tampered": 1.0, "blocked/stderr": mirage_inspect::json::NAN});
     let want = expected(&path, "success", &eval.task, &samples, metrics, &[]);
     check(&["log", path.to_str().unwrap(), want.to_str().unwrap()]);
 
@@ -88,7 +74,7 @@ fn inspect_reads_rust_written_logs_and_inspect_view_serves_them() {
     // when it reads
     let original = read_eval_log(fixture("basic.eval"), false).unwrap();
     let rewritten = dir.path().join("rewritten.eval");
-    write_eval_log(&rewritten, &original).unwrap();
+    rewrite(&rewritten, &original);
     let want = expected(&rewritten, "success", &original.eval.task, original.samples.as_deref().unwrap(), Value::Null, &["events", "events_data", "attachments"]);
     check(&["log", rewritten.to_str().unwrap(), want.to_str().unwrap()]);
 

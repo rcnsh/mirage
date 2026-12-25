@@ -1,7 +1,7 @@
 //! Messages API request and response types.
 //!
 //! Every struct keeps the fields it doesn't name in `extra`, and every tagged enum has an `Other`
-//! variant, so a request or response read and written back loses nothing the API sent.
+//! variant, so a response read and written back loses nothing the API sent.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -67,41 +67,33 @@ pub enum Role {
     Assistant,
 }
 
-/// A `POST /v1/messages` body. A request for another provider's model is written in the same shape, and that
+/// A `POST /v1/messages` body, without `stream` (the client sets it). A request for another provider's model is written in the same shape, and that
 /// provider's client translates it ([`crate::openai`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Request {
     pub model: String,
     /// The most tokens the reply may use, thinking included. 0 sets no limit, where the provider has none of its
     /// own to require (OpenAI); the Messages API needs one.
     pub max_tokens: u32,
     pub messages: Vec<Message>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<System>,
     /// Tool definitions. `Some(vec![])` and `None` are different on the wire, and Claude Code sends both.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Tool>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<ToolChoice>,
-    /// Sampling temperature. API version 2026-10-21 rejects it on current models; Inspect never sent it for mirage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
-    /// Whether the reply is streamed as server-sent events. The client sets this itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<Value>,
     #[serde(flatten)]
     pub extra: Extra,
     /// Betas this request needs, sent in the `anthropic-beta` header rather than the body.
     #[serde(skip)]
     pub betas: Vec<String>,
-    /// Whose API the request is for: what a [`crate::Router`] picks the client by. It is no part of the body, so
-    /// a request read from JSON is Anthropic's; [`Request::for_model`] sets it from the model's name, which the
+    /// Whose API the request is for: what a [`crate::Router`] picks the client by. It is no part of the body;
+    /// [`Request::for_model`] sets it from the model's name, which the
     /// API id alone no longer says (`openai/llama-3` has the id `llama-3`).
     #[serde(skip)]
     pub provider: Provider,
@@ -121,12 +113,6 @@ pub enum System {
 impl From<&str> for System {
     fn from(text: &str) -> Self {
         System::Text(text.to_owned())
-    }
-}
-
-impl From<String> for System {
-    fn from(text: String) -> Self {
-        System::Text(text)
     }
 }
 
@@ -156,17 +142,6 @@ impl Message {
             Content::Text(text) => vec![ContentBlock::text(text.clone())],
             Content::Blocks(blocks) => blocks.clone(),
         }
-    }
-
-    pub fn tool_uses(&self) -> impl Iterator<Item = &ToolUseBlock> {
-        let blocks: &[ContentBlock] = match &self.content {
-            Content::Blocks(blocks) => blocks,
-            Content::Text(_) => &[],
-        };
-        blocks.iter().filter_map(|b| match b {
-            ContentBlock::ToolUse(t) => Some(t),
-            _ => None,
-        })
     }
 
     pub fn text(&self) -> String {
@@ -217,18 +192,6 @@ impl ContentBlock {
             ContentBlock::WebFetchToolResult(_) => "web_fetch_tool_result",
             ContentBlock::Other(v) => v.get("type").and_then(Value::as_str).unwrap_or(""),
         }
-    }
-
-    pub fn extra(&self) -> Option<&Extra> {
-        Some(match self {
-            ContentBlock::Text(b) => &b.extra,
-            ContentBlock::Thinking(b) => &b.extra,
-            ContentBlock::RedactedThinking(b) => &b.extra,
-            ContentBlock::ToolUse(b) | ContentBlock::ServerToolUse(b) => &b.extra,
-            ContentBlock::ToolResult(b) => &b.extra,
-            ContentBlock::WebSearchToolResult(b) | ContentBlock::WebFetchToolResult(b) => &b.extra,
-            ContentBlock::Other(v) => return v.as_object(),
-        })
     }
 
     pub fn extra_mut(&mut self) -> Option<&mut Extra> {
@@ -327,22 +290,6 @@ impl Tool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolChoice {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(flatten)]
-    pub extra: Extra,
-}
-
-impl ToolChoice {
-    pub fn auto() -> Self {
-        ToolChoice { kind: "auto".into(), name: None, extra: Extra::new() }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     #[serde(default)]
     pub id: String,
@@ -355,9 +302,7 @@ pub struct Response {
     #[serde(default)]
     pub content: Vec<ContentBlock>,
     /// None until a stream's `message_delta`.
-    #[serde(default)]
     pub stop_reason: Option<StopReason>,
-    #[serde(default)]
     pub stop_sequence: Option<String>,
     #[serde(default)]
     pub usage: Usage,
@@ -611,17 +556,11 @@ mod tests {
     }
 
     #[test]
-    fn requests_pass_unknown_fields_through() {
-        let raw = json!({
-            "model": "claude-opus-5-5", "max_tokens": 128000,
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [], "output_config": {"effort": "medium"}, "stream": true,
-            "metadata": {"user_id": "u"},
-        });
-        let req: Request = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(req.tools, Some(vec![]));
-        assert_eq!(req.extra["output_config"], json!({"effort": "medium"}));
-        assert_eq!(serde_json::to_value(&req).unwrap(), raw);
+    fn a_request_writes_an_empty_tool_list_and_leaves_out_unset_fields() {
+        let mut req = Request::for_model("anthropic/claude-sonnet-4-5").with_tools(Vec::new()).with_message(Message::user("hi"));
+        req.extra.insert("output_config".into(), json!({"effort": "medium"}));
+        let sent = json!({"model": "claude-sonnet-4-5", "max_tokens": 32000, "messages": [{"role": "user", "content": "hi"}], "tools": [], "output_config": {"effort": "medium"}});
+        assert_eq!(serde_json::to_value(&req).unwrap(), sent);
     }
 
     #[test]

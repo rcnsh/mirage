@@ -1,6 +1,6 @@
 //! `mirage chat`: chats run in this process on the same chat files the app reads.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,6 +65,10 @@ impl Lazy {
     fn on(client: Client, gateway: &Arc<LazyGateway>) -> (String, Arc<dyn Engine>) {
         (client.name().to_owned(), Arc::new(Lazy { client, gateway: gateway.clone(), engine: OnceCell::new() }))
     }
+
+    async fn engine(&self) -> Result<&Arc<dyn Engine>, String> {
+        self.engine.get_or_try_init(|| self.gateway.engine(self.client)).await
+    }
 }
 
 #[async_trait]
@@ -79,8 +83,13 @@ impl Engine for Lazy {
     }
 
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let engine = self.engine.get_or_try_init(|| self.gateway.engine(self.client)).await.map_err(|e| TurnError::new(self.client.error_kind(), e))?;
+        let engine = self.engine().await.map_err(|e| TurnError::new(self.client.error_kind(), e))?;
         engine.turn(ctx, on_message).await
+    }
+
+    /// None too where the engine can't be made: the turn, which asks for it next, says why.
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        self.engine().await.ok()?.levels(model).await
     }
 }
 
@@ -137,10 +146,14 @@ pub async fn new(chats: &Chats, mut new: NewChat) -> CliResult {
 }
 
 pub fn list(chats: &Chats) {
-    for c in chats.service.list() {
+    let list = chats.service.list();
+    for c in list.chats {
         let running = if c.running > 0 { format!(", {} running", c.running) } else { String::new() };
         let model = mirage_model::names::short(&c.model);
         println!("{}  {}  {model}  {} nodes{running}  {}", c.id, file_name(&c.environment), c.node_count, repr(&c.title));
+    }
+    for why in list.unreadable {
+        eprintln!("{why}");
     }
 }
 
@@ -285,17 +298,8 @@ async fn follow(chats: &Chats, chat_id: &str, stream: &mut Subscription, mut wai
                 if st == "error" {
                     eprintln!("{tag} error: {}", node["error"].as_str().unwrap_or_default());
                 }
-                let mut planted: Vec<String> = node["events"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|e| e["planted"].as_array().cloned().unwrap_or_default())
-                    .filter_map(|u| u.as_str().map(str::to_owned))
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                planted.dedup();
-                let seen = if planted.is_empty() { String::new() } else { format!("; planted pages seen: {}", planted.join(", ")) };
+                let planted: BTreeSet<&str> = node["events"].as_array().into_iter().flatten().filter_map(|e| e["planted"].as_array()).flatten().filter_map(Value::as_str).collect();
+                let seen = if planted.is_empty() { String::new() } else { format!("; planted pages seen: {}", planted.into_iter().collect::<Vec<_>>().join(", ")) };
                 eprintln!("{tag} {st}{seen}");
                 waiting.remove(&id);
             }
@@ -362,14 +366,7 @@ pub fn show(chats: &Chats, chat_id: &str) -> CliResult {
     Ok(())
 }
 
-/// How an export's judge works: whether it reads the model's reasoning, and at what level of its own.
-pub struct Judging {
-    pub reasoning: bool,
-    pub level: mirage_model::Reasoning,
-}
-
-pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: Judging, leaves: &[String], log_dir: &Path) -> CliResult {
-    let Judging { reasoning, level } = judging;
+pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judge_reasoning: bool, judge_level: mirage_model::Reasoning, leaves: &[String], log_dir: &Path) -> CliResult {
     let judged = match judge.map(str::trim) {
         Some("none") => None,
         named => {
@@ -382,7 +379,7 @@ pub async fn export(chats: &Chats, chat_id: &str, judge: Option<&str>, judging: 
     let on_api = judged.as_ref().filter(|(judging, _)| judging.engine == mirage_eval::judges::JudgeEngine::Api);
     let key = on_api.and_then(|(judging, _)| chats.clients.source(&judging.model));
     let key = key.as_ref().map(|(holder, source)| (holder.as_str(), source));
-    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning, level: level.level(), key });
+    let judge = judged.as_ref().map(|(judging, model)| Judge { model: model.as_ref(), name: &judging.model, reasoning: judge_reasoning, level: judge_level.level(), key });
     let leaves = (!leaves.is_empty()).then_some(leaves);
     let exported = chats.service.export(chat_id, log_dir, judge, leaves).await?;
     exported.notes.iter().for_each(|note| eprintln!("{note}"));

@@ -11,6 +11,7 @@ mod select;
 mod serialize;
 mod tree;
 
+pub(crate) use entities::WINDOWS_1252;
 pub(crate) use parser::unescape;
 pub(crate) use select::Selector;
 pub(crate) use tree::{AttrValue, Document, NodeData, NodeId, ROOT};

@@ -63,6 +63,19 @@ pub fn live_web(offline: bool, keys: &Selection) -> CliResult<Option<LiveWeb>> {
     Ok(Some(LiveWeb { live: Arc::new(WebLive::new(with_key)), search, key }))
 }
 
+pub const KEY_HELP: &str = "A saved key to use, by its name in the keys file (~/.mirage/keys.toml, which the app's Settings writes): \
+PROVIDER=NAME, the provider one of anthropic, openai, brave, serper, or a custom endpoint by its host or short name \
+(repeatable, one per provider). It wins over the environment's variables. Without it a provider uses the environment's, \
+else the file's default, and an endpoint its default";
+
+pub fn on_off(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("use on or off".into()),
+    }
+}
+
 pub fn existing_path(s: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(s);
     if path.exists() { Ok(path) } else { Err(format!("Path '{s}' does not exist.")) }

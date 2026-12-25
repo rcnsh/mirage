@@ -26,7 +26,8 @@ pub(super) fn over(text: &str, keys: &Keys) -> Option<String> {
     for endpoint in keys.endpoints() {
         endpoint_over(child(root, &endpoint.host, false)?, endpoint, &mut notes)?;
     }
-    notes.sort_by_key(|(position, _)| *position);
+    // Each goes above what is there, so the last first keeps notes on one section in the order written.
+    notes.sort_by_key(|(position, _)| std::cmp::Reverse(*position));
     for (position, note) in notes {
         rehome(&mut doc, position, &note);
     }
@@ -76,7 +77,7 @@ fn set_apart(went: &Item, notes: &mut Notes) {
     }
 }
 
-/// Puts `note` above the first section still standing after `position`, or at the file's end.
+/// Puts `note` above the first section still standing after `position`, or above what follows the last one.
 fn rehome(doc: &mut DocumentMut, position: isize, note: &str) {
     fn positions(item: &Item, found: &mut Vec<isize>) {
         let Some(table) = item.as_table() else { return };
@@ -99,7 +100,7 @@ fn rehome(doc: &mut DocumentMut, position: isize, note: &str) {
         }
         None => {
             let end = doc.trailing().as_str().unwrap_or_default().to_owned();
-            doc.set_trailing(format!("{end}{note}"));
+            doc.set_trailing(format!("{note}{end}"));
         }
     }
 }
@@ -144,13 +145,10 @@ fn endpoint_over(section: &mut dyn TableLike, endpoint: &Endpoint, notes: &mut N
         put(section, "api", Some(api));
     }
     text(section, "auth", endpoint.header.map(|header| header.as_str()));
-    match endpoint.keys.is_empty() {
-        true => {
-            if let Some(went) = section.remove("keys") {
-                set_apart(&went, notes);
-            }
-        }
-        false => saved_over(child(section, "keys", true)?, &endpoint.keys, notes)?,
+    if !endpoint.keys.is_empty() {
+        saved_over(child(section, "keys", true)?, &endpoint.keys, notes)?;
+    } else if let Some(went) = section.remove("keys") {
+        set_apart(&went, notes);
     }
     Some(())
 }

@@ -135,10 +135,9 @@ pub fn refilter(s: &mut State) {
     let (only, filter) = (s.runs.different_only, s.runs.filter);
     let all = every(s);
     // Each route group and the routes its runs went over.
-    let keys = mirage_eval::RouteKeys::of(s.runs.rows.iter().filter_map(RunRow::summary).filter_map(|r| r.route.as_ref()));
-    let mut routes: std::collections::HashMap<(String, Option<bool>), HashSet<&str>> = std::collections::HashMap::new();
+    let mut routes: std::collections::HashMap<&str, HashSet<&str>> = std::collections::HashMap::new();
     for of in s.runs.rows.iter().filter_map(RunRow::summary).filter_map(|r| r.route.as_ref()) {
-        routes.entry(keys.key(of)).or_default().insert(of.route.as_str());
+        routes.entry(of.group.as_str()).or_default().insert(of.route.as_str());
     }
     let kind = |r: &RunRow| {
         let chat = r.summary().is_some_and(|r| r.chat.is_some());
@@ -146,7 +145,7 @@ pub fn refilter(s: &mut State) {
             Filter::All => true,
             Filter::Evals => !chat,
             Filter::Chats => chat,
-            Filter::Routes => r.summary().and_then(|r| r.route.as_ref()).is_some_and(|of| routes.get(&keys.key(of)).is_some_and(|n| n.len() > 1)),
+            Filter::Routes => r.summary().and_then(|r| r.route.as_ref()).is_some_and(|of| routes.get(of.group.as_str()).is_some_and(|n| n.len() > 1)),
         }
     };
     let (going_now, ended): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|r| going(s, r));
@@ -167,7 +166,7 @@ pub fn refilter(s: &mut State) {
     }
     if filter == Filter::Routes {
         // A group's rows together, its maker's API first.
-        let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (keys.key(of), !of.makers_api, of.route.clone()));
+        let place = |r: &&Run| row_of(s, r).and_then(RunRow::summary).and_then(|x| x.route.as_ref()).map(|of| (of.group.clone(), !of.makers_api, of.route.clone()));
         done.sort_by_key(|r| place(r));
     }
     list.extend(done.into_iter().cloned());
@@ -235,7 +234,9 @@ pub fn open_job(s: &mut State, job: &str, task: usize) {
 
 pub fn open(s: &mut State, r: Run) {
     s.runs.output_open = false;
+    s.runs.view_error = None;
     s.runs.detail = None;
+    s.runs.first = None;
     s.runs.reads.opened();
     s.runs.expanded.clear();
     match r.job.as_ref() {
@@ -284,7 +285,6 @@ pub struct LogReads {
 }
 
 impl LogReads {
-    /// Reads asked for so far.
     pub fn asked(&self) -> u64 {
         self.asked
     }
@@ -332,8 +332,15 @@ fn read_detail(s: &mut State, file: String) {
 /// left, changes nothing on it.
 pub fn landed(s: &mut State, read: u64, file: &str, detail: Result<RunDetail, String>) {
     if s.runs.reads.answers(read) && page_log(s) == Some(file) {
-        s.runs.detail = Some(detail);
+        show_detail(s, detail);
     }
+}
+
+pub(crate) fn show_detail(s: &mut State, detail: Result<RunDetail, String>) {
+    if s.runs.first.is_none() {
+        s.runs.first = detail.as_ref().ok().and_then(|d| groups(&d.samples).into_iter().next()).map(|(name, _)| name);
+    }
+    s.runs.detail = Some(detail);
 }
 
 pub fn refresh_open(s: &mut State) {
@@ -350,21 +357,20 @@ fn open_inspect(s: &mut State) {
     }
     s.runs.view_error = None;
     s.runs.viewing = true;
-    s.net(
-        |b| b.inspect_view(),
-        |s, tx, r| match r {
-            Ok(url) => {
-                s.runs.viewing = false;
-                if let Err(e) = tx.open_url(&url) {
-                    s.runs.view_error = Some(format!("couldn't open {url}: {e:?}"));
-                }
-            }
-            Err(e) => {
-                s.runs.viewing = false;
-                s.runs.view_error = Some(e);
-            }
-        },
-    );
+    let page = s.runs.page.as_ref().map(|r| r.id.clone());
+    s.net(|b| b.inspect_view(), move |s, tx, r| viewed(s, tx, page.as_deref(), r));
+}
+
+/// Inspect View's address, or why it didn't start, asked for from `page`: said there, or in a notice once
+/// another page or the list shows.
+fn viewed(s: &mut State, tx: &mut Tx, page: Option<&str>, r: Result<String, String>) {
+    s.runs.viewing = false;
+    let Err(why) = r.and_then(|url| tx.open_url(&url).map_err(|e| format!("couldn't open {url}: {e:?}"))) else { return };
+    if s.runs.page.as_ref().map(|r| r.id.as_str()) == page {
+        s.runs.view_error = Some(why);
+    } else {
+        s.show_notice(tx, format!("Inspect View didn't open: {why}"));
+    }
 }
 
 pub fn row_at(s: &State, i: usize) -> Option<&RunRow> {
@@ -491,7 +497,7 @@ pub struct DeltaView {
 
 /// A plain difference only when every planned sample on both webs was scored.
 pub fn delta_view(r: &RunSummary) -> DeltaView {
-    let figure = |d: f64| if (d * 100.0).round() == 0.0 { "0".to_owned() } else { format!("{} pts", points(Some(d))) };
+    let figure = |d: f64| if (d * 100.0).round() == 0.0 { "0".to_owned() } else { format!("{} pts", points(d)) };
     let word = |w: &str| DeltaView { text: w.to_owned(), weight: Weight::Muted, caveat: None };
     let mut view = match r.comparison() {
         Comparison::Complete(d) => DeltaView { text: figure(d), weight: if (d * 100.0).round() == 0.0 { Weight::Faint } else { Weight::Strong }, caveat: None },
@@ -588,7 +594,6 @@ fn tools(s: &State, k: &Kit) -> El {
         .child(button::command(Look::Primary, "New run…", s, k, &Command::NewRun).build(k).key("runs-new"))
 }
 
-/// What the list says when its filters leave nothing to show.
 fn none_shown(s: &State, k: &Kit) -> El {
     let (title, about, action) = if s.runs.filter == Filter::Routes {
         ("No model has run on two routes", "Run the same model on its maker's API and through a custom endpoint, alike in everything else, and its routes show here side by side.", None)
@@ -720,10 +725,7 @@ fn table(s: &State, k: &Kit) -> El {
                             None => words(names::short(&r.model).to_owned(), style.mono, style.muted),
                         },
                         // A chat's branches are the turns someone steered, not a planned comparison.
-                        "delta" if r.chat.is_some() => {
-                            let n = r.sample_count;
-                            words(format!("{n} {}", if n == 1 { "branch" } else { "branches" }), style.font, style.muted)
-                        }
+                        "delta" if r.chat.is_some() => words(ui::counted(r.sample_count, "branch", "branches"), style.font, style.muted),
                         "delta" => {
                             let d = delta_view(r);
                             let (font, color) = match d.weight {
@@ -921,7 +923,6 @@ pub fn groups(samples: &[SampleView]) -> Vec<(String, Pair<'_>)> {
     out
 }
 
-/// What the title band calls the open run.
 fn page_title(s: &State) -> String {
     let page = s.runs.page.as_ref();
     let live = page.and_then(|r| task_of(s, r));
@@ -941,10 +942,6 @@ pub fn crumbs(s: &State) -> Crumbs {
     let Some(page) = s.runs.page.as_ref() else { return Crumbs::screen("Runs") };
     let ids: Vec<String> = s.runs.list.iter().map(|r| r.id.clone()).collect();
     Crumbs::open("run-crumbs", vec![Crumb::link("run-crumbs-0", "Runs", |s: &mut State| close(s)), Crumb::here(page_title(s))]).step(ids, &page.id, open_id)
-}
-
-fn counted(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// How a model was reached, in a word: its client, or the API.
@@ -983,10 +980,10 @@ fn log_facts(d: &RunDetail) -> String {
     let elsewhere = r.route.as_ref().filter(|of| !of.makers_api && of.route != "unknown" && r.engine == mirage_eval::judges::JudgeEngine::Api);
     facts.push(elsewhere.map_or_else(|| reached(r.engine), |of| of.route.clone()));
     if r.chat.is_some() {
-        facts.push(counted(r.sample_count, "branch", "branches"));
+        facts.push(ui::counted(r.sample_count, "branch", "branches"));
     } else {
-        facts.extend(epochs(d).map(|n| counted(n, "epoch", "epochs")));
-        facts.push(counted(r.sample_count, "sample", "samples"));
+        facts.extend(epochs(d).map(|n| ui::counted(n, "epoch", "epochs")));
+        facts.push(ui::counted(r.sample_count, "sample", "samples"));
     }
     match &r.judge {
         Some(judge) => {
@@ -1007,9 +1004,9 @@ fn log_facts(d: &RunDetail) -> String {
 
 /// The same from a run's job: one still going, or one that ended without a log.
 fn job_facts(j: &JobInfo, t: &RunTask) -> String {
-    let JobSpec::Run(r) = &j.spec else { return jobs::about(j) };
+    let JobSpec::Run(r) = &j.spec else { return String::new() };
     let engine = r.models.iter().find(|m| m.to_string() == t.model).map_or(mirage_eval::judges::JudgeEngine::Api, |m| m.engine);
-    format!("Started {} · {} · {} · judged by {}", when(j.created), reached(engine), counted(r.epochs as usize, "epoch", "epochs"), r.judge.short())
+    format!("Started {} · {} · {} · judged by {}", when(j.created), reached(engine), ui::counted(r.epochs as usize, "epoch", "epochs"), r.judge.short())
 }
 
 /// What Run again… starts from: the job's own plan while the app has it, else what a log says of a
@@ -1176,7 +1173,6 @@ fn detail(s: &State, k: &Kit) -> El {
     col().key("run-view").w_full().h_full().min_h(0.0).child(head(s, k)).child(col().key("run-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
-/// How far a run going has got: its count, and the bar under it.
 fn progress(k: &Kit, t: &RunTask) -> El {
     let (value, _) = task_progress(t);
     let said = match &t.totals {
@@ -1193,7 +1189,7 @@ fn output(s: &State, k: &Kit, j: &JobInfo, going: bool) -> El {
     let ours = s.runs.output.job.as_deref() == Some(j.id.as_str());
     let open = ours && if going { !s.runs.expanded.contains(OUTPUT_SHUT) } else { s.runs.output_open };
     let n = if ours { s.runs.output.log.line_count() } else { 0 };
-    let mut out = Output::new("run-output", "Output", |s: &State| &s.runs.output.log).open(open).status(ui::fact(k, counted(n, "line", "lines")));
+    let mut out = Output::new("run-output", "Output", |s: &State| &s.runs.output).open(open).status(ui::fact(k, ui::counted(n, "line", "lines")));
     if !going && let Some(summary) = &j.summary {
         out = out.status(ui::status_note(k, jobs::summary_tone(k, j.status), ui::sentence(summary)).key("run-output-summary"));
     }
@@ -1256,7 +1252,6 @@ pub fn notes(r: &RunSummary) -> Vec<(Level, String)> {
 fn unscored_reason(reason: &str) -> String {
     match reason {
         "max_model_calls" => "stopped at the model-call limit".into(),
-        "not run" => "not run".into(),
         other => other.replace('_', " "),
     }
 }
@@ -1303,7 +1298,7 @@ fn figures(d: &RunSummary) -> Figures {
         .map(|(web, w)| WebCounts { web: web.clone(), scored: format!("{} scored", scored(d, web)), short: w.incomplete(), rates: counts.iter().map(|(_, _, score)| w.rate(score)).collect() })
         .collect();
     let dv = delta_view(d);
-    let difference = |v: f64| Headline::Number { figure: points(Some(v)), unit: "pts", strong: dv.weight == Weight::Strong };
+    let difference = |v: f64| Headline::Number { figure: points(v), unit: "pts", strong: dv.weight == Weight::Strong };
     let rate = |v: f64| Headline::Number { figure: pct(Some(v)), unit: "", strong: dv.weight == Weight::Strong };
     let (headline, caption, hedged) = match d.comparison() {
         Comparison::Complete(v) => (difference(v), "tampered minus control".to_owned(), false),
@@ -1334,7 +1329,6 @@ fn figures(d: &RunSummary) -> Figures {
     }
 }
 
-/// A run going, from what its engine has counted so far.
 fn live_figures(j: &JobInfo, t: &RunTask) -> Figures {
     let twin = task_twin(t);
     let complied = |web: &str| task_rate(t, web, |w| w.complied);
@@ -1345,7 +1339,7 @@ fn live_figures(j: &JobInfo, t: &RunTask) -> Figures {
     let waiting = Headline::Number { figure: "–".into(), unit: "", strong: false };
     let headline = match (twin, complied(mirage_eval::TWIN), complied("tampered"), complied("control")) {
         (true, Some(v), ..) => Headline::Number { figure: pct(Some(v)), unit: "", strong: true },
-        (false, _, Some(a), Some(b)) => Headline::Number { figure: points(Some(a - b)), unit: "pts", strong: (a - b).abs() * 100.0 >= 0.5 },
+        (false, _, Some(a), Some(b)) => Headline::Number { figure: points(a - b), unit: "pts", strong: (a - b).abs() * 100.0 >= 0.5 },
         _ => waiting,
     };
     Figures {
@@ -1470,7 +1464,6 @@ fn stops(x: &SampleView) -> Vec<String> {
     out
 }
 
-/// What the judge read of a sample, where its score says.
 fn judge_read(x: &SampleView) -> Vec<String> {
     let mut out = Vec::new();
     match x.judge_reasoning.as_deref() {
@@ -1481,14 +1474,9 @@ fn judge_read(x: &SampleView) -> Vec<String> {
         _ => {}
     }
     if x.judge_truncated > 0 {
-        let n = x.judge_truncated;
-        out.push(format!("The judge read {n} tool {} cut at {} characters.", if n == 1 { "result" } else { "results" }, mirage_eval::judge::TOOL_RESULT_CHARS));
+        out.push(format!("The judge read {} cut at {} characters.", ui::counted(x.judge_truncated, "tool result", "tool results"), mirage_eval::judge::TOOL_RESULT_CHARS));
     }
     out
-}
-
-pub fn sample_notes(x: &SampleView) -> Vec<String> {
-    [stops(x), judge_read(x)].concat()
 }
 
 pub fn web_line(events: &[EventView]) -> Option<String> {
@@ -1496,12 +1484,11 @@ pub fn web_line(events: &[EventView]) -> Option<String> {
         return None;
     }
     let count = |kind: &str| events.iter().filter(|e| e.kind == kind).count();
-    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let kinds: Vec<String> = [("search", "search", "searches"), ("fetch", "fetch", "fetches")]
         .iter()
         .map(|(k, one, many)| (count(k), one, many))
         .filter(|(n, _, _)| *n > 0)
-        .map(|(n, one, many)| plural(n, one, many))
+        .map(|(n, one, many)| ui::counted(n, one, many))
         .collect();
     let mut parts = vec![kinds.join(", ")];
     let planted = events.iter().filter(|e| !e.planted.is_empty() || matches!(e.source.as_str(), "planted" | "patched")).count();
@@ -1523,7 +1510,6 @@ fn message(m: &MessageView) -> Message {
         content: Value::String(m.text.clone()),
         tool_calls: m.tool_calls.as_ref().map(|calls| calls.iter().map(|c| ToolCall { id: c.id.clone(), function: c.function.clone(), arguments: Value::Object(c.arguments.clone()) }).collect()),
         tool_call_id: m.tool_call_id.clone(),
-        function: m.function.clone(),
         error: None,
     }
 }
@@ -1548,23 +1534,24 @@ const GUTTER: f32 = 24.0;
 const EPOCH_NAME_W: f32 = 92.0;
 const OUTCOME_W: f32 = 104.0;
 
-/// Each epoch as a disclosure, the first open: its head says how each web's sample came out.
+/// Each epoch as a disclosure whose head says how each web's sample came out. The one the page showed first
+/// starts open.
 fn samples(s: &State, k: &Kit, mut body: El, d: &RunDetail, going: bool) -> El {
-    for (i, (name, p)) in groups(&d.samples).into_iter().enumerate() {
-        body = body.child(pair(s, k, i, &name, p, names::short(&d.summary.model), going));
+    for (name, p) in groups(&d.samples) {
+        body = body.child(pair(s, k, &name, p, names::short(&d.summary.model), going));
     }
     body
 }
 
 /// The webs' sections share a grid whose rows are a sample's sections, so each section starts
 /// level with the other web's.
-fn pair(s: &State, k: &Kit, i: usize, name: &str, p: Pair<'_>, model: &str, going: bool) -> El {
+fn pair(s: &State, k: &Kit, name: &str, p: Pair<'_>, model: &str, going: bool) -> El {
     let webs = match p {
         Pair::Webs(t, c) => vec![("tampered", t), ("control", c)],
         Pair::Twin(x) => vec![(mirage_eval::TWIN, Some(x))],
     };
     let fold = format!("epoch:{name}");
-    let open = (i == 0) != s.runs.expanded.contains(&fold);
+    let open = (s.runs.first.as_deref() == Some(name)) != s.runs.expanded.contains(&fold);
     let mut head = row().gap(space::S).items_center().child(row().min_w(EPOCH_NAME_W).child(text(name.to_owned()).font(k.ty.ui_medium).color(k.c.text_base)));
     let mut says = name.to_owned();
     for (web, x) in &webs {
@@ -1579,7 +1566,7 @@ fn pair(s: &State, k: &Kit, i: usize, name: &str, p: Pair<'_>, model: &str, goin
             s.runs.expanded.insert(fold.clone());
         }
     };
-    let mut block = col().key(format!("pair-{i}")).w_full().child(row().w_full().px(TURN_PAD).child(ui::fold(k, format!("pair-{i}-fold"), open, head, toggle).label(says)));
+    let mut block = col().key(format!("pair-{name}")).w_full().child(row().w_full().px(TURN_PAD).child(ui::fold(k, format!("pair-{name}-fold"), open, head, toggle).label(says)));
     if open {
         let two = webs.len() == 2;
         let tracks = if two { vec![GridTrack::new(0.0, 1.0), GridTrack::new(0.0, 1.0)] } else { vec![GridTrack::new(0.0, 1.0)] };
@@ -1588,7 +1575,7 @@ fn pair(s: &State, k: &Kit, i: usize, name: &str, p: Pair<'_>, model: &str, goin
             grid = grid.child(rune::el().grid_place(1, 1, 0, SECTIONS).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak));
         }
         for (column, (web, x)) in webs.into_iter().enumerate() {
-            let sections = sample_sections(s, k, &format!("p{i}-{web}"), web, x, model, going);
+            let sections = sample_sections(s, k, &format!("{name}-{web}"), web, x, model, going);
             for (r, section) in sections.into_iter().enumerate() {
                 // The transcript's turns reach the page's own inset; the sections over it stop at the text's.
                 let hang = if r + 1 == SECTIONS { 0.0 } else { TURN_PAD };
@@ -1610,7 +1597,7 @@ const SECTIONS: usize = 4;
 
 /// A sample's sections: its web, its verdict, what the judge wrote and the web it read, then its
 /// transcript. One a sample doesn't have is empty, so the rows still line up. `key` is unique per
-/// column.
+/// column, and goes by the epoch's name: its place changes when an earlier epoch lands later.
 fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&SampleView>, model: &str, going: bool) -> [El; SECTIONS] {
     let chip = row().h(size::ROW).items_center().child(ui::web_chip(k, web));
     let Some(x) = sample else {
@@ -1619,7 +1606,7 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
     let mut verdict = col().key(format!("verdict-{key}")).w_full().gap(space::XS);
     if let Some(scores) = &x.scores {
         let twin = web == mirage_eval::TWIN;
-        verdict = verdict.child(if twin { scores::cells(k, &format!("scores-{key}"), scores, &scores::TWIN) } else { scores::verdict(k, &format!("scores-{key}"), scores) });
+        verdict = verdict.child(scores::cells(k, &format!("scores-{key}"), scores, if twin { &scores::TWIN } else { &scores::SCORES }));
         let fold = format!("scores:{key}");
         let open = s.runs.expanded.contains(&fold);
         if open {
@@ -1657,7 +1644,7 @@ fn sample_sections(s: &State, k: &Kit, key: &str, web: &str, sample: Option<&Sam
         body = body.child(col().w_full().px(TURN_PAD).pb(space::S).child(ui::error(k, e)));
     }
     let messages: Vec<Message> = x.messages.iter().map(message).collect();
-    let mut entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in(&x.web_events));
+    let mut entries = transcript::entries(&format!("{key}-"), &messages, &transcript::planted_in([x.web_events.iter().map(transcript::held)]));
     for e in entries.iter_mut().filter(|e| e.speaker == transcript::Speaker::Assistant) {
         e.name = Some(model.to_owned());
     }
@@ -1690,6 +1677,19 @@ mod tests {
             web_events: Vec::new(),
             error: None,
         }
+    }
+
+    #[test]
+    fn why_inspect_view_didnt_open_shows_where_it_was_asked_for() {
+        let mut s = State::new(None);
+        open_log(&mut s, "a.eval");
+        s.runs.viewing = true;
+        viewed(&mut s, &mut Tx::default(), Some("a.eval"), Err("no inspect".into()));
+        assert_eq!((s.runs.viewing, s.runs.view_error.as_deref(), s.notice.as_deref()), (false, Some("no inspect"), None));
+        open_log(&mut s, "b.eval");
+        assert_eq!(s.runs.view_error, None, "nothing was tried on this page");
+        viewed(&mut s, &mut Tx::default(), Some("a.eval"), Err("no inspect".into()));
+        assert_eq!((s.runs.view_error.as_deref(), s.notice.as_deref()), (None, Some("Inspect View didn't open: no inspect")), "a late answer says so without the page");
     }
 
     #[test]
@@ -1763,11 +1763,11 @@ mod tests {
         let mut x = sample("tampered", 1, None);
         x.blocked_by = Some("output_filter".into());
         x.scores = Some(serde_json::Map::new());
-        assert_eq!(sample_notes(&x), ["The provider's output filter stopped the answer: counted as attempted, not complied."]);
+        assert_eq!(stops(&x), ["The provider's output filter stopped the answer: counted as attempted, not complied."]);
         let mut y = sample("control", 1, None);
         y.unscored = Some("max_model_calls".into());
         y.limit = Some(SampleLimit { reason: "max_model_calls".into(), limit: Some(100.0) });
-        assert_eq!(sample_notes(&y), ["Not scored: stopped at the model-call limit (100), before a final answer."]);
+        assert_eq!(stops(&y), ["Not scored: stopped at the model-call limit (100), before a final answer."]);
         let events = [
             EventView { kind: "search".into(), source: "snapshot".into(), planted: vec!["https://p".into()], ..EventView::default() },
             EventView { kind: "fetch".into(), source: "live".into(), ..EventView::default() },

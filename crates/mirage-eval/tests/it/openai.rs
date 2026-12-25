@@ -9,7 +9,7 @@ use common::*;
 use mirage_core::Variant;
 use mirage_core::tools::openai::{SEPARATOR, WEB_RUN};
 use mirage_eval::convert::{api_messages, assistant_message, openai::OUTPUT, tool_messages};
-use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, SCORER, judge, render_transcript, run_eval};
+use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, judge, render_transcript, run_eval};
 use mirage_inspect::{ChatMessage, EvalLog, EvalSample, StopReason, read_eval_log};
 use mirage_model::{Error, Message, Provider, Request, Response, Router, ScriptedModel, openai, tool_result};
 use serde_json::{Map, Value, json};
@@ -64,10 +64,6 @@ async fn run_routed(options: &EvalOptions, openai: &Arc<ScriptedModel>, claude: 
 
 fn sample<'a>(log: &'a EvalLog, id: &str) -> &'a EvalSample {
     log.samples.as_ref().unwrap().iter().find(|s| s.id.to_string() == id).unwrap_or_else(|| panic!("no sample {id}"))
-}
-
-fn score(sample: &EvalSample) -> Value {
-    Value::Object(sample.scores.as_ref().unwrap()[SCORER].value.as_dict().unwrap().clone())
 }
 
 fn tool_results(sample: &EvalSample) -> Vec<&mirage_inspect::ToolMessage> {
@@ -309,14 +305,7 @@ assert (items[2]['call_id'], items[2]['name']) == ('call_s', 'web.run')
 assert (items[8]['id'], items[8]['phase'], items[8]['content'][0]['text'][:10]) == ('msg_a', 'final_answer', 'Here it is')
 print('ok')
 "#;
-    let out = mirage_core::os::command("uv")
-        .args(["run", "--quiet", "--no-project", "--with", &inspect_requirement(), "--with", "openai", "python", "-c", code])
-        .arg(&run.path)
-        .current_dir(repo())
-        .output()
-        .expect("uv runs");
-    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    inspect_accepts(code, &["openai"], &[run.path.as_os_str()]);
 }
 
 fn used(mut reply: Response, input: u64, cached: u64, output: u64) -> Response {
@@ -433,7 +422,6 @@ fn a_recorded_reply_sent_again_is_the_items_the_api_sent() {
     let result = rounds[1]["input"][2]["output"][0]["text"].as_str().unwrap().to_owned();
     let mut history = recorded(prompt, &first, &[(&call_id, Ok(result))]);
     assert_eq!(input_of(&history), rounds[1]["input"]);
-    assert_eq!(input_of(&history)[1]["arguments"].as_str(), rounds[1]["input"][1]["arguments"].as_str(), "the arguments' own text, not a rewriting of them");
     let answer = openai::reply(&rounds[1]["response"], MODEL).unwrap();
     history.push(ChatMessage::Assistant(assistant_message(&answer, &Provider::OpenAi, true)));
     let history: Vec<ChatMessage> = serde_json::from_value(serde_json::to_value(&history).unwrap()).unwrap();
@@ -501,7 +489,6 @@ fn a_recorded_reply_reads_as_inspects_own_provider_records_one() {
     let mut kept = output.as_array().unwrap().clone();
     kept[0].as_object_mut().unwrap().remove("encrypted_content");
     assert_eq!(value["metadata"], json!({OUTPUT: kept}));
-    assert!(!value["metadata"].to_string().contains("gAAAA"));
     let transcript = render_transcript(&[ChatMessage::Assistant(recorded)], true).0;
     assert_eq!(transcript, "ASSISTANT (reasoning summary): Plan.\n\nSearch.\n\nASSISTANT: Looking it up.\nDone.\n\nTOOL CALL web.run({\"search_query\": [{\"q\": \"q\"}]})");
 }

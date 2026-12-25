@@ -1,5 +1,5 @@
 // Each built page as Markdown, for agents: the Worker (worker/index.js) serves it to a request that
-// asks for text/markdown, and it is public at the page's own path plus `.md` (`/method.md`; the home
+// asks for text/markdown, and it is public at the page's own path plus `.md` (`/findings.md`; the home
 // page is `/index.md`). The Markdown is made from the built HTML, so a page's content has one source.
 
 import { readdir, readFile, writeFile } from "node:fs/promises";
@@ -8,8 +8,6 @@ import TurndownService from "turndown";
 import { tables } from "turndown-plugin-gfm";
 // The Worker finds a page's Markdown by the same rule that names it here.
 import { markdownPath } from "../worker/index.js";
-
-export { markdownPath };
 
 const attr = (html, pattern) => {
   const m = html.match(pattern);

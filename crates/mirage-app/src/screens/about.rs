@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use rune::{El, OwnedIcon, ScrollSpec, TextStyle, Tx, col, icon, row, text};
+use rune::{El, OwnedIcon, ScrollSpec, TextStyle, col, icon, row, text};
 use rune_kit::{Kit, Link};
 
 use crate::state::{Screen, State};
@@ -45,20 +45,9 @@ pub fn view(s: &State, k: &Kit) -> El {
 }
 
 fn facts(k: &Kit, data: &str, search: &str) -> El {
-    let brave = Link::new("brave.com/search/api")
-        .on_press(|_: &mut State, tx: &mut Tx| {
-            let _ = tx.open_url("https://brave.com/search/api/");
-        })
-        .build(k)
-        .key("brave-link")
-        .min_h(24.0);
-    let codex = Link::new("github.com/openai/codex")
-        .on_press(|_: &mut State, tx: &mut Tx| {
-            let _ = tx.open_url("https://github.com/openai/codex");
-        })
-        .build(k)
-        .key("openai-link")
-        .min_h(24.0);
+    let link = |label: &str, url: &str, key: &str| Link::new(label.to_owned()).href(url).build(k).key(key.to_owned()).min_h(24.0);
+    let brave = link("brave.com/search/api", "https://brave.com/search/api/", "brave-link");
+    let codex = link("github.com/openai/codex", "https://github.com/openai/codex", "openai-link");
     let facts = vec![
         fact(k, "Data", text(data.to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true)),
         fact(k, "Search", text(search.to_owned()).font(k.ty.ui).color(k.c.text_base)).key("about-search"),
@@ -78,11 +67,5 @@ fn fact(k: &Kit, label: &str, value: El) -> El {
 
 /// A scene has no engine, so it shows the default.
 fn data_folder(s: &State) -> String {
-    let Some(home) = s.backend().map(|b| b.home().to_path_buf()) else {
-        return "~/.mirage".into();
-    };
-    match std::env::home_dir().and_then(|h| home.strip_prefix(h).ok().map(|rest| rest.to_path_buf())) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => home.display().to_string(),
-    }
+    s.backend().map_or_else(|| "~/.mirage".into(), |b| ui::home_relative(b.home()))
 }

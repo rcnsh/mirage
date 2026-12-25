@@ -218,17 +218,8 @@ mod tests {
     fn exe(dir: &Path, name: &str) -> PathBuf {
         let p = dir.join(name).join(if cfg!(windows) { "mirage-app.exe" } else { "mirage-app" });
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        make_program(&p);
+        mirage_core::testing::executable(&p, "#!/bin/sh\n");
         p
-    }
-
-    fn make_program(p: &Path) {
-        std::fs::write(p, "#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
     }
 
     fn command(bin: &Path) -> PathBuf {
@@ -296,7 +287,7 @@ mod tests {
         let cargo = root.path().join("cargo/bin");
         std::fs::create_dir_all(&cargo).unwrap();
         let theirs = cargo.join(if cfg!(windows) { "mirage.exe" } else { "mirage" });
-        make_program(&theirs);
+        mirage_core::testing::executable(&theirs, "#!/bin/sh\n");
         let bin = root.path().join("local/bin");
         let link = command(&bin);
         let env = path_env(&[&cargo, &bin]);

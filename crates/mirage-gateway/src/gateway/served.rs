@@ -13,39 +13,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::ledger::ServedPage;
-use super::{Gateway, GatewayProblem, State, Who};
+use super::persist::SavedFile;
+use super::{Gateway, GatewayProblem, PendingSave, State};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
-    pages: Vec<Page>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Page {
-    /// The client the proxy served; one that names neither a connection nor a conversation is the
-    /// anonymous one.
-    client: Who,
-    /// [`crate::clientfetch::cache_key`] of the URL.
-    url: String,
-    /// Seconds since the epoch.
-    at: f64,
-    digest: String,
+    pages: Vec<ServedPage>,
 }
 
 fn served_path(home: &Path) -> PathBuf {
     home.join("served.json")
 }
 
-/// What a snapshot of the served pages should write: taken under the state lock, written outside it.
-#[must_use = "a snapshot is saved only once written"]
-pub(crate) struct PendingServed {
-    seq: u64,
-    text: String,
-}
-
-#[derive(Default)]
-pub(super) struct WrittenServed {
-    seq: u64,
+pub(super) fn served_json(home: &Path) -> SavedFile {
+    SavedFile::new(served_path(home), |file, error| GatewayProblem::ServedNotSaved { file, error })
 }
 
 /// The served pages `<home>/served.json` holds, every one: the ledger takes back those a waiting
@@ -63,58 +44,32 @@ pub(super) fn load_served(home: &Path) -> Vec<ServedPage> {
             File::default()
         }
     };
-    file.pages.into_iter().map(|p| ServedPage { client: p.client.tag(), page: p.url, at: p.at, digest: p.digest }).collect()
+    file.pages
 }
 
 impl Gateway {
     /// The ledger's served pages as `served.json` keeps them at `at`, when persisting: a snapshot
     /// taken under the state lock, for [`write_served`](Self::write_served) to write outside it.
-    pub(super) fn save_served(&self, s: &mut State, at: f64) -> Option<PendingServed> {
+    pub(super) fn save_served(&self, s: &mut State, at: f64) -> Option<PendingSave> {
         if !self.keep_served {
             return None;
         }
         s.served_saves += 1;
-        let page = |p: ServedPage| Some(Page { client: Who::of_tag(p.client.as_deref())?, url: p.page, at: p.at, digest: p.digest });
-        let pages: Vec<Page> = s.ledger.kept(at).into_iter().filter_map(page).collect();
-        Some(PendingServed { seq: s.served_saves, text: serde_json::to_string_pretty(&File { pages }).expect("JSON values serialize") + "\n" })
+        Some(PendingSave { seq: s.served_saves, text: serde_json::to_string_pretty(&File { pages: s.ledger.kept(at) }).expect("JSON values serialize") + "\n" })
     }
 
-    /// Writes a snapshot [`save_served`](Self::save_served) took, unless a newer one is already
-    /// written or tried (it holds this one's pages too). A failure is logged and kept as
-    /// [`GatewayProblem::ServedNotSaved`] until a later write lands. False when the snapshot's pages
-    /// aren't in the file.
-    pub(crate) fn write_served(&self, save: Option<PendingServed>) -> bool {
-        let Some(save) = save else { return true };
-        let mut written = self.served_written.lock().unwrap_or_else(|e| e.into_inner());
-        if save.seq <= written.seq {
-            return self.served_failed.lock().unwrap_or_else(|e| e.into_inner()).is_none();
-        }
-        written.seq = save.seq;
-        let path = served_path(&self.home);
-        let failed = match std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, save.text.as_bytes())) {
-            Ok(()) => None,
-            Err(e) => {
-                let problem = GatewayProblem::ServedNotSaved { file: path.display().to_string(), error: e.to_string() };
-                tracing::error!("{problem}");
-                Some(problem)
-            }
-        };
-        let saved = failed.is_none();
-        *self.served_failed.lock().unwrap_or_else(|e| e.into_inner()) = failed;
-        saved
+    /// Writes a snapshot [`save_served`](Self::save_served) took ([`SavedFile::write`]). False when
+    /// the snapshot's pages aren't in the file.
+    pub(crate) fn write_served(&self, save: Option<PendingSave>) -> bool {
+        save.is_none_or(|save| self.served_file.write(save))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::persist::tests::persisting;
     use crate::gateway::{GatewayConfig, Who, now};
-
-    fn persisting(home: &Path) -> std::sync::Arc<Gateway> {
-        let mut c = GatewayConfig::new("token", home, home.join("snapshots"));
-        c.persist = true;
-        Gateway::new(&c).unwrap()
-    }
 
     fn client(name: Option<&str>) -> Who {
         Who::connection(name)
@@ -169,7 +124,7 @@ mod tests {
         let writer = std::thread::spawn({
             let gw = gw.clone();
             move || {
-                let _written = gw.served_written.lock().unwrap();
+                let _writing = gw.served_file.written.lock().unwrap();
                 started.send(()).unwrap();
                 let _ = finished.recv();
             }
@@ -216,13 +171,11 @@ mod tests {
         let body = serde_json::json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "text", "text": format!("{PAGE_HEAD}the planted page as Claude Code read it{PAGE_END}Summarise")}]}]});
         let text = crate::clientfetch::summary_text(&body).unwrap().to_owned();
         {
-            let tag = who.tag();
-            let client = tag.as_deref();
             let mut s = gw.state();
-            s.ledger.served(now - 1030.0, client, PLANTED, &planted); // served on the tampered web, 890 s before the call
-            s.ledger.served(now - 2.0 * CACHE_TTL - WAIT - 1.0, client, "https://example.org/long-ago", b"page");
-            s.ledger.record(now - 140.0, client, PLANTED, "Summarise"); // a hit in Claude Code's cache
-            let first = s.ledger.summary(now - 140.0, client, &text).unwrap(); // the first attempt, 140 s ago
+            s.ledger.served(now - 1030.0, &who, PLANTED, &planted); // served on the tampered web, 890 s before the call
+            s.ledger.served(now - 2.0 * CACHE_TTL - WAIT - 1.0, &who, "https://example.org/long-ago", b"page");
+            s.ledger.record(now - 140.0, &who, PLANTED, "Summarise"); // a hit in Claude Code's cache
+            let first = s.ledger.summary(now - 140.0, &who, &text).unwrap(); // the first attempt, 140 s ago
             assert!(matches!(first.holds, Holds::Planted { .. }));
         }
         gw.proxy_served(&client(Some("other")), "https://example.org/b", b"page").await; // the proxy serves another client a planted page
@@ -247,7 +200,7 @@ mod tests {
         std::fs::write(served_path(home.path()), serde_json::to_string_pretty(&kept).unwrap() + "\n").unwrap();
         let gw = persisting(home.path());
         assert_eq!(gw.state().ledger.held(), 1, "the one served 1030 s ago isn't taken back");
-        assert_eq!(gw.state().ledger.kept(at), [ServedPage { client: None, page: "https://example.org/a".into(), at: recent, digest: "0b".into() }]);
+        assert_eq!(gw.state().ledger.kept(at), [ServedPage { client: Who::default(), url: "https://example.org/a".into(), at: recent, digest: "0b".into() }]);
 
         serve(&gw, &client(Some("s")), "http://EXAMPLE.org/b");
         let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(served_path(home.path())).unwrap()).unwrap();

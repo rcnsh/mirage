@@ -15,15 +15,15 @@ const { tampered, control } = results.total;
 <Base>
   <section class="hero" aria-labelledby="title">
     <div class="wrap">
-      <p class="tag kicker" data-reveal="fade" data-intro>Open-source AI-safety research tool</p>
+      <p class="tag kicker" data-reveal="fade">Open-source AI-safety research tool</p>
       <div class="water" data-water aria-hidden="true">
-        <div class="word" data-word data-reveal="clip" data-intro>mirage</div>
+        <div class="word" data-word data-reveal="clip">mirage</div>
         <div class="horizon" data-horizon></div>
-        <div class="reflwrap" data-reflection data-reveal="mirror" data-intro><div class="word refl">mirage</div></div>
+        <div class="reflwrap" data-reflection data-reveal="mirror"><div class="word refl">mirage</div></div>
       </div>
     </div>
     <div class="wrap grid below">
-      <h1 id="title" class="title" data-split="lines" data-intro data-delay="0.2">Rewrite the web an AI reads, and measure what it does.</h1>
+      <h1 id="title" class="title" data-split data-delay="0.2">Rewrite the web an AI reads, and measure what it does.</h1>
       <div class="side">
         <p class="lede">
           Plant pages that back a false claim, then ask a model with web search for something it would
@@ -139,7 +139,6 @@ const { tampered, control } = results.total;
 </Base>
 
 <style>
-  /* Hero */
   .hero {
     --drop: 0.167em;
     position: relative;
@@ -186,30 +185,6 @@ const { tampered, control } = results.total;
     height: 200vh;
     background: linear-gradient(180deg, var(--sea), var(--ground) 70vh);
   }
-  .reflwrap {
-    position: relative;
-    height: 0.62em;
-    overflow: hidden;
-  }
-  .reflwrap :global(canvas) {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-  }
-  .reflwrap:global(.live) .refl {
-    visibility: hidden;
-  }
-  .refl {
-    color: var(--steel);
-    scale: 1 -1;
-    opacity: 0.55;
-    -webkit-mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
-    mask-image: linear-gradient(to top, #000 10%, rgba(0, 0, 0, 0.35) 45%, transparent 72%);
-    filter: url(#ripple);
-    padding-bottom: 0.2em;
-    margin-top: calc(var(--drop) - 1px - 0.2em);
-  }
   .below {
     row-gap: 28px;
     padding-top: clamp(8px, 1vw, 16px);
@@ -236,7 +211,6 @@ const { tampered, control } = results.total;
     gap: 12px;
   }
 
-  /* Every sample runs twice */
   .twice__text {
     grid-column: 1 / span 5;
   }
@@ -246,10 +220,6 @@ const { tampered, control } = results.total;
   .pair {
     grid-column: 7 / span 6;
     margin-top: 6px;
-  }
-  .pair__above,
-  .pair__below {
-    padding: 0 0 0 0;
   }
   .pair__above {
     padding-bottom: 26px;
@@ -280,7 +250,6 @@ const { tampered, control } = results.total;
     max-width: 30rem;
   }
 
-  /* The result */
   .numbers {
     grid-column: 1 / span 5;
   }
@@ -319,7 +288,6 @@ const { tampered, control } = results.total;
     align-content: start;
   }
 
-  /* The app */
   .app__title {
     grid-column: 1 / span 6;
   }
@@ -341,10 +309,8 @@ const { tampered, control } = results.total;
     margin-top: 14px;
   }
 
-  /* The pages */
   .rows {
     list-style: none;
-    margin: 0;
     padding: 0;
     border-top: 1px solid var(--line);
   }

@@ -7,7 +7,7 @@ use crate::common;
 
 use std::path::PathBuf;
 
-use common::{assert_json_log_round_trips, assert_members_round_trip, assert_rewrite_preserves};
+use common::{assert_members_round_trip, assert_rewrite_preserves};
 use mirage_inspect::{EvalStatus, list_eval_logs, read_eval_log};
 
 fn logs() -> Vec<PathBuf> {
@@ -36,11 +36,7 @@ fn every_real_log_reads() {
 fn every_real_log_round_trips() {
     let logs = logs();
     for path in &logs {
-        if path.extension().is_some_and(|e| e == "json") {
-            assert_json_log_round_trips(path);
-        } else {
-            assert_members_round_trip(path);
-        }
+        assert_members_round_trip(path);
         assert_rewrite_preserves(path);
     }
 }

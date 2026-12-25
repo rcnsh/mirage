@@ -1,10 +1,9 @@
 //! The gateway's life in the app: started at launch, paused and resumed, restarted for a settings
 //! change, stopped on quit. A server that stops on its own is noticed, so the bars can say why.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, GatewayProblem, Rule, StartError};
+use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle, GatewayProblem, StartError};
 use tokio_util::sync::CancellationToken;
 
 use super::outside::Listen;
@@ -55,10 +54,8 @@ pub struct GatewayInfo {
     /// The port it listens on (or would: while it isn't running, or for one started in process).
     pub port: u16,
     pub proxy_port: Option<u16>,
-    /// Rules armed on the running gateway, the user's and chat turns' own; 0 while none runs
-    /// (the user's are in `gateway.json` then: [`Supervisor::user_rules`]).
+    /// Rules armed on the running gateway, the user's and chat turns' own; 0 while none runs.
     pub armed: usize,
-    pub upstream: String,
     /// Every `gateway.json` a start since launch moved aside (over once it happened, so the bar
     /// lets the user dismiss it), then what the running gateway reports now, which lasts while it is so.
     pub problems: Vec<GatewayProblem>,
@@ -66,26 +63,27 @@ pub struct GatewayInfo {
 
 impl GatewayInfo {
     pub fn starting(port: u16, proxy_port: Option<u16>) -> GatewayInfo {
-        GatewayInfo { phase: Phase::Starting, port, proxy_port, armed: 0, upstream: String::new(), problems: Vec::new() }
+        GatewayInfo { phase: Phase::Starting, port, proxy_port, armed: 0, problems: Vec::new() }
     }
 
     pub fn running(&self) -> bool {
         self.phase == Phase::Running
     }
 
-    /// One line: "running on :8790 · proxy :8791 · 2 armed", or why not.
+    /// The running gateway's proxy and rules: "proxy :8791 · 2 rules armed".
+    pub fn serving(&self) -> String {
+        let proxy = self.proxy_port.map_or_else(|| "no proxy".to_owned(), |p| format!("proxy :{p}"));
+        match self.armed {
+            0 => proxy,
+            n => format!("{proxy} · {} armed", crate::ui::counted(n, "rule", "rules")),
+        }
+    }
+
+    /// One line: "running on :8790 · proxy :8791 · 2 rules armed", or why not.
     pub fn summary(&self) -> String {
-        let proxy = self.proxy_port.map(|p| format!(" · proxy :{p}")).unwrap_or_else(|| " · no proxy".into());
         match &self.phase {
             Phase::Starting => "starting…".into(),
-            Phase::Running => {
-                let armed = match self.armed {
-                    0 => String::new(),
-                    1 => " · 1 rule armed".into(),
-                    n => format!(" · {n} rules armed"),
-                };
-                format!("running on :{}{proxy}{armed}", self.port)
-            }
+            Phase::Running => format!("running on :{} · {}", self.port, self.serving()),
             Phase::Paused => "paused".into(),
             Phase::Failed(why) => format!("failed: {why}"),
         }
@@ -94,7 +92,6 @@ impl GatewayInfo {
 
 /// Keeps no rules of its own: `gateway.json` is the only copy of the user's.
 pub struct Supervisor {
-    home: PathBuf,
     listen: Listen,
     /// The running gateway's servers; `None` too while one runs in process.
     slot: Arc<tokio::sync::Mutex<Option<GatewayHandle>>>,
@@ -111,25 +108,16 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl Supervisor {
-    pub fn new(home: impl Into<PathBuf>, port: u16, proxy_port: Option<u16>, listen: Listen) -> Supervisor {
-        Supervisor {
-            home: home.into(),
-            listen,
-            slot: Arc::default(),
-            gateway: Arc::default(),
-            info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))),
-            watcher: Mutex::new(None),
-            moved: Mutex::default(),
-        }
+    pub fn new(port: u16, proxy_port: Option<u16>, listen: Listen) -> Supervisor {
+        Supervisor { listen, slot: Arc::default(), gateway: Arc::default(), info: Arc::new(RwLock::new(GatewayInfo::starting(port, proxy_port))), watcher: Mutex::new(None), moved: Mutex::default() }
     }
 
-    /// The state now; `armed`, `upstream` and the problems that last are read from the gateway.
+    /// The state now; `armed` and the problems that last are read from the gateway.
     pub fn info(&self) -> GatewayInfo {
         let mut info = self.info.read().unwrap_or_else(|e| e.into_inner()).clone();
         info.problems = lock(&self.moved).clone();
         if let Some(g) = self.gateway() {
             info.armed = g.rules().len();
-            info.upstream = g.upstream();
             info.problems.extend(g.problems().into_iter().filter(|p| !matches!(p, GatewayProblem::MovedAside { .. })));
         }
         info
@@ -150,8 +138,8 @@ impl Supervisor {
     /// would listen on and no proxy.
     pub async fn start(&self, config: GatewayConfig, on_served: impl FnOnce(&GatewayHandle)) -> Result<(), GatewayFailure> {
         self.stop_servers().await;
-        let (port, proxy_port, upstream) = (config.port, config.proxy_port, config.upstream.clone());
-        *write(&self.info) = GatewayInfo { upstream: upstream.clone(), ..GatewayInfo::starting(port, proxy_port) };
+        let (port, proxy_port) = (config.port, config.proxy_port);
+        *write(&self.info) = GatewayInfo::starting(port, proxy_port);
         let started = match self.listen {
             Listen::Ports => Gateway::start(config).await.map(|handle| (handle.gateway(), Some(handle))),
             Listen::InProcess => Gateway::new(&config).map(|gateway| (gateway, None)),
@@ -160,7 +148,7 @@ impl Supervisor {
             Ok(started) => started,
             Err(e) => {
                 let why = GatewayFailure::from(&e);
-                *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), upstream, ..GatewayInfo::starting(port, proxy_port) };
+                *write(&self.info) = GatewayInfo { phase: Phase::Failed(why.clone()), ..GatewayInfo::starting(port, proxy_port) };
                 return Err(why);
             }
         };
@@ -172,7 +160,7 @@ impl Supervisor {
             }
             None => (port, None),
         };
-        let info = GatewayInfo { phase: Phase::Running, upstream, ..GatewayInfo::starting(port, proxy_port) };
+        let info = GatewayInfo { phase: Phase::Running, ..GatewayInfo::starting(port, proxy_port) };
         *write(&self.gateway) = Some(gateway);
         let served = handle.is_some();
         *self.slot.lock().await = handle;
@@ -225,15 +213,6 @@ impl Supervisor {
         let handle = self.slot.lock().await.take();
         if let Some(h) = handle {
             h.shutdown().await;
-        }
-    }
-
-    /// The user's rules, not those a chat turn armed for itself. While no gateway runs this reads
-    /// `gateway.json`, so not for a caller that polls.
-    pub fn user_rules(&self) -> Vec<Rule> {
-        match self.gateway() {
-            Some(g) => g.user_rules(),
-            None => mirage_gateway::saved_rules(&self.home),
         }
     }
 }

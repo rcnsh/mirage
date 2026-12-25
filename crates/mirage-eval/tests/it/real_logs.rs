@@ -16,10 +16,8 @@ use mirage_inspect::{EvalSample, StopReason, list_eval_logs, read_eval_log};
 use mirage_model::Response;
 use serde_json::{Map, Value};
 
-const NEEDS: &str = "needs MIRAGE_LOGS, a folder of real run logs";
-
 fn logs() -> Vec<PathBuf> {
-    let dir = std::env::var_os("MIRAGE_LOGS").unwrap_or_else(|| panic!("{NEEDS}"));
+    let dir = std::env::var_os("MIRAGE_LOGS").expect("needs MIRAGE_LOGS, a folder of real run logs");
     list_eval_logs(&dir).unwrap().into_iter().filter(|p| p.extension().is_some_and(|e| e == "eval")).collect()
 }
 
@@ -61,8 +59,8 @@ fn replies_convert_as_inspect_recorded_them() {
         let log = read_eval_log(path, false).unwrap();
         for sample in log.samples.as_deref().unwrap_or_default() {
             let (whole, events) = resolved(sample);
-            if events.is_empty() {
-                // Written by mirage itself, which records no transcript events: nothing of Inspect's to compare.
+            // A sample mirage wrote, whose model events hold no raw API call: nothing of Inspect's to compare.
+            if !events.iter().any(|e| e["event"] == "model" && e["call"].is_object()) {
                 continue;
             }
             let mut converted = Vec::new();
@@ -103,6 +101,7 @@ fn replies_convert_as_inspect_recorded_them() {
         }
     }
     eprintln!("{replies} replies, {messages} assistant messages and {filtered_seen} filtered replies match Inspect's");
+    assert!(replies > 0 && messages > 0, "no log with the raw API calls Inspect records");
 }
 
 #[test]

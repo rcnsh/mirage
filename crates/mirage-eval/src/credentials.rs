@@ -184,8 +184,7 @@ impl<M: Made> Inner<M> {
             .or_insert_with(|| match pick(provider, &self.keys, &|name| self.var(name)) {
                 Ok(Pick::File(saved)) => (self.provider)(provider, Some(&saved.key), &self.env),
                 Ok(_) => (self.provider)(provider, None, &self.env),
-                // A keys file that can't say which key is the reason there is no client, not a missing key.
-                Err(unclear) => (self.provider)(provider, None, &self.env).map_err(|_| unclear),
+                Err(unclear) => Err(unclear),
             })
             .clone()
     }
@@ -390,14 +389,21 @@ mod tests {
     #[test]
     fn no_key_says_where_to_add_one_and_an_unclear_file_says_so() {
         let dir = tempfile::tempdir().unwrap();
+        let file = mirage_core::keys::path(dir.path());
         let none = command(dir.path(), &[]);
-        let why = Clients::api(none.clone(), HashMap::new()).api("gpt-6-luna").unwrap_err();
-        assert!(why.contains("or save an OpenAI API key in Mirage's Settings › Accounts ("), "{why}");
+        let missing = |model| Clients::api(none.clone(), HashMap::new()).api(model).unwrap_err();
+        assert_eq!(missing("gpt-6-luna"), format!("no OpenAI credentials: set OPENAI_API_KEY, or save an OpenAI API key in Mirage's Settings › Accounts ({})", file.display()));
+        assert_eq!(
+            missing("haiku-5-5"),
+            format!("no Anthropic credentials: set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, or save an Anthropic API key in Mirage's Settings › Accounts ({})", file.display())
+        );
         assert_eq!(source("gpt-6-luna", &none, &vars(&[])), None, "nothing to record");
-        std::fs::write(mirage_core::keys::path(dir.path()), "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n").unwrap();
+        std::fs::write(&file, "[openai.a]\nkey = \"1\"\n[openai.b]\nkey = \"2\"\n[anthropic.main]\nkey = \"k\"\n").unwrap();
         let unclear_file = command(dir.path(), &[]);
         assert!(unclear("gpt-6-luna", &unclear_file, &vars(&[])).unwrap().contains("none is the default"));
-        assert!(Clients::api(unclear_file.clone(), HashMap::new()).api("gpt-6-luna").unwrap_err().contains("none is the default"), "the file's reason, not a missing key");
+        let clients = Clients::api(unclear_file.clone(), HashMap::new());
+        assert!(clients.api("gpt-6-luna").unwrap_err().starts_with("2 OpenAI API keys are saved (a, b) and none is the default"), "the file's reason, not a missing key");
+        assert_eq!(clients.api("haiku-5-5"), Ok(()), "a provider whose key is clear still answers");
         assert_eq!(unclear("gpt-6-luna", &unclear_file, &vars(&[("OPENAI_API_KEY", "sk")])), None, "the environment's key needs nothing of the file");
         assert_eq!(unclear("haiku-5-5", &unclear_file, &vars(&[])), None);
     }

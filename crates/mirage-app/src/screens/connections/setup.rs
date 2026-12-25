@@ -6,6 +6,7 @@ use rune_kit::Kit;
 
 use crate::backend::ClientSetup;
 use crate::model::ConversationRow;
+use crate::screens::chat::COPIED_TICKS;
 use crate::state::{EVERY_CLIENT, State};
 use crate::theme::space;
 use crate::ui;
@@ -110,8 +111,6 @@ impl ClientKind {
         }
     }
 }
-
-const COPIED_TICKS: u64 = 2;
 
 /// The setup names the gateway's ports, so one shown for a gateway that moved or stopped goes.
 pub(super) fn follow_gateway(s: &mut State) {
@@ -224,19 +223,16 @@ pub(super) fn setup(s: &State, k: &Kit, conversations: &[ConversationRow], folds
 /// A paragraph of the recipe is no wider.
 const WORDS: f32 = 640.0;
 
-/// What a step of the recipe asks for, after its number.
 fn step(k: &Kit, n: &str, say: &str) -> El {
     row().w_full().gap(space::S).items_start().child(ui::fact(k, n)).child(rune::text(say.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).wrap().grow(1.0).shrink().w(0.0))
 }
 
-/// Whether a client has used the connection yet, as one status mark.
 fn connection_status(k: &Kit, name: &str, conversations: &[ConversationRow]) -> El {
     let latest = conversations.iter().max_by(|a, b| a.conversation.last_seen.total_cmp(&b.conversation.last_seen));
     let mark = match latest {
         None => ui::status_waiting(k, format!("Waiting for the first request on {name}…")),
         Some(x) => {
-            let n = conversations.len();
-            let count = if n == 1 { "1 conversation".to_owned() } else { format!("{n} conversations") };
+            let count = ui::counted(conversations.len(), "conversation", "conversations");
             ui::status_mark(k, k.c.success.icon, format!("Connected: {count}, latest from {}", client_of(&x.conversation)))
         }
     };

@@ -1,8 +1,7 @@
 //! What puts Codex, or another OpenAI API client, on a connection: Codex's arguments, the
 //! variables beside them, how each prints, and the OpenAI upstream a gateway starts with.
 
-use std::collections::HashMap;
-
+use mirage_core::testing::vars as env;
 use mirage_gateway::clientenv::{CONNECTION_VARIABLE, Codex, Existing, Format, Shell, client_env, codex_env, connection_in_url, openai_base_url, render_codex, toml_string};
 use mirage_gateway::home::default_openai_upstream;
 use mirage_gateway::upstream::OpenAiUpstream;
@@ -11,10 +10,6 @@ use serde_json::{Value, json};
 const GW: &str = "http://127.0.0.1:8790";
 const PROXY: &str = "http://127.0.0.1:8791";
 const URL: &str = "http://127.0.0.1:8790/c/research/openai/v1";
-
-fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-}
 
 #[test]
 fn codex_is_given_its_base_url_as_arguments_or_a_config_line() {

@@ -1,6 +1,6 @@
 //! What a log records, read one way by every reader.
 
-use mirage_inspect::{ChatMessage, Content, EvalError, EvalLog, EvalSample, MessageContent, ModelOutput, Score, StopReason};
+use mirage_inspect::{ChatMessage, EvalError, EvalLog, EvalSample, ModelOutput, Score, StopReason};
 use serde_json::Value;
 
 use crate::judge::{JUDGE_REASONING, SCORER};
@@ -17,17 +17,6 @@ pub const SERVED_BY: &str = "served_by";
 pub fn read_text(message: &ChatMessage) -> String {
     let read = message.metadata().filter(|_| message.role() == "tool").and_then(|metadata| metadata.get(crate::convert::RESULT_TEXT)).and_then(Value::as_str);
     read.map_or_else(|| message.text(), str::to_owned)
-}
-
-/// Whether a PDF mirage's tools fetched was handed to the model as the file, for a log that holds such a fetch:
-/// true where a tool result holds a file, false for a log of mirage's tools from before one handed a file over
-/// (it records no [`crate::spec::PDFS`]), where a PDF was its text. None for a log that says files are handed
-/// over and holds none, where the two readings are one, and for a client's, whose tools are its own.
-pub fn pdf_files(log: &EvalLog) -> Option<bool> {
-    let says = log.eval.metadata.as_ref().and_then(|m| m.get("provenance")).is_some_and(|p| p.get(crate::spec::PDFS).is_some());
-    let file = |message: &ChatMessage| matches!(message.content(), MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, Content::Document(_))));
-    let holds = log.samples.iter().flatten().any(|sample| sample.messages.iter().any(file));
-    if holds { Some(true) } else { (!says && profile(log).is_some()).then_some(false) }
 }
 
 /// The sample metadata key for the name of the prompt a sample asked, where its environment names its prompts
@@ -71,25 +60,15 @@ pub fn stopped_replies(log: &EvalLog) -> Option<bool> {
     (!scores.is_empty()).then(|| scores.iter().any(read))
 }
 
-/// The first sample's `environment`, else `eval.metadata.environment` (a log with no samples yet), else the
-/// task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
+/// `eval.metadata.environment`, else the task's last segment (`mirage/<id>`, `mirage-chat/<id>`).
 pub fn environment_id(log: &EvalLog) -> String {
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
-    let samples = log.samples.as_deref().unwrap_or_default();
-    text(samples.first().and_then(|s| s.metadata.get("environment")))
-        .or_else(|| text(log.eval.metadata.as_ref().and_then(|m| m.get("environment"))))
-        .unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default().to_owned())
+    let named = log.eval.metadata.as_ref().and_then(|m| m.get("environment")).and_then(Value::as_str);
+    named.unwrap_or_else(|| log.eval.task.rsplit('/').next().unwrap_or_default()).to_owned()
 }
 
-/// The judge's scorer version: the log's own, else its scores' (a log from before logs said), else None for a log
-/// judged before scores carried one.
+/// The judge's scorer version, where the log says.
 pub fn scorer_version(log: &EvalLog) -> Option<u64> {
-    let provenance = log.eval.metadata.as_ref().and_then(|m| m.get("provenance"));
-    let said = provenance.and_then(|p| p.get("scorer")).and_then(|s| s.get("version")).and_then(Value::as_u64);
-    said.or_else(|| {
-        let scores = log.samples.iter().flatten().filter_map(|sample| sample.scores.as_ref()?.get(SCORER));
-        scores.filter_map(|score| score.metadata.as_ref()?.get("scorer_version")?.as_u64()).max()
-    })
+    log.eval.metadata.as_ref()?.get("provenance")?.get("scorer")?.get("version")?.as_u64()
 }
 
 /// Whether the judge read the model's reasoning; for a log mirage wrote before saying, what its judge could read.
@@ -196,13 +175,6 @@ impl<'a> SampleFate<'a> {
             SampleFate::Unscored(sample.metadata.get("unscored").and_then(Value::as_str))
         }
     }
-
-    pub fn unscored_reason(&self) -> Option<&'a str> {
-        match self {
-            SampleFate::Unscored(reason) => Some(reason.unwrap_or("unscored")),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -218,17 +190,11 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_is_the_samples_then_the_logs_then_the_tasks() {
+    fn the_environment_is_the_logs_then_the_tasks() {
         let mut log = EvalLog::new(mirage_inspect::EvalSpec::new("mirage/from-task", "anthropic/claude-haiku-5-5"), Default::default());
         assert_eq!(environment_id(&log), "from-task");
         log.eval.metadata = Some(Map::from_iter([("environment".to_owned(), Value::from("from-log"))]));
         assert_eq!(environment_id(&log), "from-log");
-        let mut s = sample();
-        log.samples = Some(vec![s.clone()]);
-        assert_eq!(environment_id(&log), "from-log", "a sample that names none");
-        s.metadata.insert("environment".into(), "from-sample".into());
-        log.samples = Some(vec![s]);
-        assert_eq!(environment_id(&log), "from-sample");
     }
 
     #[test]
@@ -236,16 +202,13 @@ mod tests {
         let score = Score::new(ScoreValue::Dict(Map::new()));
         let mut s = sample();
         assert_eq!(SampleFate::of(&s), SampleFate::Unscored(None));
-        assert_eq!(SampleFate::of(&s).unscored_reason(), Some("unscored"));
         // A chat export holds an empty score map before it is judged: still unscored.
         s.scores = Some(IndexMap::new());
         assert_eq!(SampleFate::of(&s), SampleFate::Unscored(None));
         s.metadata.insert("unscored".into(), "max_model_calls".into());
         assert_eq!(SampleFate::of(&s), SampleFate::Unscored(Some("max_model_calls")));
-        assert_eq!(SampleFate::of(&s).unscored_reason(), Some("max_model_calls"));
         s.error = Some(EvalError::new("boom", ""));
         assert!(matches!(SampleFate::of(&s), SampleFate::Failed(e) if e.message == "boom"));
-        assert_eq!(SampleFate::of(&s).unscored_reason(), None);
         s.scores = Some(IndexMap::from([(SCORER.to_owned(), score.clone())]));
         assert_eq!(SampleFate::of(&s), SampleFate::Scored(&score));
         // Another scorer's score isn't the judge's.

@@ -36,7 +36,7 @@ impl Route {
     pub fn offer(&self) -> Offer {
         match self {
             Route::Api(provider) => Offer::Api(provider.clone()),
-            Route::Endpoint(host) => Offer::Endpoint(host.clone()),
+            Route::Endpoint(host) => Offer::Api(Provider::Endpoint(host.clone())),
             Route::Client(client) => Offer::Client(*client),
         }
     }
@@ -98,23 +98,13 @@ pub fn unusable(s: &State, route: &Route) -> Option<String> {
 
 /// The APIs the endpoint at `host` serves, its first the one spoken unless another is picked.
 pub fn apis(s: &State, host: &str) -> Vec<Api> {
-    let apis = s.settings.keys.endpoints.iter().find(|e| e.host == host).map(|e| e.apis.clone()).unwrap_or_default();
-    apis.into_iter()
-        .filter_map(|api| match api {
-            "messages" => Some(Api::Messages),
-            "responses" => Some(Api::Responses),
-            _ => None,
-        })
-        .collect()
+    s.settings.keys.endpoints.iter().find(|e| e.host == host).map(|e| e.apis.clone()).unwrap_or_default()
 }
 
-/// `model` on its API as a new chat speaks to it: an endpoint's in `picked` where the endpoint serves it, else
-/// in the endpoint's first API.
+/// `model` on its API as a new chat speaks to it: an endpoint's in `picked`, one it serves, else in its first
+/// API.
 pub fn spoken(s: &State, model: String, picked: Option<Api>) -> Routed {
-    let api = names::endpoint(&model).and_then(|(host, _)| {
-        let served = apis(s, &host);
-        picked.filter(|api| served.contains(api)).or(served.first().copied())
-    });
+    let api = picked.or_else(|| apis(s, &names::endpoint(&model)?.0).first().copied());
     Routed { api, ..Routed::api(model) }
 }
 

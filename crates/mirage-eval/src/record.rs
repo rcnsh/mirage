@@ -4,10 +4,10 @@
 use std::fmt;
 use std::sync::Arc;
 
+use indexmap::IndexSet;
 use mirage_core::live::MAX_RESULTS;
 use mirage_core::world::{EventSource, Searched, Shape};
 use mirage_core::{Environment, Fetcher, HistoryCall, Live, Snapshot, Variant, World};
-use serde::Serialize;
 
 use crate::task::RunStatus;
 
@@ -26,8 +26,7 @@ impl Default for RecordOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordLine {
     Search {
         query: String,
@@ -54,8 +53,7 @@ pub enum RecordLine {
 }
 
 /// Whether a later run reads the answer a recording got for a page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
     /// The snapshot holds it, or the environment plants the URL.
     Yes,
@@ -91,7 +89,7 @@ impl fmt::Display for RecordLine {
 
 /// A page that can't be fetched isn't a failure: a 404 is kept as the web is, and a failure that may pass is asked
 /// again on the next miss.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordSummary {
     pub searches: usize,
     pub failed_searches: usize,
@@ -132,10 +130,13 @@ impl RecordSummary {
         self.searches - self.failed_searches - self.unsaved_searches
     }
 
+    /// With no search asked for (a history of fetches alone), the pages say whether anything was recorded.
     pub fn status(&self) -> RunStatus {
-        if self.recorded_searches() == self.searches && self.unsaved_pages == 0 && self.damaged_pages == 0 {
+        let lost_pages = self.unsaved_pages + self.damaged_pages;
+        let nothing_recorded = if self.searches > 0 { self.recorded_searches() == 0 } else { lost_pages + self.asked_again_pages == self.pages };
+        if self.recorded_searches() == self.searches && lost_pages == 0 {
             RunStatus::Success
-        } else if self.recorded_searches() == 0 {
+        } else if nothing_recorded {
             RunStatus::Error
         } else {
             RunStatus::Partial
@@ -218,12 +219,7 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         HistoryCall::Search(query) => Some(query),
         HistoryCall::Fetch(_) => None,
     });
-    let mut queries: Vec<&String> = Vec::new();
-    for query in environment.seed_queries.iter().chain(searched).chain(&options.queries) {
-        if !queries.contains(&query) {
-            queries.push(query);
-        }
-    }
+    let queries: IndexSet<&String> = environment.seed_queries.iter().chain(searched).chain(&options.queries).collect();
     let mut pages: Vec<String> = Vec::new();
     for query in queries {
         // Every result recorded, so the count is the record's and `top` can reach past the tenth.
@@ -235,6 +231,9 @@ pub async fn record(environment: &Environment, snapshot: Snapshot, live: Arc<dyn
         say(RecordLine::Search { query: query.clone(), results: searched.hits.len(), source: searched.event.source.as_str().to_owned() }, &mut lines);
         if options.pages {
             for hit in searched.hits.iter().take(options.top) {
+                if pages.contains(&hit.url) {
+                    continue;
+                }
                 for line in page_lines(&world, &snapshot, &hit.url, options).await {
                     say(line, &mut lines);
                 }

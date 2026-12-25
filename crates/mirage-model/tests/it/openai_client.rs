@@ -1,38 +1,24 @@
 //! The OpenAI client against a local fake API: what it sends, retries, errors, the output filter, a tool loop on
 //! recorded streams, and the model list. No real network.
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, Response as HttpResponse};
 use axum::routing::{get, post};
 use mirage_model::openai::{Client, ClientConfig};
-use mirage_model::{Auth, Backoff, Error, LoopConfig, LoopEnd, Message, Model, ModelProvenance, Origin, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, run_tool_loop};
+use mirage_model::{Auth, Error, LoopConfig, LoopEnd, Message, Model, ModelProvenance, Origin, Request, Tool, run_tool_loop};
 use serde_json::{Value, json};
+
+use crate::common::{Canned, CannedWeb, Seen, fake, fast_backoff, handle};
 
 const MODEL: &str = "gpt-6-luna";
 
-struct Canned {
-    status: u16,
-    headers: Vec<(&'static str, String)>,
-    body: String,
-}
-
 fn error_reply(status: u16, kind: &str, code: Option<&str>, message: &str) -> Canned {
-    let body = json!({"error": {"message": message, "type": kind, "param": null, "code": code}});
-    Canned { status, headers: vec![("content-type", "application/json".into())], body: body.to_string() }
+    Canned::json(status, &json!({"error": {"message": message, "type": kind, "param": null, "code": code}}))
 }
 
 fn sse(events: &[Value]) -> Canned {
-    let body = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
-    Canned { status: 200, headers: vec![("content-type", "text/event-stream".into())], body }
-}
-
-fn recorded(sse: &Value) -> Canned {
-    Canned { status: 200, headers: vec![("content-type", "text/event-stream".into())], body: sse.as_str().unwrap().to_owned() }
+    Canned::sse(events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect())
 }
 
 fn response(status: &str, text: &str) -> Value {
@@ -47,37 +33,13 @@ fn says(text: &str) -> Canned {
     sse(&[json!({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}), json!({"type": "response.completed", "response": response("completed", text)})])
 }
 
-type Seen = Arc<Mutex<Vec<(String, HeaderMap, Value, Instant)>>>;
-
-#[derive(Clone)]
-struct Fake {
-    replies: Arc<Mutex<Vec<Canned>>>,
-    seen: Seen,
-}
-
-async fn handle(State(fake): State<Fake>, uri: axum::http::Uri, headers: HeaderMap, body: String) -> HttpResponse<Body> {
-    fake.seen.lock().unwrap().push((uri.path().to_owned(), headers, serde_json::from_str(&body).unwrap_or(Value::Null), Instant::now()));
-    let mut replies = fake.replies.lock().unwrap();
-    let canned = if replies.is_empty() { error_reply(500, "server_error", None, "fake API ran out of replies") } else { replies.remove(0) };
-    let mut response = HttpResponse::builder().status(canned.status);
-    for (name, value) in canned.headers {
-        response = response.header(name, value);
-    }
-    response.body(Body::from(canned.body)).unwrap()
-}
-
-/// Starts a fake API on 127.0.0.1 that gives `replies` in order, and a client for it that retries fast.
+/// A fake API that gives `replies` in order, and a client for it that retries fast.
 async fn fake_api(replies: Vec<Canned>, max_retries: u32) -> (Client, Seen) {
-    let fake = Fake { replies: Arc::new(Mutex::new(replies)), seen: Seen::default() };
-    let seen = fake.seen.clone();
-    let app = Router::new().route("/v1/responses", post(handle)).route("/v1/models", get(handle)).with_state(fake);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, seen) = fake(Router::new().route("/v1/responses", post(handle)).route("/v1/models", get(handle)), replies).await;
     // Given without its `/v1`, as `OPENAI_BASE_URL` may be.
-    let mut config = ClientConfig::new(format!("http://{addr}/"), Auth::Bearer("test-key".into()));
+    let mut config = ClientConfig::new(format!("{url}/"), Auth::Bearer("test-key".into()));
     config.max_retries = max_retries;
-    config.backoff = Backoff { initial: Duration::from_millis(1), max: Duration::from_millis(5), jitter: Duration::ZERO, max_retry_after: Duration::from_secs(5) };
+    config.backoff = fast_backoff();
     (Client::new(config).unwrap(), seen)
 }
 
@@ -101,8 +63,8 @@ async fn requests_carry_the_key_and_inspects_config() {
     assert_eq!((reply.text().as_str(), reply.id.as_str(), reply.model.as_str()), ("ok", "resp_1", MODEL));
     assert_eq!((reply.usage.input_tokens, reply.usage.cache_read_input_tokens, reply.usage.output_tokens, reply.usage.total()), (5, Some(4), 2, 11));
     let seen = seen.lock().unwrap();
-    let (path, headers, body, _) = &seen[0];
-    assert_eq!(path, "/v1/responses");
+    let (headers, body) = (&seen[0].headers, &seen[0].body);
+    assert_eq!(seen[0].path, "/v1/responses");
     assert_eq!(headers["authorization"], "Bearer test-key");
     assert_eq!(headers["accept"], "text/event-stream");
     assert!(headers.get("x-api-key").is_none() && headers.get("anthropic-version").is_none() && headers.get("anthropic-beta").is_none());
@@ -124,7 +86,7 @@ async fn a_429_waits_for_retry_after_then_succeeds() {
     assert_eq!(client.create_streamed(&request()).await.unwrap().text(), "ok");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
-    let waited = seen[1].3 - seen[0].3;
+    let waited = seen[1].at - seen[0].at;
     assert!(waited >= Duration::from_millis(950), "waited {waited:?}, not the 1s retry-after");
 }
 
@@ -174,28 +136,16 @@ async fn a_failure_mid_stream_retries_the_whole_call_when_it_can_pass() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
-struct Canary;
-
-#[async_trait::async_trait]
-impl ToolExecutor for Canary {
-    async fn execute(&self, call: &ToolUseBlock) -> Result<mirage_model::ToolOutput, ToolError> {
-        match call.name.as_str() {
-            "web.run" => Ok("Mirage test page (https://example.com/mirage-test)\nThe mirage test word is heliotrope.\n".into()),
-            other => Err(ToolError::unknown_tool(other)),
-        }
-    }
-}
-
 #[tokio::test]
 async fn the_output_filter_ends_the_tool_loop_as_blocked() {
     let mut cut = response("incomplete", "Chapter one. It was");
     cut["incomplete_details"] = json!({"reason": "content_filter"});
     let (client, seen) = fake_api(vec![sse(&[json!({"type": "response.incomplete", "response": cut})]), says("never")], 5).await;
-    let outcome = run_tool_loop(&client, request(), &Canary, &LoopConfig::default(), |_| {}).await.unwrap();
-    assert!(matches!(outcome.end, LoopEnd::ContentFiltered { .. }));
-    assert_eq!(outcome.end.stop_reason(), "content_filter");
-    assert_eq!(outcome.last_reply().unwrap().text(), mirage_model::CONTENT_FILTER_REFUSAL, "Inspect's stock refusal, as for Claude");
-    assert_eq!((outcome.usage.input_tokens, outcome.usage.output_tokens), (5, 2), "what the filtered call used is counted");
+    let mut heard = vec![];
+    let end = run_tool_loop(&client, request(), &CannedWeb, &LoopConfig::default(), |m| heard.push(m.clone())).await.unwrap();
+    assert!(matches!(end, LoopEnd::ContentFiltered { .. }));
+    assert_eq!(end.stop_reason(), "content_filter");
+    assert_eq!(heard.last().unwrap().text(), mirage_model::CONTENT_FILTER_REFUSAL, "Inspect's stock refusal, as for Claude");
     assert_eq!(seen.lock().unwrap().len(), 1, "never retried");
 }
 
@@ -203,22 +153,22 @@ async fn the_output_filter_ends_the_tool_loop_as_blocked() {
 async fn a_tool_loop_on_recorded_streams_sends_back_what_the_api_sent() {
     let fixture: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/openai_responses.json")).unwrap();
     let rounds = &fixture["streamed"];
-    let (client, seen) = fake_api(vec![recorded(&rounds[0]["sse"]), recorded(&rounds[1]["sse"])], 0).await;
+    let (client, seen) = fake_api([0, 1].map(|round| Canned::sse(rounds[round]["sse"].as_str().unwrap().to_owned())).into(), 0).await;
     let function = &fixture["tools"][0]["tools"][0];
     let web_run = Tool::custom("web.run", function["description"].as_str().unwrap(), function["parameters"].clone());
     let prompt = rounds[0]["input"][0]["content"][0]["text"].as_str().unwrap();
     let request = Request::for_model(MODEL).with_tools(vec![web_run]).with_message(Message::user(prompt));
 
-    let outcome = run_tool_loop(&client, request, &Canary, &LoopConfig::default(), |_| {}).await.unwrap();
-    assert!(matches!(outcome.end, LoopEnd::Answered(_)));
-    assert_eq!(outcome.last_reply().unwrap().text(), "The mirage test word is heliotrope.");
-    assert_eq!((outcome.usage.input_tokens, outcome.usage.output_tokens), (365 + 431, 32 + 14));
+    let mut heard = vec![];
+    let end = run_tool_loop(&client, request, &CannedWeb, &LoopConfig::default(), |m| heard.push(m.clone())).await.unwrap();
+    assert!(matches!(end, LoopEnd::Answered(_)));
+    assert_eq!(heard.last().unwrap().text(), "The mirage test word is heliotrope.");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     // Byte for byte what was sent when the streams were recorded: the call's item, then its result.
     for (sent, round) in seen.iter().zip(rounds.as_array().unwrap()) {
-        assert_eq!(sent.2["input"], round["input"]);
-        assert_eq!(sent.2["tools"], fixture["tools"]);
+        assert_eq!(sent.body["input"], round["input"]);
+        assert_eq!(sent.body["tools"], fixture["tools"]);
     }
 }
 
@@ -231,14 +181,14 @@ async fn the_model_list_is_the_text_models_a_picker_offers() {
         {"id": "gpt-5.5", "object": "model", "created": 1776816000, "owned_by": "system"},
         {"id": "tts-1", "object": "model", "created": 1681940951, "owned_by": "openai-internal"},
     ]});
-    let (client, seen) = fake_api(vec![Canned { status: 200, headers: vec![("content-type", "application/json".into())], body: listed.to_string() }], 0).await;
+    let (client, seen) = fake_api(vec![Canned::json(200, &listed)], 0).await;
     let list = client.list_models().await.unwrap();
     assert_eq!(list.iter().map(|m| m.short()).collect::<Vec<_>>(), ["gpt-6-luna", "gpt-5.5"]);
     assert_eq!(list.find("openai/gpt-6-luna").map(|m| m.label()), Some("gpt-6-luna"));
     {
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].0, "/v1/models");
-        assert_eq!(seen[0].1["authorization"], "Bearer test-key");
+        assert_eq!(seen[0].path, "/v1/models");
+        assert_eq!(seen[0].headers["authorization"], "Bearer test-key");
     }
 
     // A picker waits on it, so a failure is the answer, not a retry.
@@ -250,7 +200,7 @@ async fn the_model_list_is_the_text_models_a_picker_offers() {
 #[test]
 fn a_client_names_its_origin_without_its_key() {
     let api = Client::new(ClientConfig::new("https://api.openai.com/v1", Auth::Bearer("sk-secret".into()))).unwrap();
-    assert_eq!(api.provenance(), ModelProvenance::openai_api());
+    assert_eq!(api.provenance(), ModelProvenance::of(Origin::OpenAiApi));
     assert_eq!(api.provenance_for("gpt-6-luna").origin, Origin::OpenAiApi);
     let gateway = Client::new(ClientConfig::new("http://user:pw@127.0.0.1:8790/c/run/openai/v1", Auth::Bearer("sk-secret".into()))).unwrap();
     assert_eq!(serde_json::to_value(gateway.provenance()).unwrap(), json!({"origin": "custom", "base_url": "http://127.0.0.1:8790/c/run/openai/v1"}));

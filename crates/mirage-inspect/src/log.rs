@@ -96,8 +96,6 @@ impl EvalLog {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvalSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eval_set_id: Option<String>,
     #[serde(default)]
     pub eval_id: String,
     #[serde(default)]
@@ -109,8 +107,6 @@ pub struct EvalSpec {
     #[serde(default = "zero")]
     pub task_version: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_file: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_display_name: Option<String>,
     #[serde(default)]
     pub task_attribs: Map<String, Value>,
@@ -118,19 +114,13 @@ pub struct EvalSpec {
     pub task_args: Map<String, Value>,
     #[serde(default)]
     pub task_args_passed: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub dataset: EvalDataset,
     pub model: String,
     #[serde(default)]
     pub model_generate_config: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_base_url: Option<String>,
     #[serde(default)]
     pub model_args: Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_roles: Option<Value>,
     #[serde(default)]
     pub config: EvalConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,25 +171,20 @@ fn zero() -> Value {
 impl EvalSpec {
     pub fn new(task: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
-            eval_set_id: None,
             eval_id: crate::short_uuid(),
             run_id: crate::short_uuid(),
             created: crate::now_utc_seconds(),
             task: task.into(),
             task_id: crate::short_uuid(),
             task_version: zero(),
-            task_file: None,
             task_display_name: None,
             task_attribs: Map::new(),
             task_args: Map::new(),
             task_args_passed: Map::new(),
-            tags: None,
             dataset: EvalDataset::default(),
             model: model.into(),
             model_generate_config: Map::new(),
-            model_base_url: None,
             model_args: Map::new(),
-            model_roles: None,
             config: EvalConfig::default(),
             revision: None,
             packages: IndexMap::new(),
@@ -218,8 +203,6 @@ impl EvalSpec {
 pub struct EvalDataset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -257,8 +240,6 @@ pub struct EvalPlan {
     pub name: String,
     #[serde(default)]
     pub steps: Vec<EvalPlanStep>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish: Option<EvalPlanStep>,
     #[serde(default)]
     pub config: Map<String, Value>,
     #[serde(flatten)]
@@ -271,7 +252,7 @@ fn plan_name() -> String {
 
 impl Default for EvalPlan {
     fn default() -> Self {
-        Self { name: plan_name(), steps: Vec::new(), finish: None, config: Map::new(), extra: Extra::new() }
+        Self { name: plan_name(), steps: Vec::new(), config: Map::new(), extra: Extra::new() }
     }
 }
 

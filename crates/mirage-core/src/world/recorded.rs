@@ -8,7 +8,7 @@ use crate::live::{BoxFuture, Live};
 use crate::render::normalize_url;
 use crate::store::{Fetcher, PageRecord, Published, SearchRecord, Snapshot, StoreError, normalize_query};
 
-pub const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
+const PERMANENT_STATUSES: [u16; 4] = [200, 404, 410, 415];
 
 /// Process-wide, so parallel runs that miss the same thing record it once. An entry lasts while
 /// someone holds or waits for it.
@@ -16,7 +16,6 @@ static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = La
 
 struct KeyLock {
     key: String,
-    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -24,7 +23,7 @@ impl KeyLock {
     /// A wait given up (its future dropped) leaves no entry behind either.
     async fn take(key: String) -> KeyLock {
         let mutex = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
-        let mut held = KeyLock { key, mutex: Some(mutex.clone()), guard: None };
+        let mut held = KeyLock { key, guard: None };
         held.guard = Some(mutex.lock_owned().await);
         held
     }
@@ -33,7 +32,6 @@ impl KeyLock {
 impl Drop for KeyLock {
     fn drop(&mut self) {
         self.guard.take();
-        self.mutex.take();
         // Under the map's lock, where every holder or waiter got its copy: only the map's own copy
         // left means no one holds or waits for this key, and the next to come makes a new one.
         let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -234,7 +232,6 @@ mod tests {
         assert_eq!(SearchRecord::filed_as("The  Widget   weather"), SearchRecord::filed_as("the widget weather"));
         assert_eq!(PageRecord::filed_as("https://www.site.example/a/"), PageRecord::filed_as("http://site.example/a"));
         assert_eq!(PageRecord::filed_as(" http://[bad "), "http://[bad", "a URL that can't be read is its own key");
-        assert_eq!((SearchRecord::KIND, PageRecord::KIND, RequestsPage::KIND), ("search", "page", "requests page"));
     }
 
     fn futures_poll<F: Future + Unpin>(f: &mut F) -> Option<F::Output> {

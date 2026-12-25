@@ -70,15 +70,7 @@ pub(crate) struct GatewaySays {
 pub(crate) fn gateway_says(s: &State, k: &Kit) -> GatewaySays {
     let g = &s.gw;
     match &g.phase {
-        Phase::Running => {
-            let proxy = g.proxy_port.map_or_else(|| "no proxy".to_owned(), |p| format!("proxy :{p}"));
-            let armed = match g.armed {
-                0 => String::new(),
-                1 => " · 1 rule armed".to_owned(),
-                n => format!(" · {n} rules armed"),
-            };
-            GatewaySays { tone: k.c.success.icon, hollow: false, head: format!("Running on :{}", g.port), under: Some(format!("{proxy}{armed}")), help: None }
-        }
+        Phase::Running => GatewaySays { tone: k.c.success.icon, hollow: false, head: format!("Running on :{}", g.port), under: Some(g.serving()), help: None },
         Phase::Starting => GatewaySays { tone: k.c.icon_faint, hollow: true, head: "Starting…".into(), under: None, help: None },
         Phase::Paused => GatewaySays {
             tone: k.c.warning.icon,

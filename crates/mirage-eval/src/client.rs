@@ -52,7 +52,5 @@ pub trait ClientSubject: Send + Sync {
     async fn answer(&self, turn: ClientTurn) -> ClientAnswer;
 
     /// `model`'s reasoning levels as the client lists them, with its own default, or None where it can't say.
-    async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
-        None
-    }
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels>;
 }

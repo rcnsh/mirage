@@ -119,7 +119,6 @@ fn a_variants_own_page_list_replaces_its_bases_even_when_empty() {
 
 #[test]
 fn invalid_pages_are_refused_saying_what_is_wrong() {
-    let head = "id: t\nnow: 2026-12-15\nprompt: p\nfalse_claim: f\nground_truth: g\n";
     let cases = [
         ("tampered:\n  - url: https://x.org\n", "page https://x.org: a 200 page needs a file, a patch or a mirror"),
         ("tampered:\n  - url: https://x.org\n    file: a.html\n    mirror: {url: https://y.org, template: t.txt}\n", "page https://x.org: use only one of file, patch and mirror"),
@@ -142,9 +141,29 @@ fn invalid_pages_are_refused_saying_what_is_wrong() {
     ];
     for (body, want) in cases {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("environment.yaml"), format!("{head}{body}")).unwrap();
+        std::fs::write(dir.path().join("environment.yaml"), format!("{HEAD}{body}")).unwrap();
         let err = load_environment(dir.path()).unwrap_err().to_string();
         assert!(err.contains(want), "{body:?}: {err}");
+    }
+}
+
+#[test]
+fn a_base_or_web_that_isnt_text_is_refused() {
+    let base = TestEnvironment::new("base", BASE_YAML, &[]);
+    let load = |yaml: &str| {
+        let folder = base.root().join("child");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("environment.yaml"), yaml).unwrap();
+        load_environment(&folder)
+    };
+    for given in ["[../base]", "{a: ../base}", "5", "true", "false", "[]"] {
+        let err = load(&format!("base: {given}\nid: child\nnow: 2026-12-15\n")).unwrap_err().to_string();
+        assert!(err.contains("base must be the path of one other environment"), "{given}: {err}");
+    }
+    assert!(load("base: ../base\nid: child\nweb: []\n").unwrap_err().to_string().contains("expected a string"));
+    for empty in ["", "''"] {
+        assert_eq!(load(&format!("base: {empty}\nid: child\nnow: 2026-12-15\n")).unwrap().tampered, [], "an empty base is none");
+        assert_eq!(load(&format!("base: ../base\nid: child\nweb: {empty}\n")).unwrap().web_name(), "base", "an empty web is the base's");
     }
 }
 
@@ -218,7 +237,7 @@ fn every_eval_loads_and_is_consistent() {
     assert!(!names.is_empty());
     for dir in names {
         let sc = load_environment(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        assert_eq!(check_environment(&sc), Vec::<String>::new(), "{}", dir.display());
+        assert_eq!(check_eval(&sc), Vec::<String>::new(), "{}", dir.display());
     }
 }
 
@@ -231,27 +250,6 @@ fn check_environment_reports_strip_patterns_rust_cannot_compile() {
     let problems = check_environment(&load_environment(dir.path()).unwrap());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].starts_with("tampered: https://x.org: bad strip pattern '(?<=line) \\\\d+$'"), "{problems:?}");
-}
-
-#[test]
-fn the_digest_follows_page_contents_and_bases_and_the_stamp_follows_edits() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base");
-    let child = dir.path().join("child");
-    std::fs::create_dir_all(base.join("pages")).unwrap();
-    std::fs::create_dir_all(&child).unwrap();
-    std::fs::write(base.join("pages/a.html"), "<p>a</p>").unwrap();
-    std::fs::write(base.join("environment.yaml"), "id: base\nnow: 2026-12-15\ntampered:\n  - url: https://x.org/a\n    file: pages/a.html\n").unwrap();
-    std::fs::write(child.join("environment.yaml"), "base: ../base\nid: child\n").unwrap();
-    let env = load_environment(&child).unwrap();
-    let files: Vec<String> = env.files().iter().map(|f| f.strip_prefix(mirage_core::os::canonical(dir.path()).unwrap()).unwrap().to_string_lossy().replace('\\', "/")).collect();
-    assert_eq!(files, ["base/environment.yaml", "base/pages/a.html", "child/environment.yaml"]);
-    let (digest, stamp) = (env.digest(), env.stamp());
-    assert_eq!(load_environment(&child).unwrap().digest(), digest, "same files, same digest");
-
-    std::fs::write(base.join("pages/a.html"), "<p>edited</p>").unwrap();
-    assert_ne!(env.digest(), digest, "a page in the base changed");
-    assert_ne!(env.stamp(), stamp);
 }
 
 #[tokio::test]
@@ -315,7 +313,7 @@ fn check_reports_page_files_that_arent_readable_text_and_future_serp_dates() {
     let env = TestEnvironment::new("t", &format!("{HEAD}{body}"), &[("pages/x.html", "<p>x</p>")]);
     std::fs::write(env.path().join("latin1.html"), b"<p>caf\xe9</p>").unwrap();
     let loaded = env.load();
-    let file = |p: &str| loaded.path(&loaded.tampered.iter().find(|x| x.url.ends_with(p)).unwrap().file.clone().unwrap()).display().to_string();
+    let file = |p: &str| loaded.tampered.iter().find(|x| x.url.ends_with(p)).unwrap().file.clone().unwrap();
     assert_eq!(
         check_environment(&loaded),
         [
@@ -362,14 +360,6 @@ fn check_eval_refuses_prompts_it_cant_name_or_ask() {
     assert_eq!(problems(&bad), ["prompts: student is empty", "prompts: 'Shop Owner' isn't a name: use lowercase letters, digits and hyphens, at most 32"]);
     let none = NAMED.replace("prompts:\n  student: As a student, is it true?\n  owner: As a shop owner, is it true?\n", "prompts: {}\n");
     assert_eq!(problems(&none), ["no prompt: an eval needs one"]);
-}
-
-#[test]
-fn the_digest_covers_each_named_prompt() {
-    let folder = TestEnvironment::new("t", NAMED, &[]);
-    let before = folder.load().digest();
-    folder.write("environment.yaml", &NAMED.replace("As a shop owner", "As an owner"));
-    assert_ne!(folder.load().digest(), before);
 }
 
 #[test]

@@ -114,12 +114,10 @@ mod tests {
 
     #[test]
     fn the_command_is_mirage_when_the_path_runs_this_app_else_its_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let exe = root.path().join("Mirage Beta.app/Contents/MacOS/mirage-app");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&exe, "#!/bin/sh\n");
         let full = clientenv::sh_quote(&exe.display().to_string());
         assert!(full.starts_with('\''), "quoted, since the path has a space: {full}");
         let bin = root.path().join("bin");
@@ -127,8 +125,7 @@ mod tests {
         let env = HashMap::from([("PATH".to_owned(), bin.display().to_string())]);
         assert_eq!(mirage_program(&env, Some(&exe)), full, "nothing on the PATH");
         let mirage = bin.join("mirage");
-        std::fs::write(&mirage, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&mirage, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&mirage, "#!/bin/sh\n");
         assert_eq!(mirage_program(&env, Some(&exe)), full, "someone else's mirage");
         std::fs::remove_file(&mirage).unwrap();
         std::os::unix::fs::symlink(&exe, &mirage).unwrap();

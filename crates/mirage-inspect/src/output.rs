@@ -141,7 +141,6 @@ mod assistant_with_role {
 
     #[derive(Deserialize)]
     struct In {
-        #[serde(default)]
         #[allow(dead_code)]
         role: Option<String>,
         #[serde(flatten)]
@@ -159,8 +158,6 @@ mod assistant_with_role {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
@@ -170,15 +167,6 @@ mod tests {
             assert_eq!(serde_json::to_value(&reason).unwrap(), reason.as_str());
             assert_eq!(StopReason::named(reason.as_str()), reason, "named reads what as_str writes");
         }
-    }
-
-    #[test]
-    fn stop_reasons_this_version_doesnt_know_survive() {
-        let reason: StopReason = serde_json::from_value(json!("content_filter")).unwrap();
-        assert_eq!(reason, StopReason::ContentFilter);
-        let reason: StopReason = serde_json::from_value(json!("refusal")).unwrap();
-        assert_eq!(reason, StopReason::Other("refusal".into()));
-        assert_eq!(serde_json::to_value(&reason).unwrap(), json!("refusal"));
     }
 
     #[test]

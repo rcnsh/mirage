@@ -1,7 +1,7 @@
 //! The layouts a screen is built from. Nothing here draws a box: structure is a label column, a
 //! hairline, a row that answers the pointer.
 
-use rune::{El, ScrollSpec, TextStyle, col, icon, row, text};
+use rune::{El, TextStyle, col, icon, row, text};
 use rune_kit::Kit;
 
 use crate::theme::{size, space};
@@ -9,10 +9,11 @@ use crate::theme::{size, space};
 /// A rail section: its name, and an optional note under it, in a 136 pt column with its content
 /// beside it. A page stacks them with [`rails`].
 pub fn rail(k: &Kit, title: &str, note: Option<&str>, content: El) -> El {
-    let mut name = col().w(size::RAIL).gap(space::HAIR).child(text(title.to_owned()).font(TextStyle { line_height: size::CONTROL, ..k.ty.ui_medium }).color(k.c.text_base).wrap());
-    if let Some(n) = note {
-        name = name.child(super::faint(k, n.to_owned()).wrap());
-    }
+    let name = col()
+        .w(size::RAIL)
+        .gap(space::HAIR)
+        .child(text(title.to_owned()).font(TextStyle { line_height: size::CONTROL, ..k.ty.ui_medium }).color(k.c.text_base).wrap())
+        .children(note.map(|n| super::faint(k, n.to_owned()).wrap()));
     row().w_full().gap(size::RAIL_GAP).items_start().py(size::RAIL_PAD).child(name).child(col().grow(1.0).shrink().w(0.0).child(content))
 }
 
@@ -54,11 +55,8 @@ pub fn form_row(k: &Kit, label: &str, note: Option<&str>, control: El) -> El {
 
 /// A setting's name with what says more about it under it, no wider than a line reads well.
 pub fn form_words(k: &Kit, label: &str, note: Option<El>) -> El {
-    let words = col().py(NAME_PAD).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap());
-    match note {
-        Some(n) => words.child(row().w_full().max_w(size::NOTE).child(n.grow(1.0).shrink().w(0.0))),
-        None => words,
-    }
+    let note = note.map(|n| row().w_full().max_w(size::NOTE).child(n.grow(1.0).shrink().w(0.0)));
+    col().py(NAME_PAD).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap()).children(note)
 }
 
 /// A form row of anything: words from its start, their control at its end.
@@ -115,11 +113,6 @@ pub fn tools(_: &Kit) -> El {
     row().w_full().h(size::TOOLS).px(size::INSET).gap(space::S).items_center()
 }
 
-/// A screen's body: scrolls as a whole, inset from the main column's sides.
-pub fn page(key: impl Into<String>, body: El) -> El {
-    col().key(key.into()).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(col().w_full().px(size::INSET).pb(space::XXL).child(body))
-}
-
 /// Two columns of equal width with a hairline between them, as tall as the taller.
 pub fn split(k: &Kit, left: El, right: El) -> El {
     let side = |e: El| col().grow(1.0).shrink().w(0.0).child(e);
@@ -134,16 +127,13 @@ pub fn quote(k: &Kit, content: El) -> El {
 /// What a screen with nothing to show says: a short heading, a sentence, and the action that
 /// makes the first thing.
 pub fn empty_state(k: &Kit, key: &str, title: &str, about: &str, action: Option<El>) -> El {
-    let mut e = col()
+    col()
         .key(key.to_owned())
         .w_full()
         .max_w(440.0)
         .py(space::XXL + space::XL)
         .gap(space::XS)
         .child(text(title.to_owned()).font(k.ty.body_medium).color(k.c.text_base))
-        .child(super::muted(k, about.to_owned()).wrap());
-    if let Some(a) = action {
-        e = e.child(row().pt(space::M).child(a));
-    }
-    e
+        .child(super::muted(k, about.to_owned()).wrap())
+        .children(action.map(|a| row().pt(space::M).child(a)))
 }

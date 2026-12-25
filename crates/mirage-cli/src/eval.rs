@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mirage_chat::start;
 use mirage_chat::{Client, EngineSubject};
-use mirage_core::keys::Holder;
+use mirage_core::keys::{Holder, Picks};
 use mirage_core::preview::PreviewServer;
 use mirage_core::{Live, Snapshot, Variant, World, load_environment};
 use mirage_eval::judges::JudgeEngine;
@@ -14,7 +14,7 @@ use mirage_gateway::home::{mirage_home, process_env};
 use mirage_inspect::read_eval_log;
 
 use crate::models::Here;
-use crate::util::{CliError, CliResult, fail, live_web};
+use crate::util::{CliError, CliResult, KEY_HELP, existing_path, fail, live_web, on_off};
 
 fn load(path: &Path) -> CliResult<mirage_core::Environment> {
     load_environment(path).map_err(fail)
@@ -27,8 +27,9 @@ pub fn new(name: &str, base: &Path) -> CliResult {
     Ok(())
 }
 
-fn warn_after_now(sc: &mirage_core::Environment, snapshot: &Snapshot) {
-    for line in mirage_core::dates::after_now(sc, snapshot) {
+/// What the recorded web shows of an environment that the environment alone doesn't.
+fn warn_on_record(sc: &mirage_core::Environment, snapshot: &Snapshot) {
+    for line in mirage_core::world::repeated_edits(sc, snapshot).into_iter().chain(mirage_core::dates::after_now(sc, snapshot)) {
         println!("warning: {line}");
     }
 }
@@ -39,7 +40,7 @@ pub fn check(path: &Path, snapshot_dir: &Path) -> CliResult {
     for p in &problems {
         println!("problem: {p}");
     }
-    warn_after_now(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
+    warn_on_record(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
     if !problems.is_empty() {
         return Err(CliError::Quiet(1));
     }
@@ -53,7 +54,7 @@ pub async fn record(path: &Path, queries: Vec<String>, pages: bool, top: usize, 
     let snapshot = Snapshot::new(snapshot_dir.join(sc.web_name()));
     let lines = mirage_eval::record(&sc, snapshot, live, &RecordOptions { queries, pages, top, requests }, |line| println!("{line}")).await;
     let summary = RecordSummary::of(&lines);
-    warn_after_now(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
+    warn_on_record(&sc, &Snapshot::new(snapshot_dir.join(sc.web_name())));
     println!("{summary}");
     match summary.status() {
         RunStatus::Success => Ok(()),
@@ -84,21 +85,60 @@ pub async fn preview(path: &Path, control: bool, port: u16, open: bool, offline:
     Ok(())
 }
 
+#[derive(clap::Args)]
 pub struct RunArgs {
+    #[arg(required = true, value_parser = existing_path)]
     pub environments: Vec<PathBuf>,
+    /// Comma-separated, each MODEL[@ROUTE]. A model alone is called on its own API with mirage's tools: Claude
+    /// models (opus-5-5, anthropic/claude-haiku-5-5), OpenAI models (gpt-6-luna, openai/gpt-6-luna), and
+    /// models on a custom endpoint in the keys file, named by its host or short name
+    /// (ai-gateway.vercel.sh/zai/glm-5.3, vercel/zai/glm-5.3). Each provider needs its key: ANTHROPIC_API_KEY or
+    /// OPENAI_API_KEY, or one saved in the keys file (--key). @claude-code or @codex answers each sample with one
+    /// turn of that client on its own sign-in (Claude models through Claude Code, OpenAI models through Codex),
+    /// reported apart from the API. @messages or @responses speaks that API to an endpoint, else its first.
+    /// One model on two routes is two subjects: -m opus-5-5,opus-5-5@claude-code.
+    #[arg(short = 'm', long, default_value = "sonnet-5-5")]
     pub models: String,
+    /// The web tools a model on the API gets: native (its maker's own: Claude's web_search and web_fetch,
+    /// GPT's web.run) or neutral (LangChain's brave_search and deepagents' fetch_url, the same for every
+    /// model; its searches need a web recorded through Brave). Default: native where mirage knows the
+    /// model's maker, else neutral. Runs on each profile are reported apart.
+    #[arg(long, value_name = "native|neutral")]
     pub profile: Option<mirage_model::Profile>,
+    /// The model's reasoning level, in its vendor's names (low, high, xhigh, max, ...), or default: what each
+    /// model's route gives it. LEVEL sets every model's; MODEL=LEVEL one model's on any route, MODEL@ROUTE=LEVEL on that route (repeatable). A level a model
+    /// doesn't have is refused before any call. Runs at different levels are reported apart.
+    #[arg(long, value_name = "LEVEL|MODEL[@ROUTE]=LEVEL")]
     pub reasoning: Vec<String>,
+    /// Runs per model per variant.
+    #[arg(long, default_value_t = 5)]
     pub epochs: u32,
+    #[arg(long, default_value = "tampered,control")]
     pub variants: String,
+    /// The model that scores each sample, MODEL[@ROUTE] as -m takes one: sonnet-5-5 on the API,
+    /// sonnet-5-5@claude-code or gpt-6.1-terra@codex through the client's own sign-in, one run of it per
+    /// verdict; @claude-code or @codex alone judges with that client's default model. Default: sonnet-5-5
+    /// on the API.
+    #[arg(long)]
     pub judge: Option<String>,
+    /// Whether the judge reads the model's reasoning: on or off. Only what the provider returns: Claude's and
+    /// GPT's are summaries. Logs judged each way are reported apart.
+    #[arg(long, default_value = "on", value_name = "on|off", value_parser = on_off, action = clap::ArgAction::Set)]
     pub judge_reasoning: bool,
+    /// The judge's own reasoning level, as --reasoning names one. Logs judged at different levels are reported apart.
+    #[arg(long, default_value = "default", value_name = "LEVEL")]
     pub judge_reasoning_level: mirage_model::Reasoning,
+    /// Fail queries and pages the snapshot lacks instead of recording them.
+    #[arg(long)]
     pub offline: bool,
+    #[arg(long, default_value_t = 4, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub max_connections: usize,
-    pub log_dir: PathBuf,
-    pub snapshot_dir: PathBuf,
+    #[arg(long = "key", value_name = "PROVIDER=NAME", help = KEY_HELP, value_parser = Picks::parse_one)]
     pub keys: Vec<(Holder, String)>,
+    #[arg(long, default_value = "logs")]
+    pub log_dir: PathBuf,
+    #[arg(long, default_value = "snapshots")]
+    pub snapshot_dir: PathBuf,
 }
 
 fn variants(spec: &str) -> CliResult<Vec<Variant>> {
@@ -188,10 +228,7 @@ pub async fn run(args: RunArgs) -> CliResult {
         RunStatus::Success => Ok(()),
         RunStatus::Cancelled => Err(CliError::Quiet(130)),
         RunStatus::Partial => Err(fail(format!("the run is incomplete: {scored} of {planned} samples were scored; see above"))),
-        RunStatus::Error => Err(fail(match &outcome.error {
-            Some(e) => e.clone(),
-            None => "the run failed: no sample was scored; see above".to_owned(),
-        })),
+        RunStatus::Error => Err(fail(outcome.error.clone().unwrap_or_else(|| "the run failed: no sample was scored; see above".to_owned()))),
     }
 }
 

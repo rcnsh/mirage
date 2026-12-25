@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use crate::error::Error;
 use crate::names::{Provider, endpoint, resolve};
-use crate::provenance::ModelProvenance;
+use crate::provenance::{ModelProvenance, Origin};
 use crate::tool_loop::Model;
 use crate::types::{Request, Response};
 
@@ -74,7 +74,6 @@ impl Router {
         self
     }
 
-    /// The client for the endpoint at `host`.
     pub fn endpoint(&self, host: &str) -> Result<Arc<dyn Model>, String> {
         match &self.endpoints {
             Some(endpoints) => endpoints.client(&host.to_ascii_lowercase()),
@@ -97,12 +96,6 @@ impl Router {
             Some(Slot::Lazy(lazy)) => lazy.made.get_or_init(|| (lazy.make)()).clone(),
             None => Err(provider.no_credentials().to_owned()),
         }
-    }
-
-    /// Why `model` (a name in any form [`crate::names`] takes) can't be called: its provider is one mirage has
-    /// no client for, or this router has none for it. For refusing a run before it starts.
-    pub fn check(&self, model: &str) -> Result<(), String> {
-        self.client_for(model).map(|_| ())
     }
 }
 
@@ -143,6 +136,6 @@ impl Model for Router {
     }
 
     fn provenance_for(&self, model: &str) -> ModelProvenance {
-        self.client_for(model).map_or_else(|_| ModelProvenance::unknown(), |client| client.provenance_for(model))
+        self.client_for(model).map_or_else(|_| ModelProvenance::of(Origin::Unknown), |client| client.provenance_for(model))
     }
 }

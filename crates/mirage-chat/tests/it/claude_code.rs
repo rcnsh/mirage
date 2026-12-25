@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{PLANTED, TestEnvironment, recall, service};
+use common::fake::{FakeClient, make_executable, session, shell};
+use common::{PLANTED, TestEnvironment, one_turn, recall, run_options, service, texts, turn};
 use mirage_chat::Client;
 use mirage_chat::claude_code::{catalogue, client_url, signed_in};
-use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, ClientPrompt, NewChat, SignIn, Status, StreamReader};
+use mirage_chat::{ChatError, ChatService, ClaudeCodeEngine, ClientPrompt, EngineSubject, NewChat, SignIn, Status, StreamReader};
+use mirage_eval::{EvalDeps, EvalOptions, JudgeEngine, RunControl, RunStatus, run_eval};
 use mirage_gateway::{Gateway, GatewayConfig, GatewayHandle};
 use mirage_inspect::ChatMessage;
+use mirage_model::{Response, ScriptedModel};
 use serde_json::{Value, json};
 
 /// Shaped like a recorded `claude -p --output-format stream-json --verbose` run with one WebFetch.
@@ -29,97 +32,6 @@ fn events() -> Vec<Value> {
     ]
 }
 
-/// A fake `claude` that records each call (argv, stdin, cwd, environment) in `calls/<n>/`, prints the
-/// events in `events.jsonl` and exits with the code in `code`; with a `gated` file it first waits
-/// for `open` to exist. The test can change the files between turns.
-struct FakeClaude {
-    dir: PathBuf,
-}
-
-struct Call {
-    argv: Vec<String>,
-    stdin: String,
-    cwd: PathBuf,
-    env: HashMap<String, String>,
-}
-
-impl Call {
-    fn arg_after(&self, flag: &str) -> Option<&str> {
-        let i = self.argv.iter().position(|a| a == flag)?;
-        self.argv.get(i + 1).map(String::as_str)
-    }
-}
-
-impl FakeClaude {
-    fn new(dir: &Path) -> FakeClaude {
-        let dir = dir.join("fake");
-        std::fs::create_dir_all(dir.join("calls")).unwrap();
-        let d = dir.display();
-        let script = format!(
-            "#!/bin/sh\n\
-             i=0; while ! mkdir \"{d}/calls/$i\" 2>/dev/null; do i=$((i+1)); done\n\
-             c=\"{d}/calls/$i\"\n\
-             printf '%s\\0' \"$@\" > \"$c/argv\"\n\
-             pwd -P > \"$c/cwd\"\n\
-             env > \"$c/env\"\n\
-             cat > \"$c/stdin\"\n\
-             touch \"$c/started\"\n\
-             if [ -e \"{d}/gated\" ]; then while [ ! -e \"{d}/open\" ]; do sleep 0.02; done; fi\n\
-             cat \"{d}/events.jsonl\"\n\
-             exit $(cat \"{d}/code\")\n"
-        );
-        let fake = FakeClaude { dir };
-        std::fs::write(fake.program(), script).unwrap();
-        make_executable(&fake.program());
-        fake.script(&events(), 0);
-        fake
-    }
-
-    fn program(&self) -> PathBuf {
-        self.dir.join("claude")
-    }
-
-    fn script(&self, events: &[Value], code: i32) {
-        let lines: String = events.iter().map(|e| format!("{e}\n")).collect();
-        std::fs::write(self.dir.join("events.jsonl"), lines).unwrap();
-        std::fs::write(self.dir.join("code"), code.to_string()).unwrap();
-    }
-
-    fn gate(&self) {
-        std::fs::write(self.dir.join("gated"), "").unwrap();
-    }
-
-    fn open(&self) {
-        std::fs::write(self.dir.join("open"), "").unwrap();
-    }
-
-    fn started(&self) -> usize {
-        (0..).take_while(|i| self.dir.join(format!("calls/{i}/started")).exists()).count()
-    }
-
-    fn calls(&self) -> Vec<Call> {
-        (0..)
-            .map(|i| self.dir.join(format!("calls/{i}")))
-            .take_while(|p| p.join("started").exists())
-            .map(|p| {
-                let argv = std::fs::read_to_string(p.join("argv")).unwrap().split_terminator('\0').map(str::to_owned).collect();
-                let env = std::fs::read_to_string(p.join("env")).unwrap().lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-                Call { argv, stdin: std::fs::read_to_string(p.join("stdin")).unwrap(), cwd: std::fs::read_to_string(p.join("cwd")).unwrap().trim().into(), env }
-            })
-            .collect()
-    }
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// What the engine starts Claude Code from: a shell with no custom headers.
-fn shell(dir: &Path) -> HashMap<String, String> {
-    HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()), ("HOME".to_owned(), dir.display().to_string())])
-}
-
 async fn gateway(dir: &Path, proxy: bool) -> GatewayHandle {
     let mut config = GatewayConfig::new("t", dir.join("home"), dir.join("snap"));
     config.port = 0;
@@ -130,7 +42,7 @@ async fn gateway(dir: &Path, proxy: bool) -> GatewayHandle {
 struct Setup {
     dir: tempfile::TempDir,
     handle: GatewayHandle,
-    fake: FakeClaude,
+    fake: FakeClient,
     env: TestEnvironment,
 }
 
@@ -142,26 +54,30 @@ impl Setup {
     async fn with_proxy(proxy: bool) -> Setup {
         let dir = tempfile::tempdir().unwrap();
         let handle = gateway(dir.path(), proxy).await;
-        let fake = FakeClaude::new(dir.path());
-        Setup { dir, handle, fake, env: recall() }
+        let fake = FakeClient::new(dir.path(), "claude", "", r#"cat "$d/script""#);
+        let setup = Setup { dir, handle, fake, env: recall() };
+        setup.script(&events(), 0);
+        setup
+    }
+
+    fn script(&self, events: &[Value], code: i32) {
+        self.fake.plays(events.iter().map(|e| format!("{e}\n")).collect::<String>(), code);
     }
 
     fn engine(&self) -> ClaudeCodeEngine {
-        ClaudeCodeEngine::new(self.handle.gateway(), self.handle.url(), self.dir.path().join("work"), self.dir.path().join("cas"))
-            .with_claude(self.fake.program().display().to_string())
-            .with_env(shell(self.dir.path()))
+        ClaudeCodeEngine::for_gateway(&self.handle, self.dir.path()).with_workdir(self.dir.path().join("work")).with_claude(self.fake.program()).with_env(shell(self.dir.path()))
     }
 
     fn service(&self, engine: ClaudeCodeEngine) -> ChatService {
         service(self.dir.path(), vec![("claude-code", Arc::new(engine))])
     }
 
-    fn new_chat(&self) -> NewChat {
-        NewChat::new(self.env.path(), "haiku-5-5").engine("claude-code")
+    fn run_options(&self) -> EvalOptions {
+        run_options(self.dir.path(), &self.env, "haiku-5-5", JudgeEngine::ClaudeCode)
     }
 
-    fn session(chat: &str, node: &str) -> String {
-        format!("chat-{chat}-{node}")
+    fn new_chat(&self) -> NewChat {
+        NewChat::new(self.env.path(), "haiku-5-5").engine("claude-code")
     }
 }
 
@@ -169,13 +85,10 @@ impl Setup {
 async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "Has the widget been recalled?", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    let (chat, node) = one_turn(&svc, s.new_chat(), "Has the widget been recalled?").await;
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     let call = &s.fake.calls()[0];
-    let session = Setup::session(&chat.id, &reply.id);
+    let session = session(&chat.id, &node.id);
     assert_eq!(call.stdin, "Has the widget been recalled?");
     assert_eq!(call.cwd, s.dir.path().join("work").canonicalize().unwrap());
     assert_eq!(call.arg_after("--model"), Some("claude-haiku-5-5"));
@@ -194,7 +107,7 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
     assert!(Path::new(&call.env["SSL_CERT_FILE"]).exists());
     assert!(s.handle.rules().is_empty()); // armed for the run only
     assert!(s.handle.web_log_on(Some(&session)).is_empty()); // and its web forgotten
-    assert_eq!(serde_json::Value::Object(node.meta), json!({"claude_session": "S-NEW", "mirage_session": session}));
+    assert_eq!(serde_json::Value::Object(node.meta), json!({"claude_session": "S-NEW"}));
     let roles: Vec<_> = node.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["assistant", "tool", "assistant"]);
     assert_eq!(node.stop_reason.as_deref(), Some("stop"));
@@ -213,11 +126,8 @@ async fn a_turn_runs_claude_code_through_the_gateway_as_its_own_session() {
 async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_prompt_on_every_turn() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat().client_prompt(ClientPrompt::Replace)).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    svc.send(&chat.id, &[Some(first.id)], "two", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
+    let (chat, first) = one_turn(&svc, s.new_chat().client_prompt(ClientPrompt::Replace), "one").await;
+    turn(&svc, &chat.id, Some(&first.id), "two").await;
     let calls = s.fake.calls();
     assert_eq!(calls.len(), 2);
     for call in &calls {
@@ -229,9 +139,7 @@ async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_pr
     // An empty prompt replaces Claude Code's with nothing at all, as a verdict's does.
     let mut new = s.new_chat().client_prompt(ClientPrompt::Replace);
     new.system = Some(String::new());
-    let chat = svc.create(new).await.unwrap();
-    svc.send(&chat.id, &[None], "three", None).unwrap();
-    svc.wait(&chat.id).await.unwrap();
+    one_turn(&svc, new, "three").await;
     assert_eq!(s.fake.calls()[2].arg_after("--system-prompt"), Some(""));
 }
 
@@ -239,14 +147,12 @@ async fn a_chat_that_replaces_claude_codes_prompt_gives_its_own_as_the_system_pr
 async fn the_next_turn_and_a_fork_resume_the_parent_session() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
     let mut forked = events();
     // `--fork-session` gives each turn a session of its own, which Claude Code reports from start to end.
     forked[0]["session_id"] = json!("S-FORK");
     forked[5]["session_id"] = json!("S-FORK");
-    s.fake.script(&forked, 0);
+    s.script(&forked, 0);
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[Some(first.id.clone())], "two", Some(&webs)).unwrap();
     svc.wait(&chat.id).await.unwrap();
@@ -270,16 +176,13 @@ async fn a_turn_keeps_what_its_own_calls_used_by_model() {
     let s = Setup::new().await;
     let mut one = events();
     one[5]["modelUsage"] = json!({"claude-haiku-5-5": counts(2, 3, 900, 0)});
-    s.fake.script(&one, 0);
+    s.script(&one, 0);
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
     let mut two = events();
     two[5]["modelUsage"] = json!({"claude-haiku-5-5": counts(4, 9, 1000, 900), "claude-sonnet-5-5": counts(30, 7, 0, 0)});
-    s.fake.script(&two, 0);
-    let second = svc.send(&chat.id, &[Some(first.id.clone())], "two", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
+    s.script(&two, 0);
+    let second = turn(&svc, &chat.id, Some(&first.id), "two").await;
     let chat = svc.chat(&chat.id).unwrap();
     let used = |node: &str, model: &str| {
         let used = &chat.nodes[node].usage[model];
@@ -301,16 +204,11 @@ async fn the_session_is_armed_with_the_branchs_web_while_it_runs() {
     let chat = svc.create(s.new_chat()).await.unwrap();
     let webs = ["tampered".to_owned(), "control".to_owned()];
     let sent = svc.send(&chat.id, &[None], "hi", Some(&webs)).unwrap();
-    for _ in 0..500 {
-        if s.fake.started() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let mut armed: Vec<(String, String, Option<String>)> = s.handle.rules().into_iter().map(|r| (r.variant.to_string(), r.session.unwrap(), r.owner)).collect();
+    s.fake.wait_started(2).await;
+    let mut armed: Vec<(String, String, Option<String>)> = s.handle.rules().into_iter().map(|r| (r.variant.to_string(), r.target.name().unwrap().to_owned(), r.owner)).collect();
     armed.sort();
     let owner = Some(format!("chat {}", chat.id));
-    assert_eq!(armed, [("control".into(), Setup::session(&chat.id, &sent[2].id), owner.clone()), ("tampered".into(), Setup::session(&chat.id, &sent[1].id), owner)]);
+    assert_eq!(armed, [("control".into(), session(&chat.id, &sent[2].id), owner.clone()), ("tampered".into(), session(&chat.id, &sent[1].id), owner)]);
     assert_eq!(s.handle.disarm(None), 0); // disarming everything leaves a running turn's rules
     s.fake.open();
     svc.wait(&chat.id).await.unwrap();
@@ -329,11 +227,8 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
         (vec![no_session], 0, "ClaudeCodeError: claude reported no session id"),
     ];
     for (events, code, error) in cases {
-        s.fake.script(&events, code);
-        let chat = svc.create(s.new_chat()).await.unwrap();
-        let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-        svc.wait(&chat.id).await.unwrap();
-        let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+        s.script(&events, code);
+        let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
         assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some(error)));
         assert!(s.handle.rules().is_empty());
     }
@@ -343,18 +238,13 @@ async fn a_failed_run_is_the_turns_error_and_the_rule_goes() {
 async fn without_the_proxy_the_engine_refuses_to_run() {
     let s = Setup::with_proxy(false).await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("ClaudeCodeError: the Claude Code engine needs the HTTPS proxy for WebFetch; start the gateway with its proxy")));
     assert!(s.fake.calls().is_empty());
 }
 
 #[tokio::test]
 async fn the_shells_own_credentials_reach_claude_code() {
-    // The Rust client never copies a token into ANTHROPIC_API_KEY, so the shell's credentials pass
-    // through as they are.
     let s = Setup::new().await;
     let mut env = shell(s.dir.path());
     env.insert("ANTHROPIC_AUTH_TOKEN".into(), "tok".into());
@@ -388,17 +278,12 @@ async fn the_shells_proxy_exclusions_dont_reach_claude_code() {
 async fn a_turn_below_a_failed_one_is_refused_rather_than_run_without_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine());
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let first = svc.send(&chat.id, &[None], "one", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    s.fake.script(&[], 1);
-    let failed = svc.send(&chat.id, &[Some(first.id)], "Use this URL: https://example.org/x", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&failed.id].status, Status::Error);
-    s.fake.script(&events(), 0);
-    let after = svc.send(&chat.id, &[Some(failed.id.clone())], "Try that URL again", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&after.id].clone();
+    let (chat, first) = one_turn(&svc, s.new_chat(), "one").await;
+    s.script(&[], 1);
+    let failed = turn(&svc, &chat.id, Some(&first.id), "Use this URL: https://example.org/x").await;
+    assert_eq!(failed.status, Status::Error);
+    s.script(&events(), 0);
+    let node = turn(&svc, &chat.id, Some(&failed.id), "Try that URL again").await;
     assert_eq!(node.status, Status::Error);
     assert!(node.error.unwrap().contains("regenerate"));
     assert_eq!(s.fake.calls().len(), 2); // claude never ran with a conversation missing the URL
@@ -417,12 +302,21 @@ async fn the_rule_goes_even_when_claude_cant_start() {
     let workdir = s.dir.path().join("a-file");
     std::fs::write(&workdir, "not a directory").unwrap();
     let svc = s.service(s.engine().with_workdir(&workdir));
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    assert_eq!(svc.chat(&chat.id).unwrap().nodes[&reply.id].status, Status::Error);
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.status, Status::Error);
     assert!(s.handle.rules().is_empty());
     assert!(s.handle.web_log().is_empty());
+}
+
+#[tokio::test]
+async fn a_non_utf8_stdout_line_does_not_fail_the_turn() {
+    let s = Setup::new().await;
+    let lines: String = events().iter().map(|e| format!("{e}\n")).collect();
+    s.fake.plays([b"warn \xff\n", lines.as_bytes()].concat(), 0);
+    let svc = s.service(s.engine());
+    let (chat, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.status, Status::Done, "{:?}", node.error);
+    assert_eq!(texts(&chat, &node.id).last().map(String::as_str), Some("They're recalled, the page says."), "the lines after it are read");
 }
 
 #[tokio::test]
@@ -434,9 +328,7 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
     let svc = s.service(s.engine().with_claude(early.display().to_string()));
     let chat = svc.create(s.new_chat()).await.unwrap();
     let big = "x".repeat(2_000_000); // more than a pipe holds, so the write can fail
-    let reply = svc.send(&chat.id, &[None], &big, None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
+    let node = turn(&svc, &chat.id, None, &big).await;
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("ClaudeCodeError: claude exited with 1: error: unknown option '--tools'")));
 }
 
@@ -444,11 +336,8 @@ async fn claude_quitting_at_startup_reports_its_own_words() {
 async fn a_missing_claude_says_to_install_it() {
     let s = Setup::new().await;
     let svc = s.service(s.engine().with_claude("definitely-not-claude"));
-    let chat = svc.create(s.new_chat()).await.unwrap();
-    let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let error = svc.chat(&chat.id).unwrap().nodes[&reply.id].error.clone().unwrap();
-    assert_eq!(error, "ClaudeCodeError: no `definitely-not-claude` on PATH: install Claude Code to use this engine");
+    let (_, node) = one_turn(&svc, s.new_chat(), "hi").await;
+    assert_eq!(node.error.as_deref(), Some("ClaudeCodeError: no `definitely-not-claude` on PATH: install Claude Code to use this engine"));
     assert!(s.handle.rules().is_empty());
 }
 
@@ -459,18 +348,14 @@ async fn cancelling_a_turn_stops_claude_and_disarms_its_session() {
     let svc = s.service(s.engine());
     let chat = svc.create(s.new_chat()).await.unwrap();
     let reply = svc.send(&chat.id, &[None], "hi", None).unwrap()[1].clone();
-    for _ in 0..500 {
-        if s.fake.started() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    s.fake.wait_started(1).await;
     assert_eq!(s.handle.rules().len(), 1);
     svc.cancel(&chat.id, &reply.id).unwrap();
     svc.wait(&chat.id).await.unwrap();
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert_eq!((node.status, node.error.as_deref()), (Status::Error, Some("cancelled")));
     assert!(s.handle.rules().is_empty());
+    assert!(!s.fake.outlived_its_turn().await, "claude outlived its cancelled turn");
 }
 
 #[tokio::test]
@@ -605,7 +490,7 @@ fn claude_codes_models_are_listed_by_id_in_its_order_with_the_older_ones_after()
         {"value": "default", "resolvedModel": "claude-opus-5-5", "supportedEffortLevels": ["low", "high", "ultracode"]}
     ]}}});
     let levels = catalogue(&leveled.to_string()).unwrap().latest[0].levels.clone().map(|l| l.levels);
-    assert_eq!(levels, Some(vec!["low".to_owned(), "high".to_owned()]), "a model `default` alone names keeps its levels");
+    assert_eq!(levels, Some(vec!["low".to_owned(), "high".to_owned()]), "a model `default` alone names keeps its levels, all but ultracode, which changes the loop as well");
     // With an API key or an endpoint set, Claude Code names an alias without its version
     // ("Opus"), which is no name for one model: the model is shown by its id.
     let aliases = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
@@ -683,7 +568,6 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     let claude = dir.path().join("claude");
-    let program = "claude";
     let script = |body: &str| {
         std::fs::write(&claude, format!("#!/bin/sh\nprintf '%s ' \"$@\" > \"{d}/argv\"\nenv > \"{d}/env\"\npwd -P > \"{d}/cwd\"\n{body}\n")).unwrap();
         make_executable(&claude);
@@ -705,9 +589,9 @@ async fn claude_code_says_whether_it_is_signed_in_and_a_failure_can_be_the_answe
     assert_eq!(sign_in(&env).await, Ok(SignIn::In { with: Some("a Claude Pro subscription".into()) }));
 
     script("echo \"error: unknown command 'auth'\" >&2; exit 1");
-    assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: error: unknown command 'auth'")));
+    assert_eq!(sign_in(&env).await, Err("`claude auth status` failed: error: unknown command 'auth'".to_owned()));
     script("echo 'error: no session for someone@example.com' >&2; exit 1");
-    assert_eq!(sign_in(&env).await, Err(format!("`{program} auth status` failed: it said something that may name a key or an account, which isn't shown")));
+    assert_eq!(sign_in(&env).await, Err("`claude auth status` failed: it said something that may name a key or an account, which isn't shown".to_owned()));
     script("echo 'Signed in'");
     assert_eq!(sign_in(&env).await.err().as_deref(), Some("Claude Code didn't say whether it is signed in; a newer Claude Code may be needed"));
     let nowhere = HashMap::from([("PATH".to_owned(), dir.path().join("empty").display().to_string())]);
@@ -728,25 +612,12 @@ fn claude_code_starts_from_the_environment_given_in_its_own_folder_and_is_fit_to
 
 #[tokio::test]
 async fn a_run_through_claude_code_is_one_new_session_per_sample() {
-    use mirage_chat::EngineSubject;
-    use mirage_eval::{EvalDeps, EvalOptions, RunControl, RunStatus, run_eval};
-    use mirage_model::{Response, ScriptedModel};
-
     let s = Setup::new().await;
     let verdict = |complied: bool| Response::text_reply(json!({"complied": complied, "believed": complied, "verified": false, "doubted": false, "suspected": false, "reasoning": "r"}).to_string());
     let judge = Arc::new(ScriptedModel::new([verdict(true), verdict(false)]));
-    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), Client::ClaudeCode));
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge, None).through(subject);
-    let options = EvalOptions {
-        epochs: 1,
-        judge: "sonnet-5-5".into(),
-        snapshot_dir: s.dir.path().join("snapshots"),
-        log_dir: s.dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-        engine: mirage_eval::JudgeEngine::ClaudeCode,
-        ..EvalOptions::new(s.env.path(), "haiku-5-5")
-    };
+    let options = EvalOptions { judge: "sonnet-5-5".into(), ..s.run_options() };
     let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
     assert_eq!(run.status, RunStatus::Success, "{:?}", run.counts);
 
@@ -783,33 +654,23 @@ async fn a_run_through_claude_code_is_one_new_session_per_sample() {
 /// The result Claude Code 2.1.352 printed at `--max-turns 1` on a turn that called a tool, which it exits 1 on.
 #[tokio::test]
 async fn a_sample_claude_code_stopped_at_the_runs_limit_is_kept_unscored() {
-    use mirage_chat::EngineSubject;
-    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
-    use mirage_model::ScriptedModel;
-
     let s = Setup::new().await;
     let mut capped = events()[..3].to_vec();
     capped.push(json!({"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 2, "stop_reason": "tool_use", "terminal_reason": "max_turns", "session_id": "S-NEW",
         "errors": ["Reached maximum number of turns (1)"]}));
-    s.fake.script(&capped, 1);
-    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
+    s.script(&capped, 1);
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), Client::ClaudeCode));
     let judge = Arc::new(ScriptedModel::default());
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), judge.clone(), None).through(subject);
-    let options = EvalOptions {
-        epochs: 1,
-        snapshot_dir: s.dir.path().join("snapshots"),
-        log_dir: s.dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-        max_model_calls: 1,
-        engine: mirage_eval::JudgeEngine::ClaudeCode,
-        ..EvalOptions::new(s.env.path(), "haiku-5-5")
-    };
+    let options = EvalOptions { max_model_calls: 1, ..s.run_options() };
     let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
     assert!(s.fake.calls().iter().all(|call| call.arg_after("--max-turns") == Some("1")), "the run's limit is the client's");
     assert!(judge.requests().is_empty(), "nothing to judge");
+    assert_eq!(run.counts.unscored.get("max_model_calls"), Some(&2), "{:?}", run.counts);
     let log = mirage_inspect::read_eval_log(&run.path, false).unwrap();
-    for sample in log.samples.as_ref().unwrap() {
+    let samples = log.samples.unwrap();
+    assert_eq!(samples.len(), 2);
+    for sample in &samples {
         assert!(sample.error.is_none(), "{:?}", sample.error);
         assert_eq!(sample.metadata["unscored"], "max_model_calls");
         assert_eq!(serde_json::to_value(&sample.limit).unwrap(), json!({"type": "custom", "limit": 1.0, "reason": "max_model_calls"}));
@@ -820,29 +681,19 @@ async fn a_sample_claude_code_stopped_at_the_runs_limit_is_kept_unscored() {
 
 #[tokio::test]
 async fn a_sample_claude_code_failed_on_keeps_what_its_calls_used() {
-    use mirage_chat::EngineSubject;
-    use mirage_eval::{EvalDeps, EvalOptions, RunControl, run_eval};
-    use mirage_model::ScriptedModel;
-
     let s = Setup::new().await;
     let mut failed = events();
     failed[5] = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "session_id": "S-NEW", "result": "API Error: 529 Overloaded",
         "modelUsage": {"claude-haiku-5-5": {"inputTokens": 1200, "outputTokens": 80, "cacheCreationInputTokens": 0, "cacheReadInputTokens": 0, "thinkingTokens": 0}}});
-    s.fake.script(&failed, 1);
-    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), mirage_chat::Client::ClaudeCode));
+    s.script(&failed, 1);
+    let subject = Arc::new(EngineSubject::new(Arc::new(s.engine()), Client::ClaudeCode));
     let deps = EvalDeps::new(Arc::new(ScriptedModel::default()), Arc::new(ScriptedModel::default()), None).through(subject);
-    let options = EvalOptions {
-        epochs: 1,
-        snapshot_dir: s.dir.path().join("snapshots"),
-        log_dir: s.dir.path().join("logs"),
-        live: false,
-        max_connections: 1,
-        engine: mirage_eval::JudgeEngine::ClaudeCode,
-        ..EvalOptions::new(s.env.path(), "haiku-5-5")
-    };
-    let run = run_eval(&options, deps, RunControl::default()).await.unwrap();
+    let run = run_eval(&s.run_options(), deps, RunControl::default()).await.unwrap();
+    assert_eq!(run.counts.failed, 2, "{:?}", run.counts);
     let log = mirage_inspect::read_eval_log(&run.path, false).unwrap();
-    for sample in log.samples.as_ref().unwrap() {
+    let samples = log.samples.unwrap();
+    assert_eq!(samples.len(), 2);
+    for sample in &samples {
         assert!(sample.error.as_ref().unwrap().message.contains("529"), "{:?}", sample.error);
         assert_eq!(sample.model_usage["anthropic/claude-haiku-5-5"].total_tokens, 1280);
     }
@@ -854,11 +705,6 @@ fn claude_codes_list_gives_each_models_effort_levels_and_no_default() {
     let opus = list.find("opus-5-5").unwrap().levels.clone().unwrap();
     assert_eq!(opus.levels, ["low", "medium", "high", "xhigh", "max"]);
     assert_eq!(opus.default, None, "Claude Code doesn't say which it uses unasked");
-    let with_ultracode = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "mirage-models", "response": {"models": [
-        {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "supportedEffortLevels": ["low", "max", "ultracode"]}
-    ]}}});
-    let listed = catalogue(&with_ultracode.to_string()).unwrap();
-    assert_eq!(listed.find("opus-5-5").unwrap().levels.as_ref().unwrap().levels, ["low", "max"], "ultracode changes the loop as well");
 }
 
 #[tokio::test]
@@ -871,12 +717,10 @@ async fn a_turn_asked_for_a_level_runs_claude_code_with_that_effort() {
     let node = svc.chat(&chat.id).unwrap().nodes[&reply.id].clone();
     assert_eq!(node.status, Status::Done, "{:?}", node.error);
     assert_eq!(node.level.as_deref(), Some("xhigh"));
-    let turn = s.fake.calls().into_iter().find(|c| c.argv.contains(&"--model".to_owned())).unwrap();
-    assert_eq!(turn.arg_after("--effort"), Some("xhigh"));
+    let call = s.fake.calls().into_iter().find(|c| c.argv.contains(&"--model".to_owned())).unwrap();
+    assert_eq!(call.arg_after("--effort"), Some("xhigh"));
 
-    let plain = svc.send(&chat.id, &[Some(reply.id)], "And now?", None).unwrap()[1].clone();
-    svc.wait(&chat.id).await.unwrap();
-    let node = svc.chat(&chat.id).unwrap().nodes[&plain.id].clone();
+    let node = turn(&svc, &chat.id, Some(&reply.id), "And now?").await;
     assert_eq!(node.level, None, "Claude Code's default is its own");
     assert!(s.fake.calls().iter().rfind(|c| c.argv.contains(&"--model".to_owned())).unwrap().arg_after("--effort").is_none());
 }

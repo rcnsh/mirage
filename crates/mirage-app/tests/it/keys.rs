@@ -6,9 +6,9 @@ use mirage_app::commands::Command;
 use mirage_app::scenes::SCENES;
 use mirage_app::settings::Appearance;
 use mirage_app::state::{Screen, State};
-use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{Env, Key, Mods, Runtime, TextEdit};
 
-const DT: f64 = 1.0 / 60.0;
+use crate::common::{element, focused, frames, press, press_with, texts_in};
 
 fn app(scene: &str) -> Runtime<State> {
     app_in(scene, false, |_| {})
@@ -26,22 +26,6 @@ fn app_in(scene: &str, dark: bool, edit: impl FnOnce(&mut State) + 'static) -> R
     rt
 }
 
-fn frames(rt: &mut Runtime<State>, n: usize) {
-    for _ in 0..n {
-        rt.frame(DT);
-    }
-}
-
-fn press_with(rt: &mut Runtime<State>, key: Key, mods: Mods) {
-    rt.key(KeyEvent { key: key.clone(), mods });
-    rt.key_up(KeyEvent { key, mods });
-    frames(rt, 3);
-}
-
-fn press(rt: &mut Runtime<State>, key: Key) {
-    press_with(rt, key, Mods::default());
-}
-
 fn letters(rt: &mut Runtime<State>, text: &str) {
     for ch in text.chars() {
         press(rt, Key::Text(ch.to_string()));
@@ -51,14 +35,6 @@ fn letters(rt: &mut Runtime<State>, text: &str) {
 /// The platform's main modifier with a letter: ⌘K on a Mac, Ctrl+K elsewhere.
 fn command(rt: &mut Runtime<State>, letter: char) {
     press_with(rt, Key::Command(letter), Mods::CMD);
-}
-
-fn element(rt: &Runtime<State>, key: &str) -> ElementInfo {
-    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).unwrap_or_else(|| panic!("{key} isn't drawn"))
-}
-
-fn focused(rt: &Runtime<State>) -> Option<ElementInfo> {
-    rt.elements().into_iter().find(|e| e.focused)
 }
 
 fn focused_path(rt: &Runtime<State>) -> String {
@@ -71,12 +47,6 @@ fn focus(rt: &mut Runtime<State>, key: &'static str) {
     assert!(focused_path(rt).contains(key), "{key} takes focus: {}", focused_path(rt));
 }
 
-fn texts_in(rt: &Runtime<State>, key: &str) -> Vec<String> {
-    let [x, y, w, h] = element(rt, key).rect;
-    rt.elements().into_iter().filter(|e| e.rect[0] >= x - 0.5 && e.rect[1] >= y - 0.5 && e.rect[0] + e.rect[2] <= x + w + 0.5 && e.rect[1] + e.rect[3] <= y + h + 0.5).filter_map(|e| e.text).collect()
-}
-
-/// The first row's label with `query` typed.
 fn first_row(rt: &Runtime<State>) -> String {
     element(rt, "palette-row-0").label.unwrap_or_default()
 }
@@ -177,7 +147,7 @@ fn each_single_key_does_what_its_button_does() {
     type Read = fn(&State) -> String;
     let new_run: Read = |s| format!("{} {:?}", s.run_sheet.open, s.run_sheet.picked.iter().filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect::<Vec<_>>());
     let page: Read = |s| format!("{:?}", s.runs.page.as_ref().map(|r| r.id.clone()));
-    let pairs: [(&str, &str, &str, Read); 9] = [
+    let pairs: [(&str, &str, &str, Read); 8] = [
         ("runs", "n", "runs-new", new_run),
         ("chat-list", "n", "chat-new", |s| s.chat.new_open.to_string()),
         ("connections-list", "n", "connection-new", |s| s.connections.new_open.to_string()),
@@ -186,20 +156,31 @@ fn each_single_key_does_what_its_button_does() {
         ("run-detail", "r", "run-again", new_run),
         ("run-detail", "j", "crumb-next", page),
         ("run-detail", "k", "crumb-previous", page),
-        ("run-running", "c", "run-copy-command", |s| s.runs.page.is_some().to_string()),
     ];
     for (scene, key, button, read) in pairs {
         let mut keyed = app(scene);
         let before = read(&keyed.state);
         let mut pressed = app(scene);
-        assert!(!element(&pressed, button).disabled || key == "k" || key == "j", "{scene}: {button} can be pressed");
+        assert!(!element(&pressed, button).disabled, "{scene}: {button} can be pressed");
         letters(&mut keyed, key);
         pressed.click(button);
         frames(&mut pressed, 3);
         assert_eq!(read(&keyed.state), read(&pressed.state), "{scene}: {key} and {button}");
-        if !element(&app(scene), button).disabled && key != "c" {
-            assert_ne!(read(&keyed.state), before, "{scene}: {key} did something");
-        }
+        assert_ne!(read(&keyed.state), before, "{scene}: {key} did something");
+    }
+}
+
+#[test]
+fn copy_command_copies_the_runs_command_from_its_key_and_its_button() {
+    type Run = fn(&mut Runtime<State>);
+    let ways: [(&str, Run); 2] = [("the key", |rt| letters(rt, "c")), ("the button", |rt| rt.click("run-copy-command"))];
+    for (by, run) in ways {
+        let mut rt = app("run-running");
+        run(&mut rt);
+        frames(&mut rt, 3);
+        let command = rt.state.jobs.jobs[0].command.clone();
+        assert!(!command.is_empty());
+        assert_eq!(rt.take_copy_request().as_deref(), Some(command.as_str()), "{by}");
     }
 }
 

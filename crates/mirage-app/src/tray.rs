@@ -67,7 +67,6 @@ impl MenuBar {
     /// Call on the main thread, before `App::run`. None when the platform has no menu bar for it.
     pub fn start(app: AppHandle<State>, backend: Backend) -> Option<MenuBar> {
         let info = backend.gateway_info();
-        let slot: Arc<Mutex<Option<Tray>>> = Arc::default();
         let (events_app, events_backend) = (app.clone(), backend.clone());
         let spec = TraySpec::new("sh.rcn.mirage", "Mirage", icon(info.running())).tooltip(format!("Mirage: gateway {}", info.summary())).menu(menu(&info)).menu_on_primary_click(true);
         let tray = Tray::new(spec, move |event| match event {
@@ -94,14 +93,10 @@ impl MenuBar {
                 _ => {}
             },
             _ => {}
-        });
-        match tray {
-            Ok(t) => *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(t),
-            Err(e) => {
-                eprintln!("mirage: no item in {TRAY}: {e}");
-                return None;
-            }
-        }
+        })
+        .map_err(|e| eprintln!("mirage: no item in {TRAY}: {e}"))
+        .ok()?;
+        let slot = Arc::new(Mutex::new(Some(tray)));
         let watched = Arc::downgrade(&slot);
         // Without it the item stays as it was drawn: it works, but doesn't follow the gateway.
         let watcher = std::thread::Builder::new().name("mirage-menubar".into()).spawn(move || {

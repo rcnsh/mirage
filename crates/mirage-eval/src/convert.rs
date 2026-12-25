@@ -140,12 +140,7 @@ pub fn content_filtered_output(model: &str, api_message: &str, stopped: Vec<Cont
 /// a tool that returns both, and its metadata the result as text ([`RESULT_TEXT`], from `read_as_text` by call
 /// id).
 pub fn tool_messages(results: &Message, calls: &HashMap<String, String>, error_kinds: &HashMap<String, String>, read_as_text: &HashMap<String, String>) -> Vec<ChatMessage> {
-    let Some(blocks) = (match &results.content {
-        mirage_model::types::Content::Blocks(blocks) => Some(blocks),
-        mirage_model::types::Content::Text(_) => None,
-    }) else {
-        return Vec::new();
-    };
+    let mirage_model::types::Content::Blocks(blocks) = &results.content else { return Vec::new() };
     blocks
         .iter()
         .filter_map(|b| match b {
@@ -265,7 +260,7 @@ fn part_block(part: &Content) -> Option<ContentBlock> {
             (None, None) => ContentBlock::text(r.reasoning.clone()),
         }),
         Content::Document(file) => file_block(file),
-        Content::Image(_) | Content::Other(_) => None,
+        Content::Other(_) => None,
     }
 }
 
@@ -405,7 +400,7 @@ mod tests {
 
     #[test]
     fn tool_results_become_tool_messages_with_their_function() {
-        let results = Message::user_blocks(vec![tool_result("a", &Ok("found".into())), tool_result("b", &Err("Tool nope not found".into()))]);
+        let results = Message::user_blocks(vec![tool_result("a", &Ok("found".into())), tool_result("b", &Err(mirage_model::ToolError::new("Tool nope not found")))]);
         let calls = HashMap::from([("a".to_owned(), "web_search".to_owned()), ("b".to_owned(), "nope".to_owned())]);
         let kinds = HashMap::from([("b".to_owned(), "parsing".to_owned())]);
         let msgs: Vec<Value> = tool_messages(&results, &calls, &kinds, &HashMap::new()).iter().map(|m| serde_json::to_value(m).unwrap()).collect();
@@ -472,7 +467,7 @@ mod tests {
             ],
             ApiStop::ToolUse,
         );
-        let results = Message::user_blocks(vec![tool_result("toolu_1", &Ok("found".into())), tool_result("toolu_2", &Err("Found 1 validation errors".into()))]);
+        let results = Message::user_blocks(vec![tool_result("toolu_1", &Ok("found".into())), tool_result("toolu_2", &Err(mirage_model::ToolError::new("Found 1 validation errors")))]);
         let assistant = assistant_message(&reply, &Provider::Anthropic, true);
         let calls = HashMap::from([("toolu_1".to_owned(), "web_search".to_owned()), ("toolu_2".to_owned(), "web_fetch".to_owned())]);
         let mut history = vec![ChatMessage::user("hi"), ChatMessage::Assistant(assistant)];

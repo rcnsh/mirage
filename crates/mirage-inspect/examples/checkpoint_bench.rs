@@ -3,10 +3,11 @@
 //! `cargo run --release -p mirage-inspect --example checkpoint_bench [samples…]` writes logs of
 //! 10, 100 and 500 samples (or the counts given), each sample holding about 400 KB of tool
 //! results (five whole pages, as mirage returns them), and prints for each checkpoint policy the
-//! total time, the slowest single `write_sample`, and the finished log's size. "default" is the
-//! writer as `mirage run` uses it, "every 10" is Inspect's own `log_buffer`, and "never" is the
-//! writer with no checkpoint before `finish`: the cost of compressing and writing the samples
-//! alone. Logs go to a temporary directory in the system's temp folder.
+//! total time, the slowest single sample, and the finished log's size. "default" is the
+//! writer as `mirage run` uses it, "every 10" flushes after each tenth sample, as Inspect's
+//! `log_buffer` of 10 does, and "never" makes no checkpoint before `finish`. Every policy's time
+//! includes the uncompressed copy of each waiting sample the writer keeps beside the log
+//! (`unflushed_path`). Logs go to a temporary directory in the system's temp folder.
 
 use std::time::{Duration, Instant};
 
@@ -52,16 +53,23 @@ struct Outcome {
     size: u64,
 }
 
-fn run(count: usize, samples: &[EvalSample], flush_every: usize) -> Outcome {
+/// Writes `count` samples, flushing after each `every`th of them, or when the writer itself does.
+fn run(count: usize, samples: &[EvalSample], every: Option<usize>) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bench.eval");
     let started = Instant::now();
-    let mut writer = EvalLogWriter::create(&path, EvalSpec::new("bench", "anthropic/claude-haiku-5-5"), EvalPlan::default()).unwrap().flush_every(flush_every);
+    let mut writer = EvalLogWriter::create(&path, EvalSpec::new("bench", "anthropic/claude-haiku-5-5"), EvalPlan::default()).unwrap();
+    if every.is_some() {
+        writer = writer.flush_every(usize::MAX);
+    }
     let mut slowest = Duration::ZERO;
     for (n, template) in samples.iter().cycle().take(count).enumerate() {
         let sample = EvalSample { id: SampleId::from(format!("s{n}").as_str()), ..template.clone() };
         let one = Instant::now();
         writer.write_sample(&sample).unwrap();
+        if every.is_some_and(|every| (n + 1).is_multiple_of(every)) {
+            writer.flush().unwrap();
+        }
         slowest = slowest.max(one.elapsed());
     }
     writer.finish(LogFinish { status: EvalStatus::Success, stats: EvalStats::default(), results: None, error: None, reductions: None }).unwrap();
@@ -78,8 +86,8 @@ fn main() {
     println!("each sample: {} KB of JSON", raw / 1000);
     println!("{:>7}  {:>8}  {:>10}  {:>10}  {:>9}", "samples", "policy", "total", "slowest", "log");
     for &count in &counts {
-        for (label, flush_every) in [("default", 1), ("every 10", 10), ("never", usize::MAX)] {
-            let o = run(count, &samples, flush_every);
+        for (label, every) in [("default", None), ("every 10", Some(10)), ("never", Some(usize::MAX))] {
+            let o = run(count, &samples, every);
             println!("{count:>7}  {label:>8}  {:>9.2}s  {:>8.1}ms  {:>7.1}MB", o.total.as_secs_f64(), o.slowest.as_secs_f64() * 1000.0, o.size as f64 / 1e6);
         }
     }

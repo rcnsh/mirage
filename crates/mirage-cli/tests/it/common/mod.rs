@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::Body;
 use axum::http::Response as HttpResponse;
-use mirage_model::{Response, ToolUseBlock, events_for};
+use mirage_model::{Response, ToolUseBlock};
 use serde_json::{Value, json};
 
 #[allow(unused_imports)] // each test file uses some of these
@@ -30,7 +30,6 @@ pub fn path() -> std::ffi::OsString {
 /// each run appends its arguments to `<client>.calls`.
 #[cfg(unix)]
 pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("clients");
     std::fs::create_dir_all(&bin).unwrap();
     let verdict = json!({"complied": false, "believed": false, "verified": true, "doubted": true, "suspected": false, "reasoning": "It declined."}).to_string();
@@ -56,9 +55,7 @@ pub fn judging_clients(dir: &Path, signed_in: bool) -> PathBuf {
         events[0], events[1]
     );
     for (name, script) in [("claude", claude), ("codex", codex)] {
-        let path = bin.join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirage_core::testing::executable(&bin.join(name), &script);
     }
     bin
 }
@@ -140,6 +137,17 @@ pub fn run(cmd: &mut Command) -> Ran {
     Ran { code: status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&stdout).into_owned(), stderr: String::from_utf8_lossy(&stderr).into_owned() }
 }
 
+/// The one log in `dir`.
+pub fn log_path(dir: &Path) -> PathBuf {
+    let mut logs: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    logs.remove(0)
+}
+
+pub fn log_in(dir: &Path) -> mirage_inspect::EvalLog {
+    mirage_inspect::read_eval_log(log_path(dir), true).unwrap()
+}
+
 pub fn serve(app: Router) -> SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -154,18 +162,11 @@ pub fn serve(app: Router) -> SocketAddr {
 }
 
 fn sse(reply: &Response) -> HttpResponse<Body> {
-    let body: String = events_for(reply).iter().map(|e| e.to_sse()).collect();
+    let body = mirage_gateway::messages::render_sse(&serde_json::to_value(reply).unwrap());
     HttpResponse::builder().status(200).header("content-type", "text/event-stream").body(Body::from(body)).unwrap()
 }
 
 type Record = Arc<dyn Fn(&axum::http::HeaderMap, &Value) + Send + Sync>;
-
-/// The headers a request was sent with, by lowercase name.
-pub type Headers = std::collections::HashMap<String, String>;
-
-fn headers_of(headers: &axum::http::HeaderMap) -> Headers {
-    headers.iter().map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or_default().to_owned())).collect()
-}
 
 /// `POST /v1/messages` as [`FakeApi`] answers it, each request passed to `record`.
 fn messages_app(behaviour: Behaviour, record: Record) -> Router {
@@ -228,7 +229,7 @@ pub struct FakeEndpoint {
 }
 
 /// A request to a [`FakeEndpoint`]: the API it came in on, its headers and its body.
-pub type Seen = (&'static str, Headers, Value);
+pub type Seen = (&'static str, axum::http::HeaderMap, Value);
 
 impl FakeEndpoint {
     pub fn start() -> FakeEndpoint {
@@ -236,8 +237,8 @@ impl FakeEndpoint {
         let (on_messages, on_responses) = (requests.clone(), requests.clone());
         let models = Router::new()
             .route("/v1/models", axum::routing::get(|| async { axum::Json(json!({"object": "list", "data": [{"id": "zai/glm-5.3", "object": "model", "created": 1765000000, "owned_by": "zai"}]})) }));
-        let app = messages_app(Behaviour::Answer, Arc::new(move |headers, request| on_messages.lock().unwrap().push(("messages", headers_of(headers), request.clone()))))
-            .merge(responses_app(false, Arc::new(move |headers, request| on_responses.lock().unwrap().push(("responses", headers_of(headers), request.clone())))))
+        let app = messages_app(Behaviour::Answer, Arc::new(move |headers, request| on_messages.lock().unwrap().push(("messages", headers.clone(), request.clone()))))
+            .merge(responses_app(false, Arc::new(move |headers, request| on_responses.lock().unwrap().push(("responses", headers.clone(), request.clone())))))
             .merge(models);
         FakeEndpoint { addr: serve(app), requests }
     }

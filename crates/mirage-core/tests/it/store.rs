@@ -1,6 +1,6 @@
 //! The snapshot format, byte for byte: the recorded `snapshots/` are written in it.
 
-use mirage_core::store::normalize_query;
+use mirage_core::store::{Published, normalize_query};
 use mirage_core::{Fetcher, PageRecord, SearchHit, SearchRecord, Snapshot};
 
 // The files the recorded snapshots hold for these records.
@@ -31,8 +31,8 @@ fn writes_the_snapshot_format() {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let (search, page) = records();
-    snap.put_search(&search).unwrap();
-    snap.put_page(&page).unwrap();
+    snap.publish_search(&search).unwrap();
+    snap.publish_page(&page).unwrap();
     assert_eq!(std::fs::read_to_string(dir.path().join("search/9dc8ff4f779bddb6b259.json")).unwrap(), SEARCH_FILE);
     assert_eq!(std::fs::read_to_string(dir.path().join("pages/ac2cc6f062489ddf2c87.json")).unwrap(), PAGE_FILE);
     let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("pages")).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -57,12 +57,10 @@ fn reads_the_snapshot_format() {
 /// `requests/`; the browser's record beside it is untouched, and a snapshot without the folder reads as before.
 #[test]
 fn a_page_as_requests_is_answered_is_kept_beside_the_browsers() {
-    use mirage_core::store::Published;
-
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let (_, page) = records();
-    snap.put_page(&page).unwrap();
+    snap.publish_page(&page).unwrap();
     assert_eq!(snap.get_page_by(&page.url, Fetcher::Requests).unwrap(), None, "a web recorded before has none");
     let refused = PageRecord { recorded_at: page.recorded_at.clone(), ..PageRecord::status(&page.url, 404) };
     assert_eq!(snap.publish_page_by(&refused, Fetcher::Requests).unwrap(), Published::Written);
@@ -83,8 +81,6 @@ fn queries_normalize_case_and_spacing() {
 
 #[test]
 fn publishing_never_replaces_what_another_writer_put_first() {
-    use mirage_core::store::Published;
-
     let dir = tempfile::tempdir().unwrap();
     // Two processes' snapshots on one folder, each with its own first answer.
     let (a, b) = (Snapshot::new(dir.path()), Snapshot::new(dir.path()));
@@ -118,7 +114,7 @@ fn a_brave_search_keeps_braves_results_as_sent() {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let record = SearchRecord { brave: Some(brave), ..SearchRecord::new("q", mirage_core::live::brave_hits(&body)) };
-    snap.put_search(&record).unwrap();
+    snap.publish_search(&record).unwrap();
     assert_eq!(snap.get_search("q").unwrap(), Some(record));
 }
 
@@ -132,7 +128,7 @@ fn a_brave_search_keeps_its_news_and_videos() {
     let dir = tempfile::tempdir().unwrap();
     let snap = Snapshot::new(dir.path());
     let record = SearchRecord { news: news.clone(), videos: news, ..SearchRecord::new("q", Vec::new()) };
-    snap.put_search(&record).unwrap();
+    snap.publish_search(&record).unwrap();
     assert_eq!(snap.get_search("q").unwrap(), Some(record));
 }
 
@@ -146,8 +142,8 @@ fn the_digest_is_what_the_web_holds() {
     let (search, page) = records();
     let (one, two) = (Snapshot::new(a.path()), Snapshot::new(b.path()));
     for snap in [&one, &two] {
-        snap.put_search(&search).unwrap();
-        snap.put_page(&page).unwrap();
+        snap.publish_search(&search).unwrap();
+        snap.publish_page(&page).unwrap();
     }
     let digest = one.digest().unwrap();
     assert_eq!((digest.searches, digest.pages), (1, 1));
@@ -161,8 +157,9 @@ fn the_digest_is_what_the_web_holds() {
     std::fs::write(b.path().join("pages/ac2cc6f062489ddf2c87.json"), "{damaged").unwrap();
     assert_ne!(digest.digest, two.digest().unwrap().digest, "a damaged record counts as its bytes");
 
-    two.put_page(&page).unwrap();
-    two.put_page(&PageRecord::status("https://example.org/gone", 404)).unwrap();
+    std::fs::remove_file(b.path().join("pages/ac2cc6f062489ddf2c87.json")).unwrap();
+    two.publish_page(&page).unwrap();
+    two.publish_page(&PageRecord::status("https://example.org/gone", 404)).unwrap();
     let more = two.digest().unwrap();
     assert_eq!((more.searches, more.pages), (1, 2));
     assert_ne!(digest.digest, more.digest);
@@ -173,9 +170,9 @@ fn a_page_recorded_as_requests_is_answered_changes_the_webs_digest() {
     let dir = tempfile::tempdir().unwrap();
     let snapshot = Snapshot::new(dir.path());
     let page = PageRecord::ok("https://example.com/", "Text.", None);
-    snapshot.put_page(&page).unwrap();
+    snapshot.publish_page(&page).unwrap();
     let before = snapshot.digest().unwrap();
-    snapshot.put_page_by(&page, Fetcher::Requests).unwrap();
+    snapshot.publish_page_by(&page, Fetcher::Requests).unwrap();
     let after = snapshot.digest().unwrap();
     assert_ne!(after.digest, before.digest);
     assert_eq!((after.searches, after.pages), (0, 1), "the browser's pages are counted, as before");

@@ -240,11 +240,9 @@ fn client_for(provider: &Provider, key: Option<&str>, env: &HashMap<String, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use mirage_core::testing::vars as env;
 
-    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
-    }
+    use super::*;
 
     fn made(client: Result<ApiClient, String>) -> (String, Auth, String) {
         let client = client.unwrap_or_else(|e| panic!("no client: {e}"));
@@ -302,14 +300,10 @@ mod tests {
     fn only_main_and_the_live_tests_ask_for_the_real_outside() {
         const HERE: &str = "src/backend/outside.rs";
         // Each name as it is written in code (comment lines aren't read), and the files that may write it.
-        let real: [(&str, &[&str]); 16] = [
+        let real: [(&str, &[&str]); 14] = [
             ("Outside::system(", &[HERE, "src/main.rs", "tests/it/live.rs"]),
-            // Either provider's client: `openai::Client::new(` holds `Client::new(`, and is listed
-            // by its own name too, so the list says both are meant.
             ("Client::new(", &[HERE]),
             ("Client::from_env(", &[HERE]),
-            ("openai::Client::new(", &[HERE]),
-            ("openai::Client::from_env(", &[HERE]),
             ("ModelCalls::through(", &[HERE]),
             ("WebLive::new(", &[HERE]),
             (".engine_on(", &[HERE]),

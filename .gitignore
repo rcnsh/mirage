@@ -1,5 +1,3 @@
-dist/
-
 # Run output and the recorded web. Snapshots hold copies of third-party pages
 # (some of them pirated text), so they stay local: `mirage record` rebuilds them.
 logs/
@@ -8,6 +6,5 @@ snapshots/
 target/
 
 # Left in and beside environment folders by edits (the edit lock, a save in flight).
-.edit.lock
 .*.edit.lock
 .environment.yaml.*

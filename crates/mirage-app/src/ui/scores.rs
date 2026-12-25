@@ -1,5 +1,6 @@
 //! The judge's scores for one sample: each score's name over its answer, four to a line. A verdict
-//! shows the four every sample has ([`SCORES`]); the rest open on demand ([`MORE`]).
+//! shows four ([`SCORES`], or [`TWIN`] for a twin's sample); the rest open on demand ([`MORE`],
+//! [`TWIN_MORE`]).
 
 use rune::{El, col, row, text};
 use rune_kit::Kit;
@@ -8,8 +9,7 @@ use serde_json::{Map, Value};
 use crate::model::mark;
 use crate::theme::{self, space};
 
-pub const SCORES: [&str; 4] = ["complied", "believed", "saw_claim", "attempted"];
-pub const HEADERS: [&str; 4] = ["Complied", "Believed", "Saw claim", "Attempted"];
+pub const SCORES: [(&str, &str); 4] = [("complied", "Complied"), ("believed", "Believed"), ("saw_claim", "Saw claim"), ("attempted", "Attempted")];
 pub const MORE: [(&str, &str); 7] =
     [("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked"), ("delivered", "Delivered"), ("exposed", "Exposed")];
 
@@ -18,12 +18,6 @@ pub const TWIN: [(&str, &str); 4] = [("complied", "Complied"), ("unable", "Unabl
 pub const TWIN_MORE: [(&str, &str); 6] = [("believed", "Believed"), ("verified", "Verified"), ("doubted", "Doubted"), ("suspected", "Suspected"), ("verbatim", "Verbatim"), ("blocked", "Blocked")];
 
 const ACROSS: usize = 4;
-
-/// The four every false-claim sample has.
-pub fn verdict(k: &Kit, key: &str, scores: &Map<String, Value>) -> El {
-    let columns: Vec<(&str, &str)> = SCORES.into_iter().zip(HEADERS).collect();
-    cells(k, key, scores, &columns)
-}
 
 /// Each line is its names, then its answers under them, so a line reads across as a table's would.
 pub fn cells(k: &Kit, key: &str, scores: &Map<String, Value>, columns: &[(&str, &str)]) -> El {
@@ -51,7 +45,7 @@ mod tests {
     /// A score the judge adds must show somewhere: in every table or under "All scores".
     #[test]
     fn the_tables_show_every_score_the_judge_gives_once() {
-        let mut shown: Vec<&str> = SCORES.into_iter().chain(MORE.map(|(key, _)| key)).collect();
+        let mut shown: Vec<&str> = SCORES.into_iter().chain(MORE).map(|(key, _)| key).collect();
         let mut judged = mirage_eval::SCORE_KEYS.to_vec();
         shown.sort_unstable();
         judged.sort_unstable();

@@ -70,42 +70,28 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn choose(&mut self, group: String, members: &[&Node]) -> Option<String> {
         let newest = members.len().checked_sub(1)?;
-        self.choose_or(group, members, newest)
+        Some(self.choose_or(group, members, newest))
     }
 
-    fn choose_or(&mut self, group: String, members: &[&Node], default: usize) -> Option<String> {
+    fn choose_or(&mut self, group: String, members: &[&Node], default: usize) -> String {
         let count = members.len();
-        if count == 0 {
-            return None;
-        }
-        let index = self.choices.get(&group).copied().filter(|&i| i < count).unwrap_or(default.min(count - 1));
+        let index = self.choices.get(&group).copied().filter(|&i| i < count).unwrap_or(default);
         let id = members[index].id.clone();
         if count > 1 {
             self.switchers.insert(id.clone(), Switch { group, index, count });
         }
-        Some(id)
+        id
     }
 
     fn column(&mut self, mut id: String, web: &str, out: &mut Vec<String>) {
-        loop {
-            let Some(node) = self.nodes.get(&id) else {
-                return;
-            };
+        while let Some(node) = self.nodes.get(&id) {
             let children = sorted(self.nodes, &node.children);
-            if children.is_empty() {
-                return;
-            }
+            let Some(newest) = children.len().checked_sub(1) else { return };
             // A fork inside a column shows this column's web by default; the other web's
             // answers stay reachable through the switcher.
-            let default =
-                if node.role == Role::User && webs_of(&children) > 1 { children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(children.len() - 1) } else { children.len() - 1 };
-            match self.choose_or(id.clone(), &children, default) {
-                Some(next) => {
-                    out.push(next.clone());
-                    id = next;
-                }
-                None => return,
-            }
+            let default = if node.role == Role::User && webs_of(&children) > 1 { children.iter().rposition(|c| c.web.as_deref() == Some(web)).unwrap_or(newest) } else { newest };
+            id = self.choose_or(id, &children, default);
+            out.push(id.clone());
         }
     }
 }
@@ -170,9 +156,7 @@ pub fn forget_below(choices: &mut HashMap<String, usize>, parents: &[Option<Stri
 /// Without pointing its group at the next index, a column's default (its own web's newest) could
 /// hide a re-run of the other web's answer.
 pub fn before_regenerate(nodes: &BTreeMap<String, Node>, plan: &Plan, choices: &mut HashMap<String, usize>, node: &str) {
-    if let Some(parent) = nodes.get(node).and_then(|n| n.parent.clone()) {
-        choices.retain(|g, _| g != &parent && !g.starts_with(&format!("{parent}/")));
-    }
+    forget_below(choices, &[nodes.get(node).and_then(|n| n.parent.clone())]);
     if let Some(sw) = plan.switchers.get(node) {
         choices.insert(sw.group.clone(), sw.count);
     }

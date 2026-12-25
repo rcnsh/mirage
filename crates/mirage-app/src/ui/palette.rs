@@ -1,5 +1,6 @@
 //! The command palette: a float over the window that finds a command by its words and runs it.
 
+use indexmap::IndexSet;
 use rune::{Color, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::headless::Dialog;
 use rune_kit::{Kit, TextInput};
@@ -152,13 +153,8 @@ pub fn rows(s: &State) -> Vec<Row> {
     });
     found.sort_by_key(|r| !r.label.to_lowercase().starts_with(first));
     found.truncate(MOST);
-    let mut groups: Vec<&str> = Vec::new();
-    for r in &found {
-        if !groups.contains(&r.group) {
-            groups.push(r.group);
-        }
-    }
-    found.sort_by_key(|r| groups.iter().position(|g| *g == r.group));
+    let groups: IndexSet<&str> = found.iter().map(|r| r.group).collect();
+    found.sort_by_key(|r| groups.get_index_of(r.group));
     found
 }
 

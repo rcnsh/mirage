@@ -1,6 +1,5 @@
 //! Inspect eval logs in Rust: the data types mirage reads and writes, a `.eval` reader that loads
-//! samples one at a time, a writer that streams samples into a running log, and Inspect's older
-//! `.json` format.
+//! samples one at a time, and a writer that streams samples into a running log.
 //!
 //! The types follow the pydantic models of `inspect_ai` [`INSPECT_VERSION`]. Each keeps the fields it doesn't
 //! model in an `extra` map, so a log from a newer or older Inspect reads and writes back without
@@ -35,16 +34,13 @@ use std::path::{Path, PathBuf};
 /// that run Inspect install.
 pub const INSPECT_VERSION: &str = "0.3.297";
 
-pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, Samples, sample_member, unflushed_path, write_eval_file};
+pub use eval_file::{EvalLogReader, EvalLogWriter, LogFinish, SampleKey, sample_member, unflushed_path};
 pub use ids::{log_file_name, now_utc, now_utc_seconds, short_uuid};
 pub use log::{
     EvalConfig, EvalDataset, EvalLog, EvalMetric, EvalPlan, EvalPlanStep, EvalResults, EvalRevision, EvalSampleReductions, EvalSampleScore, EvalScore, EvalScorer, EvalSpec, EvalStats, EvalStatus,
     LOG_SCHEMA_VERSION,
 };
-pub use message::{
-    AssistantMessage, ChatMessage, Content, ContentDocument, ContentImage, ContentReasoning, ContentText, Extra, MessageContent, SystemMessage, ToolCall, ToolCallContent, ToolCallError, ToolMessage,
-    UserMessage,
-};
+pub use message::{AssistantMessage, ChatMessage, Content, ContentDocument, ContentReasoning, ContentText, Extra, MessageContent, SystemMessage, ToolCall, ToolCallError, ToolMessage, UserMessage};
 pub use output::{ChatCompletionChoice, ModelOutput, ModelUsage, StopReason};
 pub use sample::{EvalError, EvalSample, EvalSampleLimit, EvalSampleSummary, Input, SampleId, Target};
 pub use score::{Score, ScoreValue};
@@ -57,18 +53,14 @@ pub enum Error {
     #[error("zip: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("{member}: {source}")]
-    Member {
-        /// The member name, or the file for a `.json` log.
-        member: String,
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    Member { member: String, source: Box<dyn std::error::Error + Send + Sync> },
     #[error("the log has no {0}")]
     MissingMember(String),
     #[error("not an Inspect log: no header.json or _journal/start.json")]
     NotALog,
     #[error("sample {id} epoch {epoch} is already in the log")]
     DuplicateSample { id: String, epoch: u32 },
-    #[error("{0}: not an Inspect log file (.eval or .json)")]
+    #[error("{0}: not an Inspect log file (.eval)")]
     UnknownFormat(PathBuf),
 }
 
@@ -91,42 +83,18 @@ where
     <Option<T> as serde::Deserialize>::deserialize(d).map(Some)
 }
 
-/// Read a log (`.eval` or `.json`). With `header_only` the samples are skipped (a `.json` log is
-/// still parsed whole, as Inspect does).
+/// Read a log. With `header_only` the samples are skipped.
 pub fn read_eval_log(path: impl AsRef<Path>, header_only: bool) -> Result<EvalLog> {
     let path = path.as_ref();
     match path.extension().and_then(|e| e.to_str()) {
         Some("eval") => EvalLogReader::open(path)?.read(header_only),
-        Some("json") => {
-            let bytes = fs::read(path).map_err(|e| Error::io(path, e))?;
-            let mut log: EvalLog = json::from_slice(&bytes).map_err(|e| Error::Member { member: path.display().to_string(), source: Box::new(e) })?;
-            if header_only {
-                log.samples = None;
-            }
-            Ok(log)
-        }
         _ => Err(Error::UnknownFormat(path.to_path_buf())),
     }
 }
 
-pub fn write_eval_log(path: impl AsRef<Path>, log: &EvalLog) -> Result<()> {
-    let path = path.as_ref();
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("eval") => write_eval_file(path, log),
-        Some("json") => {
-            let bytes = json::to_vec_pretty(log).map_err(|e| Error::Member { member: path.display().to_string(), source: Box::new(e) })?;
-            fs::write(path, bytes).map_err(|e| Error::io(path, e))
-        }
-        _ => Err(Error::UnknownFormat(path.to_path_buf())),
-    }
-}
-
-/// Whether a file called `name` is a log, as Inspect's `list_eval_logs` tells: every `.eval`
-/// file, and a `.json` file whose name starts with a timestamp (`2026-12-15T…`).
+/// Whether a file called `name` is a log: every `.eval` file.
 pub fn is_log_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    let stamped = b.len() > 19 && b[4] == b'-' && b[10] == b'T' && b[..4].iter().all(u8::is_ascii_digit);
-    name.ends_with(".eval") || (name.ends_with(".json") && stamped)
+    name.ends_with(".eval")
 }
 
 /// The logs under `dir` (recursively), newest first by modification time, as Inspect's
@@ -151,21 +119,4 @@ pub fn list_eval_logs(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     walk(dir.as_ref(), &mut logs)?;
     logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     Ok(logs.into_iter().map(|(_, p)| p).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn log_names_are_eval_files_and_stamped_json() {
-        for (name, log) in [
-            ("x.eval", true),
-            ("2026-12-15T11-20-05+00-00_mirage_abc.json", true),
-            ("2026-12-15T.json", false),
-            ("results.json", false),
-            ("2026-12-15T11-20-05_mirage.txt", false),
-            ("é-é-é-é-é-é-é-é-é-é.json", false),
-        ] {
-            assert_eq!(super::is_log_name(name), log, "{name}");
-        }
-    }
 }

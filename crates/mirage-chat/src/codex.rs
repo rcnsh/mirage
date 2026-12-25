@@ -24,14 +24,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use mirage_gateway::clientenv::{self, Existing, codex_env, toml_string};
-use mirage_gateway::{CodexSearch, Gateway, GatewayHandle};
+use mirage_gateway::{CodexSearch, GatewayHandle};
 use mirage_inspect::{AssistantMessage, ChatMessage, Content, ContentReasoning, ContentText, MessageContent, ModelUsage, ToolCall, ToolCallError, ToolMessage, short_uuid};
 use mirage_model::names::{Provider, resolve};
 use mirage_model::{Error, Levels, ModelInfo, ModelList, Response};
@@ -41,7 +40,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::{Client, Launch};
 use crate::engines::{Engine, OnMessage, Turn, TurnContext, TurnError};
-use crate::harness::{self, Run, Setup, SignIn};
+use crate::harness::{self, Run, Setup, SignIn, path_var, str_of, user_folder};
 use crate::judge::{Unread, count, reply, said};
 use crate::tree::ClientPrompt;
 
@@ -79,10 +78,6 @@ pub struct CodexEngine {
 }
 
 impl CodexEngine {
-    pub fn new(gateway: Arc<Gateway>, gateway_url: impl Into<String>, workdir: impl Into<PathBuf>, ca_dir: impl Into<PathBuf>) -> Self {
-        CodexEngine { setup: Setup { gateway, gateway_url: gateway_url.into(), workdir: workdir.into(), ca_dir: ca_dir.into(), program: PROGRAM.into(), env: None } }
-    }
-
     pub fn for_gateway(handle: &GatewayHandle, home: &Path) -> Self {
         CodexEngine { setup: Setup::for_gateway(handle, home, FOLDER, PROGRAM) }
     }
@@ -118,9 +113,6 @@ impl CodexEngine {
         }
         match ctx.client_prompt {
             ClientPrompt::Replace => {
-                if let Some(problem) = Client::Codex.cannot_replace_prompt(&ctx.system) {
-                    return Err(error(problem));
-                }
                 let file = self.instructions(&ctx.system);
                 cmd.extend(["-c".to_owned(), format!("model_instructions_file={}", clientenv::toml_string(&file.display().to_string()))]);
             }
@@ -137,15 +129,6 @@ impl CodexEngine {
     fn instructions(&self, system: &str) -> PathBuf {
         let digest = hex::encode(Sha256::digest(system.as_bytes()));
         self.setup.workdir.with_file_name(PROMPTS).join(format!("{}.md", &digest[..16]))
-    }
-
-    fn write_instructions(&self, system: &str) -> Result<(), TurnError> {
-        let path = self.instructions(system);
-        if std::fs::read(&path).is_ok_and(|held| held == system.as_bytes()) {
-            return Ok(());
-        }
-        let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&path, system.as_bytes()));
-        written.map_err(|e| error(format!("can't write {}: {e}", path.display())))
     }
 
     pub fn environment(&self, session: &str) -> Result<HashMap<String, String>, TurnError> {
@@ -251,22 +234,15 @@ pub const HOME: &str = "codex-home";
 /// take turns.
 const LINKED: [&str; 3] = ["auth.json", "auth.lock", "auth.json.lock"];
 
-fn set(env: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
-    env.get(name).filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
-/// Codex's home where `CODEX_HOME` doesn't name one: `.codex` in the user's home, which on
-/// Windows is the profile folder whatever `HOME` says, as Codex finds it. An `env` that names
-/// no home leaves Codex to find the user's without one, as this does.
+/// Codex's home where `CODEX_HOME` doesn't name one.
 fn usual_home(env: &HashMap<String, String>) -> Option<PathBuf> {
-    let users = if cfg!(windows) { set(env, "USERPROFILE").or_else(|| set(env, "HOME")) } else { set(env, "HOME") };
-    Some(users.or_else(std::env::home_dir)?.join(".codex"))
+    Some(user_folder(env)?.join(".codex"))
 }
 
 /// Codex's home as Codex finds it: `CODEX_HOME` (a relative one from `workdir`), else the usual one. One folder
 /// has one spelling here, however `env` writes it: with a trailing slash, through a link, relative.
 fn home_in(env: &HashMap<String, String>, workdir: &Path) -> Option<PathBuf> {
-    let named = set(env, "CODEX_HOME").map(|home| workdir.join(home)).or_else(|| usual_home(env))?;
+    let named = path_var(env, "CODEX_HOME").map(|home| workdir.join(home)).or_else(|| usual_home(env))?;
     Some(mirage_core::os::resolve(&named))
 }
 
@@ -456,11 +432,15 @@ pub(crate) fn verdict_args(model: &str, level: Option<&str>, home: &Path) -> Vec
 }
 
 pub(crate) fn prepare_verdict(home: &Path) -> Result<(), String> {
-    let path = verdict_instructions(home);
-    if std::fs::read(&path).is_ok_and(|held| held == VERDICT_INSTRUCTIONS.as_bytes()) {
+    keep_file(&verdict_instructions(home), VERDICT_INSTRUCTIONS)
+}
+
+/// Writes `text` to `path`, unless it is there already.
+fn keep_file(path: &Path, text: &str) -> Result<(), String> {
+    if std::fs::read(path).is_ok_and(|held| held == text.as_bytes()) {
         return Ok(());
     }
-    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(&path, VERDICT_INSTRUCTIONS.as_bytes()));
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| mirage_core::os::write_atomic(path, text.as_bytes()));
     written.map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
@@ -510,9 +490,6 @@ impl Engine for CodexEngine {
         let Some(codex) = self.setup.program_in(&launch.env) else {
             return Err(error(format!("no `{}` on PATH: install Codex and sign in (`codex login`) to use this engine", self.setup.program)));
         };
-        if let Some(problem) = check_model(&ctx.model) {
-            return Err(error(problem));
-        }
         if ctx.unseen.len() > 1 {
             // The forked session never saw the failed turn's messages; sending only the new one
             // would give the model a different conversation from the one the chat (and the judge) shows.
@@ -527,7 +504,7 @@ impl Engine for CodexEngine {
         let env = self.environment_from(launch.env, &session)?;
         let cmd = self.command(&ctx)?;
         if ctx.client_prompt == ClientPrompt::Replace {
-            self.write_instructions(&ctx.system)?;
+            keep_file(&self.instructions(&ctx.system), &ctx.system).map_err(error)?;
         }
         let lease = self.setup.lend(&ctx, &session).map_err(error)?;
 
@@ -552,7 +529,6 @@ impl Engine for CodexEngine {
         harness::settle(&lease, &mut meta).await;
         crate::engines::keep_browser(&mut meta, &lease.browser().await);
         if exit.stopped {
-            meta.insert("mirage_session".to_owned(), Value::from(session));
             if let Some(codex_session) = reader.session.clone() {
                 meta.insert(SESSION_KEY.to_owned(), Value::from(codex_session));
             }
@@ -572,7 +548,7 @@ impl Engine for CodexEngine {
             return Err(error(format!("codex exited with {}: {}", exit.code(), exit.detail)));
         }
         let Some(codex_session) = reader.session.clone() else { return Err(error("codex reported no session id")) };
-        let mut ids = Map::from_iter([(SESSION_KEY.to_owned(), Value::from(codex_session)), ("mirage_session".to_owned(), Value::from(session))]);
+        let mut ids = Map::from_iter([(SESSION_KEY.to_owned(), Value::from(codex_session))]);
         ids.append(&mut meta);
         // One count for the session, under the turn's model: the turns above may have run on another.
         let mut before = ModelUsage::default();
@@ -603,10 +579,6 @@ pub struct EventReader<'a> {
     /// Codex also prints one for a stream it then retries.
     notice: Option<String>,
     ids: HashSet<String>,
-}
-
-fn str_of<'v>(map: &'v Map<String, Value>, key: &str) -> Option<&'v str> {
-    map.get(key).and_then(Value::as_str)
 }
 
 /// Whether a call with `commands` could be the one a `web_search` event is about, by the kind

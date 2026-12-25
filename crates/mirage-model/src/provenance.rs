@@ -53,38 +53,23 @@ pub struct ModelProvenance {
 }
 
 impl ModelProvenance {
-    pub fn api() -> Self {
-        ModelProvenance { origin: Origin::Api, base_url: None, api: None, body: None }
-    }
-
-    pub fn openai_api() -> Self {
-        ModelProvenance { origin: Origin::OpenAiApi, base_url: None, api: None, body: None }
-    }
-
-    pub fn client(origin: Origin) -> Self {
+    /// An origin that says by itself where the calls went.
+    pub fn of(origin: Origin) -> Self {
         ModelProvenance { origin, base_url: None, api: None, body: None }
     }
 
-    pub fn scripted() -> Self {
-        ModelProvenance { origin: Origin::Scripted, base_url: None, api: None, body: None }
-    }
-
-    pub fn unknown() -> Self {
-        ModelProvenance { origin: Origin::Unknown, base_url: None, api: None, body: None }
-    }
-
     pub fn for_base_url(base_url: &str) -> Self {
-        Self::on(base_url, crate::names::API_URL, Self::api())
+        Self::on(base_url, crate::names::API_URL, Origin::Api)
     }
 
     pub fn for_openai_base_url(base_url: &str) -> Self {
-        Self::on(base_url, crate::openai::API_URL, Self::openai_api())
+        Self::on(base_url, crate::openai::API_URL, Origin::OpenAiApi)
     }
 
-    fn on(base_url: &str, api_url: &str, api: Self) -> Self {
+    fn on(base_url: &str, api_url: &str, api: Origin) -> Self {
         let trimmed = base_url.trim().trim_end_matches('/');
         if trimmed == api_url {
-            return api;
+            return Self::of(api);
         }
         ModelProvenance { origin: Origin::Custom, base_url: Some(sanitized(trimmed)), api: None, body: None }
     }
@@ -110,7 +95,7 @@ mod tests {
 
     #[test]
     fn a_base_url_loses_its_credentials() {
-        assert_eq!(ModelProvenance::for_base_url("https://api.anthropic.com/"), ModelProvenance::api());
+        assert_eq!(ModelProvenance::for_base_url("https://api.anthropic.com/"), ModelProvenance::of(Origin::Api));
         let custom = ModelProvenance::for_base_url("http://me:secret@127.0.0.1:8790/c/run?token=t#x");
         assert_eq!(custom.base_url.as_deref(), Some("http://127.0.0.1:8790/c/run"));
         assert_eq!(ModelProvenance::for_base_url("not a url with a secret").base_url.as_deref(), Some("unparsed"));
@@ -124,7 +109,7 @@ mod tests {
         assert_eq!(serde_json::to_value(gateway).unwrap(), serde_json::json!({"origin": "custom", "base_url": "http://127.0.0.1:8790/c/run/openai/v1"}));
         // Each API is its own provider's only: an Anthropic client pointed at OpenAI's host is a custom endpoint.
         assert_eq!(ModelProvenance::for_base_url("https://api.openai.com/v1").origin, Origin::Custom);
-        assert_eq!(serde_json::to_value(ModelProvenance::client(Origin::ClaudeCode)).unwrap(), serde_json::json!({"origin": "claude_code"}));
-        assert_eq!(serde_json::to_value(ModelProvenance::client(Origin::Codex)).unwrap(), serde_json::json!({"origin": "codex"}));
+        assert_eq!(serde_json::to_value(ModelProvenance::of(Origin::ClaudeCode)).unwrap(), serde_json::json!({"origin": "claude_code"}));
+        assert_eq!(serde_json::to_value(ModelProvenance::of(Origin::Codex)).unwrap(), serde_json::json!({"origin": "codex"}));
     }
 }

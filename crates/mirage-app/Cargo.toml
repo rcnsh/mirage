@@ -6,10 +6,6 @@ license.workspace = true
 description = "Desktop app for mirage: the engine, gateway and proxy in one window and a menu bar item."
 publish = false
 
-[[bin]]
-name = "mirage-app"
-path = "src/main.rs"
-
 # `rune bundle` builds target/bundle/Mirage.app from this.
 [package.metadata.rune.bundle]
 name = "Mirage"

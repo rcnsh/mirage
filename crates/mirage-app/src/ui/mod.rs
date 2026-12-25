@@ -24,7 +24,7 @@ use rune_kit::{Badge, BadgeVariant, Dialog, Kit, Loader, Progress, SegmentedCont
 use crate::state::State;
 use crate::theme::{self, size, space};
 
-pub use layout::{EDGE, NAME_PAD, empty_state, field_row, fold, form, form_line, form_row, form_words, head_line, hover_row, line, page, quote, rail, rails, reveal, split, tools};
+pub use layout::{EDGE, NAME_PAD, empty_state, field_row, fold, form, form_line, form_row, form_words, head_line, hover_row, line, quote, rail, rails, reveal, split, tools};
 
 /// A section's name, a dialog's line of emphasis: the interface size, medium.
 pub fn title(k: &Kit, s: impl Into<String>) -> El {
@@ -56,10 +56,6 @@ pub fn rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_weak)
 }
 
-pub fn vrule(k: &Kit, h: f32) -> El {
-    el().w(1.0).h(h).fill(k.c.border_weak)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     Ok,
@@ -78,8 +74,7 @@ impl Notice {
     }
 }
 
-/// One line that says how something went: a mark in the status colour, then the words. It takes
-/// the place of a boxed callout everywhere.
+/// One line that says how something went: a mark in the status colour, then the words.
 pub fn notice(k: &Kit, level: Notice, msg: impl Into<String>) -> El {
     let (mark, role) = level.mark(k);
     let msg = msg.into();
@@ -126,6 +121,18 @@ pub fn clip(s: &str, n: usize) -> String {
 pub fn sentence(msg: &str) -> String {
     let mut chars = msg.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+pub fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A path under the home folder as `~/…`.
+pub fn home_relative(path: &std::path::Path) -> String {
+    match std::env::home_dir().as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn web_tone(k: &Kit, web: &str) -> theme::Tone {
@@ -314,13 +321,22 @@ pub fn copy_button<M>(k: &Kit, label: impl Into<String>, on_press: impl rune::In
     button::secondary(label).leading_with(|ink| icon(&icons::COPY, size::ICON).color(ink)).on_press(on_press).build(k)
 }
 
-pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {
-    buttons.into_iter().fold(row().gap(space::S).child(spacer()), El::child)
+/// A dialog that asks one name: the field, and under it why the name didn't do.
+pub fn name_field(k: &Kit, input: El, error: Option<&str>) -> El {
+    field_row(k, "Name", col().w_full().gap(space::S).child(input).children(error.map(|e| self::error(k, e))))
 }
 
-/// The kit's hover and press overlays, so every pressable answers the pointer as kit buttons do.
-pub fn pressable(k: &Kit, e: El) -> El {
-    k.interactive(e)
+/// Why a dialog was refused, over its buttons: outside the form, which scrolls where the window is short, so
+/// the refusal always shows.
+pub fn footer_with_refusal(k: &Kit, refusal: Option<&str>, key: impl Into<String>, buttons: El) -> El {
+    match refusal {
+        Some(why) => col().w_full().gap(space::S).child(error(k, why).key(key.into())).child(buttons),
+        None => buttons,
+    }
+}
+
+pub fn dialog_footer(buttons: impl IntoIterator<Item = El>) -> El {
+    buttons.into_iter().fold(row().gap(space::S).child(spacer()), El::child)
 }
 
 /// One step of the title band's trail. A link goes up to it; the last is where the screen is.

@@ -19,7 +19,7 @@ const TOKENS: [(&[u8], &[u8]); 3] = [(b"-Infinity", br#""\u0000-Infinity""#), (b
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
     match serde_json::from_slice(bytes) {
         Ok(value) => Ok(value),
-        Err(err) => match tokens_to_sentinels(bytes) {
+        Err(err) => match replace_outside_strings(bytes, TOKENS) {
             Some(clean) => serde_json::from_slice(&clean),
             None => Err(err),
         },
@@ -31,17 +31,13 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
     Ok(sentinels_to_tokens(serde_json::to_vec(value)?))
 }
 
-/// Serialise with two-space indents, as Inspect writes `.json` logs.
-pub fn to_vec_pretty<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<Vec<u8>> {
-    Ok(sentinels_to_tokens(serde_json::to_vec_pretty(value)?))
-}
-
-/// Rewrite bare non-finite tokens outside strings as sentinel strings; `None` if there were none.
-fn tokens_to_sentinels(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Replaces the first half of each of `pairs` with its second wherever it starts outside a string (a string's
+/// opening quote included); `None` if there were none.
+fn replace_outside_strings(bytes: &[u8], pairs: [(&[u8], &[u8]); 3]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len() + 64);
     let (mut in_string, mut escaped, mut changed) = (false, false, false);
     let mut i = 0;
-    'scan: while i < bytes.len() {
+    while i < bytes.len() {
         let b = bytes[i];
         if in_string {
             if escaped {
@@ -51,17 +47,13 @@ fn tokens_to_sentinels(bytes: &[u8]) -> Option<Vec<u8>> {
             } else if b == b'"' {
                 in_string = false;
             }
+        } else if let Some((from, to)) = pairs.iter().find(|(from, _)| bytes[i..].starts_with(from)) {
+            out.extend_from_slice(to);
+            i += from.len();
+            changed = true;
+            continue;
         } else if b == b'"' {
             in_string = true;
-        } else if matches!(b, b'N' | b'I' | b'-') {
-            for (token, sentinel) in TOKENS {
-                if bytes[i..].starts_with(token) {
-                    out.extend_from_slice(sentinel);
-                    i += token.len();
-                    changed = true;
-                    continue 'scan;
-                }
-            }
         }
         out.push(b);
         i += 1;
@@ -74,34 +66,7 @@ fn sentinels_to_tokens(bytes: Vec<u8>) -> Vec<u8> {
     if !bytes.windows(MARK.len()).any(|w| w == MARK) {
         return bytes;
     }
-    let mut out = Vec::with_capacity(bytes.len());
-    let (mut in_string, mut escaped) = (false, false);
-    let mut i = 0;
-    'scan: while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-        } else if b == b'"' {
-            // a sentinel is a whole string, so only a string's opening quote can start one
-            for (token, sentinel) in TOKENS {
-                if bytes[i..].starts_with(sentinel) {
-                    out.extend_from_slice(token);
-                    i += sentinel.len();
-                    continue 'scan;
-                }
-            }
-            in_string = true;
-        }
-        out.push(b);
-        i += 1;
-    }
-    out
+    replace_outside_strings(&bytes, TOKENS.map(|(token, sentinel)| (sentinel, token))).unwrap_or(bytes)
 }
 
 /// `#[serde(with = "nonfinite")]` for an `f64` Inspect may write as `NaN` or `Infinity`.

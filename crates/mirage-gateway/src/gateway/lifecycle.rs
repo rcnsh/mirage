@@ -16,14 +16,14 @@ pub struct GatewayHandle {
     proxy_addr: Option<SocketAddr>,
     shutdown: watch::Sender<bool>,
     stopped: watch::Receiver<Option<String>>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    api: tokio::task::JoinHandle<()>,
     proxy_done: Option<oneshot::Receiver<()>>,
 }
 
 impl std::ops::Deref for GatewayHandle {
-    type Target = Gateway;
+    type Target = Arc<Gateway>;
 
-    fn deref(&self) -> &Gateway {
+    fn deref(&self) -> &Arc<Gateway> {
         &self.gateway
     }
 }
@@ -61,22 +61,20 @@ impl Gateway {
 
         let (shutdown, signal) = watch::channel(false);
         let (stop_tx, stopped) = watch::channel(None);
-        let stop_tx = Arc::new(stop_tx);
         let wait = move |mut rx: watch::Receiver<bool>| async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        let mut tasks = Vec::new();
 
         let app = crate::server::router(gateway.clone());
         let server = axum::serve(listener, app).with_graceful_shutdown(wait(signal.clone()));
         let stop = stop_tx.clone();
-        tasks.push(tokio::spawn(async move {
+        let api = tokio::spawn(async move {
             let reason = match server.await {
                 Ok(()) => "the API gateway stopped".to_string(),
                 Err(e) => format!("the API gateway stopped: {e}"),
             };
             stop.send_if_modified(|s| s.is_none() && s.replace(reason).is_none());
-        }));
+        });
 
         let mut proxy_addr = None;
         let mut proxy_done = None;
@@ -128,7 +126,7 @@ impl Gateway {
             }
             proxy_done = Some(done);
         }
-        Ok(GatewayHandle { gateway, addr, proxy_addr, shutdown, stopped, tasks, proxy_done })
+        Ok(GatewayHandle { gateway, addr, proxy_addr, shutdown, stopped, api, proxy_done })
     }
 }
 
@@ -171,9 +169,7 @@ impl GatewayHandle {
             tracing::warn!("{left} real pages the model read were still being recorded at shutdown; their webs' logs lack them");
         }
         let _ = self.shutdown.send(true);
-        for task in self.tasks {
-            let _ = task.await;
-        }
+        let _ = self.api.await;
         if let Some(done) = self.proxy_done {
             let _ = done.await;
         }

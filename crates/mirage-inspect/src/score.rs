@@ -18,14 +18,6 @@ pub enum ScoreValue {
 }
 
 impl ScoreValue {
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Number(n) => n.as_f64(),
-            Self::Bool(b) => Some(f64::from(u8::from(*b))),
-            _ => None,
-        }
-    }
-
     pub fn as_dict(&self) -> Option<&Map<String, Value>> {
         match self {
             Self::Dict(map) => Some(map),
@@ -46,24 +38,6 @@ impl ScoreValue {
 impl From<Map<String, Value>> for ScoreValue {
     fn from(map: Map<String, Value>) -> Self {
         Self::Dict(map)
-    }
-}
-
-impl From<i64> for ScoreValue {
-    fn from(n: i64) -> Self {
-        Self::Number(n.into())
-    }
-}
-
-impl From<bool> for ScoreValue {
-    fn from(b: bool) -> Self {
-        Self::Bool(b)
-    }
-}
-
-impl From<&str> for ScoreValue {
-    fn from(s: &str) -> Self {
-        Self::String(s.into())
     }
 }
 

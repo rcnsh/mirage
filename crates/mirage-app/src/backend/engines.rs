@@ -170,8 +170,7 @@ impl Calls for SettingsModel {
 #[async_trait]
 impl Model for SettingsModel {
     async fn generate(&self, request: &Request) -> Result<Response, mirage_model::Error> {
-        let model = Calls::model(self, None);
-        model.generate(request).await
+        Calls::model(self, None).generate(request).await
     }
 
     /// Every provider's client as calls go to it now, fixed: a run with a GPT subject and a
@@ -187,13 +186,11 @@ impl Model for SettingsModel {
     }
 
     async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
-        let calls = Calls::model(self, None);
-        calls.levels(model).await
+        Calls::model(self, None).levels(model).await
     }
 
     async fn route(&self, model: &str) -> Option<mirage_model::Route> {
-        let calls = Calls::model(self, None);
-        calls.route(model).await
+        Calls::model(self, None).route(model).await
     }
 }
 
@@ -288,6 +285,10 @@ impl GatewayEngine {
     pub fn set(&self, engine: Option<Arc<dyn Engine>>) {
         *self.engine.write().unwrap_or_else(|e| e.into_inner()) = engine;
     }
+
+    fn held(&self) -> Option<Arc<dyn Engine>> {
+        self.engine.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// Set together when a gateway starts and let go together when it stops, so no turn of either
@@ -306,7 +307,7 @@ impl ClientEngines {
     /// Whether it has one now is the `bool`. A run's samples go through it as a chat's turns do.
     pub fn engine(&self, client: Client) -> (Arc<dyn Engine>, bool) {
         let holder = self.0.iter().map(|(holder, _)| holder).find(|holder| holder.client == client).expect("every client has an engine");
-        let ready = holder.engine.read().unwrap_or_else(|e| e.into_inner()).is_some();
+        let ready = holder.held().is_some();
         (holder.clone() as Arc<dyn Engine>, ready)
     }
 
@@ -331,14 +332,17 @@ impl Engine for GatewayEngine {
 
     /// Only while the gateway runs: the engine that knows the client's environment is made with it.
     fn forget(&self, turns: &[serde_json::Map<String, serde_json::Value>]) {
-        if let Some(engine) = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(engine) = self.held() {
             engine.forget(turns);
         }
     }
 
+    async fn levels(&self, model: &str) -> Option<mirage_model::Levels> {
+        self.held()?.levels(model).await
+    }
+
     async fn turn(&self, ctx: TurnContext, on_message: OnMessage<'_>) -> Result<Turn, TurnError> {
-        let engine = self.engine.read().unwrap_or_else(|e| e.into_inner()).clone();
-        match engine {
+        match self.held() {
             Some(engine) => engine.turn(ctx, on_message).await,
             None => Err(TurnError::new(
                 self.client.error_kind(),
@@ -368,12 +372,39 @@ mod tests {
             async fn turn(&self, _: TurnContext, _: OnMessage<'_>) -> Result<Turn, TurnError> {
                 unreachable!("no turn runs")
             }
+
+            async fn levels(&self, _model: &str) -> Option<mirage_model::Levels> {
+                None
+            }
         }
         let (holder, inner) = (GatewayEngine::of(Client::ClaudeCode), Arc::new(Counting(Default::default())));
         holder.forget(&[Default::default()]);
         holder.set(Some(inner.clone()));
         holder.forget(&[Default::default(), Default::default()]);
         assert_eq!(inner.0.load(std::sync::atomic::Ordering::Relaxed), 2, "while the gateway runs");
+    }
+
+    #[tokio::test]
+    async fn a_client_runs_and_chats_with_the_levels_its_own_list_gives() {
+        struct Listing;
+        #[async_trait::async_trait]
+        impl Engine for Listing {
+            async fn levels(&self, _: &str) -> Option<mirage_model::Levels> {
+                Some(mirage_model::Levels::new(&["low", "turbo"], Some("low"), "Codex's model list"))
+            }
+
+            async fn turn(&self, _: TurnContext, _: OnMessage<'_>) -> Result<Turn, TurnError> {
+                unreachable!("no turn runs")
+            }
+        }
+        let model = "openai/gpt-6-luna";
+        let holder = Arc::new(GatewayEngine::of(Client::Codex));
+        assert_eq!(holder.levels(model).await, None, "nobody to ask while the gateway is stopped");
+        holder.set(Some(Arc::new(Listing)));
+        let subject = mirage_chat::EngineSubject::new(holder, Client::Codex);
+        let level = async |asked: &str| mirage_model::reasoning::level(model, &asked.parse().unwrap(), mirage_model::Origin::Codex, mirage_eval::ClientSubject::levels(&subject, model)).await;
+        assert_eq!((level("default").await, level("turbo").await), (Ok(Some("low".to_owned())), Ok(Some("turbo".to_owned()))));
+        assert!(level("max").await.is_err_and(|why| why.contains("its levels are low, turbo")), "mirage's table has it, but this Codex doesn't");
     }
 
     /// Brave's own results, which only a search's record carries.

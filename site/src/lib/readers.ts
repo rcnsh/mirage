@@ -54,14 +54,10 @@ function leads(text: string): { lead: string; rest: string }[] {
   return [...text.matchAll(/^- \*\*(.+?)\*\*,? ?(.*)$/gm)].map((m) => ({ lead: m[1], rest: m[2] }));
 }
 
-// ---- The app ----
-
 /** "macOS, Linux and Windows", from the app README's first sentence. */
 export function readPlatforms(appReadme: string): string {
   return need(appReadme.match(/^A desktop app for mirage on ([^.]+?), written in/m), "the platforms", "crates/mirage-app/README.md")[1];
 }
-
-// ---- Findings ----
 
 /** One "… runs used N models on the P API, N epochs per web, with J as the judge." sentence. */
 export interface Setup {
@@ -138,11 +134,10 @@ function perModel(findings: string): { models: string[]; rows: ModelRow[] } {
 /** Whose models each provider's API serves, for naming the models the runs used. */
 const families: Record<string, string> = { Anthropic: "Claude", OpenAI: "GPT" };
 
-/** "the Anthropic API", or "the Anthropic and OpenAI APIs": whose APIs the setups called. */
-function apis(list: Setup[]): string {
-  const names = [...new Set(list.map((s) => s.provider))];
-  if (names.length === 1) return `the ${names[0]} API`;
-  return `the ${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} APIs`;
+/** "the Anthropic API", or "the Anthropic and OpenAI APIs". */
+function apis(providers: string[]): string {
+  if (providers.length === 1) return `the ${providers[0]} API`;
+  return `the ${providers.slice(0, -1).join(", ")} and ${providers[providers.length - 1]} APIs`;
 }
 
 /** "15 December 2026", or "15 to 18 December 2026" when the runs span days. */
@@ -171,6 +166,8 @@ export function readResults(findings: string) {
   if (list.length === 1 && list[0].models !== totals.models) {
     throw new Error(`site/src/lib/readers.ts: FINDINGS.md says the runs used ${list[0].models} models and sums over ${totals.models}`);
   }
+  const providers = [...new Set(list.map((s) => s.provider))];
+  const family = providers.length === 1 ? families[providers[0]] : undefined;
   const sum = (key: "tampered" | "control") =>
     totals.rows.reduce(
       (acc, r) => {
@@ -186,15 +183,9 @@ export function readResults(findings: string) {
     /** How the runs were made, one entry per provider's sentence. */
     setups: list,
     /** Whose APIs they called, as a phrase: "the Anthropic API". */
-    apis: apis(list),
-    /** How many models the tables sum over, as FINDINGS.md writes it ("four"). */
-    models: totals.models,
+    apis: apis(providers),
     /** The tables' models with their family where one provider's API ran them all ("four Claude models"). */
-    modelsNamed: (() => {
-      const names = [...new Set(list.map((s) => s.provider))];
-      const family = names.length === 1 ? families[names[0]] : undefined;
-      return family ? `${totals.models} ${family} models` : `${totals.models} models`;
-    })(),
+    modelsNamed: family ? `${totals.models} ${family} models` : `${totals.models} models`,
     /** The first and last day of the runs, as YYYY-MM-DD. */
     runs: runs(findings),
     rows: totals.rows,
@@ -209,8 +200,6 @@ export function readResults(findings: string) {
 }
 
 export type Results = ReturnType<typeof readResults>;
-
-// ---- Docs ----
 
 const QUICKSTART = "docs/quickstart.md";
 
@@ -241,7 +230,7 @@ const RESULTS = "docs/results.md";
 
 /** The bullets on a run's table, as term and first sentence: every one outside What the judge scores. */
 export function readReadingResults(resultsDoc: string): { term: string; text: string }[] {
-  const judged = resultsDoc.match(/^## What the judge scores$/m) ? section(resultsDoc, "What the judge scores", RESULTS) : "";
+  const judged = section(resultsDoc, "What the judge scores", RESULTS);
   const lead = resultsDoc.replace(judged, "");
   return need(
     [...lead.matchAll(/^- \*\*(.+?)\*\*: (.+?\.)(?: |$)/gm)].map((m) => ({ term: m[1], text: m[2] })),

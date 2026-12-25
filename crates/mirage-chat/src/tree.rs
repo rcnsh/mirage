@@ -51,17 +51,12 @@ pub struct Node {
     /// Inspect `ChatMessage` dumps, as [`dump_message`] writes them.
     #[serde(default)]
     pub messages: Vec<Value>,
-    #[serde(default)]
     pub web: Option<String>,
-    #[serde(default)]
     pub engine: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub status: Status,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub stop_reason: Option<String>,
     /// The turn's web log, as `WebEvent`s serialize.
     #[serde(default)]
@@ -88,9 +83,6 @@ pub struct Node {
     pub children: Vec<String>,
     #[serde(default = "now")]
     pub created: f64,
-    /// Fields this version doesn't know, kept so a newer version's file survives a save.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 impl Node {
@@ -119,7 +111,6 @@ impl Node {
             usage: IndexMap::new(),
             children: Vec::new(),
             created: now(),
-            extra: Map::new(),
         }
     }
 
@@ -161,9 +152,6 @@ pub struct Chat {
     pub created: f64,
     #[serde(default = "now")]
     pub updated: f64,
-    /// Fields this version doesn't know, kept so a newer version's file survives a save.
-    #[serde(flatten)]
-    pub extra: Map<String, Value>,
 }
 
 /// An endpoint model's route as a chat read and probed it once, when it was made: every turn's request, level and
@@ -191,10 +179,6 @@ impl ClientPrompt {
         }
     }
 
-    pub fn parse(name: &str) -> Option<ClientPrompt> {
-        Self::ALL.into_iter().find(|c| c.as_str() == name)
-    }
-
     pub fn is_kept(&self) -> bool {
         *self == ClientPrompt::Keep
     }
@@ -202,6 +186,15 @@ impl ClientPrompt {
 
 fn tampered() -> String {
     "tampered".into()
+}
+
+/// What [`crate::ChatService::list`] found in the chat folder.
+#[derive(Debug, Default)]
+pub struct ChatList {
+    /// Most recently updated first.
+    pub chats: Vec<ChatSummary>,
+    /// Why each chat file that couldn't be read, or the folder itself, isn't among them.
+    pub unreadable: Vec<ChatError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,7 +208,6 @@ pub struct ChatSummary {
     #[serde(rename = "nodes")]
     pub node_count: usize,
     pub running: usize,
-    pub created: f64,
     pub updated: f64,
 }
 
@@ -261,7 +253,6 @@ impl Chat {
             nodes: IndexMap::new(),
             created,
             updated: created,
-            extra: Map::new(),
         }
     }
 
@@ -289,8 +280,6 @@ impl Chat {
         out
     }
 
-    /// Each turn counts up to its last tool call that got all its results: one cut short, or stopped by a loop
-    /// limit, can end with calls nobody answered.
     pub fn history(&self, node_id: Option<&str>) -> Vec<ChatMessage> {
         let mut messages = Vec::new();
         if !self.system.is_empty() {
@@ -306,10 +295,6 @@ impl Chat {
         self.path(node_id).iter().rev().find_map(|n| n.web.clone().filter(|w| !w.is_empty())).unwrap_or_else(|| self.web.clone())
     }
 
-    pub fn roots(&self) -> Vec<&Node> {
-        self.nodes.values().filter(|n| n.parent.is_none()).collect()
-    }
-
     pub fn leaves(&self) -> Vec<&Node> {
         self.nodes.values().filter(|n| n.children.is_empty()).collect()
     }
@@ -319,9 +304,8 @@ impl Chat {
     }
 
     pub fn summary(&self) -> ChatSummary {
-        let mut roots = self.roots();
-        roots.sort_by(|a, b| a.created.total_cmp(&b.created));
-        let prompt = roots.iter().find(|n| !n.messages.is_empty()).and_then(|n| load_message(&n.messages[0]).ok()).map(|m| m.text()).unwrap_or_default();
+        let first = self.nodes.values().filter(|n| n.parent.is_none() && !n.messages.is_empty()).min_by(|a, b| a.created.total_cmp(&b.created));
+        let prompt = first.and_then(|n| load_message(&n.messages[0]).ok()).map(|m| m.text()).unwrap_or_default();
         ChatSummary {
             id: self.id.clone(),
             title: if self.title.is_empty() { prompt.chars().take(80).collect() } else { self.title.clone() },
@@ -330,13 +314,8 @@ impl Chat {
             engine: self.engine.clone(),
             node_count: self.nodes.len(),
             running: self.nodes.values().filter(|n| n.status == Status::Running).count(),
-            created: self.created,
             updated: self.updated,
         }
-    }
-
-    pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).expect("a chat serializes")
     }
 
     pub fn to_json_text(&self) -> String {
@@ -354,7 +333,7 @@ impl Chat {
     }
 }
 
-/// A turn cut short (cancelled, failed) up to its last tool call that got all its results.
+/// A turn cut short (cancelled, failed, stopped by a loop limit) up to its last tool call that got all its results.
 ///
 /// The API refuses a history with a tool call and no result, so a later turn can't build on one.
 pub fn answered(turn: Vec<ChatMessage>) -> Vec<ChatMessage> {
@@ -380,24 +359,9 @@ pub fn answered(turn: Vec<ChatMessage>) -> Vec<ChatMessage> {
     turn
 }
 
-/// The keys every Inspect message starts with, before `role` (pydantic's field order).
-const BASE_KEYS: [&str; 4] = ["id", "content", "source", "metadata"];
-
-/// A message as Inspect's `model_dump(mode="json", exclude_none=True)` writes it: unset fields
-/// left out, keys in pydantic's order (`role` after the base fields, not first).
+/// A message as Inspect's `model_dump(mode="json", exclude_none=True)` writes it: unset fields left out.
 pub fn dump_message(message: &ChatMessage) -> Value {
-    let Value::Object(mut map) = serde_json::to_value(message).expect("a message serializes") else { unreachable!("a message is an object") };
-    let mut out = Map::new();
-    for key in BASE_KEYS {
-        if let Some(v) = map.shift_remove(key) {
-            out.insert(key.into(), v);
-        }
-    }
-    if let Some(role) = map.shift_remove("role") {
-        out.insert("role".into(), role);
-    }
-    out.extend(map);
-    Value::Object(out)
+    serde_json::to_value(message).expect("a message serializes")
 }
 
 pub fn load_message(data: &Value) -> Result<ChatMessage, serde_json::Error> {
@@ -415,7 +379,7 @@ pub struct StoreLock {
 
 /// A turn marked running (see [`ChatStore::mark_running`]). Drop it once the turn's end is saved.
 pub struct RunningTurn {
-    file: Option<std::fs::File>,
+    _file: std::fs::File,
     path: PathBuf,
 }
 
@@ -424,8 +388,11 @@ impl Drop for RunningTurn {
         // The turn's end is already in the chat file, so a reader that still opens this path
         // and gets the lock finds the turn finished, not interrupted.
         let _ = std::fs::remove_file(&self.path);
-        self.file.take();
     }
+}
+
+fn missing_or_io(chat_id: &str, path: &Path, source: io::Error) -> ChatError {
+    if source.kind() == io::ErrorKind::NotFound { ChatError::NotFound(chat_id.into()) } else { ChatError::Io { path: path.to_owned(), source } }
 }
 
 impl ChatStore {
@@ -465,23 +432,15 @@ impl ChatStore {
 
     pub fn load(&self, chat_id: &str) -> Result<Chat, ChatError> {
         let path = self.path(chat_id)?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ChatError::NotFound(chat_id.into())),
-            Err(source) => return Err(ChatError::Io { path, source }),
-        };
-        Chat::from_json_text(&text).map_err(|reason| ChatError::Unreadable { id: chat_id.into(), reason })
+        let text = std::fs::read_to_string(&path).map_err(|e| missing_or_io(chat_id, &path, e))?;
+        Chat::from_json_text(&text).map_err(|reason| ChatError::Unreadable { id: chat_id.into(), path, reason })
     }
 
     /// Changes with every save by any process, so a reader holding an older copy can tell. Cheap: the file's
     /// metadata, not its contents.
     pub fn revision(&self, chat_id: &str) -> Result<String, ChatError> {
         let path = self.path(chat_id)?;
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ChatError::NotFound(chat_id.into())),
-            Err(source) => return Err(ChatError::Io { path, source }),
-        };
+        let meta = std::fs::metadata(&path).map_err(|e| missing_or_io(chat_id, &path, e))?;
         let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         #[cfg(unix)]
         let file = std::os::unix::fs::MetadataExt::ino(&meta);
@@ -492,7 +451,7 @@ impl ChatStore {
 
     pub fn delete(&self, chat_id: &str) -> Result<(), ChatError> {
         let path = self.path(chat_id)?;
-        std::fs::remove_file(&path).map_err(|e| if e.kind() == io::ErrorKind::NotFound { ChatError::NotFound(chat_id.into()) } else { ChatError::Io { path, source: e } })
+        std::fs::remove_file(&path).map_err(|e| missing_or_io(chat_id, &path, e))
     }
 
     /// The store's write lock, held until the guard drops. Every process that changes a chat (the
@@ -511,7 +470,7 @@ impl ChatStore {
         let path = self.running_path(node_id)?;
         let file = self.lock_file(&path)?;
         file.lock().map_err(|source| ChatError::Io { path: path.clone(), source })?;
-        Ok(RunningTurn { file: Some(file), path })
+        Ok(RunningTurn { _file: file, path })
     }
 
     pub fn is_running(&self, node_id: &str) -> bool {
@@ -533,18 +492,15 @@ impl ChatStore {
         std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(io)
     }
 
-    pub fn all(&self) -> Vec<Chat> {
-        self.ids().iter().filter_map(|id| self.load(id).ok()).collect()
-    }
-
-    pub fn ids(&self) -> Vec<String> {
-        let Ok(dir) = std::fs::read_dir(&self.root) else { return Vec::new() };
-        dir.filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let id = name.strip_suffix(".json")?;
-                self.path(id).is_ok().then(|| id.to_owned())
-            })
-            .collect()
+    /// Empty before the first chat is saved.
+    pub fn ids(&self) -> Result<Vec<String>, ChatError> {
+        let io = |source: io::Error| ChatError::Io { path: self.root.clone(), source };
+        let dir = match std::fs::read_dir(&self.root) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let names = dir.map(|entry| Ok(entry?.file_name())).collect::<io::Result<Vec<_>>>().map_err(io)?;
+        Ok(names.iter().filter_map(|name| name.to_str()?.strip_suffix(".json")).filter(|id| self.path(id).is_ok()).map(str::to_owned).collect())
     }
 }

@@ -1,12 +1,13 @@
-//! `<home>/gateway.json`: the connections and rules routing keeps, saved without holding the
-//! state lock while the disk is written.
+//! `<home>/gateway.json`: the connections and rules routing keeps. [`SavedFile`] is how it and
+//! `served.json` are written: without holding the state lock while the disk is.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
-use super::routing::{Routing, Saved};
-use super::{Gateway, Rule, State};
+use super::routing::Saved;
+use super::{Gateway, State};
 
 /// Something wrong with `gateway.json` or `served.json` that the gateway works around but its
 /// user should hear of.
@@ -45,24 +46,76 @@ impl std::fmt::Display for GatewayProblem {
     }
 }
 
-/// What `gateway.json` should hold, taken under the state lock and written outside it
-/// ([`Gateway::write`]): `seq` orders snapshots as the state changed.
+/// What a file should hold, taken under the state lock and written outside it
+/// ([`SavedFile::write`]): `seq` orders snapshots as the state changed.
 #[must_use = "a snapshot is saved only once written"]
 pub(crate) struct PendingSave {
-    seq: u64,
-    text: String,
+    pub(super) seq: u64,
+    pub(super) text: String,
 }
 
-/// The latest snapshot written or tried: its number, and its text once `gateway.json` holds it
-/// (`None` after a failed write, when what the file holds isn't known).
+/// The latest snapshot written or tried: its number, and its text once the file holds it (`None`
+/// after a failed write, when what the file holds isn't known).
 #[derive(Default)]
 pub(super) struct Written {
     seq: u64,
     text: Option<String>,
 }
 
+/// A file kept in step with the gateway's state.
+pub(super) struct SavedFile {
+    path: PathBuf,
+    /// The problem a failed write is, from the file's path and the error.
+    failure: fn(String, String) -> GatewayProblem,
+    /// Held while the file is written, so writes take turns.
+    pub(super) written: Mutex<Written>,
+    /// The latest write's failure, until a later one lands. Its own lock, so reading the problems
+    /// never waits on a write.
+    failed: Mutex<Option<GatewayProblem>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl SavedFile {
+    pub(super) fn new(path: PathBuf, failure: fn(String, String) -> GatewayProblem) -> Self {
+        SavedFile { path, failure, written: Mutex::default(), failed: Mutex::default() }
+    }
+
+    /// Writes `save`, unless a newer snapshot is already written or tried (it holds this one's
+    /// changes too) or the file holds the same text. Returns once the file holds this snapshot or a
+    /// newer one, or the write failed: then it is logged and kept as the file's problem until a
+    /// later write lands. False when the file doesn't hold it.
+    pub(super) fn write(&self, save: PendingSave) -> bool {
+        let mut written = lock(&self.written);
+        if save.seq <= written.seq {
+            return lock(&self.failed).is_none();
+        }
+        let write = || {
+            self.path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            mirage_core::os::write_atomic(&self.path, save.text.as_bytes())
+        };
+        let result = if written.text.as_ref() == Some(&save.text) { Ok(()) } else { write() };
+        let failed = result.err().map(|e| (self.failure)(self.path.display().to_string(), e.to_string()));
+        if let Some(problem) = &failed {
+            tracing::error!("{problem}");
+        }
+        let saved = failed.is_none();
+        *lock(&self.failed) = failed;
+        // Numbered even when it failed: an older snapshot, slower to arrive, must not land and
+        // read as saved.
+        *written = Written { seq: save.seq, text: saved.then_some(save.text) };
+        saved
+    }
+}
+
 fn saved_path(home: &Path) -> PathBuf {
     home.join("gateway.json")
+}
+
+pub(super) fn gateway_json(home: &Path) -> SavedFile {
+    SavedFile::new(saved_path(home), |file, error| GatewayProblem::SaveFailed { file, error })
 }
 
 /// A missing file starts empty. One that can't be read or parsed is never saved over: it is moved
@@ -72,9 +125,9 @@ fn saved_path(home: &Path) -> PathBuf {
 pub(super) fn load_saved(home: &Path) -> (Saved, Option<GatewayProblem>) {
     let path = saved_path(home);
     let error = match std::fs::read_to_string(&path) {
-        Ok(text) => match Saved::parse(&text) {
+        Ok(text) => match serde_json::from_str(&text) {
             Ok(saved) => return (saved, None),
-            Err(e) => e,
+            Err(e) => e.to_string(),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Saved::default(), None),
         Err(e) => e.to_string(),
@@ -91,13 +144,6 @@ pub(super) fn load_saved(home: &Path) -> (Saved, Option<GatewayProblem>) {
     (Saved::default(), Some(problem))
 }
 
-/// The rules a user armed, for a reader with no gateway running (the app, paused). It only reads:
-/// a missing file, or one that can't be read or parsed, gives none and is left for the next start.
-pub fn saved_rules(home: &Path) -> Vec<Rule> {
-    let saved = std::fs::read_to_string(saved_path(home)).ok().and_then(|text| Saved::parse(&text).ok());
-    saved.map(|saved| Routing::restored(saved).user_rules()).unwrap_or_default()
-}
-
 impl Gateway {
     /// Taken under the state lock and [written](Self::write) after it goes, so other requests never
     /// wait on the disk. `None` when not persisting.
@@ -109,70 +155,55 @@ impl Gateway {
         Some(PendingSave { seq: s.saves, text: serde_json::to_string_pretty(&s.routing.saved()).expect("JSON values serialize") + "\n" })
     }
 
-    /// Writes a snapshot [`save`](Self::save) took, unless a newer one is already written or
-    /// tried (it holds this one's changes too) or the file holds the same text. Returns once the
-    /// file holds this snapshot or a newer one, or the write failed: then it is logged and kept as
-    /// [`GatewayProblem::SaveFailed`] until a later write lands.
+    /// Writes a snapshot [`save`](Self::save) took ([`SavedFile::write`]); a failure is one of
+    /// [`problems`](Self::problems).
     pub(crate) fn write(&self, save: Option<PendingSave>) {
-        let Some(save) = save else { return };
-        let mut written = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        if save.seq <= written.seq {
-            return;
+        if let Some(save) = save {
+            self.gateway_file.write(save);
         }
-        if written.text.as_deref() != Some(save.text.as_str()) {
-            let path = saved_path(&self.home);
-            if let Err(e) = std::fs::create_dir_all(&self.home).and_then(|()| mirage_core::os::write_atomic(&path, save.text.as_bytes())) {
-                let problem = GatewayProblem::SaveFailed { file: path.display().to_string(), error: e.to_string() };
-                tracing::error!("{problem}");
-                *self.save_failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(problem);
-                // An older snapshot, slower to arrive, must not land and read as saved.
-                *written = Written { seq: save.seq, text: None };
-                return;
-            }
-        }
-        *self.save_failed.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *written = Written { seq: save.seq, text: Some(save.text) };
     }
 
     pub fn problems(&self) -> Vec<GatewayProblem> {
-        let failed = self.save_failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let served = self.served_failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.loaded.iter().cloned().chain(failed).chain(served).collect()
+        let failed = [&self.gateway_file, &self.served_file].map(|file| lock(&file.failed).clone());
+        self.loaded.iter().cloned().chain(failed.into_iter().flatten()).collect()
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
+
+    use mirage_core::tools::openai::Browser;
 
     use super::*;
     use crate::gateway::{GatewayConfig, Target, Who};
 
-    fn persisting(home: &Path) -> Arc<Gateway> {
+    pub(crate) fn persisting(home: &Path) -> Arc<Gateway> {
         let mut c = GatewayConfig::new("token", home, home.join("snapshots"));
         c.persist = true;
         Gateway::new(&c).unwrap()
     }
 
+    fn saved(home: &Path) -> Saved {
+        serde_json::from_str(&std::fs::read_to_string(saved_path(home)).unwrap()).unwrap()
+    }
+
     fn saved_names(home: &Path) -> Vec<String> {
-        let saved: Saved = serde_json::from_str(&std::fs::read_to_string(saved_path(home)).unwrap()).unwrap();
-        saved.connections.into_iter().map(|c| c.name).collect()
+        saved(home).connections.into_iter().map(|c| c.name).collect()
+    }
+
+    /// Adds connection `name` and takes the snapshot that saves it.
+    fn snapshot(gw: &Gateway, name: &str) -> Option<PendingSave> {
+        let mut s = gw.state();
+        s.routing.add_connection(name, 0.0);
+        gw.save(&mut s)
     }
 
     #[test]
     fn an_older_snapshot_never_lands_over_a_newer_one() {
         let home = tempfile::tempdir().unwrap();
         let gw = persisting(home.path());
-        let older = {
-            let mut s = gw.state();
-            s.routing.add_connection("a", 0.0);
-            gw.save(&mut s)
-        };
-        let newer = {
-            let mut s = gw.state();
-            s.routing.add_connection("b", 0.0);
-            gw.save(&mut s)
-        };
+        let (older, newer) = (snapshot(&gw, "a"), snapshot(&gw, "b"));
         gw.write(newer);
         gw.write(older); // the slower of two callers
         assert_eq!(saved_names(home.path()), ["a", "b"]);
@@ -182,7 +213,7 @@ mod tests {
     fn other_callers_never_wait_while_gateway_json_is_written() {
         let home = tempfile::tempdir().unwrap();
         let gw = persisting(home.path());
-        let writing = gw.written.lock().unwrap(); // a write in progress
+        let writing = gw.gateway_file.written.lock().unwrap(); // a write in progress
         let adding = std::thread::spawn({
             let gw = gw.clone();
             move || gw.add_connection("t3").unwrap()
@@ -219,16 +250,15 @@ mod tests {
         let gw = persisting(home.path());
         seen(&gw, "c", "x");
         let own = gw.arm_target(env.path(), Control, &Target::Conversation { name: "x".into(), connection: None }).unwrap();
-        assert_eq!(own.connection.as_deref(), Some("c"), "a conversation seen on c");
+        assert_eq!(own.target, Target::Conversation { name: "x".into(), connection: Some("c".into()) }, "a conversation seen on c");
         let rules = vec![own.clone(), gw.arm_target(env.path(), Tampered, &Target::Connection { name: "c".into() }).unwrap(), gw.arm_target(env.path(), Tampered, &Target::Everyone).unwrap()];
         let world = Arc::new(mirage_core::World::new(env.load(), Tampered, mirage_core::Snapshot::new(home.path().join("snapshots")), None));
-        let _lease = gw.lend(env.path(), world, "turn", "chat 1").unwrap(); // mirage's own: not kept
+        let _lease = gw.lend(env.path(), world, "turn", "chat 1", Browser::default()).unwrap(); // mirage's own: not kept
         drop(gw);
 
-        assert_eq!(saved_rules(home.path()), rules, "what a reader with no gateway running is told");
+        assert_eq!(saved(home.path()).rules, rules);
         let again = persisting(home.path());
         assert_eq!(again.rules(), rules, "the same ids and connections, in the order armed");
-        assert_eq!(again.user_rules(), rules);
         assert!(again.conversations().is_empty());
         assert_eq!(again.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"], "x is c's conversation, not a connection");
         again.disarm(Some(&rules[1].id));
@@ -239,49 +269,26 @@ mod tests {
         assert_eq!(again.rule_for(&on("d")), None, "only on its own connection");
         assert!(again.remove_connection("c"));
         assert!(again.rules().is_empty(), "removing c removes its conversation's rule, seen or not");
-        assert!(saved_rules(home.path()).is_empty() && persisting(home.path()).rules().is_empty());
+        assert!(saved(home.path()).rules.is_empty() && persisting(home.path()).rules().is_empty());
     }
 
+    /// A rule is never read back as another than it was armed as: a file with one that doesn't say
+    /// what kind of target it has can't be read, and is moved aside like any other.
     #[test]
-    fn a_rule_saved_waiting_for_its_conversation_is_saved_with_its_connection_once_the_conversation_is_seen() {
-        let home = tempfile::tempdir().unwrap();
-        let waiting = serde_json::json!({
-            "connections": [{"name": "c", "created": 1.0}],
-            "rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "kind": "conversation", "owner": null}],
-        });
-        std::fs::write(saved_path(home.path()), waiting.to_string()).unwrap();
-        let gw = persisting(home.path());
-        assert_eq!((gw.rules()[0].id.as_str(), gw.rules()[0].connection.as_deref()), ("r1", None));
-        seen(&gw, "c", "x");
-        assert_eq!(gw.rules()[0].connection.as_deref(), Some("c"));
-        assert_eq!(saved_rules(home.path())[0].connection.as_deref(), Some("c"), "and the file keeps it");
-        assert_eq!(gw.connections().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["c"]);
-    }
-
-    /// Every rule saved with a name says what kind of target it names; a file with one that
-    /// doesn't can't be read, and is moved aside like any other.
-    #[test]
-    fn a_rule_saved_without_its_kind_makes_the_file_unreadable() {
-        let home = tempfile::tempdir().unwrap();
-        let kindless = serde_json::json!({"rules": [{"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "owner": null}]});
-        std::fs::write(saved_path(home.path()), kindless.to_string()).unwrap();
-        assert!(saved_rules(home.path()).is_empty());
-        let gw = persisting(home.path());
-        let problems = gw.problems();
-        let [GatewayProblem::MovedAside { error, .. }] = problems.as_slice() else { panic!("{problems:?}") };
-        assert_eq!(error, r#"rule r1 names "x" without its kind"#);
-        assert!(gw.rules().is_empty());
-    }
-
-    #[test]
-    fn reading_the_saved_rules_never_changes_the_file() {
-        let home = tempfile::tempdir().unwrap();
-        assert!(saved_rules(home.path()).is_empty(), "no file yet");
-        assert!(!saved_path(home.path()).exists());
-        std::fs::write(saved_path(home.path()), "{ not json").unwrap();
-        assert!(saved_rules(home.path()).is_empty(), "a start on a damaged file begins with none");
-        assert_eq!(std::fs::read_to_string(saved_path(home.path())).unwrap(), "{ not json", "left for the next start to move aside");
-        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 1);
+    fn a_rule_saved_without_its_target_or_its_kind_makes_the_file_unreadable() {
+        for (target, missing) in [(serde_json::Value::Null, "target"), (serde_json::json!({"name": "x"}), "kind")] {
+            let home = tempfile::tempdir().unwrap();
+            let mut rule = serde_json::json!({"id": "r1", "environment": "/environments/recall", "variant": "control", "session": "x", "owner": null});
+            if !target.is_null() {
+                rule["target"] = target;
+            }
+            std::fs::write(saved_path(home.path()), serde_json::json!({"rules": [rule]}).to_string()).unwrap();
+            let gw = persisting(home.path());
+            let problems = gw.problems();
+            let [GatewayProblem::MovedAside { error, .. }] = problems.as_slice() else { panic!("{problems:?}") };
+            assert!(error.starts_with(&format!("missing field `{missing}`")), "{error}");
+            assert!(gw.rules().is_empty());
+        }
     }
 
     fn file(home: &Path) -> String {
@@ -359,12 +366,7 @@ mod tests {
     fn an_older_snapshot_never_lands_after_a_newer_one_failed() {
         let home = tempfile::tempdir().unwrap();
         let gw = persisting(home.path());
-        let snapshot = |name: &str| {
-            let mut s = gw.state();
-            s.routing.add_connection(name, 0.0);
-            gw.save(&mut s)
-        };
-        let (older, newer) = (snapshot("a"), snapshot("b"));
+        let (older, newer) = (snapshot(&gw, "a"), snapshot(&gw, "b"));
         block_with_a_folder(home.path());
         gw.write(newer);
         std::fs::remove_dir_all(saved_path(home.path())).unwrap();

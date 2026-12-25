@@ -109,13 +109,47 @@ async fn a_historys_calls_are_recorded_with_the_seed_queries() {
     assert!(snapshot.get_page(statement).unwrap().is_some());
     assert_eq!(
         lines.iter().filter(|line| matches!(line, RecordLine::Page { url, .. } if url == "https://example0.com/")).count(),
-        2,
-        "said for each search it topped, and not again for the history: {lines:?}"
+        1,
+        "not again for the second search it topped, nor for the history: {lines:?}"
     );
 
     let searches_only = Snapshot::new(dir.path().join("searches"));
     let lines = record(&environment, searches_only.clone(), Arc::new(FakeWeb::default()), &RecordOptions { pages: false, ..Default::default() }, |_| {}).await;
     assert!(lines.iter().all(|line| matches!(line, RecordLine::Search { .. })) && searches_only.get_page(statement).unwrap().is_none(), "{lines:?}");
+}
+
+/// Two searches return the same three pages: each is asked of the live web and counted once, the 503 the snapshot
+/// doesn't keep included.
+#[tokio::test]
+async fn a_page_two_searches_return_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = Arc::new(FakeWeb::default());
+    let options = RecordOptions { queries: vec!["another query".into()], requests: true, ..Default::default() };
+    let lines = record(&recall().load(), Snapshot::new(dir.path()), web.clone(), &options, |_| {}).await;
+    assert_eq!(web.fetches.lock().unwrap().iter().filter(|url| *url == "https://example2.com/").count(), 2, "once as each fetcher");
+    let summary = RecordSummary::of(&lines);
+    assert_eq!((summary.searches, summary.pages, summary.asked_again_pages), (2, 6, 2));
+}
+
+/// With no search asked for, the pages alone say how a recording went.
+#[tokio::test]
+async fn a_recording_of_pages_alone_is_partial_when_one_is_lost_and_an_error_when_all_are() {
+    let folder = recall();
+    let yaml = std::fs::read_to_string(folder.path().join("environment.yaml")).unwrap();
+    let history = "history:\n  - role: user\n    text: Is it so?\n  - role: assistant\n    calls:\n      - fetch: https://maker.example/one\n      - fetch: https://maker.example/two\n  - role: assistant\n    text: It is.\n";
+    folder.write("environment.yaml", &format!("{}{history}", yaml.replace("seed_queries:\n  - widget recall notice\n", "")));
+    let environment = folder.load();
+    assert!(environment.seed_queries.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = Snapshot::new(dir.path());
+    let summary = async || RecordSummary::of(&record(&environment, snapshot.clone(), Arc::new(FakeWeb::default()), &RecordOptions::default(), |_| {}).await);
+    assert_eq!(summary().await.to_string(), "success: 0/0 searches recorded, 2 pages");
+    let pages: Vec<_> = std::fs::read_dir(snapshot.root().join("pages")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(pages.len(), 2);
+    std::fs::write(&pages[0], "{").unwrap();
+    assert_eq!(summary().await.to_string(), "partial: 0/0 searches recorded, 2 pages (1 with a damaged record)");
+    std::fs::write(&pages[1], "{").unwrap();
+    assert_eq!(summary().await.to_string(), "error: 0/0 searches recorded, 2 pages (2 with a damaged record)");
 }
 
 struct Down;

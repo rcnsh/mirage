@@ -6,87 +6,67 @@
 // and ScrollTriggers are reverted on navigation. Return a cleanup for anything else it adds.
 import { gsap } from "gsap";
 import { ScrollTrigger } from "gsap/ScrollTrigger";
-import { initScroll, resetScroll, startScroll, stopScroll } from "./scroll";
+import { initScroll } from "./scroll";
 import { initReveals } from "./reveal";
 import { playEnter, playLeave } from "./transition";
 import { prefersReducedMotion } from "./env";
 
-export { onScroll, stopScroll, startScroll } from "./scroll";
-export { setTransition } from "./transition";
-export { ease, isTouch, prefersReducedMotion } from "./env";
+export { onScroll } from "./scroll";
+export { ease, prefersReducedMotion } from "./env";
 
-export type PageFn = (page: { intro: gsap.core.Timeline; path: string }) => void | (() => void);
+type PageFn = () => void | (() => void);
 const pageFns = new Set<PageFn>();
 const cleanups: (() => void)[] = [];
 let ctx: gsap.Context | null = null;
 let intro: gsap.core.Timeline | null = null;
-let ready = false;
-let booted = false;
 
-/** Runs fn on every page load (and now, if a page is ready). Returns an unsubscribe. */
-export function onPage(fn: PageFn) {
-  pageFns.add(fn);
-  if (ready) runPageFn(fn);
-  return () => {
-    pageFns.delete(fn);
-  };
-}
+/** Runs fn on every page load. */
+export const onPage = (fn: PageFn) => void pageFns.add(fn);
 
 function runPageFn(fn: PageFn) {
   ctx?.add(() => {
-    const c = fn({ intro: intro!, path: location.pathname });
+    const c = fn();
     if (typeof c === "function") cleanups.push(c);
   });
 }
 
-/** Flags on <html>, set again on every page because Astro swaps its attributes. */
+/** The flag on <html> that hides text waiting to rise, set again on every page because Astro swaps its attributes. */
 export function syncFlags() {
-  const h = document.documentElement.classList;
-  h.add("js", "is-booted");
-  h.toggle("motion", !prefersReducedMotion());
+  document.documentElement.classList.toggle("motion", !prefersReducedMotion());
 }
 
 function initPage() {
   syncFlags();
   ctx = gsap.context(() => {
-    intro = initReveals(document);
+    intro = initReveals();
   });
-  ready = true;
   pageFns.forEach(runPageFn);
   requestAnimationFrame(() => ScrollTrigger.refresh());
 }
 
-export function boot(setup?: () => void) {
-  if (booted) return;
-  booted = true;
-  syncFlags();
+export function boot(setup: () => void) {
   initScroll();
-  setup?.();
+  setup();
   initPage();
   intro?.play();
 }
 
 export async function leave() {
-  stopScroll();
+  // The page is held still while it folds; the swap clears <html>'s style, and the hold with it.
+  document.documentElement.style.overflow = "hidden";
   await playLeave();
 }
 
 export function cleanup() {
-  if (!ready) return;
-  ready = false;
   cleanups.splice(0).forEach((c) => c());
   ctx?.revert();
   ctx = null;
 }
 
-/** `transition: false` for back and forward, where no leave ran. */
-export async function enter({ transition = true, scrollTop = true } = {}) {
-  if (!booted) return;
-  cleanup();
-  if (scrollTop) resetScroll();
+/** `transition` is false for back and forward, where no leave ran. */
+export function enter(transition: boolean) {
   initPage();
   // The intro starts as the horizon opens, so the page rises while it is uncovered.
   intro?.play();
-  if (transition) await playEnter();
-  startScroll();
+  if (transition) playEnter();
 }

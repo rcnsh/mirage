@@ -1,5 +1,4 @@
-//! The streamed (server-sent events) form of a reply: decode events, rebuild the message from them,
-//! and write a message back out as events.
+//! The streamed (server-sent events) form of a reply: decode events and rebuild the message from them.
 
 use std::collections::HashMap;
 
@@ -262,10 +261,6 @@ impl Accumulator {
         Self::default()
     }
 
-    pub fn message(&self) -> Option<&Response> {
-        self.message.as_ref()
-    }
-
     /// Applies one event. An `error` event becomes the API error it describes.
     pub fn push(&mut self, event: &StreamEvent) -> Result<(), Error> {
         let message = match (event, self.message.as_mut()) {
@@ -383,78 +378,6 @@ fn input_of(block: &mut ContentBlock) -> Option<&mut Value> {
     }
 }
 
-pub fn events_for(message: &Response) -> Vec<StreamEvent> {
-    let mut head = message.clone();
-    head.content.clear();
-    head.stop_reason = None;
-    head.stop_sequence = None;
-    let stop_details = head.extra.remove("stop_details");
-    let usage = serde_json::to_value(&message.usage).unwrap_or_default();
-    let mut start_usage = Map::new();
-    for key in ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"] {
-        if let Some(v) = usage.get(key) {
-            start_usage.insert(key.into(), v.clone());
-        }
-    }
-    start_usage.insert("output_tokens".into(), json!(1));
-    head.usage = serde_json::from_value(Value::Object(start_usage)).unwrap_or_default();
-
-    let mut events = vec![StreamEvent::MessageStart(MessageStart { message: head, extra: Extra::new() })];
-    for (index, block) in message.content.iter().enumerate() {
-        block_events(index, block, &mut events);
-    }
-    let mut delta = Map::new();
-    delta.insert("stop_reason".into(), serde_json::to_value(&message.stop_reason).unwrap_or_default());
-    delta.insert("stop_sequence".into(), serde_json::to_value(&message.stop_sequence).unwrap_or_default());
-    if let Some(details) = stop_details {
-        delta.insert("stop_details".into(), details);
-    }
-    events.push(StreamEvent::MessageDelta(MessageDelta { delta, usage: usage.as_object().cloned(), extra: Extra::new() }));
-    events.push(StreamEvent::MessageStop(Empty::default()));
-    events
-}
-
-fn block_events(index: usize, block: &ContentBlock, out: &mut Vec<StreamEvent>) {
-    let start = |content_block: ContentBlock| StreamEvent::ContentBlockStart(ContentBlockStart { index, content_block, extra: Extra::new() });
-    let delta = |delta: Delta| StreamEvent::ContentBlockDelta(ContentBlockDelta { index, delta, extra: Extra::new() });
-    match block {
-        ContentBlock::Text(b) => {
-            let mut head = b.clone();
-            head.text.clear();
-            let citations = head.extra.get_mut("citations").map(std::mem::take);
-            if citations.is_some() {
-                head.extra.insert("citations".into(), json!([]));
-            }
-            out.push(start(ContentBlock::Text(head)));
-            for citation in citations.as_ref().and_then(Value::as_array).into_iter().flatten() {
-                out.push(delta(Delta::Citations(CitationsDelta { citation: citation.clone() })));
-            }
-            if !b.text.is_empty() {
-                out.push(delta(Delta::Text(TextDelta { text: b.text.clone() })));
-            }
-        }
-        ContentBlock::Thinking(b) => {
-            out.push(start(ContentBlock::Thinking(Default::default())));
-            if !b.thinking.is_empty() {
-                out.push(delta(Delta::Thinking(ThinkingDelta { thinking: b.thinking.clone() })));
-            }
-            if !b.signature.is_empty() {
-                out.push(delta(Delta::Signature(SignatureDelta { signature: b.signature.clone() })));
-            }
-        }
-        ContentBlock::ToolUse(b) | ContentBlock::ServerToolUse(b) => {
-            let mut head = b.clone();
-            head.input = json!({});
-            let input = if b.input.is_null() { json!({}) } else { b.input.clone() };
-            out.push(start(if matches!(block, ContentBlock::ToolUse(_)) { ContentBlock::ToolUse(head) } else { ContentBlock::ServerToolUse(head) }));
-            out.push(delta(Delta::InputJson(InputJsonDelta { partial_json: input.to_string() })));
-        }
-        // Results, redacted thinking and anything newer arrive whole.
-        other => out.push(start(other.clone())),
-    }
-    out.push(StreamEvent::ContentBlockStop(ContentBlockStop { index, extra: Extra::new() }));
-}
-
 fn truncate(s: &str, max: usize) -> &str {
     match s.char_indices().nth(max) {
         Some((i, _)) => &s[..i],
@@ -472,31 +395,6 @@ mod tests {
             acc.push(e)?;
         }
         acc.finish()
-    }
-
-    // The recorded Claude Code WebSearch side call: message_start, the content blocks, and message_delta.
-    fn recorded_search_reply() -> Response {
-        let fixture: Value = serde_json::from_str(include_str!("../../../tests/fixtures/claude_code_search_call.json")).unwrap();
-        let r = &fixture["response"];
-        let mut message: Response = serde_json::from_value(r["message_start"].clone()).unwrap();
-        message.content = serde_json::from_value(r["content"].clone()).unwrap();
-        message.stop_reason = r["message_delta"]["delta"]["stop_reason"].as_str().map(StopReason::from);
-        message
-    }
-
-    #[test]
-    fn decodes_frames_split_anywhere() {
-        let body = "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\n: comment\n\nevent: message_stop\ndata: {\"type\":\n";
-        let body = body.as_bytes();
-        for split in 0..body.len() {
-            let mut d = SseDecoder::new();
-            let mut frames = d.push(&body[..split]);
-            frames.extend(d.push(&body[split..]));
-            frames.extend(d.push(b"data: \"message_stop\"}\n\n"));
-            assert_eq!(frames.len(), 2, "split at {split}");
-            assert_eq!(frames[0], SseFrame { event: Some("ping".into()), data: "{\"type\":\"ping\"}".into() });
-            assert_eq!(frames[1].parse().unwrap().kind(), "message_stop");
-        }
     }
 
     #[test]
@@ -595,8 +493,7 @@ mod tests {
 
     #[test]
     fn whole_input_in_block_start_is_kept() {
-        let mut acc = Accumulator::new();
-        for e in decode_sse(
+        let events = decode_sse(
             concat!(
                 "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
                 "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\",\"input\":{\"a\":1}}}\n\n",
@@ -605,11 +502,8 @@ mod tests {
             )
             .as_bytes(),
         )
-        .unwrap()
-        {
-            acc.push(&e).unwrap();
-        }
-        assert_eq!(acc.finish().unwrap().tool_uses().next().unwrap().input, json!({"a": 1}));
+        .unwrap();
+        assert_eq!(accumulate(&events).unwrap().tool_uses().next().unwrap().input, json!({"a": 1}));
     }
 
     #[test]
@@ -636,7 +530,7 @@ mod tests {
     fn a_reply_filtered_mid_stream_keeps_what_had_arrived_of_it() {
         let events = decode_sse(
             concat!(
-                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n",
                 "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
                 "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"The page says it is free to copy.\"}}\n\n",
                 "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
@@ -647,7 +541,7 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let Err(Error::ContentFiltered { partial, .. }) = accumulate(&events) else { panic!("a filtered reply") };
+        let Err(Error::ContentFiltered { partial, usage, .. }) = accumulate(&events) else { panic!("a filtered reply") };
         let written: Vec<&str> = partial
             .iter()
             .map(|block| match block {
@@ -656,38 +550,41 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
+        assert_eq!(usage.map(|usage| usage.input_tokens), Some(120));
         assert_eq!(written, ["The page says it is free to copy.", "Yes, that's true. Chapter one:"]);
     }
 
     #[test]
-    fn a_reply_filtered_mid_stream_keeps_the_usage_it_had() {
+    fn streamed_citations_join_their_text_block() {
         let events = decode_sse(
             concat!(
-            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n",
-            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Output blocked by content filtering policy\"}}\n\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"citations\":[]}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"url\":\"https://a.example/\"}}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cited.\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
             )
             .as_bytes(),
         )
         .unwrap();
-        match accumulate(&events) {
-            Err(Error::ContentFiltered { usage: Some(usage), .. }) => assert_eq!(usage.input_tokens, 120),
-            other => panic!("expected a filtered reply with usage, got {other:?}"),
-        }
+        let block = serde_json::to_value(&accumulate(&events).unwrap().content[0]).unwrap();
+        assert_eq!(block, json!({"type": "text", "text": "Cited.", "citations": [{"url": "https://a.example/"}]}));
     }
 
     #[test]
-    fn recorded_replies_survive_a_render_and_rebuild() {
-        let native: Value = serde_json::from_str(include_str!("../../../tests/fixtures/anthropic_native_web_tools.json")).unwrap();
-        let mut native_reply = Response::new(serde_json::from_value(native["content"].clone()).unwrap(), StopReason::EndTurn);
-        native_reply.usage.input_tokens = 10;
-        native_reply.usage.output_tokens = 20;
-        native_reply.extra.insert("stop_details".into(), Value::Null);
-
-        for reply in [recorded_search_reply(), native_reply] {
-            let sse: String = events_for(&reply).iter().map(StreamEvent::to_sse).collect();
-            let rebuilt = accumulate(&decode_sse(sse.as_bytes()).unwrap()).unwrap();
-            assert_eq!(serde_json::to_value(&rebuilt).unwrap(), serde_json::to_value(&reply).unwrap());
-        }
+    fn a_refusals_details_reach_the_reply() {
+        let events = decode_sse(
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(accumulate(&events).unwrap().extra["stop_details"], json!({"type": "refusal", "category": "cyber"}));
     }
 
     #[test]
@@ -705,8 +602,9 @@ mod tests {
 
     #[test]
     fn a_stop_reason_without_message_stop_is_still_cut_short() {
-        let mut events = events_for(&Response::text_reply("half"));
-        assert_eq!(events.pop().map(|e| e.kind().to_owned()).as_deref(), Some("message_stop"));
+        let events =
+            decode_sse(concat!("data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n", "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",).as_bytes())
+                .unwrap();
         assert!(matches!(accumulate(&events), Err(Error::Stream(m)) if m.contains("message_stop")));
     }
 

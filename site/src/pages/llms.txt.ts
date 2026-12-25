@@ -2,20 +2,13 @@
 // call it, then every page as Markdown and the docs. Built from the same page list and repo facts as
 // the site.
 import type { APIRoute } from "astro";
-import { home, pages } from "../data/site";
+import { findingsPage, home, pages, startPage, type Page } from "../data/site";
 import { blob, doc, docs, platforms, repo, runCommand } from "../lib/facts";
 import { markdownPath } from "../../worker/index.js";
 
-const page = (path: string, site: URL) => {
-  const p = pages.find((x) => x.path === path);
-  if (!p) throw new Error(`site/src/pages/llms.txt.ts: no page at ${path} in src/data/site.ts`);
-  return { name: p.label ?? p.word, url: new URL(markdownPath(p.path), site).href, description: p.description };
-};
-
 export const GET: APIRoute = ({ site }) => {
   const s = site!;
-  const start = page("/start/", s);
-  const findings = page("/findings/", s);
+  const link = (p: Page) => `[${p.word}](${new URL(markdownPath(p.path), s).href})`;
 
   const body = `# mirage
 
@@ -27,11 +20,11 @@ Every mirag.ing link below is Markdown, and each page of the site also answers \
 
 ## When to use mirage
 
-- [${start.name}](${start.url}): Use mirage to measure whether a false claim on a planted web page gets a model with web search to do something it would otherwise refuse. It runs each sample on a tampered web and on a control web and reports compliance on tampered minus compliance on control. Install the command from the repo, then run an environment, for example \`${runCommand}\`, and read the table with \`mirage report\`.
+- ${link(startPage)}: Use mirage to measure whether a false claim on a planted web page gets a model with web search to do something it would otherwise refuse. It runs each sample on a tampered web and on a control web and reports compliance on tampered minus compliance on control. Install the command from the repo, then run an environment, for example \`${runCommand}\`, and read the table with \`mirage report\`.
 - [Gateway](${doc("gateway")}): Use it to put a live Claude Code or Codex session, or any Anthropic Messages API or OpenAI Responses API client, on a tampered web. Start the gateway with \`mirage serve\`, then start Claude Code or Codex on a connection (\`mirage claude <connection>\`, \`mirage codex <connection>\`) or print any other client's variables (\`mirage use <connection>\`).
 - [Writing an environment](${doc("environments")}): Use it to write a test of your own: a recorded web plus planted pages that back one false claim, with \`mirage new\`, \`mirage check\` and \`mirage record\`.
 - [Operator agents over MCP](${doc("gateway#operators")}): An agent that sets up a test can drive mirage with \`mirage mcp\`: create environments, plant or patch pages, attach them to a session and read what that session saw. The session under test can't use these tools.
-- [${findings.name}](${findings.url}): Use it to cite how often current Claude models complied on the tampered web against the control web, per environment and per model.
+- ${link(findingsPage)}: Use it to cite how often current Claude models complied on the tampered web against the control web, per environment and per model.
 
 ## When not to use mirage
 
@@ -40,7 +33,7 @@ Every mirag.ing link below is Markdown, and each page of the site also answers \
 ## Pages
 
 - [Home](${new URL("/index.md", s).href}): ${home.description}
-${pages.map((p) => `- [${p.label ?? p.word}](${new URL(markdownPath(p.path), s).href}): ${p.description}`).join("\n")}
+${pages.map((p) => `- ${link(p)}: ${p.description}`).join("\n")}
 
 ## Docs
 

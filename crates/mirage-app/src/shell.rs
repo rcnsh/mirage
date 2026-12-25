@@ -191,7 +191,6 @@ fn gateway(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     foot
 }
 
-/// What the tray's Pause does.
 pub(crate) fn pause_gateway(s: &mut State) {
     s.net(
         |b| {

@@ -7,7 +7,7 @@ use crate::common;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Response, Uri};
-use common::{Workspace, run, serve};
+use common::{Workspace, path_with, run, serve};
 use serde_json::json;
 
 /// A control API whose gateway runs no HTTPS proxy, so no CA files are needed.
@@ -27,10 +27,9 @@ fn mirage_claude_passes_on_claude_codes_exit_code() {
     std::fs::create_dir_all(&bin).unwrap();
     // `^|` is a literal `|` to echo; FAKE_EXIT reaches the child through mirage's environment.
     std::fs::write(bin.join("claude.cmd"), "@echo %ANTHROPIC_BASE_URL%^|%*\r\n@exit /b %FAKE_EXIT%\r\n").unwrap();
-    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
 
     for code in [7, 0] {
-        let out = run(ws.mirage().env("PATH", &path).env("MIRAGE_TOKEN", "t").env("FAKE_EXIT", code.to_string()).args(["claude", "c1", "--url", &url, "--", "-p", "hi"]));
+        let out = run(ws.mirage().env("PATH", path_with(&bin)).env("MIRAGE_TOKEN", "t").env("FAKE_EXIT", code.to_string()).args(["claude", "c1", "--url", &url, "--", "-p", "hi"]));
         assert_eq!(out.code, code, "{}\n{}", out.stdout, out.stderr);
         let (base, args) = out.stdout.trim().split_once('|').unwrap_or_else(|| panic!("{}\n{}", out.stdout, out.stderr));
         assert_eq!(base, format!("{url}/c/c1"));
@@ -46,10 +45,9 @@ fn mirage_codex_passes_on_codexs_exit_code() {
     let bin = ws.path().join("npm");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(bin.join("codex.cmd"), "@echo %MIRAGE_CONNECTION%^|%OPENAI_BASE_URL%^|%*\r\n@exit /b %FAKE_EXIT%\r\n").unwrap();
-    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()))).unwrap();
 
     for code in [7, 0] {
-        let out = run(ws.mirage().env("PATH", &path).env("MIRAGE_TOKEN", "t").env("FAKE_EXIT", code.to_string()).args(["codex", "c1", "--url", &url, "--", "exec", "hi"]));
+        let out = run(ws.mirage().env("PATH", path_with(&bin)).env("MIRAGE_TOKEN", "t").env("FAKE_EXIT", code.to_string()).args(["codex", "c1", "--url", &url, "--", "exec", "hi"]));
         assert_eq!(out.code, code, "{}\n{}", out.stdout, out.stderr);
         let parts: Vec<&str> = out.stdout.trim().splitn(3, '|').collect();
         let [connection, base, args] = parts.as_slice() else { panic!("{}\n{}", out.stdout, out.stderr) };

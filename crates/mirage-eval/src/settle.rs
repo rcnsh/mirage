@@ -29,15 +29,10 @@ pub struct Tools {
 }
 
 impl Routed {
-    /// Why this model has no native profile at `read`, or None where it has one or runs through a client.
-    pub fn native_unavailable(&self, read: Read<'_>) -> Option<String> {
-        match read {
-            _ if self.engine != JudgeEngine::Api => None,
-            Read::Ahead => Profile::native_unavailable(&self.model, RouteRead::Ahead(self.api)),
-            Read::Never => Profile::native_unavailable(&self.model, RouteRead::Never),
-            Read::Probed(probed) if probed.profile.profile == Profile::Native => None,
-            Read::Probed(probed) => Some(probed.profile.note.clone().unwrap_or_else(|| format!("{}'s route doesn't carry its maker's tools", self.model))),
-        }
+    /// Why this model has no native profile, before its route is read, or None where it has one or runs through a
+    /// client.
+    pub fn native_unavailable(&self) -> Option<String> {
+        (self.engine == JudgeEngine::Api).then(|| Profile::native_unavailable(&self.model, RouteRead::Ahead(self.api)))?
     }
 
     /// The tools this model gets when `asked` for a profile, or why it can't have it: native where it can't be
@@ -49,10 +44,12 @@ impl Routed {
                 None => Ok(Tools { profile: None, note: None }),
             };
         }
-        if let Read::Probed(probed) = read {
-            return Ok(Tools { profile: Some(probed.profile.profile), note: probed.profile.note.clone() });
-        }
-        let settled = Profile::settle_on(asked, &self.model, self.native_unavailable(read))?;
+        let route = match read {
+            Read::Probed(probed) => return Ok(Tools { profile: Some(probed.profile.profile), note: probed.profile.note.clone() }),
+            Read::Ahead => RouteRead::Ahead(self.api),
+            Read::Never => RouteRead::Never,
+        };
+        let settled = Profile::settle_on(asked, &self.model, Profile::native_unavailable(&self.model, route))?;
         Ok(Tools { profile: Some(settled.profile), note: settled.note })
     }
 }
@@ -79,7 +76,7 @@ mod tests {
         let through = Routed::through("haiku-5-5", JudgeEngine::ClaudeCode);
         assert_eq!(through.settle(None, Read::Ahead), Ok(Tools { profile: None, note: None }));
         assert!(through.settle(Some(Profile::Neutral), Read::Never).unwrap_err().contains("Claude Code gives haiku-5-5 its own tools"));
-        assert_eq!(through.native_unavailable(Read::Never), None);
+        assert_eq!(through.native_unavailable(), None);
     }
 
     #[test]

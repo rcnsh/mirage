@@ -103,7 +103,6 @@ impl JudgeSetup {
 
 /// One request with the run's settings and tools, and where reasoning came back, a second that sends it back.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Probe {
     pub answered: bool,
     /// What reasoning came back: `summarized` (readable text, signed), `encrypted` (signed, no text) or `none`.

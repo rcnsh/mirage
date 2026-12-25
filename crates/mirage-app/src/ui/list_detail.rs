@@ -75,16 +75,15 @@ pub struct Item {
     mark: Option<(El, String)>,
     on_select: Option<TxHandler>,
     menu: Option<Target>,
-    label: Option<String>,
 }
 
 impl Item {
     /// `id` is what [`ListDetail::selected`] is compared with.
     pub fn new(id: impl Into<String>, key: impl Into<String>, primary: impl Into<String>) -> Self {
-        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, cells: Vec::new(), trailing: None, mark: None, on_select: None, menu: None, label: None }
+        Item { id: id.into(), key: key.into(), primary: primary.into(), primary_el: None, cells: Vec::new(), trailing: None, mark: None, on_select: None, menu: None }
     }
 
-    /// It names the row unless [`label`](Self::label) does.
+    /// It names the row.
     pub fn primary_el(mut self, el: El) -> Self {
         self.primary_el = Some(el);
         self
@@ -122,21 +121,10 @@ impl Item {
         self
     }
 
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
     fn build(self, k: &Kit, selected: bool, form: Form, columns: Option<&[Column]>) -> El {
         let name = if selected || form != Form::Nested { k.ty.ui_medium } else { k.ty.ui };
         let ink = if selected || form != Form::Nested { k.c.text_base } else { k.c.text_muted };
-        let mut label = self.label;
-        if form == Form::Nested
-            && label.is_none()
-            && let Some((_, says)) = &self.mark
-        {
-            label = Some(format!("{}, {says}", self.primary));
-        }
+        let label = self.mark.as_ref().filter(|_| form == Form::Nested).map(|(_, says)| format!("{}, {says}", self.primary));
         let primary = match self.primary_el {
             Some(el) => el.shrink().min_w(0.0),
             None => text(self.primary).font(name).color(ink).shrink().truncate(),
@@ -223,10 +211,6 @@ impl Rows {
         self
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
     pub fn build(self, k: &Kit) -> El {
         // Manual activation: arrowing only moves focus, since opening a row replaces what the main
         // column shows (and may load it), and Return opens it. The ends stop rather than wrap, as a
@@ -240,7 +224,6 @@ impl Rows {
     }
 }
 
-/// Every key is the screen's, so tests and the live test keep finding what they did.
 pub struct ListDetail {
     key: String,
     list_key: String,
@@ -251,7 +234,7 @@ pub struct ListDetail {
     empty: Option<[String; 2]>,
     items: Vec<Item>,
     selected: Option<String>,
-    detail: Option<(String, El, bool)>,
+    detail: Option<(String, El)>,
 }
 
 impl ListDetail {
@@ -301,26 +284,15 @@ impl ListDetail {
         self
     }
 
-    pub fn items(mut self, items: impl IntoIterator<Item = Item>) -> Self {
-        self.items.extend(items);
-        self
-    }
-
     pub fn selected(mut self, id: Option<&str>) -> Self {
         self.selected = id.map(str::to_owned);
         self
     }
 
-    /// The open item, scrolling as a whole: one long page. Without a detail the main column is the
-    /// list view.
-    pub fn detail_scrolls(mut self, key: impl Into<String>, el: El) -> Self {
-        self.detail = Some((key.into(), el, true));
-        self
-    }
-
     /// The open item, scrolling its own parts (a chat's transcript between a header and a composer).
+    /// Without a detail the main column is the list view.
     pub fn detail(mut self, key: impl Into<String>, el: El) -> Self {
-        self.detail = Some((key.into(), el, false));
+        self.detail = Some((key.into(), el));
         self
     }
 
@@ -333,18 +305,13 @@ impl ListDetail {
         Some(col().key(self.list_key).w_full().pl(15.0).pt(1.0).pb(space::XS).child(col().w_full().pl(space::S).border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base).child(rows.build(k))))
     }
 
-    /// The main column.
     pub fn build(self, k: &Kit) -> El {
         let mut screen = col().key(self.key).w_full().h_full().min_h(0.0);
         if !self.notices.is_empty() {
             screen = screen.child(col().w_full().px(size::INSET).pb(space::S).gap(space::S).children(self.notices));
         }
-        if let Some((key, el, scrolls)) = self.detail {
-            let mut d = col().key(key).w_full().grow(1.0).min_h(0.0);
-            if scrolls {
-                d = d.scroll(ScrollSpec::default());
-            }
-            return screen.child(d.child(el));
+        if let Some((key, el)) = self.detail {
+            return screen.child(col().key(key).w_full().grow(1.0).min_h(0.0).child(el));
         }
         let n = self.items.len();
         let noun = self.title.to_lowercase();

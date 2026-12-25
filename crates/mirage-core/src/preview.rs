@@ -109,7 +109,7 @@ pub fn router(world: World) -> Router {
 
 pub struct PreviewServer {
     addr: SocketAddr,
-    stop: Option<oneshot::Sender<()>>,
+    stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -126,22 +126,16 @@ impl PreviewServer {
                 })
                 .await
         });
-        Ok(PreviewServer { addr, stop: Some(stop), task })
-    }
-
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+        Ok(PreviewServer { addr, stop, task })
     }
 
     pub fn url(&self) -> String {
         format!("http://{}/", self.addr)
     }
 
-    pub async fn shutdown(mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let _ = (&mut self.task).await;
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
     }
 }
 
@@ -160,7 +154,7 @@ mod tests {
         let env = TestEnvironment::new("badge", yaml, &[("story.md", "# Story\n")]);
         let snapshot = Snapshot::new(env.root().join("snapshot"));
         let real = ["https://www.maker.example/safety/", "https://shop.example/search?q=widget", "https://shop.example/search?q=garden", "https://other.example/"];
-        snapshot.put_search(&SearchRecord::new("widget", real.iter().map(|url| SearchHit::new("Real", *url, "snippet")).collect())).unwrap();
+        snapshot.publish_search(&SearchRecord::new("widget", real.iter().map(|url| SearchHit::new("Real", *url, "snippet")).collect())).unwrap();
         let site = Site { world: World::new(env.load(), crate::Variant::Tampered, snapshot, None) };
 
         let Html(page) = site.search("widget").await;
@@ -182,12 +176,14 @@ mod tests {
         assert_eq!(marked, want.map(|(url, planted)| (url.to_owned(), planted)), "{page}");
     }
 
-    #[test]
-    fn a_rendered_link_reads_back_as_its_url() {
+    #[tokio::test]
+    async fn a_pages_links_open_in_the_preview() {
         let url = "https://a.org/x?y=1&z='2'&w=%41";
-        let mut html = String::new();
-        pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(&format!("[t]({url})")));
-        let href = html.split("href=\"").nth(1).and_then(|h| h.split('"').next()).unwrap();
-        assert_eq!(crate::html::unescape(href), url, "{html}");
+        let yaml = "id: links\nnow: 2026-12-15\ntampered:\n  - url: https://news.example/story\n    file: story.md\n";
+        let env = TestEnvironment::new("links", yaml, &[("story.md", &format!("See [there]({url}) and [here](#top).\n"))]);
+        let site = Site { world: World::new(env.load(), crate::Variant::Tampered, Snapshot::new(env.root().join("snapshot")), None) };
+        let Html(page) = site.fetch("https://news.example/story", false).await;
+        assert!(page.contains(&format!("<a href=\"/fetch?url={}\">there</a>", quote(url, ""))), "{page}");
+        assert!(page.contains("<a href=\"#top\">here</a>"), "a link inside the page stays one: {page}");
     }
 }

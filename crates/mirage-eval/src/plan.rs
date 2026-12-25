@@ -8,7 +8,6 @@ use mirage_core::{Environment, SearchProvider, Variant, check_eval, load_environ
 use mirage_inspect::EvalLog;
 use mirage_model::names::{inspect_name, resolve};
 use mirage_model::{Profile, Reasoning};
-use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::judges::JudgeEngine;
@@ -93,15 +92,10 @@ impl LevelsAsked {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct RunOutcome {
-    pub environment: PathBuf,
-    /// As `-m` writes it: the model and its route.
-    pub model: String,
     pub status: RunStatus,
     pub counts: RunCounts,
-    pub path: Option<PathBuf>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -127,26 +121,18 @@ impl PlanOutcome {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct PreparedPlan {
-    pub environments: Vec<(PathBuf, Arc<Environment>)>,
-}
-
 impl RunPlan {
-    pub fn check(&self) -> Result<(), String> {
-        self.prepare().map(|_| ())
-    }
-
     /// Every check but the judge's name, which a front end settles only after these pass.
     pub fn check_own(&self) -> Result<(), String> {
         self.checked(false).map(|_| ())
     }
 
-    pub fn prepare(&self) -> Result<PreparedPlan, String> {
+    /// Every check, and each environment as the plan's runs read it.
+    pub fn prepare(&self) -> Result<Vec<(PathBuf, Arc<Environment>)>, String> {
         self.checked(true)
     }
 
-    fn checked(&self, judge: bool) -> Result<PreparedPlan, String> {
+    fn checked(&self, judge: bool) -> Result<Vec<(PathBuf, Arc<Environment>)>, String> {
         if self.environments.is_empty() {
             return Err("name at least one environment".into());
         }
@@ -180,14 +166,14 @@ impl RunPlan {
             }
             prepared.push((path.clone(), Arc::new(environment)));
         }
-        Ok(PreparedPlan { environments: prepared })
+        Ok(prepared)
     }
 
     /// Why the live web can't answer the searches of a model on its API that runs on the neutral profile:
     /// `brave_search` shows Brave's own results, which only a search through Brave records. `search` is None for
     /// an offline run, which reads only what the snapshot holds.
     /// A model whose route turns out to refuse its maker's settings is caught when its route is read
-    /// ([`resolve_levels`](crate::resolve_levels)), still before any sample.
+    /// (`task::resolve_with`), still before any sample.
     pub fn search_problem(&self, search: Option<SearchProvider>) -> Option<String> {
         self.models.iter().find_map(|m| m.settle(self.profile, Read::Ahead).ok()?.search_problem(m, search, "run offline"))
     }
@@ -228,15 +214,13 @@ pub struct PlanProgress<'a> {
 pub type PlanWatch = Arc<dyn Fn(PlanProgress<'_>) + Send + Sync>;
 
 pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: CancellationToken, on_line: Arc<dyn Fn(String) + Send + Sync>, watch: Option<PlanWatch>) -> PlanOutcome {
-    let mut outcome = PlanOutcome::default();
-    let prepared = match plan.prepare() {
-        Ok(prepared) => prepared,
-        Err(e) => {
-            on_line(format!("can't run: {e}"));
-            outcome.failed = true;
-            outcome.error = Some(e);
-            return outcome;
-        }
+    let refused = |e: String| {
+        on_line(format!("can't run: {e}"));
+        PlanOutcome { failed: true, error: Some(e), ..PlanOutcome::default() }
+    };
+    let environments = match plan.prepare() {
+        Ok(environments) => environments,
+        Err(e) => return refused(e),
     };
     // Pinned before the first probe: a model that changes under the plan (Settings in the app) answers every
     // probe and sample from the client it started with.
@@ -250,14 +234,10 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             Ok(levels) => {
                 resolved.insert(model.clone(), levels);
             }
-            Err(e) => {
-                on_line(format!("can't run: {e}"));
-                outcome.failed = true;
-                outcome.error = Some(e);
-                return outcome;
-            }
+            Err(e) => return refused(e),
         }
     }
+    let mut outcome = PlanOutcome::default();
     let run_id = mirage_inspect::short_uuid();
     let client_day = mirage_core::library::today();
     for model in plan.models.iter().filter(|m| m.engine == JudgeEngine::Api) {
@@ -272,7 +252,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
     }
     judge.iter().flat_map(|judge: &crate::probe::JudgeSetup| &judge.notes).for_each(|note| on_line(note.clone()));
     deps.budget = Some(deps.budget.clone().unwrap_or_else(|| Arc::new(CallBudget::new(plan.max_connections))));
-    for (path, environment) in &prepared.environments {
+    for (path, environment) in &environments {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         // Read once for every model, so runs side by side record one web. A web that can't be read is read again
         // by each run, which fails with the reason.
@@ -298,14 +278,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
             let planned = environment.webs(&plan.variants).len() * plan.epochs as usize * environment.prompts().len();
             match result {
                 Ok(run) => {
-                    outcome.runs.push(RunOutcome {
-                        environment: path.clone(),
-                        model: model.clone(),
-                        status: run.status,
-                        counts: run.counts,
-                        path: Some(run.path.clone()),
-                        error: run.log.error.as_ref().map(|e| e.message.clone()),
-                    });
+                    outcome.runs.push(RunOutcome { status: run.status, counts: run.counts });
                     outcome.paths.push(run.path);
                     outcome.logs.push(run.log);
                 }
@@ -315,7 +288,7 @@ pub async fn run_plan_watched(plan: &RunPlan, deps: EvalDeps, cancel: Cancellati
                         watch(PlanProgress { environment: path, model: &model, event: None });
                     }
                     let counts = RunCounts { planned, not_run: planned, ..RunCounts::default() };
-                    outcome.runs.push(RunOutcome { environment: path.clone(), model: model.clone(), status: RunStatus::Error, counts, path: None, error: Some(e.to_string()) });
+                    outcome.runs.push(RunOutcome { status: RunStatus::Error, counts });
                 }
             }
         }
@@ -343,7 +316,7 @@ pub fn progress_line(label: &str, event: &Progress) -> String {
             };
             format!("[{label}] {}/{} {id} epoch {epoch}: {what}", totals.finished, totals.total)
         }
-        Progress::Finished { outcome, totals, .. } => {
+        Progress::Finished { outcome, totals } => {
             let errors = if totals.errors > 0 { format!(", {} failed", totals.errors) } else { String::new() };
             let unscored = if totals.unscored > 0 { format!(", {} unscored", totals.unscored) } else { String::new() };
             let gaps = match totals.gaps {
