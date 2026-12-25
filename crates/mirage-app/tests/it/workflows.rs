@@ -468,26 +468,26 @@ fn a_refused_change_undone_takes_its_error_with_it() {
     let file = app.home().join("settings.toml");
     let _ = std::fs::remove_file(&file);
     std::fs::create_dir_all(file.join("in the way")).unwrap();
-    app.click("settings-dock");
+    app.click("settings-login");
     app.run_all();
     assert!(matches!(app.rt.state.settings.message, Some(Err(_))), "the save is refused");
-    app.click("settings-dock");
+    app.click("settings-login");
     app.run_all();
     assert_eq!(app.rt.state.settings.want, app.rt.state.settings.saved);
     assert_eq!(app.rt.state.settings.message, None);
 
-    app.click("settings-dock");
+    app.click("settings-login");
     app.run_all();
     app.act(|s| {
         s.settings.epochs = rune::TextEdit::new("0");
         settings::apply(s);
     });
-    app.click("settings-dock");
+    app.click("settings-login");
     app.run_all();
     assert_eq!(app.rt.state.settings.message, Some(Err("default epochs must be from 1 to 100".into())));
 
     app.act(|s| s.settings.epochs = rune::TextEdit::new(s.settings.saved.evals.epochs.to_string()));
-    app.click("settings-dock");
+    app.click("settings-login");
     app.run_all();
     std::fs::remove_dir_all(&file).unwrap();
     app.act(settings::apply);
