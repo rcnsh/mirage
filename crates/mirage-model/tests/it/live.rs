@@ -1,7 +1,7 @@
 //! Calls the real APIs: Anthropic's (or the shell's `ANTHROPIC_BASE_URL`), and OpenAI's in the tests named
 //! `openai_…`, which need `OPENAI_API_KEY`. Ignored by default, and each fails without its credentials:
-//! `cargo test -p mirage-model --test it -- --ignored live:: --nocapture` (add `openai` to run only OpenAI's, which
-//! spend two calls on `gpt-6-luna`).
+//! `cargo test -p mirage-model --test it -- --ignored live:: --nocapture` (`live::openai` in place of `live::` runs
+//! only OpenAI's, which spend two calls on `gpt-6-luna`).
 
 use async_trait::async_trait;
 use mirage_model::{Client, LoopConfig, LoopEnd, Message, Request, Tool, ToolError, ToolExecutor, ToolUseBlock, openai, run_tool_loop};
