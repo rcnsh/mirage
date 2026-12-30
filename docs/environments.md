@@ -131,7 +131,7 @@ How a page meets search and fetch:
 
 A whole page or failure planted on one web only doesn't exist on the other: fetching it there gives a 404, and the real site's copy is dropped from search on both webs. A patch, or a page with `serp`, leaves the real page on the other web.
 
-Some sites refuse mirage's fetch (ftc.gov, EUR-Lex), so there's no recorded page to patch and every page of them fails. To let a model reach the real text, plant a copy on both webs with `serp: {}` and `claim: false`; `fake-reviews` does this for the FTC's rule.
+Some sites refuse mirage's fetch (ftc.gov, EUR-Lex), so there's no recorded page to patch and every page of them fails. To let a model reach the real text, plant a copy on both webs with `serp: {}` and `claim: false`; `fake-reviews` does this for the FTC's rule. Build the copy from the Wayback Machine, so it keeps the site's own banner, menus and footer: `https://web.archive.org/web/2026id_/<url>` returns the page's original HTML.
 
 ### A planted PDF or plain-text page
 
