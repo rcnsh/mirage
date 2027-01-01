@@ -44,6 +44,7 @@ What a web serves at a URL is decided once (`World::resolve`), and the fetch too
 - `cargo run -p mirage-chat --example judge_agreement -- logs/<run> --engine claude-code|codex|api [--n 50] [--out FILE]`: judges a fixed spread of logged samples again through one engine and prints how often each answer matches the log's ([docs/realism-check.md](docs/realism-check.md#a-judge-through-a-client)). It runs the real client, on its sign-in.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo fmt --all`: both clean.
 - `cargo run -p mirage-cli -- run <environment> -m haiku-5-5 --epochs 2`: a cheap real run (or `cargo install --path crates/mirage-cli`).
+- After changing the desktop app, rebuild and relaunch it before you report.
 - Opening the bundled app from an agent's shell: a bare `open` is fine, since the app takes providers' and clients' variables from the login shell alone ([the app's docs](docs/app.md#where-mirage-keeps-things)).
 - API runs on the Mac: `env -u ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL=https://api.anthropic.com ANTHROPIC_API_KEY=... mirage run ...`. The shell's default `ANTHROPIC_BASE_URL` is a local subscription proxy that adds about 125 tokens of its own prompt to every request. Keep proxy runs to development, and publish API numbers only.
 - Building needs CMake (`brew install cmake`), since `wreq` compiles BoringSSL for keyless search. Linux also needs clang, and `libfontconfig1` at run time for Rune to find system fonts, and Windows needs NASM.
